@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 
 from nomos.level_0.types import AgentRole, CouncilMember, Intent
+from nomos.level_0.types.intent import CommandType
 from nomos.level_3.executor import NoOpHandler
 from nomos.level_4.council import CouncilConfig, SecurityCouncil, WorkflowState
 from nomos.level_4.council.workflow import IntentWorkflow
@@ -256,3 +257,19 @@ def test_a_durable_command_remains_readable_but_cannot_enter_a_review(operation)
     assert store.upserts == prior_writes
     assert restored.state == WorkflowState.AWAITING_APPROVAL
     assert council.mint_token(intent.intent_id) is None
+
+
+def test_non_shell_intent_passes_council_review_and_execution():
+    council = _council()
+    intent = Intent.create(
+        agent_id="agent-1",
+        action_type="system.noop",
+        description="Review a multiline Python command",
+        target_resource="/workspace",
+        justification="workflow store test",
+        command="def value():\n    return 1",
+        command_type=CommandType.PYTHON,
+    )
+
+    assert council.preflight_intent(intent).success
+    assert _drive_to_completed(council, intent).state == WorkflowState.COMPLETED

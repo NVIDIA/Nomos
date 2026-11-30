@@ -276,11 +276,7 @@ class Intent(BaseModel):
 
     @field_validator("command")
     @classmethod
-    def validate_command(cls, v: str, info: ValidationInfo) -> str:
-        if not (info.context or {}).get("restore_durable_workflow"):
-            problem = shell_line_problem(v)
-            if problem:
-                raise ValueError(problem)
+    def validate_command(cls, v: str) -> str:
         dangerous_patterns = [
             r"rm\s+-rf\s+/\s*$",
             r":\(\)\s*{\s*:\|:\s*&\s*}\s*;",
@@ -292,6 +288,20 @@ class Intent(BaseModel):
             if re.search(pattern, v):
                 raise ValueError(f"Command contains dangerous pattern: {pattern}")
         return v
+
+    def shell_command_problem(self) -> str:
+        """Return a shell syntax error for shell intents only."""
+        if self.command_type != CommandType.SHELL:
+            return ""
+        return shell_line_problem(self.command)
+
+    @model_validator(mode="after")
+    def validate_shell_command(self, info: ValidationInfo) -> "Intent":
+        if not (info.context or {}).get("restore_durable_workflow"):
+            problem = self.shell_command_problem()
+            if problem:
+                raise ValueError(problem)
+        return self
 
     @field_validator("target_namespace")
     @classmethod

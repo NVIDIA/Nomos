@@ -30,7 +30,6 @@ from nomos.level_2.capability import CapabilityService, MintRequest
 from nomos.level_2.quorum import QuorumManager, QuorumStatus, VoteType
 from nomos.level_3.executor import Action, ActionHandler, SandboxExecutor
 from nomos.level_3.verifier import VerificationStatus, Verifier
-from nomos_runtime.shell_line import shell_line_problem
 
 from .workflow import IntentWorkflow, WorkflowState
 
@@ -543,7 +542,7 @@ class SecurityCouncil:
         agent_role: AgentRole | None = None,
     ) -> PreflightResult:
         """Evaluate policy and reserve capacity without mutating workflow or ledger state."""
-        problem = shell_line_problem(intent.command)
+        problem = intent.shell_command_problem()
         if problem:
             return PreflightResult(success=False, error=problem)
 
@@ -606,7 +605,7 @@ class SecurityCouncil:
         Returns immediately with the initial evaluation result.
         For intents requiring approval, the workflow enters AWAITING_APPROVAL.
         """
-        problem = shell_line_problem(intent.command)
+        problem = intent.shell_command_problem()
         if problem:
             return SubmitResult(success=False, error=problem)
 
@@ -814,7 +813,7 @@ class SecurityCouncil:
                 error=f"Intent is not awaiting approval (state: {workflow.state.value})",
             )
 
-        problem = shell_line_problem(workflow.intent.command)
+        problem = workflow.intent.shell_command_problem()
         if problem:
             return SubmitResult(success=False, workflow=workflow, error=problem)
 
@@ -863,7 +862,7 @@ class SecurityCouncil:
 
         from nomos.level_2.quorum.vote import VoteType
 
-        problem = shell_line_problem(workflow.intent.command)
+        problem = workflow.intent.shell_command_problem()
         if problem:
             return SubmitResult(success=False, workflow=workflow, error=problem)
 
@@ -900,7 +899,7 @@ class SecurityCouncil:
         if workflow.state != WorkflowState.AWAITING_APPROVAL:
             return SubmitResult(success=True, workflow=workflow)
 
-        problem = shell_line_problem(workflow.intent.command)
+        problem = workflow.intent.shell_command_problem()
         if problem:
             return SubmitResult(success=False, workflow=workflow, error=problem)
 
@@ -966,7 +965,7 @@ class SecurityCouncil:
         if workflow.state != WorkflowState.APPROVED:
             return None
 
-        if shell_line_problem(workflow.intent.command):
+        if workflow.intent.shell_command_problem():
             return None
 
         intent = workflow.intent
@@ -1007,7 +1006,7 @@ class SecurityCouncil:
         if workflow is None:
             return ExecuteResult(success=False, error="Intent not found")
 
-        problem = shell_line_problem(workflow.intent.command)
+        problem = workflow.intent.shell_command_problem()
         if problem:
             return ExecuteResult(success=False, workflow=workflow, error=problem)
 

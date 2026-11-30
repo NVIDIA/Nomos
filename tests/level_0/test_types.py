@@ -576,3 +576,23 @@ def test_new_shell_intents_reject_unsupported_line_syntax(delimiter):
             target_resource="/workspace",
             command=f"/bin/echo left{delimiter}right",
         )
+
+
+@pytest.mark.parametrize(
+    ("command_type", "command"),
+    [
+        (CommandType.SQL, "SELECT `name`\nFROM users"),
+        (CommandType.PYTHON, "def value():\n    return 1"),
+    ],
+)
+def test_non_shell_intents_accept_their_language_syntax(command_type, command):
+    intent = Intent.create(
+        agent_id="agent-1",
+        description="Read a value from a program",
+        target_resource="/workspace",
+        command=command,
+        command_type=command_type,
+    )
+
+    assert intent.command == command
+    assert intent.command_type == command_type
