@@ -21,6 +21,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+
 from nomos.level_0.types import AgentRole, CouncilMember, Intent
 from nomos.level_3.executor import NoOpHandler
 from nomos.level_4.council import CouncilConfig, SecurityCouncil, WorkflowState
@@ -215,3 +217,42 @@ def test_reap_only_removes_expired_terminal_rows():
     removed = store.reap_terminal_before(now)
     assert removed == 1
     assert set(store.rows) == {"fresh", "pending"}
+
+
+@pytest.mark.parametrize("operation", ["vote", "revise", "finalize", "preflight", "submit"])
+def test_a_durable_command_remains_readable_but_cannot_enter_a_review(operation):
+    store = FakeWorkflowStore()
+    owner = _council(store)
+    intent = _noop_intent()
+    result = owner.submit_intent(intent)
+    assert result.success and result.requires_approval
+    stored = result.workflow.to_durable_dict()
+    stored["intent"]["command"] = "/bin/echo line one\n/bin/echo line two"
+    store.upsert_workflow(
+        intent.intent_id,
+        stored,
+        state=WorkflowState.AWAITING_APPROVAL.value,
+        is_terminal=False,
+        expires_at=None,
+    )
+    prior_writes = store.upserts
+    council = _council(store)
+    restored = council.get_workflow(intent.intent_id)
+    assert restored is not None and restored.intent.command == stored["intent"]["command"]
+
+    if operation == "vote":
+        refusal = council.approve_intent(intent.intent_id, "alice")
+    elif operation == "revise":
+        refusal = council.revise_vote(intent.intent_id, "alice", "approve")
+    elif operation == "finalize":
+        refusal = council.finalize_intent_review(intent.intent_id)
+    elif operation == "preflight":
+        refusal = council.preflight_intent(restored.intent)
+    else:
+        refusal = _council().submit_intent(restored.intent)
+
+    assert not refusal.success
+    assert "single line" in refusal.error
+    assert store.upserts == prior_writes
+    assert restored.state == WorkflowState.AWAITING_APPROVAL
+    assert council.mint_token(intent.intent_id) is None

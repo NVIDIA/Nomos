@@ -30,6 +30,7 @@ from nomos.level_2.capability import CapabilityService, MintRequest
 from nomos.level_2.quorum import QuorumManager, QuorumStatus, VoteType
 from nomos.level_3.executor import Action, ActionHandler, SandboxExecutor
 from nomos.level_3.verifier import VerificationStatus, Verifier
+from nomos_runtime.shell_line import shell_line_problem
 
 from .workflow import IntentWorkflow, WorkflowState
 
@@ -542,6 +543,10 @@ class SecurityCouncil:
         agent_role: AgentRole | None = None,
     ) -> PreflightResult:
         """Evaluate policy and reserve capacity without mutating workflow or ledger state."""
+        problem = shell_line_problem(intent.command)
+        if problem:
+            return PreflightResult(success=False, error=problem)
+
         self._prune_terminal_workflows()
         self._reap_expired_preflights()
 
@@ -601,6 +606,10 @@ class SecurityCouncil:
         Returns immediately with the initial evaluation result.
         For intents requiring approval, the workflow enters AWAITING_APPROVAL.
         """
+        problem = shell_line_problem(intent.command)
+        if problem:
+            return SubmitResult(success=False, error=problem)
+
         # Drop bookkeeping for long-finished workflows so the in-memory map
         # stays bounded for a long-lived council; their outcome remains in the
         # ledger and persistent store.
@@ -805,6 +814,10 @@ class SecurityCouncil:
                 error=f"Intent is not awaiting approval (state: {workflow.state.value})",
             )
 
+        problem = shell_line_problem(workflow.intent.command)
+        if problem:
+            return SubmitResult(success=False, workflow=workflow, error=problem)
+
         result = self._quorum_manager.cast_vote(
             intent_id=intent_id,
             voter_id=voter_id,
@@ -850,6 +863,10 @@ class SecurityCouncil:
 
         from nomos.level_2.quorum.vote import VoteType
 
+        problem = shell_line_problem(workflow.intent.command)
+        if problem:
+            return SubmitResult(success=False, workflow=workflow, error=problem)
+
         vt = VoteType.APPROVE if vote_type_str == "approve" else VoteType.DENY
         result = self._quorum_manager.revise_vote(
             intent_id=intent_id,
@@ -882,6 +899,10 @@ class SecurityCouncil:
 
         if workflow.state != WorkflowState.AWAITING_APPROVAL:
             return SubmitResult(success=True, workflow=workflow)
+
+        problem = shell_line_problem(workflow.intent.command)
+        if problem:
+            return SubmitResult(success=False, workflow=workflow, error=problem)
 
         if partial_voters is None:
             result = self._quorum_manager.finalize_vote(intent_id, allow_pending=allow_pending)
@@ -945,6 +966,9 @@ class SecurityCouncil:
         if workflow.state != WorkflowState.APPROVED:
             return None
 
+        if shell_line_problem(workflow.intent.command):
+            return None
+
         intent = workflow.intent
         scope = CapabilityScope(
             action_type=intent.action_type,
@@ -982,6 +1006,10 @@ class SecurityCouncil:
         workflow = self._local_workflow(intent_id)
         if workflow is None:
             return ExecuteResult(success=False, error="Intent not found")
+
+        problem = shell_line_problem(workflow.intent.command)
+        if problem:
+            return ExecuteResult(success=False, workflow=workflow, error=problem)
 
         if workflow.state == WorkflowState.APPROVED:
             token = self.mint_token(intent_id)

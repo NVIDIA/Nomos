@@ -14,7 +14,9 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
+
+from nomos_runtime.shell_line import shell_line_problem
 
 from .attestation import AttestationVector
 from .packaged_file import PackagedFile
@@ -274,7 +276,11 @@ class Intent(BaseModel):
 
     @field_validator("command")
     @classmethod
-    def validate_command(cls, v: str) -> str:
+    def validate_command(cls, v: str, info: ValidationInfo) -> str:
+        if not (info.context or {}).get("restore_durable_workflow"):
+            problem = shell_line_problem(v)
+            if problem:
+                raise ValueError(problem)
         dangerous_patterns = [
             r"rm\s+-rf\s+/\s*$",
             r":\(\)\s*{\s*:\|:\s*&\s*}\s*;",
