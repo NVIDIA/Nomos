@@ -4477,7 +4477,9 @@ class CouncilService:
                 error=auth_error,
             )
 
-        overload = self._overload_rejection()
+        # Policy-only inspections do no model work; model saturation must not
+        # prevent their independent OPA check.
+        overload = None if input_data.policy_only else self._overload_rejection()
         if overload is not None:
             error, guidance = overload
             _stage(stages, tool, "total", total_start)

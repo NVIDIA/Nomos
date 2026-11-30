@@ -9,6 +9,7 @@ import os
 import subprocess
 import threading
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -17,6 +18,7 @@ from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent, ToolCallRequest
 from nomos.level_1.ledger.entry import LedgerEntryType
 from nomos.level_1.ledger.storage import FileLedgerStorage, InMemoryLedgerStorage
+from nomos.llm.limiter import EndpointLimiter
 from nomos.nat.functions import AuthorizeInput
 from nomos.opa import (
     OPAEvaluationError,
@@ -193,6 +195,40 @@ async def test_policy_blocks_before_models_and_never_mints_writ(
     else:
         assert result.error.startswith("Denied by OPA policy:")
     assert service.council.get_workflow(result.decision_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_only", [True, False])
+async def test_model_overload_only_sheds_requests_that_use_models(
+    tmp_path, monkeypatch, policy_only
+):
+    service = _make_service(tmp_path)
+    opa = RecordingOPAClient(OPAPolicyDecision(allow=True))
+    monkeypatch.setattr(opa, "aclose", AsyncMock(), raising=False)
+    service._opa_client = opa
+    limiter = EndpointLimiter(max_concurrent=1, overload_latency_threshold=1)
+    limiter.waiting = 1
+    service._limiters.append(limiter)
+    assert service._overload_rejection() is not None
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Neither a policy inspection nor a shed request should run a model")
+
+    monkeypatch.setattr(service, "_run_code_review", unexpected)
+    monkeypatch.setattr(service, "_run_pre_council_filter", unexpected)
+    try:
+        result = await service.authorize(_request(policy_only=policy_only))
+        assert result.writ is None
+        if policy_only:
+            assert result.status == "policy_allowed"
+            assert len(opa.calls) == 1
+        else:
+            assert result.status == "error"
+            assert result.retryable is True
+            assert "council_overloaded" in result.error
+            assert opa.calls == []
+    finally:
+        await service.aclose()
 
 
 @pytest.mark.asyncio
