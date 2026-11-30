@@ -173,8 +173,10 @@ An unavailable model, malformed or missing required answer, wrong answer type,
 or nonnumeric/out-of-range probability cannot establish that an operation is
 safe. In `enforce` mode these failures return `error`, prevent execution, and do
 not create a human-approval request. In `shadow` mode the failure is recorded and
-the ordinary authorization path continues. A catalog/configuration error is a
-startup error, not a reason to turn enforced screening off.
+the ordinary authorization path continues. Shadow mode also records duplicate
+JSON members or answers attributed to the wrong batch as screening errors while
+preserving the legacy-decoded vector. A catalog/configuration error is a startup
+error, not a reason to turn enforced screening off.
 
 The audit record includes the screening mode, selected questions, thresholds,
 effective actions, scores when available, and screening outcome alongside the

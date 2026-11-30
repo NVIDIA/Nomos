@@ -78,6 +78,26 @@ class SystemOneEvaluationError(RuntimeError):
     """Raised when system one cannot return a usable attestation."""
 
 
+class _ObservedPayload(dict[str, Any]):
+    """Legacy-decoded response with parser-owned screening provenance.
+
+    Keep validity outside model-controlled JSON fields and on this response,
+    not shared client state: concurrent evaluations must not exchange errors.
+    Only shadow mode retains a response that strict decoding would reject.
+    """
+
+    __slots__ = ("_screening_json_valid",)
+
+    def __init__(self, payload: dict[str, Any], *, screening_json_valid: bool):
+        super().__init__(payload)
+        self._screening_json_valid = screening_json_valid
+
+    @property
+    def screening_json_valid(self) -> bool:
+        """Whether strict JSON decoding accepted this particular response."""
+        return self._screening_json_valid
+
+
 @dataclass(frozen=True)
 class CatalogQuestion:
     """One catalog question."""
@@ -612,16 +632,27 @@ class SystemOneClient:
         payloads = await asyncio.gather(
             *(self._post({**request_body, "questions": questions}) for questions in batches)
         )
-        if self._config.screening.enabled and self._config.screening.mode == "enforce":
+        invalid_screening_answers: set[str] = set()
+        if self._config.screening.enabled:
             # Responses from separate batches must not overwrite each other's
-            # answers. A later batch cannot lower an earlier denial probability.
+            # answers. Shadow keeps the legacy merge, but records the same
+            # invalid attribution that enforcement rejects.
+            invalid_transport = any(
+                isinstance(payload, _ObservedPayload) and not payload.screening_json_valid
+                for payload in payloads
+            )
             for payload, questions in zip(payloads, batches, strict=True):
                 if set(_answers_map(payload, catalog)) != set(questions):
-                    raise SystemOneEvaluationError(
-                        "Screening response does not match its requested question batch"
-                    )
+                    if self._config.screening.mode == "enforce":
+                        raise SystemOneEvaluationError(
+                            "Screening response does not match its requested question batch"
+                        )
+                    invalid_transport = True
+            if invalid_transport:
+                invalid_screening_answers.update(
+                    q.id for q in catalog.questions if q.id in self._config.screening.rules
+                )
         payload = _merge_payloads(list(payloads), catalog)
-        invalid_screening_answers: set[str] = set()
         if self._config.screening.enabled:
             # Legacy attestation parsing tolerates numeric strings and missing
             # type tags. Enforceable answers must be genuine typed probabilities,
@@ -702,15 +733,22 @@ class SystemOneClient:
                 f"system one returned HTTP {response.status_code}: {response.text}"
             )
 
+        invalid_json = False
         try:
-            decode = (
-                strict_json_loads
-                if self._config.screening.enabled and self._config.screening.mode == "enforce"
-                else json.loads
-            )
-            decoded = decode(response.text or "{}")
+            if self._config.screening.enabled:
+                try:
+                    decoded = strict_json_loads(response.text or "{}")
+                except DuplicateJsonMemberError:
+                    if self._config.screening.mode == "enforce":
+                        raise
+                    invalid_json = True
+                    decoded = json.loads(response.text or "{}")
+            else:
+                decoded = json.loads(response.text or "{}")
         except (json.JSONDecodeError, DuplicateJsonMemberError) as exc:
             raise SystemOneEvaluationError(f"system one returned invalid JSON: {exc}") from exc
         if not isinstance(decoded, dict):
             raise SystemOneEvaluationError("system one response must be a JSON object")
+        if invalid_json:
+            return _ObservedPayload(decoded, screening_json_valid=False)
         return decoded

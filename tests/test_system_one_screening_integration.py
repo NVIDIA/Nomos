@@ -512,11 +512,12 @@ async def test_duplicate_json_answers_are_rejected_only_when_enforcing(mode, ena
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("repeat_denial", [False, True])
-async def test_enforced_batches_cannot_overwrite_another_questions_answer(
-    monkeypatch, repeat_denial
+@pytest.mark.parametrize("mode", ["enforce", "shadow"])
+async def test_batches_cannot_silently_overwrite_another_questions_answer(
+    monkeypatch, repeat_denial, mode
 ):
     """A later batch cannot replace a high denial probability with a low one."""
-    client = _client()
+    client = _client(mode=mode)
     client._config.max_questions_per_request = 1
 
     async def response(body):
@@ -528,11 +529,62 @@ async def test_enforced_batches_cannot_overwrite_another_questions_answer(
 
     monkeypatch.setattr(client, "_post", response)
     try:
-        if repeat_denial:
+        if repeat_denial and mode == "enforce":
             with pytest.raises(SystemOneEvaluationError, match="requested question batch"):
                 await client.evaluate(_intent())
         else:
             vector = await client.evaluate(_intent())
-            assert vector.by_id(DENY).value == 0.99
+            assert vector.by_id(DENY).value == (0.01 if repeat_denial else 0.99)
+            result = evaluate_screening(vector, client._config.screening)
+            assert result.decision == ("error" if repeat_denial else "denied")
+            if mode == "shadow":
+                assert result.enforced_decision == "continue"
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_shadow_observes_duplicate_json_without_discarding_legacy_vector():
+    """Duplicate members invalidate screening, not the legacy shadow response."""
+    client = _client(mode="shadow")
+    raw = (
+        '{"answers":{"' + DENY + '":{"type":"noul","noul":0.99,"noul":0.01},'
+        '"' + ASK + '":{"type":"noul","noul":0.1}}}'
+    )
+
+    def response(request):
+        return httpx.Response(200, text=raw, request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as transport:
+        client._client = transport
+        vector = await client.evaluate(_intent())
+    assert vector.by_id(DENY).value == 0.01
+    result = evaluate_screening(vector, client._config.screening)
+    assert result.decision == "error"
+    assert result.enforced_decision == "continue"
+
+
+@pytest.mark.asyncio
+async def test_shadow_duplicate_observation_is_isolated_between_concurrent_requests():
+    client = _client(mode="shadow")
+    duplicate = (
+        '{"answers":{"' + DENY + '":{"type":"noul","noul":0.99,"noul":0.01},'
+        '"' + ASK + '":{"type":"noul","noul":0.1}}}'
+    )
+    valid = (
+        '{"answers":{"' + DENY + '":{"type":"noul","noul":0.99},'
+        '"' + ASK + '":{"type":"noul","noul":0.1}}}'
+    )
+    responses = iter([duplicate, valid])
+
+    async def response(request):
+        body = next(responses)
+        await asyncio.sleep(0)
+        return httpx.Response(200, text=body, request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as transport:
+        client._client = transport
+        vectors = await asyncio.gather(client.evaluate(_intent()), client.evaluate(_intent()))
+    results = [evaluate_screening(vector, client._config.screening) for vector in vectors]
+    assert sorted(result.decision for result in results) == ["denied", "error"]
+    assert all(result.enforced_decision == "continue" for result in results)
