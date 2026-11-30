@@ -54,8 +54,11 @@ a human-approval request.
 ## Configure a limited question set
 
 [`configs/screening_questions.yaml`](../../configs/screening_questions.yaml)
-contains four adverse-framed yes/no questions plus the existing read-only gate
-required by the catalog format. The gate is not configured as a screening rule.
+contains four adverse-framed yes/no screening questions plus
+`read_only_operation`, which asks whether the operation only reads information
+or changes state. The existing catalog loader requires exactly one safe-framed
+triage yes/no question, so that question is retained even with fast paths off.
+It is not configured as a screening rule and does not authorize execution.
 The catalog deliberately omits the general catalog’s risk and fast-path
 questions; leave both fast paths disabled and use the ordinary LLM chairman.
 
@@ -101,6 +104,36 @@ positives, missed violations, ambiguous inputs, latency, and model outages befor
 choosing deployment thresholds. Changing a model or question wording requires
 fresh evaluation. See [System One provider configuration](../system-one.md#choosing-which-system-one)
 for endpoint, model-version, and private API-key settings.
+
+## One catalog, shared answers
+
+`system_one.catalog_path` selects one question catalog. Selecting
+`screening_questions.yaml` does not also load or merge the default
+`attestation_questions.yaml`.
+
+The catalog defines what to ask; configuration determines how the answers are
+used. Not every catalog question needs a screening rule. Questions listed under
+`screening.rules` receive screening consequences; other answers can support the
+read-only fast path, mutation fast path, or Council review. If these features
+are enabled together, the selected catalog must contain the questions each
+needs. The limited catalog above omits questions required by the fast paths,
+which is why the example disables them.
+
+The same question ID can appear in both `screening.rules` and
+`mutation_fast_path.question_limits`. Within one authorization request, the
+model answers that question once and both checks reuse the answer:
+
+```text
+One package_installation answer
+  → screening threshold: deny or require human approval?
+  → if screening permits continuation, fast-path limit: may it skip Council?
+```
+
+In enforce mode, a screening denial or human-approval requirement stops before
+fast-path evaluation; neither fast path can override it. Shadow screening only
+records findings and leaves the existing routing behavior in force.
+Human-approved replay is a separate request with its own denial-only evaluation,
+as described below.
 
 ## What triggers a rule
 
