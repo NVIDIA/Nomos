@@ -218,6 +218,22 @@ def _decision_telemetry(method: Any) -> Any:
     return wrapper
 
 
+class _DecisionTelemetry(BaseModel):
+    """Decision facts published across the council-to-monitor boundary."""
+
+    risk_level: str
+    threshold: str
+    approval_votes: int
+    denial_votes: int
+    abstain_votes: int
+    changed_votes: int
+    debate_rounds: int
+    code_review: str
+    missing_permissions: list[str]
+    guidance_count: int
+    writ_id: str
+
+
 def _complete_telemetry(
     payload: dict[str, Any], scope: dict[str, Any], input_data: Any, result: Any
 ) -> None:
@@ -234,19 +250,19 @@ def _complete_telemetry(
         votes[decision if decision in ("approve", "deny") else "abstain"] += 1
         changed += bool(vote.changed_vote)
     missing = list(getattr(result, "missing_permissions", []))
-    payload["decision"] = {
-        "risk_level": result.chairman.risk_level if result.chairman else "",
-        "threshold": result.chairman.threshold if result.chairman else "",
-        "approval_votes": votes["approve"],
-        "denial_votes": votes["deny"],
-        "abstain_votes": votes["abstain"],
-        "changed_votes": changed,
-        "debate_rounds": result.debate_rounds,
-        "code_review": result.code_review.decision.lower() if result.code_review else "",
-        "missing_permissions": missing,
-        "guidance_count": len(getattr(result, "guidance", [])),
-        "writ_id": getattr(result, "writ_id", ""),
-    }
+    payload["decision"] = _DecisionTelemetry(
+        risk_level=result.chairman.risk_level if result.chairman else "",
+        threshold=result.chairman.threshold if result.chairman else "",
+        approval_votes=votes["approve"],
+        denial_votes=votes["deny"],
+        abstain_votes=votes["abstain"],
+        changed_votes=changed,
+        debate_rounds=result.debate_rounds,
+        code_review=result.code_review.decision.lower() if result.code_review else "",
+        missing_permissions=missing,
+        guidance_count=len(getattr(result, "guidance", [])),
+        writ_id=getattr(result, "writ_id", ""),
+    ).model_dump()
     if not payload["error_class"]:
         outcome = payload["outcome"]
         if missing:
