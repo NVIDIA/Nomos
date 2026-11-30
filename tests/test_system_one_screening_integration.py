@@ -14,6 +14,7 @@ import pytest
 
 from nomos.config.settings import CouncilSettings, OPAConfig, SystemOneConfig
 from nomos.level_0.types import Attestation, AttestationVector, Intent
+from nomos.llm.limiter import EndpointLimiter
 from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
 from nomos.opa import OPAPolicyDecision
 from nomos.system_one.client import (
@@ -264,6 +265,35 @@ async def test_approved_replay_only_requests_effective_denial_questions(
         assert result.status == expected
         assert result.writ is None
         assert client.calls == [{DENY}]
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+@pytest.mark.parametrize("deny_rules", [False, True])
+async def test_replay_model_overload_applies_only_with_denial_questions(
+    tmp_path, monkeypatch, mode, deny_rules
+):
+    rules = RULES if deny_rules else {ASK: RULES[ASK]}
+    service, client = _service(tmp_path, mode=mode, rules=rules)
+    _no_council(monkeypatch, service)
+    limiter = EndpointLimiter(max_concurrent=1, overload_latency_threshold=1)
+    limiter.waiting = 1
+    service._limiters.append(limiter)
+    assert service._overload_rejection() is not None
+    try:
+        result = await service.authorize(_request(policy_only=True))
+        assert result.writ is None
+        assert client.calls == []
+        if deny_rules:
+            assert result.status == "error"
+            assert result.retryable is True
+            assert "council_overloaded" in result.error
+            assert service._opa_client.calls == []
+        else:
+            assert result.status == "policy_allowed"
+            assert len(service._opa_client.calls) == 1
     finally:
         await service.aclose()
 

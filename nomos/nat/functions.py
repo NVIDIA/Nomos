@@ -4646,9 +4646,14 @@ class CouncilService:
                 error_code="untrusted_runtime_context",
             )
 
-        # Policy-only inspections do no model work; model saturation must not
-        # prevent their independent OPA check.
-        overload = None if input_data.policy_only else self._overload_rejection()
+        # A replay with effective-deny screening still calls the decision model,
+        # even in shadow mode. Only model-free policy inspections skip shedding.
+        screening_settings = self._settings.system_one.screening
+        needs_model = not input_data.policy_only or (
+            screening_settings.enabled
+            and bool(selected_screening_rules(screening_settings, policy_only=True))
+        )
+        overload = self._overload_rejection() if needs_model else None
         if overload is not None:
             error, guidance = overload
             _stage(stages, tool, "total", total_start)
