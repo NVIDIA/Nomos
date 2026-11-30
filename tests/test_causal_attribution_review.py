@@ -19,6 +19,7 @@ from nomos.level_0.types import Intent
 from nomos.llm.base import LLMBackend, LLMResponse, LLMRole
 from nomos.llm.council_agent import (
     CouncilMemberAgent,
+    ReviewFailure,
     _EmptyReasoningError,
     _parse_evaluation,
 )
@@ -317,8 +318,12 @@ def make_service(monkeypatch, tmp_path, template, case, *, baseline=False, execu
     backends = [RecordingBackend(response) for response in responses]
     pending = iter(backends)
     monkeypatch.setattr(functions, "create_backend", lambda *_a, **_k: next(pending))
+
     # Stub OPA HTTP response, retaining the real transport parsing and filter integration.
-    monkeypatch.setattr(OPAHttpClient, "_post", lambda *_a, **_k: {"result": {"allow": True}})
+    async def allow_policy(_client, _input_doc):
+        return {"result": {"allow": True}}
+
+    monkeypatch.setattr(OPAHttpClient, "_post", allow_policy)
     service = CouncilService(settings)
     identity = executor_identity or load_or_create_executor_identity()
     service._authenticator = LocalAuthenticator(settings.council_id)
@@ -559,7 +564,7 @@ async def test_existing_reasoning_protocol_retries_and_fails_closed(reasoning, m
     monkeypatch.setattr("nomos.llm.council_agent.asyncio.sleep", immediate_sleep)
     args = (intent,) if method == "evaluate_intent" else (intent, "Prior vote claims approval.")
     result = await getattr(agent, method)(*args)
-    assert result.decision == "deny"
+    assert isinstance(result, ReviewFailure)
     assert "failed after 2 attempts" in result.reasoning
     assert len(backend.calls) == 2
     assert_system_contract(backend.calls[0][0].content)
