@@ -187,6 +187,24 @@ def _decision_telemetry(method: Any) -> Any:
         try:
             result = await method(self, input_data, *args, **kwargs)
             return result
+        except Exception:
+            try:
+                payload = scope.get("payload")
+                if payload is None:
+                    self._publish_latency(
+                        tool=f"council_{method.__name__}",
+                        intent_id="",
+                        outcome="error",
+                        stages={},
+                        actors=[],
+                        error_class="upstream",
+                    )
+                else:
+                    payload["outcome"] = "error"
+                    payload["error_class"] = "upstream"
+            except Exception:  # telemetry must never replace the original exception
+                logger.debug("council telemetry error record skipped", exc_info=True)
+            raise
         finally:
             _TELEMETRY_SCOPE.reset(token)
             payload = scope.get("payload")

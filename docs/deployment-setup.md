@@ -383,7 +383,9 @@ based on the selected flags.
 | `NOMOS_AGENT_ID` | After account creation | Demo, Kind Secret | Created account ID. |
 | `NOMOS_AUTH_TOKEN` | After account creation | Demo, clients | Created account token. |
 
-Optional values commonly added to `deploy/.env`:
+The monitor's ledger source, API URL and token, stats source and stream, and latency targets are container environment settings. For Compose, pass them under the monitor service's `environment` in an override listed in `COMPOSE_EXTRA_FILES`. Adding them to `deploy/.env` only provides interpolation values for the override. The service-mode Compose overlay already sets an API ledger source.
+
+Optional settings and their defaults:
 
 | Variable | Default | Used By | Effect |
 |---|---:|---|---|

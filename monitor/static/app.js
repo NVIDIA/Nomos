@@ -50,7 +50,9 @@ const history = {
   actorLatency: {},
 };
 let lastInflight = null;
-let polling = false;
+let pollingRevision = null;
+let scopeRevision = 0;
+let ledgerRevision = 0;
 let lastHealthPoll = 0;
 let windowSeconds = 60;
 let latestRows = [];
@@ -70,6 +72,7 @@ let ledgerLoadedAt = 0;
 let ledgerVerification = null; // result of the last full chain check, until the next refresh
 let ledgerVerifying = false;
 let selectedCouncil = ""; // "" = all councils
+let ledgerSource = "";
 let latencyTargets = {}; // stage name (or "request") -> expected p95 in ms; empty = no colouring
 
 // ── DOM ───────────────────────────────────────────────────────────
@@ -198,6 +201,7 @@ function wireTabs() {
 function wireCouncilControl() {
   els.councilFilter.addEventListener("input", () => {
     selectedCouncil = els.councilFilter.value === "all" ? "" : els.councilFilter.value;
+    scopeRevision += 1;
     for (const key of ["throughput", "p50", "p95"]) history[key] = [];
     history.stageLatency = {};
     history.actorLatency = {};
@@ -206,6 +210,7 @@ function wireCouncilControl() {
     loadHistory();
     tick();
     if (activeTab === "ledger") resetAndLoadLedger();
+    else invalidateLedgerRequests();
   });
 }
 
@@ -311,6 +316,7 @@ async function loadConfig() {
     const cfg = await r.json();
     windowSeconds = Number(cfg.window_seconds || 60);
     latencyTargets = cfg.latency_targets_ms || {};
+    ledgerSource = cfg.ledger_source || "";
     els.windowPill.textContent = `window: ${formatWindow(windowSeconds)}`;
     // Reading the telemetry stream, the monitor is not on the request path.
     els.endpointValue.textContent = cfg.stats_source === "redis"
@@ -324,12 +330,14 @@ async function loadConfig() {
 async function tick() {
   // Health runs on its own schedule, even while a metrics request is pending.
   if (Date.now() - lastHealthPoll >= HEALTH_POLL_MS) pollHealth();
-  // Never overlap: a slow poll racing a newer one renders stale numbers last.
-  if (polling) return;
-  polling = true;
+  // Keep one poll per scope, but let a newly selected council load immediately.
+  const revision = scopeRevision;
+  if (pollingRevision === revision) return;
+  pollingRevision = revision;
   const t0 = performance.now();
   try {
     const metrics = await fetchJson(scoped("/api/metrics"));
+    if (revision !== scopeRevision) return;
     // Each panel renders on its own so one bad field cannot blank the rest.
     safely("stats", () => renderStats(metrics));
     safely("scope labels", () => renderScopeLabels(metrics));
@@ -347,12 +355,13 @@ async function tick() {
     els.lastPollPill.classList.remove("pill-bad");
     els.lastPollPill.classList.add("pill-meta");
   } catch (err) {
+    if (revision !== scopeRevision) return;
     els.lastPollPill.textContent = "last poll: failed";
     els.lastPollPill.classList.remove("pill-meta", "pill-ok");
     els.lastPollPill.classList.add("pill-bad");
     console.error("poll failed:", err);
   } finally {
-    polling = false;
+    if (pollingRevision === revision) pollingRevision = null;
   }
   // Side channels never gate the metrics render above.
   if (activeTab === "requests") pollRecent();
@@ -367,8 +376,10 @@ function safely(name, fn) {
 }
 
 async function pollRecent() {
+  const revision = scopeRevision;
   try {
-    renderRecent((await fetchJson(scoped("/api/recent", { limit: "50" }))).rows);
+    const recent = await fetchJson(scoped("/api/recent", { limit: "50" }));
+    if (revision === scopeRevision) renderRecent(recent.rows);
   } catch (err) {
     console.error("recent poll failed:", err);
   }
@@ -714,8 +725,17 @@ function renderRecent(rows) {
   els.recentSub.textContent = `${inflight} inflight, ${viewRows.length - inflight} completed ${suffix}`;
 }
 
+function invalidateLedgerRequests() {
+  ledgerRevision += 1;
+  ledgerLoading = false;
+  ledgerVerifying = false;
+  els.ledgerVerify.disabled = false;
+}
+
 async function resetAndLoadLedger() {
+  invalidateLedgerRequests();
   ledgerLoaded = true;
+  latestLedger = { chains: [], entries: [], summary: {} };
   ledgerEntries = [];
   ledgerCursor = "";
   ledgerHasMore = false;
@@ -726,6 +746,7 @@ async function resetAndLoadLedger() {
   loadingLedgerDetailKey = "";
   els.ledgerList.innerHTML = '<div class="ledger-empty">loading ledger records</div>';
   els.ledgerDetail.innerHTML = '<div class="ledger-empty">select a ledger entry</div>';
+  renderLedgerAssurance();
   await fetchLedgerPage({ cursor: "", pageIndex: 0 });
 }
 
@@ -742,6 +763,7 @@ async function showLedgerPage(pageIndex) {
 
 async function fetchLedgerPage({ cursor, pageIndex }) {
   if (ledgerLoading) return;
+  const revision = ledgerRevision;
   ledgerLoading = true;
   updateLedgerPagination();
   els.ledgerPageStatus.textContent = pageIndex > 0 ? "Loading next page..." : "Loading ledger...";
@@ -755,6 +777,7 @@ async function fetchLedgerPage({ cursor, pageIndex }) {
     };
     if (cursor) params.cursor = cursor;
     const ledger = await fetchJson(scoped("/api/ledger", params));
+    if (revision !== ledgerRevision) return;
     ledgerLoadedAt = Date.now();
     const page = {
       snapshot: ledger || { chains: [], entries: [], summary: {} },
@@ -764,14 +787,17 @@ async function fetchLedgerPage({ cursor, pageIndex }) {
     ledgerPages[pageIndex] = page;
     renderLedgerPage(page, pageIndex);
   } catch (err) {
+    if (revision !== ledgerRevision) return;
     if (els.ledgerSub) els.ledgerSub.textContent = "ledger unavailable";
     if (els.ledgerList) {
       els.ledgerList.innerHTML = '<div class="ledger-empty">ledger unavailable</div>';
     }
     console.error("ledger fetch failed:", err);
   } finally {
-    ledgerLoading = false;
-    updateLedgerPagination();
+    if (revision === ledgerRevision) {
+      ledgerLoading = false;
+      updateLedgerPagination();
+    }
   }
 }
 
@@ -780,24 +806,30 @@ async function fetchLedgerPage({ cursor, pageIndex }) {
 // can say "valid".
 async function verifyLedger() {
   if (ledgerVerifying) return;
+  const revision = ledgerRevision;
   ledgerVerifying = true;
   els.ledgerVerify.disabled = true;
   els.ledgerIntegrity.textContent = "checking…";
   els.ledgerIntegrity.className = "";
   els.ledgerIntegritySub.textContent = "reading every entry";
   try {
-    ledgerVerification = await fetchJson(
+    const verified = await fetchJson(
       scoped("/api/ledger", { validate: "true", limit: "1" }),
       VERIFY_TIMEOUT_MS,
     );
-    ledgerVerification.checkedAt = Date.now();
+    if (revision !== ledgerRevision) return;
+    if (!verified || verified.error) throw new Error("Ledger verification did not complete");
+    ledgerVerification = { ...verified, checkedAt: Date.now() };
   } catch (err) {
+    if (revision !== ledgerRevision) return;
     ledgerVerification = { failed: true };
     console.error("ledger verification failed:", err);
   } finally {
-    ledgerVerifying = false;
-    els.ledgerVerify.disabled = false;
-    renderLedgerAssurance();
+    if (revision === ledgerRevision) {
+      ledgerVerifying = false;
+      els.ledgerVerify.disabled = false;
+      renderLedgerAssurance();
+    }
   }
 }
 
@@ -852,9 +884,10 @@ function renderLedger(snapshot) {
   els.ledgerEntryCount.textContent = summary.entry_count ?? 0;
   renderLedgerAssurance();
   const loaded = ledgerLoadedAt ? ` · loaded ${new Date(ledgerLoadedAt).toLocaleTimeString()}` : "";
-  if (latestLedger.error) els.ledgerSub.textContent = `ledger unavailable: ${latestLedger.error}`;
-  else if (chains.length) els.ledgerSub.textContent = `${chains.length} chain(s), newest entries first${loaded}`;
-  else els.ledgerSub.textContent = `no ledger found${loaded}`;
+  const scope = ledgerSource === "api" ? `${selectedCouncil || "Default council"} · ` : "";
+  if (latestLedger.error) els.ledgerSub.textContent = `${scope}ledger unavailable: ${latestLedger.error}`;
+  else if (chains.length) els.ledgerSub.textContent = `${scope}${chains.length} chain(s), newest entries first${loaded}`;
+  else els.ledgerSub.textContent = `${scope}no ledger found${loaded}`;
 
   updateLedgerFilterOptions(chains, entries);
   const rows = entries;
@@ -931,16 +964,14 @@ function updateSelectOptions(select, values, allLabel) {
 function renderLedgerRow(entry) {
   const key = ledgerKey(entry);
   const selected = key === selectedLedgerKey ? " selected" : "";
-  // These two checks cover this entry and its link to the next one, not the chain.
-  const intact = entry.hash_valid && entry.link_valid;
-  const integrity = intact ? "valid" : "broken";
+  const integrity = ledgerEntryIntegrity(entry);
   const signed = entry.signature_count ? "signed" : "unsigned";
   return `
     <button class="ledger-row${selected}" type="button" data-ledger-key="${escapeHtml(key)}">
       <span class="ledger-row-top">
         <span class="ledger-seq">#${entry.sequence}</span>
         <span class="ledger-type">${escapeHtml(entry.entry_type || "unknown")}</span>
-        <span class="ledger-chip ${integrity}" title="this entry's hash, and its link to the next entry">${intact ? "hash ok" : "hash broken"}</span>
+        <span class="ledger-chip ${integrity.cls}" title="${integrity.detail}">${integrity.text}</span>
         <span class="ledger-chip ${signed}">${signed}</span>
       </span>
       <span class="ledger-row-main">${escapeHtml(entry.intent_id || entry.command || entry.content_hash || "ledger entry")}</span>
@@ -954,35 +985,46 @@ async function loadLedgerDetail(key) {
   if (!key) return;
   if (key === renderedLedgerDetailKey || key === loadingLedgerDetailKey) return;
   loadingLedgerDetailKey = key;
+  const revision = ledgerRevision;
   const [chainId, sequence] = key.split("::");
   try {
     const detail = await fetchJson(
       scoped(`/api/ledger/${encodeURIComponent(chainId)}/${encodeURIComponent(sequence)}`),
     );
-    if (selectedLedgerKey === key) {
+    if (revision === ledgerRevision && selectedLedgerKey === key) {
       renderLedgerDetail(detail);
       renderedLedgerDetailKey = key;
     }
   } catch (err) {
-    if (selectedLedgerKey === key) {
+    if (revision === ledgerRevision && selectedLedgerKey === key) {
       renderedLedgerDetailKey = "";
       els.ledgerDetail.innerHTML = '<div class="ledger-empty">entry detail unavailable</div>';
     }
     console.error("ledger detail fetch failed:", err);
   } finally {
-    if (loadingLedgerDetailKey === key) loadingLedgerDetailKey = "";
+    if (revision === ledgerRevision && loadingLedgerDetailKey === key) loadingLedgerDetailKey = "";
   }
 }
 
+function ledgerEntryIntegrity(entry) {
+  if (!entry.hash_valid || entry.link_valid === false) {
+    return { cls: "broken", text: "integrity broken", detail: "the entry hash or a checked link did not match" };
+  }
+  if (entry.link_checked === false) {
+    return { cls: "valid", text: "hash ok", detail: "entry hash checked; link not checked" };
+  }
+  return { cls: "valid", text: "hash + link ok", detail: "entry hash and link checked" };
+}
+
 function renderLedgerDetail(entry) {
-  const integrity = entry.hash_valid && entry.link_valid;
+  const integrity = ledgerEntryIntegrity(entry);
   els.ledgerDetail.innerHTML = `
     <div class="ledger-detail-head">
       <div>
         <div class="ledger-detail-title">${escapeHtml(entry.entry_type || "ledger entry")} #${entry.sequence}</div>
         <div class="ledger-detail-sub">${escapeHtml(entry.chain_id || "")}</div>
       </div>
-      <span class="ledger-chip ${integrity ? "valid" : "broken"}" title="this entry's hash, and its link to the next entry">${integrity ? "entry hash + link ok" : "entry hash or link broken"}</span>
+      <span class="ledger-chip ${integrity.cls}" title="${integrity.detail}">${integrity.text}</span>
     </div>
     <div class="ledger-facts">
       ${ledgerFact("Timestamp", formatLedgerTime(entry.timestamp))}
@@ -994,7 +1036,7 @@ function renderLedgerDetail(entry) {
     <div class="hash-grid">
       ${hashBlock("Content hash", entry.content_hash, entry.hash_valid)}
       ${hashBlock("Expected hash", entry.expected_hash, entry.hash_valid)}
-      ${hashBlock("Previous hash", entry.previous_hash || "genesis", entry.link_valid)}
+      ${hashBlock("Previous hash", entry.previous_hash || "genesis", entry.link_checked === false ? null : entry.link_valid)}
     </div>
     <div class="payload-block">
       <div class="payload-title">Redacted payload</div>
@@ -1012,7 +1054,7 @@ function ledgerFact(label, value) {
 
 function hashBlock(label, value, ok) {
   return `
-    <div class="hash-block ${ok ? "ok" : "bad"}">
+    <div class="hash-block ${ok == null ? "" : ok ? "ok" : "bad"}">
       <span>${escapeHtml(label)}</span>
       <code>${escapeHtml(value || "—")}</code>
     </div>`;
@@ -1156,8 +1198,10 @@ function pushHistory(m) {
 // Seed the trend charts from the samples the server already holds, so a
 // reload (or a change of council) does not start them empty.
 async function loadHistory() {
+  const revision = scopeRevision;
   try {
     const seeded = await fetchJson(scoped("/api/history"));
+    if (revision !== scopeRevision) return;
     for (const point of seeded.points || []) {
       const ts = point.ts_ms;
       history.throughput.push({ ts, value: point.council_throughput_per_min || 0 });

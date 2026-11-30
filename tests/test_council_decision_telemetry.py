@@ -204,3 +204,23 @@ async def test_missing_permissions_are_published_by_name(monkeypatch):
     assert result.missing_permissions
     assert records[0]["error_class"] == "permission"
     assert records[0]["decision"]["missing_permissions"] == result.missing_permissions
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_failure_still_publishes_one_error_record(monkeypatch):
+    service = _service()
+    records = _records(service)
+
+    async def unavailable(*_args):
+        raise RuntimeError("dependency unavailable")
+
+    monkeypatch.setattr(service, "_resolve_request_agent", unavailable)
+    with pytest.raises(RuntimeError, match="dependency unavailable"):
+        await service.authorize(_authorization())
+
+    assert len(records) == 1
+    assert records[0]["tool"] == "council_authorize"
+    assert records[0]["outcome"] == "error"
+    assert records[0]["error_class"] == "upstream"
+    assert records[0]["stages"] == {}
+    assert "decision" not in records[0]

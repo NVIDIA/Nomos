@@ -440,7 +440,7 @@ class MetricsRegistry:
         latency_limit = history_limit * LATENCY_SAMPLES_PER_REQUEST
         self._actor_latency_history: deque[ActorLatencySample] = deque(maxlen=latency_limit)
         self._stage_latency_history: deque[StageLatencySample] = deque(maxlen=latency_limit)
-        self._timing_model = ""
+        self._timing_models: dict[str, str] = {}
         # Newest gauges per council: each council reports only its own limiters.
         self._limiter_gauges: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._council_id = ""
@@ -573,7 +573,7 @@ class MetricsRegistry:
         # Only a record that reached member review says how review was scheduled;
         # early exits (auth/OPA denials) must not reset it.
         if isinstance(stages, dict) and "review_collect" in stages:
-            self._timing_model = _clean_label(telemetry.get("timing_model"))
+            self._timing_models[council_id] = _clean_label(telemetry.get("timing_model"))
         limiters = telemetry.get("limiters")
         if isinstance(limiters, list):
             cleaned = [g for g in limiters if isinstance(g, dict)]
@@ -685,7 +685,8 @@ class MetricsRegistry:
             )
             if council_id in self._limiter_gauges:
                 view._limiter_gauges[council_id] = self._limiter_gauges[council_id]
-            view._timing_model = self._timing_model
+            if council_id in self._timing_models:
+                view._timing_models[council_id] = self._timing_models[council_id]
             view._last_record_ts = max(
                 [c.end_ts for c in view._history][-1:]
                 + [s.ts for s in view._stage_latency_history][-1:]
@@ -749,6 +750,7 @@ class MetricsRegistry:
                         by_missing_permission=by_missing_permission,
                         by_code_review=by_code_review,
                     )
+            timing_models = set(self._timing_models.values())
             return Snapshot(
                 inflight=len(self._inflight),
                 completed_in_window=count,
@@ -833,7 +835,7 @@ class MetricsRegistry:
                     _windowed_samples(self._stage_latency_history, ts, self._window_seconds),
                     window_seconds=self._window_seconds,
                 ),
-                timing_model=self._timing_model,
+                timing_model=next(iter(timing_models)) if len(timing_models) == 1 else "",
                 stats_source=self._stats_source,
                 window_seconds=self._window_seconds,
                 asof_ms=int(ts * 1000.0),

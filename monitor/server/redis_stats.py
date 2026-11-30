@@ -72,7 +72,7 @@ class RedisStatsReader:
         return {
             "source": "redis",
             "stream": self._stream,
-            "ok": not self._error,
+            "ok": False if self._error else True if self._last_success else None,
             "error": self._error,
             "last_success_ms": int(self._last_success * 1000.0) if self._last_success else None,
             "records": self._records,

@@ -5,6 +5,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
+import { runInNewContext, runInContext } from 'node:vm';
 
 const F = createRequire(import.meta.url)('../monitor/static/format.js');
 const now = 1_000_000_000;
@@ -137,4 +139,75 @@ test('a model that answered in place of the configured one is shown', () => {
   assert.equal(F.modelText({}), '—');
   assert.equal(F.failedAttempts({ attempt_outcomes: { success: 9, timeout: 2, rate_limit: 1 } }), '2 timeout, 1 rate_limit');
   assert.equal(F.failedAttempts({}), '');
+});
+
+const dashboardScript = readFileSync(new URL('../monitor/static/app.js', import.meta.url), 'utf8');
+
+function dashboard() {
+  const elements = new Map();
+  const requests = new Map();
+  const element = (id) => {
+    if (!elements.has(id)) {
+      elements.set(id, {
+        value: 'all',
+        listeners: new Map(),
+        addEventListener(event, callback) { this.listeners.set(event, callback); },
+      });
+    }
+    return elements.get(id);
+  };
+  const sandbox = {
+    nomosFormat: F,
+    document: { getElementById: element, querySelector: () => null, querySelectorAll: () => [] },
+    fetch: (path) => new Promise((resolve) => requests.set(path, resolve)),
+    URLSearchParams,
+    AbortSignal,
+    performance,
+    console: { error() {} },
+  };
+  runInNewContext(dashboardScript, sandbox);
+  return {
+    element,
+    run: (source) => runInContext(source, sandbox),
+    reply(path, body) {
+      const request = [...requests.keys()].find(path);
+      assert.ok(request, 'the expected request should start');
+      requests.get(request)({ ok: true, json: async () => body });
+      requests.delete(request);
+    },
+  };
+}
+
+test('the ledger starts a new council request and ignores the previous reply', async () => {
+  const page = dashboard();
+  page.run('activeTab = "ledger"; ledgerSource = "api"; selectedCouncil = "council-a"');
+  const old = page.run('resetAndLoadLedger()');
+  const selector = page.element('council-filter');
+  selector.value = 'council-b';
+  selector.listeners.get('input')();
+  page.reply((url) => url.startsWith('/api/ledger?') && url.endsWith('council_id=council-b'), {});
+  await new Promise(setImmediate);
+  page.reply((url) => url.startsWith('/api/ledger?') && url.endsWith('council_id=council-a'), {
+    error: 'old response',
+  });
+  await old;
+  assert.match(page.element('ledger-sub').textContent, /^council-b · no ledger found/);
+});
+
+test('refresh invalidates a pending ledger verification', async () => {
+  const page = dashboard();
+  const old = page.run('verifyLedger()');
+  page.element('ledger-refresh').listeners.get('click')();
+  page.reply((url) => url.includes('validate=true'), { error: 'old response' });
+  await old;
+  assert.equal(page.run('ledgerVerification'), null);
+  assert.equal(page.element('ledger-verify').disabled, false);
+});
+
+test('a ledger verification error response shows that the check failed', async () => {
+  const page = dashboard();
+  const verifying = page.run('verifyLedger()');
+  page.reply((url) => url.includes('validate=true'), { error: 'upstream unavailable' });
+  await verifying;
+  assert.equal(page.element('ledger-integrity').textContent, 'check failed');
 });

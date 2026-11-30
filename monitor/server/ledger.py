@@ -64,6 +64,7 @@ class LedgerEntryView:
     signer_ids: tuple[str, ...]
     payload: dict[str, Any]
     metadata: dict[str, Any]
+    link_checked: bool = True
 
     @property
     def intent_id(self) -> str:
@@ -96,6 +97,7 @@ class LedgerEntryView:
             "previous_hash": self.previous_hash,
             "hash_valid": self.hash_valid,
             "link_valid": self.link_valid,
+            "link_checked": self.link_checked,
             "signature_count": self.signature_count,
             "signer_ids": list(self.signer_ids),
         }
@@ -462,6 +464,7 @@ def _entry_from_raw(
         signer_ids=signer_ids,
         payload=_redact(parsed.get("payload")),
         metadata=_redact(parsed.get("metadata")),
+        link_checked=sequence == 0 or expected_previous is not None,
     )
 
 

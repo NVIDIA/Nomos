@@ -20,7 +20,7 @@ from monitor.server.ledger import _hash_entry, _redact, load_ledger_page
 from monitor.server.ledger_api import load_ledger_page_from_api
 from monitor.server.main import _latency_targets, _probe_upstream, build_app
 from monitor.server.metrics import Completion, DecisionSummary, MetricsRegistry, RequestSummary
-from monitor.server.proxy import _classify_error
+from monitor.server.proxy import _classify_error, _propose_outcome
 from monitor.server.redis_stats import RedisStatsReader
 
 NOW = 1_000_000.0
@@ -164,6 +164,13 @@ async def test_telemetry_counts_council_errors_and_says_transport_was_not_observ
     assert {row.status_code for row in await registry.recent(now=NOW)} == {None}
 
 
+def test_proposal_denial_with_an_explanation_is_not_an_error():
+    assert (
+        _propose_outcome(success=True, state="denied", error="OPA denied the proposal") == "denied"
+    )
+    assert _propose_outcome(success=False, state="", error="request failed") == "error"
+
+
 # ── telemetry: recorded facts, and facts that were never sent ────────────────
 @pytest.mark.asyncio
 async def test_a_record_with_the_reply_facts_fills_the_agent_and_decision_panels():
@@ -285,6 +292,24 @@ async def test_one_council_can_be_viewed_apart_from_the_others():
     assert [g["waiting"] for g in staging["limiters"]] == [9]
 
 
+@pytest.mark.asyncio
+async def test_a_selected_council_uses_its_own_timing_model():
+    registry = MetricsRegistry(stats_source="redis")
+    await registry.ingest_council_record(
+        _record(timing_model="overlapping", stages={"review_collect": 600, "total": 900}),
+        entry_ts=NOW,
+    )
+    await registry.ingest_council_record(
+        _record(council_id="council-staging", stages={"review_collect": 500, "total": 850}),
+        entry_ts=NOW,
+    )
+    prod = await registry.for_council("council-prod")
+    staging = await registry.for_council("council-staging")
+    assert (await prod.snapshot(now=NOW)).timing_model == "overlapping"
+    assert (await staging.snapshot(now=NOW)).timing_model == ""
+    assert (await registry.snapshot(now=NOW)).timing_model == ""
+
+
 # ── freshness ────────────────────────────────────────────────────────────────
 @pytest.mark.asyncio
 async def test_the_newest_record_time_is_the_records_not_the_clocks():
@@ -353,6 +378,7 @@ async def test_a_stream_that_was_never_read_says_so():
     stream.fail = True
     reader = RedisStatsReader(stream, stream="s")  # type: ignore[arg-type]
 
+    assert reader.status()["ok"] is None
     await reader.registry()
 
     assert reader.status()["ok"] is False
@@ -371,6 +397,8 @@ def test_a_fast_read_checks_one_entry_and_claims_no_more(tmp_path):
     assert fast["validation_mode"] == "fast"
     assert fast["chains"][0]["fully_validated"] is False
     assert fast["summary"]["validated_entry_count"] == 1
+    head = next(entry for entry in fast["entries"] if entry["sequence"] == 5)
+    assert head["hash_valid"] and not head["link_checked"]
     # The head is signed; that says nothing about the other five entries.
     assert fast["chains"][0]["head_signed"] is True
     assert fast["summary"]["signed_entry_count"] is None
