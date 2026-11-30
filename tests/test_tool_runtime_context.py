@@ -85,6 +85,22 @@ def test_runtime_version_is_strict(version):
         ToolRuntimeContext.model_validate(context(version=version))
 
 
+def test_runtime_version_must_be_explicit():
+    data = context()
+    del data["version"]
+    with pytest.raises(ValidationError, match="version"):
+        ToolRuntimeContext.model_validate(data)
+    with pytest.raises(ValidationError, match="version"):
+        ToolCallRequest.model_validate(
+            {
+                "tool_name": "files.run",
+                "subject": "user",
+                "arguments": {},
+                "runtime_context": data,
+            }
+        )
+
+
 @pytest.mark.parametrize(
     "path", ["relative", "/host/../other", "/host/./demo", "/host/\nmalformed", " /host/demo"]
 )
@@ -292,3 +308,21 @@ def test_wrong_exact_tool_cannot_inherit_host_trust(tmp_path):
     req.tool_call = req.tool_call.model_copy(update={"tool_name": "files.other"})
     admitted, error = service(tmp_path)._trusted_runtime_context(req, identity())
     assert admitted is None and error
+
+
+def test_decision_model_refuses_redaction_of_admitted_runtime_context(tmp_path):
+    from nomos.system_one.client import SystemOneEvaluationError, build_state
+
+    req = request(runtime={"working_directory": "/host/projects/token=example"})
+    intent = Intent.create(
+        agent_id="host-client",
+        description=req.description,
+        target_resource=req.target_resource,
+        operation=req.tool_call.to_operation(),
+    )
+    admitted, error = service(tmp_path)._trusted_runtime_context(req, identity())
+    assert error is None
+    assert admitted is not None
+    intent._trusted_runtime_context = admitted
+    with pytest.raises(SystemOneEvaluationError, match="redaction would alter runtime_context"):
+        build_state(intent, max_chars=10000)

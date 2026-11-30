@@ -112,7 +112,9 @@ normal authentication and intent fields as well:
 }
 ```
 
-The core receives only `{version, source, runtime}` as runtime context. When
+The core receives only `{version, source, runtime}` as runtime context. The
+`version` field is required and must be the integer `1`; omission, strings,
+booleans and other versions are rejected. When
 using the Relay worker, the host's transport assertion additionally contains the
 exact tool name, tool-call ID and full business-argument snapshot. The worker
 checks those bindings before stripping them from the forwarded context. They

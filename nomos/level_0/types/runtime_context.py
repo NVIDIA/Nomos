@@ -92,7 +92,7 @@ class ToolRuntimeContext(DuplicateSafeJsonModel):
     """Live review context; an operator-trusted assertion, never execution approval."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    version: Literal[1] = 1
+    version: Literal[1]
     source: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z][A-Za-z0-9_.:-]*$")
     runtime: RuntimeLocation
 
