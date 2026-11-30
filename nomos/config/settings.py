@@ -1166,9 +1166,11 @@ def load_council_catalog(path: str) -> CouncilCatalogSettings:
               task_support: "..."
     ```
     """
-    raw = _load_raw_config(path)
-    base_dir = Path(path).resolve().parent
+    return resolve_council_catalog(_load_raw_config(path), Path(path).resolve().parent)
 
+
+def resolve_council_catalog(raw: dict[str, Any], base_dir: Path) -> CouncilCatalogSettings:
+    """Validate and resolve catalog data and its relative profile references."""
     if "councils" not in raw:
         if "member_overrides" in raw:
             # CouncilSettings would silently drop the key.
@@ -1214,10 +1216,14 @@ def load_council_catalog(path: str) -> CouncilCatalogSettings:
             overrides = {
                 k: v for k, v in council_raw.items() if k not in ("config_file", "member_overrides")
             }
+            if "members" in overrides and "member_overrides" in council_raw:
+                raise ValueError(
+                    f"council {council_id!r} cannot combine members with member_overrides"
+                )
             merged = _deep_merge(referenced, overrides)
             if "member_overrides" in council_raw:
                 merged["members"] = _override_members_by_id(
-                    council_id, merged.get("members"), council_raw["member_overrides"]
+                    council_id, referenced.get("members"), council_raw["member_overrides"]
                 )
             council_raw = merged
         elif "member_overrides" in council_raw:

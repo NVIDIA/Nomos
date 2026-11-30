@@ -20,6 +20,7 @@ from nomos.config.settings import (
     CouncilCatalogSettings,
     CouncilSettings,
     load_council_catalog,
+    resolve_council_catalog,
     validate_referenced_profile,
 )
 
@@ -261,15 +262,15 @@ class CouncilCatalogStore:
                 f"council {council_id!r} is not file-backed and cannot be toggled"
             )
 
-        profile_ref = Path(str(entry["config_file"]))
-        if not profile_ref.is_absolute():
-            profile_ref = self.catalog_dir / profile_ref
-        profile = yaml.safe_load(profile_ref.read_text())
-        if not isinstance(profile, dict):
-            raise CouncilCatalogStoreError(f"profile {profile_ref} must contain a mapping")
-        profile["enabled"] = enabled
-        settings = self._validate_profile(council_id, profile_ref, profile)
-        self._atomic_write_yaml(profile_ref, profile)
+        # Another council or deployment may inherit the same profile file.
+        entry["enabled"] = enabled
+        try:
+            settings = resolve_council_catalog(raw_catalog, self.catalog_dir.resolve()).get(
+                council_id
+            )
+        except ValueError as exc:
+            raise CouncilCatalogStoreError(str(exc)) from None
+        self._atomic_write_yaml(self.catalog_path, raw_catalog)
         return settings
 
     def validate(self) -> CouncilCatalogSettings:

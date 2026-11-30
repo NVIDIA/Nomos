@@ -1018,6 +1018,16 @@ class TestMemberOverrides:
         with pytest.raises(ValueError, match=message):
             self.load(entry)
 
+    def test_replacement_members_cannot_be_combined_with_overrides(self):
+        entry = {
+            "config_file": "base.yaml",
+            "council_id": "derived",
+            "members": [{"id": "replacement", "backend": "b"}],
+            "member_overrides": [{"id": "replacement"}],
+        }
+        with pytest.raises(ValueError, match="cannot combine members with member_overrides"):
+            self.load(entry)
+
     def test_override_of_a_repeated_inherited_id_is_rejected(self):
         base = self.base()
         base["members"].append({"id": "first", "backend": "b", "priorities": ["p4"]})
