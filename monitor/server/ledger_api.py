@@ -250,7 +250,7 @@ async def load_ledger_page_from_api(
             elif raw_next is not None:
                 next_cursor_seq = int(raw_next) + 1
 
-        has_more = bool(page_views) and (next_cursor_seq or 0) > 0
+        has_more = next_cursor_seq is not None and 0 < next_cursor_seq < before_seq
         next_before = dict(before)
         if next_cursor_seq is not None:
             next_before[council_chain_id] = next_cursor_seq

@@ -411,6 +411,20 @@ def test_a_fast_read_checks_one_entry_and_claims_no_more(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_api_ledger_search_can_continue_past_a_page_without_matches(monkeypatch):
+    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_LIMIT", 4)
+    async with _council_api(_chain(8), []) as client:
+        recent = await load_ledger_page_from_api(client, "http://council", query="i-3")
+        assert recent["entries"] == []
+        assert recent["has_more"] and recent["next_cursor"]
+
+        older = await load_ledger_page_from_api(
+            client, "http://council", query="i-3", cursor=recent["next_cursor"]
+        )
+    assert [entry["sequence"] for entry in older["entries"]] == [3]
+
+
+@pytest.mark.asyncio
 async def test_api_ledger_validation_walks_the_whole_chain(monkeypatch):
     monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_LIMIT", 4)  # several pages
     entries = _chain(11)

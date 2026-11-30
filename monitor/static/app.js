@@ -899,7 +899,9 @@ function renderLedger(snapshot) {
   if (!rows.length) {
     renderedLedgerDetailKey = "";
     loadingLedgerDetailKey = "";
-    els.ledgerList.innerHTML = '<div class="ledger-empty">no matching ledger entries</div>';
+    els.ledgerList.innerHTML = ledgerHasMore
+      ? '<div class="ledger-empty">no matches on this page; older entries are available</div>'
+      : '<div class="ledger-empty">no matching ledger entries</div>';
     els.ledgerDetail.innerHTML = '<div class="ledger-empty">select a ledger entry</div>';
     return;
   }
