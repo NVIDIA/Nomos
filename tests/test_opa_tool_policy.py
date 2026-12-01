@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import ValidationError
 
+from nomos.auth.authenticator import AgentIdentity
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent, ToolCallRequest
 from nomos.level_1.ledger.entry import LedgerEntryType
@@ -250,6 +251,70 @@ async def test_model_overload_only_sheds_requests_that_use_models(
             assert opa.calls == []
     finally:
         await service.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_average", [None, 10.0])
+@pytest.mark.parametrize("rejection", ["deny", "requires_human_approval", "permissions"])
+async def test_policy_only_timings_preserve_model_overload_protection(
+    tmp_path, monkeypatch, initial_average, rejection
+):
+    service = _make_service(tmp_path)
+    opa = RecordingOPAClient(
+        OPAPolicyDecision(allow=False, decision="deny" if rejection == "permissions" else rejection)
+    )
+    monkeypatch.setattr(opa, "aclose", AsyncMock(), raising=False)
+    service._opa_client = opa
+    if rejection == "permissions":
+        identity = AgentIdentity(
+            agent_id="agent-1", display_name="No permissions", permissions=set()
+        )
+        monkeypatch.setattr(
+            service, "_resolve_pre_intent_agent", AsyncMock(return_value=(identity, None))
+        )
+    limiter = EndpointLimiter(max_concurrent=1, overload_latency_threshold=5)
+    limiter.waiting = 1
+    service._limiters.append(limiter)
+    service._intent_latency_ewma_s = initial_average
+    assert service._overload_rejection() is not None
+    telemetry = []
+    monkeypatch.setattr(service._telemetry, "publish_later", telemetry.append)
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Policy-only inspection must not run a model")
+
+    monkeypatch.setattr(service, "_run_code_review", unexpected)
+    monkeypatch.setattr(service, "_run_pre_council_filter", unexpected)
+    try:
+        for _ in range(4):
+            result = await service.authorize(_request(policy_only=True))
+            assert result.status == (
+                "requires_human_approval" if rejection == "requires_human_approval" else "denied"
+            )
+        assert len(telemetry) == 4
+        assert all(event["outcome"] == result.status for event in telemetry)
+        assert all("total" in event["stages"] for event in telemetry)
+        assert service._intent_latency_ewma_s == initial_average
+        assert service._overload_rejection() is not None
+        assert len(opa.calls) == (0 if rejection == "permissions" else 4)
+    finally:
+        await service.aclose()
+
+
+def test_model_review_timings_still_update_overload_average(tmp_path, monkeypatch):
+    service = _make_service(tmp_path)
+    telemetry = []
+    monkeypatch.setattr(service._telemetry, "publish_later", telemetry.append)
+    for total_ms in (10_000, 20_000):
+        service._publish_latency(
+            tool="council_authorize",
+            intent_id="intent-test",
+            outcome="approved",
+            stages={"total": total_ms},
+            actors=[],
+        )
+    assert service._intent_latency_ewma_s == pytest.approx(12.0)
+    assert len(telemetry) == 2
 
 
 @pytest.mark.asyncio

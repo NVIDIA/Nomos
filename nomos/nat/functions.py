@@ -3216,12 +3216,18 @@ class CouncilService:
         actors: list[dict[str, Any]],
         stage_intervals: list[dict[str, Any]] | None = None,
         timing_model: str | None = None,
+        include_in_model_latency: bool = True,
     ) -> None:
-        """Publish sanitized timing telemetry to the monitor side channel."""
+        """Publish timing telemetry, optionally sampling model-overload latency.
+
+        Policy-only inspections set ``include_in_model_latency=False``: their
+        timings remain visible, but do not dilute model-review latency or seed
+        its cold-start average. Ordinary review requests retain existing sampling.
+        """
         if not intent_id:
             return
         total_ms = stages.get("total")
-        if total_ms is not None:
+        if total_ms is not None and include_in_model_latency:
             self._update_intent_latency_ewma(total_ms / 1000.0)
         payload: dict[str, Any] = {
             "tool": tool,
@@ -4603,6 +4609,7 @@ class CouncilService:
                     outcome="denied",
                     stages=stages,
                     actors=actors,
+                    include_in_model_latency=not input_data.policy_only,
                 )
                 return AuthorizeOutput(
                     api_version=input_data.api_version,
@@ -4675,6 +4682,7 @@ class CouncilService:
                 outcome=outcome,
                 stages=stages,
                 actors=actors,
+                include_in_model_latency=not input_data.policy_only,
             )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
