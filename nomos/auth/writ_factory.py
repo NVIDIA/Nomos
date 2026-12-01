@@ -35,6 +35,7 @@ from nomos.level_0.types.writ import (
     WritOfExecution,
 )
 from nomos.store.base import DurableStore
+from nomos_runtime.shell_line import shell_line_problem
 
 logger = logging.getLogger(__name__)
 
@@ -182,10 +183,15 @@ class WritFactory:
 
         writ: AuthorizationWrit
         if operation is None:
+            # Command Writs carry shell text regardless of the intent's review type.
+            command = intent.command or ""
+            problem = shell_line_problem(command)
+            if problem:
+                raise ValueError(problem)
             writ = WritOfExecution(
                 writ_id=_generate_writ_id(),
                 intent_hash=_compute_intent_hash(intent),
-                command=intent.command or "",
+                command=command,
                 working_directory=working_directory or intent.working_directory or "",
                 target_agent_id=target_agent_id,
                 packaged_files=intent.packaged_files,
