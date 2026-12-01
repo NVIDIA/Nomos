@@ -15,6 +15,17 @@ test_option_arguments_preserve_first_delimiter_boundary if {
 	intent.option_arguments(["-r", "--", "-f", "--"]) == ["-r"]
 }
 
+test_rm_long_option_prefixes_respect_delimiters if {
+	intent.rm_recursive(["--rec", "output"])
+	intent.rm_recursive(["--r", "output"])
+	intent.rm_force(["--for", "output"])
+	intent.rm_force(["--f", "output"])
+	not intent.rm_recursive(["--", "--rec", "--"])
+	not intent.rm_force(["--rec", "--", "--for"])
+	not intent.rm_recursive(["--"])
+	not intent.rm_force(["--"])
+}
+
 base_intent := {
 	"intent_id": "intent-test",
 	"agent_id": "agent-1",

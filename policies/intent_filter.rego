@@ -268,7 +268,7 @@ deny contains "Recursive forced deletion is forbidden." if {
 
 rm_recursive(argv) if {
 	some arg in option_arguments(argv)
-	arg == "--recursive"
+	long_option_abbreviation(arg, "--recursive")
 }
 
 rm_recursive(argv) if {
@@ -277,12 +277,21 @@ rm_recursive(argv) if {
 }
 
 rm_force(argv) if {
-	"--force" in option_arguments(argv)
+	some arg in option_arguments(argv)
+	long_option_abbreviation(arg, "--force")
 }
 
 rm_force(argv) if {
 	some arg in option_arguments(argv)
 	regex.match(`^-[^-]*f`, arg)
+}
+
+# GNU rm accepts unambiguous long-option prefixes. Require at least one letter
+# after -- so the option delimiter itself can never match.
+long_option_abbreviation(arg, option) if {
+	startswith(arg, "--")
+	count(arg) >= 3
+	startswith(option, arg)
 }
 
 deny contains "Privilege escalation with sudo is forbidden." if {

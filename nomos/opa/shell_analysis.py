@@ -128,7 +128,14 @@ def analyze_shell_command(command: object) -> ShellAnalysis:
     if not isinstance(command, str) or not command.strip():
         return unknown
     stream = _CommandReader(command)
-    lexer = shlex.shlex(stream, posix=True, punctuation_chars=True)
+    # Skip only leading source whitespace, preserving the reader's original
+    # offsets and character bound. A quoted newline is an executable spelling,
+    # not a blank line. Later newlines must remain command-boundary tokens so
+    # options belonging to a later command cannot become deny facts here.
+    prefix = command[:MAX_COMMAND_CHARS]
+    stream.seek(len(prefix) - len(prefix.lstrip(" \t\r\n")))
+    lexer = shlex.shlex(stream, posix=True, punctuation_chars="();<>|&\r\n")
+    lexer.whitespace = " \t"
     lexer.whitespace_split = True
     lexer.commenters = ""
     words: list[str] = []

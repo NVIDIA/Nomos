@@ -73,6 +73,27 @@ def test_opaque_or_unsupported_syntax_is_not_fully_parsed(command):
     assert analyze_shell_command(command)["fully_parsed"] is False
 
 
+@pytest.mark.parametrize("separator", ["\n", "\r", "\r\n"])
+@pytest.mark.parametrize("leading", ["", " \n\t"])
+def test_newline_stops_literal_arguments_at_first_command(separator, leading):
+    analysis = analyze_shell_command(f"{leading}rm old.txt{separator}echo -rf")
+    assert analysis["fully_parsed"] is False
+    assert analysis["commands"] == [{"executable": "rm", "name": "rm", "argv": ["old.txt"]}]
+    destructive = analyze_shell_command(f"{leading}rm -rf old.txt{separator}echo ok")
+    assert destructive["commands"][0]["argv"] == ["-rf", "old.txt"]
+
+
+def test_quoted_newline_is_not_skipped_as_leading_source_whitespace():
+    assert analyze_shell_command("'\n' rm -rf output")["commands"] == []
+
+
+def test_helm_policy_matches_source():
+    root = Path(__file__).resolve().parents[1]
+    assert (root / "policies/intent_filter.rego").read_bytes() == (
+        root / "deploy/kubernetes/nomos/files/policies/intent_filter.rego"
+    ).read_bytes()
+
+
 def test_profile_binding_is_explicit_and_empty_profile_is_rejected():
     assert OPAConfig().shell_tool_arguments == {}
     with pytest.raises(ValidationError):
@@ -468,6 +489,12 @@ async def test_normal_fail_closed_error_does_not_claim_a_policy_prohibition(tmp_
         ('rm "$OPTIONS" -rf target', "requires_human_approval"),
         ("echo 'rm -rf *'", "allow"),
         ("rm --recursive --force directory", "deny"),
+        ("rm --rec --for output", "deny"),
+        ("rm --r --f output", "deny"),
+        ("rm -- --rec --for output", "requires_human_approval"),
+        ("rm --rec -- --for output", "requires_human_approval"),
+        ("rm old.txt\necho -rf", "requires_human_approval"),
+        ("rm -rf old.txt\necho ok", "deny"),
         ("rm -R --force directory", "deny"),
         ("rm -- -rf", "requires_human_approval"),
         ("rm file", "requires_human_approval"),
