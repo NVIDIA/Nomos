@@ -334,6 +334,15 @@ logs. Nomos does not control an independently configured OPA server's logging.
 Keep sensitive values out of custom policy reasons and guidance too: those
 messages can reach clients and the review audit.
 
+**Transport recommendation:** use HTTPS, preferably mutual TLS, between Council
+and OPA for production or any review containing credentials or confidential data.
+The default development URL, `http://opa:8181`, remains supported for compatibility
+and sends the full review input without encryption, including tool arguments.
+Network isolation alone does not encrypt that traffic. Follow the
+[mutual TLS configuration guide](../mtls.md) to protect the connection, and
+restrict access to OPA and its logs. This recommendation does not change the
+development transport defaults.
+
 ## Opt in to the local Bash profile
 
 Existing profiles keep their existing rules. Enable this profile explicitly
