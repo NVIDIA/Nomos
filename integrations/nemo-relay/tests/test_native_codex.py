@@ -659,6 +659,7 @@ async def test_actual_broker_client_socket_seam(binding, native_test_dir, bounde
     import base64
     import os
     import struct
+    import time
     from uuid import uuid4
 
     from nemo_relay_nomos.native_contracts import Activation
@@ -699,8 +700,10 @@ async def test_actual_broker_client_socket_seam(binding, native_test_dir, bounde
         assert (await codex_pre(event(), binding, client)).decision == "allow"
         post_event = event(True)
         if bounded:
-            post_event["tool_response"] = {"content": [{"type": "text", "text": "x" * 1450}]}
-        assert (await codex_post(post_event, binding, client)).decision == "observed"
+            post_event["tool_response"] = {"content": [{"type": "text", "text": "x" * 6144}]}
+        deadline = time.time() + 30
+        assert (await codex_post(post_event, binding, client, deadline=deadline)).decision == "observed"
+        assert envelopes[-1]["payload"]["deadline"] == deadline
         record = envelopes[-1]["payload"]["observation"]
         assert record["truncated"] is bounded
         assert len(canonical(envelopes[-1]).encode()) <= binding.limits.rpc_bytes
@@ -708,7 +711,7 @@ async def test_actual_broker_client_socket_seam(binding, native_test_dir, bounde
         preview = base64.b64decode(record["captured_base64"])
         assert preview and full.startswith(preview)
         if bounded:
-            assert len(preview) < len(full) <= binding.limits.observation_bytes
+            assert len(preview) < binding.limits.rpc_bytes < len(full) <= binding.limits.observation_bytes
         assert [item["method"] for item in envelopes] == [
             "native.resolve",
             "call.authorize",
@@ -1410,7 +1413,11 @@ def test_main_nonpre_errors_remain_nonzero(command, with_manifest, capsys):
     arguments = [command] + (["--manifest", ROOT + "/absent.json"] if with_manifest else [])
     assert codex_main(arguments) == 2
     output = capsys.readouterr()
-    assert output.out == "" and "denied" in output.err
+    assert not output.out
+    if command == "post":
+        assert output.err == "Nomos could not confirm the tool outcome."
+    else:
+        assert "denied" in output.err
 
 
 @pytest.mark.parametrize("raw", [b"{", b"\xff", b"{}", b"x" * (1048576 + 1)])
@@ -1753,3 +1760,83 @@ def test_client_rejects_budget_too_small_for_authenticated_report(operator):
     binding = replace(spec.binding, limits=replace(spec.binding.limits, rpc_bytes=size))
     with pytest.raises(NativeError):
         module._client(record, replace(spec, binding=binding))
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+def test_main_post_bounds_cli_input_separately_from_rpc(operator, monkeypatch, capsys, oversized):
+    import asyncio
+
+    from nemo_relay_nomos import native_codex as module
+
+    spec, root, _, _, _ = operator
+    binding = spec.binding
+    broker = Broker(binding)
+    pre = event() | {"cwd": str(root)}
+    assert asyncio.run(codex_pre(pre, binding, broker)).decision == "allow"
+    calls_before_post = len(broker.calls)
+    size = module._MAX_POST_HOOK_INPUT_BYTES if oversized else binding.limits.rpc_bytes + 1
+    response = {"content": [{"type": "text", "text": "x" * size}]}
+    post = pre | {"hook_event_name": "PostToolUse", "tool_response": response}
+    raw = canonical(post).encode()
+    assert len(raw) > binding.limits.rpc_bytes
+    monkeypatch.setattr(module, "BrokerClient", lambda *args: broker)
+    monkeypatch.setattr(module.sys, "stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    code = module.codex_main(["post", "--manifest", str(root / "native-manifest.json")])
+    if oversized:
+        assert code == 2
+        assert asyncio.run(codex_post(post, binding, broker)).decision == "deny"
+        assert len(broker.calls) == calls_before_post
+    else:
+        assert code == 0 and capsys.readouterr().out == "{}"
+        record = broker.calls[-1][1]["observation"]
+        preview = base64.b64decode(record["captured_base64"])
+        assert record["truncated"] and record["outcome"] == "success"
+        assert len(preview) == binding.limits.observation_bytes
+        assert canonical(response).encode().startswith(preview)
+
+
+async def test_valid_mcp_resource_link_uses_default_success(binding):
+    broker = Broker(binding)
+    assert (await codex_pre(event(), binding, broker)).decision == "allow"
+    response = {"content": [{"type": "resource_link", "name": "result", "uri": "file:///result.txt"}]}
+    assert (
+        await codex_post(event(True) | {"tool_response": response}, binding, broker)
+    ).decision == "observed"
+    assert broker.calls[-1][1]["observation"]["outcome"] == "success"
+
+
+@pytest.mark.parametrize("delay_stage", ["resolve", "receipt"])
+def test_main_codex_post_enforces_protected_expiry(operator, monkeypatch, capsys, delay_stage):
+    import asyncio
+    from types import SimpleNamespace
+
+    from nemo_relay_nomos import native_codex as module
+
+    spec, root, write, ready, _ = operator
+    now = [1000.0]
+    waiting = []
+    cancelled = []
+
+    class DelayedBroker(Broker):
+        async def call(self, method, payload):
+            if method == "native.resolve" and delay_stage == "resolve" and self.claim_id:
+                now[0] = 1000.10
+            if method == "result.observe":
+                waiting.append(payload["deadline"])
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.append(True)
+            return await super().call(method, payload)
+
+    broker = DelayedBroker(spec.binding)
+    assert asyncio.run(codex_pre(event() | {"cwd": str(root)}, spec.binding, broker)).decision == "allow"
+    write(root / "native-readiness.json", ready | {"checked_at": 999.0, "expires_at": 1000.05})
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(module, "BrokerClient", lambda *args: broker)
+    raw = canonical(event(True) | {"cwd": str(root)}).encode()
+    monkeypatch.setattr(module.sys, "stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    assert module.codex_main(["post", "--manifest", str(root / "native-manifest.json")]) == 2
+    assert capsys.readouterr().err == "Nomos could not confirm the tool outcome."
+    assert waiting == ([1000.05] if delay_stage == "receipt" else [])
+    assert cancelled == ([True] if delay_stage == "receipt" else [])

@@ -21,6 +21,8 @@ import json
 import sqlite3
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from .records import CATALOG_KINDS
@@ -77,7 +79,7 @@ class EvidenceStore:
             CREATE TABLE native_state (
                 kind TEXT NOT NULL, id TEXT NOT NULL, scope TEXT NOT NULL,
                 state TEXT NOT NULL, payload BLOB, digest TEXT NOT NULL,
-                created REAL NOT NULL, expires REAL NOT NULL, critical INTEGER NOT NULL,
+                created REAL NOT NULL, expires REAL NOT NULL, critical INTEGER NOT NULL, reserved_rows INTEGER NOT NULL, reserved_records INTEGER NOT NULL,
                 PRIMARY KEY(kind, id));
             CREATE INDEX native_scope ON native_state(kind, scope);
         """)
@@ -453,12 +455,29 @@ class EvidenceStore:
     # Every transition has an immutable expected digest and all writes/nonce
     # insertion either commit together or roll back together.
 
+    @contextmanager
+    def native_transaction(self) -> Iterator[None]:
+        """Group synchronous native transitions, including nested cleanup operations."""
+        if self.db is None:
+            raise StoreError("native_store_closed")
+        self.db.execute("SAVEPOINT native_transition")
+        try:
+            yield
+        except BaseException:
+            self.db.execute("ROLLBACK TO native_transition")
+            raise
+        finally:
+            self.db.execute("RELEASE native_transition")
+
     def _native_purge(self, now: float) -> None:
         self.db.execute("DELETE FROM native_state WHERE critical=0 AND expires<=?", (now,))
-        self.db.execute("UPDATE native_state SET payload=NULL WHERE expires<=?", (now,))
+        self.db.execute(
+            "UPDATE native_state SET payload=NULL,reserved_rows=0,reserved_records=0 WHERE expires<=? AND payload IS NOT NULL",
+            (now,),
+        )
 
     def native_get(self, kind: str, key: str, *, now: float) -> dict | None:
-        with self.db:
+        with self.native_transaction():
             self._native_purge(now)
             row = self.db.execute("SELECT * FROM native_state WHERE kind=? AND id=?", (kind, key)).fetchone()
             if row is None:
@@ -484,7 +503,7 @@ class EvidenceStore:
         }
 
     def native_scan(self, kind: str, scope: str, *, now: float) -> list[dict]:
-        with self.db:
+        with self.native_transaction():
             self._native_purge(now)
             return [
                 self._native_row(row, now)
@@ -493,6 +512,25 @@ class EvidenceStore:
                     (kind, scope, now),
                 )
             ]
+
+    @staticmethod
+    def _native_reservations(item: dict) -> tuple[int, int]:
+        """Reserve bounded completion work against the same scope and total row caps."""
+        kind, state = item["kind"], item["state"]
+        if kind == "activation" and state in ("ACTIVE", "QUARANTINED"):
+            return 1, 0  # activation.close replay fence
+        if kind == "request" and state == "OPEN":
+            return 1, 0  # request.cancel replay fence
+        if (
+            kind == "call"
+            and state in ("CLAIMED", "OUTCOME_UNKNOWN")
+            and item["value"].get("observation") is None
+        ):
+            # The post-hook resolves its claim before observing. Keep one lookup
+            # fence, one observation fence, and one possible evidence record.
+            evidence = int(item.get("may_sign_observation", True))
+            return 1 + int(not item["value"].get("post_lookup_consumed", False)) + evidence, evidence
+        return 0, 0
 
     def native_commit(
         self,
@@ -510,7 +548,7 @@ class EvidenceStore:
             raise StoreError("native_state_conflict")
         if len({(item["kind"], item["key"]) for item in writes}) != len(writes):
             raise StoreError("native_state_conflict")
-        with self.db:
+        with self.native_transaction():
             self._native_purge(now)
             for kind, key, digest in expected:
                 held = self.db.execute(
@@ -521,9 +559,10 @@ class EvidenceStore:
             for item in writes:
                 blob = canonical(item["value"])
                 self.db.execute(
-                    "INSERT INTO native_state VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET "
+                    "INSERT INTO native_state VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET "
                     "scope=excluded.scope,state=excluded.state,payload=excluded.payload,digest=excluded.digest,"
-                    "expires=excluded.expires,critical=excluded.critical",
+                    "expires=excluded.expires,critical=excluded.critical,reserved_rows=excluded.reserved_rows,"
+                    "reserved_records=excluded.reserved_records",
                     (
                         item["kind"],
                         item["key"],
@@ -534,6 +573,7 @@ class EvidenceStore:
                         item["created"],
                         item["expires"],
                         int(item["critical"]),
+                        *self._native_reservations(item),
                     ),
                 )
             if nonce is not None:
@@ -552,15 +592,19 @@ class EvidenceStore:
                 if scope is None
                 else ("scope=?", (scope,), self.limits.conversation_share_percent / 100)
             )
-            count, calls, records, size, pending = self.db.execute(
+            count, calls, records, size, pending, reserved = self.db.execute(
                 "SELECT count(*),coalesce(sum(kind='call'),0),"
-                "coalesce(sum(kind='evidence' AND payload IS NOT NULL),0),"
+                "coalesce(sum((kind='evidence' AND payload IS NOT NULL) + reserved_records),0),"
                 "coalesce(sum(length(payload)),0),"
-                "coalesce(sum(kind='call' AND state IN ('AUTHORIZING','AUTHORIZED','CLAIMED','OUTCOME_UNKNOWN')),0) "
+                "coalesce(sum(kind='call' AND payload IS NOT NULL AND state IN ('AUTHORIZING','AUTHORIZED','CLAIMED','OUTCOME_UNKNOWN')),0),"
+                "coalesce(sum(reserved_rows),0) "
                 f"FROM native_state WHERE {where}",
                 params,
             ).fetchone()
-            size += count * 1024 + pending * self.limits.reserve_bytes
+            count += reserved
+            # Include row overhead and enough payload for a bounded replay marker.
+            # The existing pending-call byte reservation covers the evidence itself.
+            size += count * 1024 + reserved * 256 + pending * self.limits.reserve_bytes
             if scope is None:
                 # Eight bounded broker request/reply pairs, including in-flight
                 # framing buffers, count against the SAME total storage budget.

@@ -243,7 +243,7 @@ def transcript_ids(messages: list) -> tuple[list[str], list[str]]:
 | all from one conversation | that one | that one |
 | from several conversations | a new one, starting blocked if any of them is blocked, with the highest denial count | itself and all of them |
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.open_turn` · lines 96–175](../../nemo_relay_nomos/repository.py#L96-L175)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.open_turn` · lines 98–177](../../nemo_relay_nomos/repository.py#L98-L177)
 
 ```python
 def open_turn(

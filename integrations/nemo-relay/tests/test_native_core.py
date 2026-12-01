@@ -397,6 +397,48 @@ async def test_quarantine_remains_sticky_across_another_calls_completion(fixture
     assert error.value.code == "session_requires_reconciliation"
 
 
+async def test_new_call_retires_unclaimed_expired_permit_without_a_claim_attempt(fixture):
+    f = fixture
+    core, council = f["core"], f["council"]
+    core.capture(f["capture"])
+    authorized = await core.authorize(f["invocation"])
+    assert authorized.status == "authorized"
+    second = another_call(f)
+    assert (await core.authorize(second)).feedback["code"] == "session_busy"
+    assert len(council.calls) == 1
+    f["now"][0] = 1060
+    council.reply = {"status": "denied"}
+    assert (await core.authorize(second)).feedback["code"] == "council_denied"
+    assert len(council.calls) == 2
+    original = core._get("call", core._key(f["invocation"].call))
+    assert original["state"] == "CANCELLED_BEFORE_CLAIM" and original["value"]["claim"] is None
+    with pytest.raises(c.NativeError):
+        core.claim(authorized.permit_id, f["invocation"])
+
+
+async def test_rolled_back_permit_write_retires_only_its_reservation(fixture, monkeypatch):
+    from nemo_relay_nomos.repository import StoreError
+
+    f = fixture
+    core, store = f["core"], f["store"]
+    core.capture(f["capture"])
+    second = another_call(f)
+    check_quota = store._native_quota
+
+    def reject_permit(scopes):
+        check_quota(scopes)
+        if store.db.execute("SELECT 1 FROM native_state WHERE kind='permit'").fetchone():
+            raise StoreError("storage_quota_exceeded")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(store, "_native_quota", reject_permit)
+        decision = await core.authorize(f["invocation"])
+    assert decision.feedback["code"] == "storage_quota_exceeded" and decision.permit_id is None
+    assert core._get("call", core._key(f["capture"].key))["state"] == "CANCELLED_BEFORE_CLAIM"
+    assert (await core.authorize(second)).status == "authorized"
+    assert len(f["council"].calls) == 2
+
+
 async def test_expiry_refuses_claim_and_preserves_nonce_authority(fixture):
     f = fixture
     core = f["core"]
@@ -771,6 +813,18 @@ async def test_observation_crossing_deadline_before_commit_creates_no_receipt(fi
     assert error.value.code == "observation_deadline_expired" and error.value.execution_status == "unknown"
     assert core._get("call", core._key(observation.call))["value"]["receipt"] is None
     assert core._session(f["session"])["state"] == "CLAIMED"
+
+
+async def test_bound_late_terminal_observation_reconciles_cancelled_claim(fixture):
+    core = fixture["core"]
+    claim = await claimed(fixture)
+    core.cancel_request(fixture["request"], "interrupted")
+    assert core._session(fixture["session"])["state"] == "OUTCOME_UNKNOWN"
+    with pytest.raises(c.NativeError):
+        core.open_request(fixture["request"].binding, (), "next")
+    assert core.observe(observed(fixture, claim)).citable
+    assert core._session(fixture["session"])["state"] == "ACTIVE"
+    assert (await core.authorize(another_call(fixture))).status == "authorized"
 
 
 async def test_close_after_claim_and_transport_cancellation_stay_unknown(fixture):

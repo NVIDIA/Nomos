@@ -113,3 +113,23 @@ def test_native_quota_reserves_all_broker_frame_buffers():
         assert store.native_get("call", "call-a", now=1001) is None
     finally:
         store.close()
+
+
+def test_expired_claim_releases_completion_budget_but_keeps_its_lifetime_identity():
+    limits = Limits(conversation_share_percent=100)
+    # One pending call fits above the broker's fixed frame allowance, two don't.
+    limits = replace(limits, max_storage_bytes=16 * 1048576 + limits.reserve_bytes + 32768)
+    store = EvidenceStore(("agent", "council", "broker"), limits)
+    first = entry("first", state="CLAIMED", expires=1002)
+    second = entry("second", state="CLAIMED")
+    try:
+        store.native_commit([first], [("call", "first", None)], now=1000)
+        with pytest.raises(StoreError, match="storage_quota_exceeded"):
+            store.native_commit([second], [("call", "second", None)], now=1001)
+        store.native_commit([second], [("call", "second", None)], now=1003)
+        tombstone = store.native_get("call", "first", now=1003)
+        assert tombstone["critical"] and tombstone["expired"] and tombstone["value"] is None
+        with pytest.raises(StoreError, match="native_state_conflict"):
+            store.native_commit([first], [("call", "first", None)], now=1003)
+    finally:
+        store.close()

@@ -116,12 +116,26 @@ After readiness, run `nomos-native-codex launch --manifest "$NATIVE_MANIFEST"` o
 equivalent. The generated hooks invoke `pre` and `post`. Claude also uses `failure`. Codex
 reports supported failure observations through `PostToolUse`.
 
+Codex accepts post-hook input up to 2 MiB. For a valid MCP tool result, the hook classifies
+the full result before trimming the captured bytes to both the observation limit and the available
+space in the authenticated RPC. MCP resource links require the plugin's minimum MCP SDK, 1.10.0.
+When the CLI omits the post-hook or the input exceeds 2 MiB, the broker has no terminal report.
+
 The terminal observation and its receipt must arrive before readiness expires, within 60 seconds of
 the check. A missing post-hook leaves the claim uncertain. A new session after uncertainty requires
 a fresh activation and readiness checks. Leave the worker's startup marker in place. A graceful
 worker shutdown cancels open requests, and the supervisor closes the activation. Broker shutdown
 discards its in-memory state.
 
-Post-hook stdout is `{}`. Autonomous first use of a native evidence ID requires an independent,
+Each authenticated RPC that consumes a replay ID keeps that ID for the broker's lifetime.
+When ordinary storage reaches its limit, the broker refuses new admissions. Live activations
+and requests reserve space for closing and cancellation. A claimed call also reserves space
+for its post-hook lookup and first observation, including the evidence record. Further lookups
+or reports with fresh RPC IDs need ordinary capacity. A correctly
+bound terminal observation can settle its own uncertain claim. A quarantined session remains
+blocked. Before replacing a broker, reconcile any outstanding claims with the application that
+owns tool execution.
+
+A successful post-hook writes `{}` to stdout. Autonomous first use of a native evidence ID requires an independent,
 permitted way to expose it to the model. The broker limits retained state and returned outputs.
 Council SDK response materialization happens before the broker can apply its size bound.

@@ -454,7 +454,7 @@ class _NativeBindingResolver:
             self._poisoned = True
             _join_fail("native_binding_uncertain", "unknown")
 
-    async def _expire(self) -> float:
+    async def _expire(self, arriving_handle: RequestHandle | None) -> float:
         # Entries are inserted in monotonic admission order. Refresh after
         # every wait so later entries cannot use a pre-cancellation deadline.
         now = self._now()
@@ -463,6 +463,14 @@ class _NativeBindingResolver:
                 entry.stage in ("request", "awaiting_execution", "executing")
                 and now - entry.created >= self._limits.response_seconds
             ):
+                # H1 may supply the broker's handle on this very scan. Retain it
+                # only for cancellation and the adapter's exact terminal notification.
+                if (
+                    entry.handle is None
+                    and arriving_handle is not None
+                    and arriving_handle.binding == entry.binding
+                ):
+                    entry.handle = arriving_handle
                 self._retire(entry, "expired")
                 await self._cancel(entry, "native_binding_expired")
                 now = self._now()
@@ -504,7 +512,7 @@ class _NativeBindingResolver:
                 entry.handle = data["handle"]
                 await self._cancel(entry, "native_binding_expired")
                 _join_fail("native_binding_expired")
-            now = await self._expire()
+            now = await self._expire(data["handle"] if phase == "request_bound" else None)
             if phase == "request":
                 live = sum(
                     entry.stage in ("request", "awaiting_execution", "executing")

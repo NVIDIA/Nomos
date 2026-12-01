@@ -1390,6 +1390,54 @@ async def test_late_request_bound_after_retirement_cancels_original_handle_witho
     await broker.close()
 
 
+@pytest.mark.parametrize("expires_during_cancel", [False, True])
+async def test_worker_expiry_during_request_bound_retains_handle_for_exact_cleanup(expires_during_cancel):
+    resolver, clock, upstream = setup_resolver(response_seconds=5)
+    broker = worker._NativeCancellationBroker(upstream)
+    resolver._broker = broker
+    original = original_schemas()
+    older, _ = await admitted(resolver)  # Its cancellation may consume the remaining time.
+    clock.now = 1
+    binding = await resolver.resolve(scope("request", original_schemas=original))
+    handle = RequestHandle(binding, "nt_" + "ab" * 16, "11" * 32, "22" * 32, "33" * 32)
+    augmented = augmented_schemas(original, handle.turn_token)
+    clock.now = 5.5 if expires_during_cancel else 6
+
+    async def cancel(method, payload):
+        upstream.calls.append((method, deepcopy(payload)))
+        if expires_during_cancel and payload["request"] == asdict(older):
+            await asyncio.sleep(0)
+            clock.now = 6
+        return {"cancelled": True}
+
+    upstream.call = cancel
+    with pytest.raises(NativeError) as expired:
+        await resolver.resolve(
+            scope(
+                "request_bound",
+                request=asdict(handle),
+                original_schemas=original,
+                augmented_schemas=augmented,
+            )
+        )
+    assert expired.value.code == "native_binding_expired"
+    # The adapter also requests cancellation and then notifies the resolver.
+    await broker.call("request.cancel", {"request": asdict(handle), "reason": "request_binding_failed"})
+    assert await resolver.resolve(scope("cancelled", request=asdict(handle))) == binding
+    foreign = replace(handle, turn_token="nt_" + "cd" * 16)
+    with pytest.raises(NativeError):
+        await resolver.resolve(scope("cancelled", request=asdict(foreign)))
+    with pytest.raises(NativeError):
+        await resolver.resolve(scope("complete", augmented_schemas=augmented))
+    assert upstream.calls == [
+        ("request.cancel", {"request": asdict(item), "reason": "native_binding_expired"})
+        for item in (older, handle)
+    ]
+    await admitted(resolver, 3)  # Confirmed cleanup leaves unrelated admissions available.
+    await resolver.close()
+    await broker.close()
+
+
 async def test_uncertain_cancel_fences_other_request_capture_and_finished_release():
     resolver, _, upstream = setup_resolver()
     first, _ = await admitted(resolver)

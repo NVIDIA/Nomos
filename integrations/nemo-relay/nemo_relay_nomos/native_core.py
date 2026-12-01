@@ -285,11 +285,26 @@ class NativeCore:
             else (old["expires"] if old else now + self._s.limits.retention_seconds),
             "critical": True,
         }
+        if kind == "call":
+            row["may_sign_observation"] = self.signer is not None and self._s.observer_trust.status not in (
+                "disabled",
+                "revoked",
+            )
         return row, (kind, key, old["digest"] if old else None)
 
     def _commit(
-        self, changes: list[tuple], *, nonce: tuple[str, str] | None = None, deadline: float | None = None
+        self,
+        changes: list[tuple],
+        *,
+        nonce: tuple[str, str] | None = None,
+        deadline: float | None = None,
+        reserved_rpc: tuple | None = None,
     ) -> None:
+        if reserved_rpc is not None:
+            # Only a validated transition may spend its own row reservation.
+            # Persist the RPC fence with that transition in the owner's scope.
+            replay, expected = reserved_rpc
+            changes = [*changes, ({**replay, "scope": changes[0][0]["scope"]}, expected)]
         now = self.clock()
         if deadline is not None and now >= deadline:
             raise _error("observation_deadline_expired", "unknown")
@@ -558,7 +573,9 @@ class NativeCore:
             self._commit(changes)
         return tuple(receipts)
 
-    def resolve_native(self, binding: c.SessionBinding, native_call_id: str) -> c.InvocationBinding:
+    def resolve_native(
+        self, binding: c.SessionBinding, native_call_id: str, *, reserved_rpc: tuple | None = None
+    ) -> c.InvocationBinding:
         self._session(binding)
         alias = self._get("alias", self._alias(binding, native_call_id))
         key = alias["value"]["call"]
@@ -576,6 +593,20 @@ class NativeCore:
             )
         )
         claim = call["value"]["claim"]
+        if reserved_rpc is not None:
+            value = call["value"]
+            if (
+                claim is None
+                or call["state"] not in ("CLAIMED", "OUTCOME_UNKNOWN")
+                or value["observation"] is not None
+                or value.get("post_lookup_consumed")
+            ):
+                raise _error("storage_quota_exceeded")
+            value["post_lookup_consumed"] = True
+            self._commit(
+                [self._change("call", call["key"], call["scope"], value, call["state"], call)],
+                reserved_rpc=reserved_rpc,
+            )
         return c.InvocationBinding(callkey, nativekey, claim["claim_id"] if claim else None)
 
     def _actual(self, invocation: c.NativeInvocation) -> tuple[dict, dict]:
@@ -671,7 +702,26 @@ class NativeCore:
             )
         return c.GateDecision("denied", feedback, None, None, "cooperative")
 
+    def _retire_reservation(self, row: dict, session: dict) -> None:
+        """Release only this unclaimed call's lane, retaining the request and its other calls."""
+        if (
+            row["state"] not in ("AUTHORIZING", "AUTHORIZED")
+            or row["value"]["claim"] is not None
+            or session["value"]["busy"] != row["key"]
+        ):
+            return
+        scope = session["key"]
+        self._commit(
+            [
+                self._change("call", row["key"], scope, row["value"], "CANCELLED_BEFORE_CLAIM", row),
+                self._change(
+                    "session", scope, scope, {**session["value"], "busy": None}, session["state"], session
+                ),
+            ]
+        )
+
     async def authorize(self, invocation: c.NativeInvocation) -> c.GateDecision:
+        reservation_key = None
         try:
             row, session = self._actual(invocation)
             data, state = row["value"], session["value"]
@@ -680,7 +730,14 @@ class NativeCore:
             if state["blocked"]:
                 return self._deny("session_requires_reconciliation", execution="unknown")
             if state["busy"] is not None:
-                return self._deny("session_busy")
+                owner = self._get("call", state["busy"])
+                if owner["state"] != "AUTHORIZED" or self.clock() < owner["value"]["verified"]["expires_at"]:
+                    return self._deny("session_busy")
+                self._retire_reservation(owner, session)
+                session = self._session(invocation.native.session)
+                state = session["value"]
+                if state["busy"] is not None:
+                    return self._deny("session_busy")
             # Resolve deterministic local prerequisites before reserving this lane.
             capture = data["capture"]
             operation = StructuredToolCall.build(capture["tool_name"], invocation.arguments, self._s.subject)
@@ -697,7 +754,8 @@ class NativeCore:
                     self._change("session", scope, scope, state, "ACTIVE", session),
                 ]
             )
-            row = self._get("call", row["key"])
+            reservation_key = row["key"]
+            row = self._get("call", reservation_key)
             try:
                 async with asyncio.timeout(self._s.limits.council_seconds):
                     decision = await self.council.authorize(
@@ -784,9 +842,17 @@ class NativeCore:
             )
             return c.GateDecision("authorized", {}, permit, writ_digest, "cooperative")
         except c.NativeError as exc:
-            return self._deny(exc.code, execution=exc.execution_status)
+            denied = self._deny(exc.code, execution=exc.execution_status)
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
-            return self._deny("invalid_native_invocation")
+            denied = self._deny("invalid_native_invocation")
+        if reservation_key is not None:
+            try:
+                held = self._get("call", reservation_key)
+                if held["state"] == "AUTHORIZING":
+                    self._retire_reservation(held, self._get("session", held["scope"]))
+            except c.NativeError as exc:
+                return self._deny(exc.code, execution=exc.execution_status)
+        return denied
 
     def claim(self, permit_id: str, invocation: c.NativeInvocation) -> c.ClaimReceipt:
         row, session = self._actual(invocation)
@@ -801,13 +867,7 @@ class NativeCore:
             permit = self._get("permit", permit_id)
         except c.NativeError as exc:
             if exc.code == "native_state_expired":
-                handle = value["capture"]["request"]
-                self.cancel_request(
-                    c.RequestHandle(
-                        invocation.call.request, **{k: v for k, v in handle.items() if k != "binding"}
-                    ),
-                    "permit_expired",
-                )
+                self._retire_reservation(row, session)
             raise
         if (
             row["state"] != "AUTHORIZED"
@@ -863,7 +923,11 @@ class NativeCore:
         )
 
     def observe(
-        self, observation: c.NativeObservation, *, deadline: float | None = None
+        self,
+        observation: c.NativeObservation,
+        *,
+        deadline: float | None = None,
+        reserved_rpc: tuple | None = None,
     ) -> c.ObservationReceipt:
         if deadline is not None and not self.clock() < deadline:
             raise _error("observation_deadline_expired", "unknown")
@@ -910,6 +974,10 @@ class NativeCore:
         _identifier(observation.event_id)
         snapshot = dataclasses.asdict(observation)
         snapshot["captured"] = base64.b64encode(observation.captured).decode()
+        if reserved_rpc is not None and (
+            row["state"] not in ("CLAIMED", "OUTCOME_UNKNOWN") or data["observation"] is not None
+        ):
+            raise _error("storage_quota_exceeded", "unknown")
         if data["observation"] is not None:
             if data["observation"] == snapshot and row["state"] != "QUARANTINED":
                 return c.ObservationReceipt(**data["receipt"])
@@ -1000,7 +1068,7 @@ class NativeCore:
         data.update(observation=snapshot, receipt=_data(receipt))
         state = session["value"]
         session_state = session["state"]
-        if session_state == "CLAIMED" and state["busy"] == row["key"]:
+        if session_state in ("CLAIMED", "OUTCOME_UNKNOWN") and state["busy"] == row["key"]:
             state["blocked"] = not terminal
             state["busy"] = None if terminal else row["key"]
             session_state = "ACTIVE" if terminal else "OUTCOME_UNKNOWN"
@@ -1036,7 +1104,7 @@ class NativeCore:
                     "evidence", evidence_id, scope, evidence, "CERTIFIED" if citable else "UNACCEPTED"
                 )
             )
-        self._commit(changes, deadline=deadline)
+        self._commit(changes, deadline=deadline, reserved_rpc=reserved_rpc)
         return receipt
 
     def _certificates(self, binding: c.SessionBinding, visible_ids: tuple[str, ...]) -> list[dict]:
@@ -1078,7 +1146,9 @@ class NativeCore:
             for evidence_id in visible_ids
         )
 
-    def cancel_request(self, request: c.RequestHandle, reason: str) -> None:
+    def cancel_request(
+        self, request: c.RequestHandle, reason: str, *, reserved_rpc: tuple | None = None
+    ) -> None:
         held = self._request(request, cleanup=True)
         value = held["value"]
         value["cancelled"] = True
@@ -1111,24 +1181,30 @@ class NativeCore:
                 else:
                     state["busy"] = None
         changes.append(self._change("session", scope, scope, state, session_state, session))
-        self._commit(changes)
+        self._commit(changes, reserved_rpc=reserved_rpc)
 
-    def close_activation(self, activation_id: str, reason: str) -> None:
-        row = self._activation(activation_id, cleanup=True)
-        value = row["value"]
-        binding = value["binding"]
-        if binding:
-            scope = _hash(binding)
-            for request in self.store.native_scan("request", scope, now=self.clock()):
-                if request["value"]["cancelled"]:
-                    continue
-                handle = request["value"]["handle"]
-                session = c.SessionBinding(**binding)
-                rb = c.RequestBinding(
-                    session, **{k: v for k, v in handle["binding"].items() if k != "session"}
-                )
-                self.cancel_request(
-                    c.RequestHandle(rb, **{k: v for k, v in handle.items() if k != "binding"}), reason
-                )
-        value["closed"] = True
-        self._commit([self._change("activation", activation_id, activation_id, value, "CLOSED", row)])
+    def close_activation(self, activation_id: str, reason: str, *, reserved_rpc: tuple | None = None) -> None:
+        # Closing may also retire several requests. Commit those retirements,
+        # the activation transition and its replay fence as one operation.
+        with self.store.native_transaction():
+            row = self._activation(activation_id, cleanup=True)
+            value = row["value"]
+            binding = value["binding"]
+            if binding:
+                scope = _hash(binding)
+                for request in self.store.native_scan("request", scope, now=self.clock()):
+                    if request["value"]["cancelled"]:
+                        continue
+                    handle = request["value"]["handle"]
+                    session = c.SessionBinding(**binding)
+                    rb = c.RequestBinding(
+                        session, **{k: v for k, v in handle["binding"].items() if k != "session"}
+                    )
+                    self.cancel_request(
+                        c.RequestHandle(rb, **{k: v for k, v in handle.items() if k != "binding"}), reason
+                    )
+            value["closed"] = True
+            self._commit(
+                [self._change("activation", activation_id, activation_id, value, "CLOSED", row)],
+                reserved_rpc=reserved_rpc,
+            )

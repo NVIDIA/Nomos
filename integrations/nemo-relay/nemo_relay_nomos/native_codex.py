@@ -58,9 +58,18 @@ from .native_contracts import (
 from .native_rpc import BrokerClient, require_native_host
 from .values import checked_excluded_offers, resolve
 
+# A post hook receives the CLI's full result, while the broker receives a bounded preview.
+_MAX_POST_HOOK_INPUT_BYTES = 2 * 1024 * 1024
+
 
 def _error(code: str = "invalid_native_configuration") -> NativeError:
     return NativeError(code, "not_executed", "Native Codex governance input could not be verified.")
+
+
+def _dump(value: Any, *, ensure_ascii: bool = True) -> str:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=ensure_ascii, allow_nan=False
+    )
 
 
 def _json(value: Any, maximum: int = 1048576, *, ensure_ascii: bool = True) -> str:
@@ -92,15 +101,13 @@ def _json(value: Any, maximum: int = 1048576, *, ensure_ascii: bool = True) -> s
         raise _error()
 
     check(value, 0)
-    text = json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=ensure_ascii, allow_nan=False
-    )
+    text = _dump(value, ensure_ascii=ensure_ascii)
     if len(text.encode()) > maximum:
         raise _error("native_payload_too_large")
     return text
 
 
-def _load(text: str) -> JsonObject:
+def _load(text: str, maximum: int = 1048576, *, ensure_ascii: bool = True) -> JsonObject:
     def unique(pairs: list[tuple[str, JsonValue]]) -> JsonObject:
         result: JsonObject = {}
         for key, value in pairs:
@@ -110,7 +117,7 @@ def _load(text: str) -> JsonObject:
         return result
 
     value = json.loads(text, object_pairs_hook=unique)
-    _json(value)
+    _json(value, maximum, ensure_ascii=ensure_ascii)
     if type(value) is not dict:
         raise _error()
     return value
@@ -210,11 +217,11 @@ def _observation_record(
     return record
 
 
-def _minimum_report(binding: HookBinding) -> JsonObject:
+def _minimum_report(binding: HookBinding, deadline: float = 1.0) -> JsonObject:
     # Request, provider and claim IDs are assigned later. Check the smallest possible ones now.
     call = CallKey(RequestBinding(binding.session, "x", "x", "x"), "x", "x")
     native = NativeKey(binding.session, "x", "0" * 32)
-    return {"observation": _observation_record(call, native, "x", "success")}
+    return {"observation": _observation_record(call, native, "x", "success"), "deadline": deadline}
 
 
 def _binding(binding: HookBinding) -> None:
@@ -277,7 +284,7 @@ def _tool(tool: NativeToolBinding) -> None:
 
 def _event(event: JsonObject, binding: HookBinding, post: bool) -> NativeToolBinding:
     _binding(binding)
-    _json(event, binding.limits.rpc_bytes)
+    _json(event, _MAX_POST_HOOK_INPUT_BYTES if post else binding.limits.rpc_bytes, ensure_ascii=not post)
     required = {"hook_event_name", "session_id", "cwd", "tool_name", "tool_input", "tool_use_id", "turn_id"}
     optional = {
         "agent_id",
@@ -442,7 +449,11 @@ def _feedback_output(value: JsonObject, maximum: int) -> str:
 def _deny(
     binding: HookBinding | None, feedback: JsonObject | None = None, *, post: bool = False
 ) -> HookReply:
-    fallback = "Nomos governance unavailable; action denied."
+    fallback = (
+        "Nomos could not confirm the tool outcome."
+        if post
+        else "Nomos governance unavailable; action denied."
+    )
     maximum = binding.limits.feedback_bytes if binding else 24576
     try:
         if post:
@@ -526,15 +537,25 @@ async def codex_pre(event: JsonObject, binding: HookBinding, broker: BrokerPort)
         )
 
 
-async def codex_post(event: JsonObject, binding: HookBinding, broker: BrokerPort) -> HookReply:
+async def codex_post(
+    event: JsonObject, binding: HookBinding, broker: BrokerPort, *, deadline: float | None = None
+) -> HookReply:
     """Record only the hook-visible observation; never assert independent execution."""
     try:
         _event(event, binding, True)
-        async with asyncio.timeout(binding.limits.rpc_seconds):
+        timeout = binding.limits.rpc_seconds
+        if deadline is not None:
+            now = time.time()
+            if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= now:
+                raise _error("native_readiness_unavailable")
+            timeout = min(timeout, deadline - now)
+        async with asyncio.timeout(timeout):
             resolved = await _resolve(event, binding, broker)
             if resolved.native is None or resolved.claim_id is None:
                 raise _error("unclaimed_native_result")
-            captured = _json(event["tool_response"], binding.limits.rpc_bytes).encode()
+            # The full UTF-8 hook event passed its separate input limit in _event.
+            # Keep the canonical bytes used by existing observation receipts.
+            captured = _dump(event["tool_response"]).encode()
             response = event["tool_response"]
             # MCP defaults an omitted isError to false only on a valid CallToolResult.
             from mcp.types import CallToolResult
@@ -547,6 +568,8 @@ async def codex_post(event: JsonObject, binding: HookBinding, broker: BrokerPort
                 outcome = "unknown"
             record = _observation_record(resolved.call, resolved.native, resolved.claim_id, outcome)
             payload: JsonObject = {"observation": record}
+            if deadline is not None:
+                payload["deadline"] = deadline
             if hasattr(broker, "remaining_request_bytes"):
                 remaining = broker.remaining_request_bytes("result.observe", payload)
             else:
@@ -559,7 +582,11 @@ async def codex_post(event: JsonObject, binding: HookBinding, broker: BrokerPort
             record["truncated"] = len(captured) > maximum
             captured = captured[:maximum]
             record["captured_base64"] = base64.b64encode(captured).decode()
+            if deadline is not None and time.time() >= deadline:
+                raise _error("native_readiness_unavailable")
             receipt = _inner(await broker.call("result.observe", payload), "receipt", ObservationReceipt)
+            if deadline is not None and time.time() >= deadline:
+                raise _error("native_readiness_unavailable")
             if receipt.captured_sha256 != hashlib.sha256(captured).hexdigest():
                 raise _error("invalid_broker_reply")
         return HookReply(0, "{}", "", "observed")
@@ -970,7 +997,7 @@ def _readiness(record: JsonObject, spec: LaunchSpec, now: float) -> None:
         raise _error("native_readiness_unavailable")
 
 
-def _client(record: JsonObject, spec: LaunchSpec) -> BrokerClient:
+def _client(record: JsonObject, spec: LaunchSpec, deadline: float = 1.0) -> BrokerClient:
     if (
         set(record) != {"schema_version", "socket_path", "role", "credential"}
         or type(record["schema_version"]) is not int
@@ -988,7 +1015,7 @@ def _client(record: JsonObject, spec: LaunchSpec) -> BrokerClient:
     if not credential.strip():
         raise _error()
     client = BrokerClient(str(socket), "native", credential, spec.activation, spec.binding.limits)
-    if client.remaining_request_bytes("result.observe", _minimum_report(spec.binding)) < 0:
+    if client.remaining_request_bytes("result.observe", _minimum_report(spec.binding, deadline)) < 0:
         raise _error()
     return client
 
@@ -1070,13 +1097,20 @@ def codex_main(argv: Sequence[str] | None = None) -> int:
             return 0
         readiness = _load(_file_text(manifest["readiness_file"], root))
         _readiness(readiness, spec, time.time())
-        client = _client(_load(_file_text(manifest["broker_client_file"], root)), spec)
+        deadline = cast(float, readiness["expires_at"])
+        client = _client(_load(_file_text(manifest["broker_client_file"], root)), spec, deadline)
         if command in {"pre", "post"}:
-            raw = sys.stdin.buffer.read(binding.limits.rpc_bytes + 1)
-            if len(raw) > binding.limits.rpc_bytes:
+            post = command == "post"
+            maximum = _MAX_POST_HOOK_INPUT_BYTES if post else binding.limits.rpc_bytes
+            raw = sys.stdin.buffer.read(maximum + 1)
+            if len(raw) > maximum:
                 raise _error()
-            event = _load(raw.decode("utf-8", "strict"))
-            reply = asyncio.run((codex_pre if command == "pre" else codex_post)(event, binding, client))
+            event = _load(raw.decode("utf-8", "strict"), maximum, ensure_ascii=not post)
+            reply = asyncio.run(
+                codex_post(event, binding, client, deadline=deadline)
+                if post
+                else codex_pre(event, binding, client)
+            )
             sys.stdout.write(reply.stdout)
             sys.stderr.write(reply.stderr)
             return reply.exit_code

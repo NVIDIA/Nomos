@@ -113,7 +113,15 @@ def _session_scope(session: c.SessionBinding, activation: str, epoch: str) -> No
         raise _refuse("rpc_activation_mismatch")
 
 
-async def _dispatch(core: NativeCore, method: str, payload: dict, activation: str, epoch: str) -> dict:
+async def _dispatch(
+    core: NativeCore,
+    method: str,
+    payload: dict,
+    activation: str,
+    epoch: str,
+    *,
+    reserved_rpc: tuple | None = None,
+) -> dict:
     if method == "activation.open":
         _keys(payload, ("spec", "capabilities"))
         if activation or epoch:
@@ -138,7 +146,7 @@ async def _dispatch(core: NativeCore, method: str, payload: dict, activation: st
         _keys(payload, ("activation_id", "reason"))
         if payload["activation_id"] != activation or not isinstance(payload["reason"], str):
             raise _refuse("rpc_activation_mismatch")
-        core.close_activation(**payload)
+        core.close_activation(**payload, reserved_rpc=reserved_rpc)
         return {"closed": True}
     if method == "request.open":
         _keys(payload, ("binding", "schemas", "user_context"))
@@ -161,7 +169,7 @@ async def _dispatch(core: NativeCore, method: str, payload: dict, activation: st
         _session_scope(request.binding.session, activation, epoch)
         if not isinstance(payload["reason"], str):
             raise _refuse()
-        core.cancel_request(request, payload["reason"])
+        core.cancel_request(request, payload["reason"], reserved_rpc=reserved_rpc)
         return {"cancelled": True}
     if method == "intent.capture_batch":
         _keys(payload, ("captures",))
@@ -175,7 +183,11 @@ async def _dispatch(core: NativeCore, method: str, payload: dict, activation: st
         _keys(payload, ("binding", "native_call_id"))
         binding = _record(c.SessionBinding, payload["binding"])
         _session_scope(binding, activation, epoch)
-        return {"binding": _marshal(core.resolve_native(binding, payload["native_call_id"]))}
+        return {
+            "binding": _marshal(
+                core.resolve_native(binding, payload["native_call_id"], reserved_rpc=reserved_rpc)
+            )
+        }
     if method in ("call.authorize", "call.claim"):
         _keys(payload, ("invocation",) if method == "call.authorize" else ("permit_id", "invocation"))
         invocation = _record(c.NativeInvocation, payload["invocation"])
@@ -194,7 +206,7 @@ async def _dispatch(core: NativeCore, method: str, payload: dict, activation: st
         observation = _record(c.NativeObservation, payload["observation"])
         _session_scope(observation.native.session, activation, epoch)
         _session_scope(observation.call.request.session, activation, epoch)
-        return {"receipt": _marshal(core.observe(observation, deadline=deadline))}
+        return {"receipt": _marshal(core.observe(observation, deadline=deadline, reserved_rpc=reserved_rpc))}
     if method == "evidence.catalog":
         _keys(payload, ("binding", "visible_ids"))
         binding = _record(c.SessionBinding, payload["binding"])
@@ -227,6 +239,7 @@ async def _serve(
     ):
         raise _refuse("invalid_native_configuration")
     active: dict[asyncio.Task, asyncio.StreamWriter] = {}
+    closing = False
 
     async def exchange(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> c.JsonObject:
         request_id = ""
@@ -278,19 +291,34 @@ async def _serve(
                 replay_key = hashlib.sha256((role + ":" + request_id).encode()).hexdigest()
                 if core._get("rpc", replay_key, required=False) is not None:
                     raise _refuse("rpc_replay_denied", uncertain=True)
-                core._commit(
-                    [
-                        core._change(
-                            "rpc",
-                            replay_key,
-                            request["activation"] or core.epoch,
-                            {"method": method, "request_id": request_id},
-                            "CONSUMED",
-                        )
-                    ]
+                fence = core._change(
+                    "rpc",
+                    replay_key,
+                    request["activation"] or core.epoch,
+                    {"method": method, "request_id": request_id},
+                    "CONSUMED",
                 )
+                reserved_rpc = None
+                try:
+                    core._commit([fence])
+                except c.NativeError as exc:
+                    if exc.code != "storage_quota_exceeded" or method not in (
+                        "activation.close",
+                        "request.cancel",
+                        "native.resolve",
+                        "result.observe",
+                    ):
+                        raise
+                    # Under pressure only the exact outstanding operation can use
+                    # its reserve, committing the fence and state change together.
+                    reserved_rpc = fence
                 result = await _dispatch(
-                    core, method, request["payload"], request["activation"], request["epoch"]
+                    core,
+                    method,
+                    request["payload"],
+                    request["activation"],
+                    request["epoch"],
+                    reserved_rpc=reserved_rpc,
                 )
                 response = {
                     "v": "nomos-native-rpc/v1",
@@ -350,6 +378,9 @@ async def _serve(
     def connected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         # At most eight request/reply frame pairs (16 MiB at hard caps).
         # Repository native quota permanently reserves this buffer allowance.
+        if closing or stop.is_set():
+            writer.transport.abort()
+            return
         if len(active) >= 8:
             writer.close()
             return
@@ -366,6 +397,7 @@ async def _serve(
             listening()
         await stop.wait()
     finally:
+        closing = True
         server.close()
         for task, writer in tuple(active.items()):
             writer.transport.abort()

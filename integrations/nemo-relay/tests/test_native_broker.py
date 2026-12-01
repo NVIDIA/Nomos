@@ -602,6 +602,46 @@ async def test_broker_shutdown_joins_client_stuck_in_reply_drain(
         await task
 
 
+@pytest.mark.parametrize("end", ["stop", "cancel"])
+async def test_shutdown_refuses_an_already_scheduled_connection(fixture, native_test_dir, monkeypatch, end):
+    from unittest.mock import Mock
+
+    from nemo_relay_nomos.native_broker import _serve
+
+    socket = native_test_dir / "shutdown.sock"
+    cfg = c.BrokerConfig(
+        str(socket), os.getuid(), {"supervisor": b"s", "relay": b"r", "native": b"n"}, c.NativeLimits()
+    )
+    stop, ready = asyncio.Event(), asyncio.Event()
+    queued_writer = Mock()
+    start_unix_server = asyncio.start_unix_server
+
+    async def start(callback, *args, **kwargs):
+        server = await start_unix_server(callback, *args, **kwargs)
+        close = server.close
+
+        def close_with_queued_accept():
+            close()
+            asyncio.get_running_loop().call_soon(callback, asyncio.StreamReader(), queued_writer)
+
+        monkeypatch.setattr(server, "close", close_with_queued_accept)
+        return server
+
+    monkeypatch.setattr(asyncio, "start_unix_server", start)
+    task = asyncio.create_task(_serve(fixture["core"], cfg, stop, ready.set))
+    await asyncio.wait_for(ready.wait(), 1)
+    if end == "stop":
+        stop.set()
+        await asyncio.wait_for(task, 1)
+    else:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+    await asyncio.sleep(0)
+    queued_writer.transport.abort.assert_called_once_with()
+    queued_writer.get_extra_info.assert_not_called()
+
+
 def test_protected_files_refuse_empty_wrong_keys_and_symlink(startup_files):
     from nemo_relay_nomos.native_broker import _file_reference, _json_file, _text_file
 
@@ -705,3 +745,151 @@ async def test_real_broker_process_restart_has_fresh_epoch_and_refuses_old_bindi
             assert child.returncode == 0 and not stdout and not stderr
     assert activations[0].epoch != activations[1].epoch
     assert activations[0].activation_id != activations[1].activation_id
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    [
+        {"max_invocations": 4, "conversation_share_percent": 100},
+        {"max_invocations": 8, "conversation_share_percent": 25},
+    ],
+    indirect=True,
+    ids=["global-row-cap", "scope-row-cap"],
+)
+async def test_terminal_rpc_capacity_survives_full_ordinary_replay_quota(broker, monkeypatch):
+    import base64
+    import hashlib
+    from itertools import count
+
+    from test_native_core import claimed, observed
+
+    from nemo_relay_nomos.repository import StoreError
+
+    f, cfg = broker
+    core = f["core"]
+    original = f["request"]
+    other = core.open_request(
+        dataclasses.replace(original.binding, request_id="other", attempt_id="other-attempt"),
+        (c.ToolSchema(f["capture"].tool_name, TOOL_SCHEMA, True),),
+        "another request",
+    )
+    claim = await claimed(f)
+    serial = count(1)
+
+    def envelope(role, method, payload):
+        return {
+            "v": "nomos-native-rpc/v1",
+            "id": f"{next(serial):032x}",
+            "method": method,
+            "activation": f["activation"].activation_id,
+            "epoch": f["activation"].epoch,
+            "role": role,
+            "auth": base64.b64encode(cfg.role_credentials[role]).decode(),
+            "payload": payload,
+        }
+
+    def rows():
+        return f["store"].db.execute("SELECT count(*) FROM native_state").fetchone()[0]
+
+    read = {"binding": _marshal(f["session"]), "visible_ids": []}
+    for _ in range(64):
+        reply = await raw_call(cfg, envelope("relay", "evidence.catalog", read))
+        if not reply["ok"]:
+            break
+    assert not reply["ok"] and reply["error"]["code"] == "storage_quota_exceeded"
+    fresh = dataclasses.replace(other.binding, request_id="new-request", attempt_id="new-attempt")
+    new_request = envelope(
+        "relay",
+        "request.open",
+        {
+            "binding": _marshal(fresh),
+            "schemas": [_marshal(c.ToolSchema(f["capture"].tool_name, TOOL_SCHEMA, True))],
+            "user_context": "new request",
+        },
+    )
+    refused = await raw_call(cfg, new_request)
+    assert not refused["ok"] and refused["error"]["code"] == "storage_quota_exceeded"
+    assert core._get("request", core._key(fresh), required=False) is None
+    before = rows()
+    obs = observed(f, claim)
+    lookup = {"binding": _marshal(f["session"]), "native_call_id": f["capture"].native_call_alias}
+    cancel = {"request": _marshal(original), "reason": "fixture"}
+    close = {"activation_id": f["activation"].activation_id, "reason": "fixture"}
+    wrong_handle = {**cancel, "request": _marshal(dataclasses.replace(original, turn_token="foreign"))}
+    for invalid in (
+        envelope("relay", "request.cancel", wrong_handle),
+        envelope("supervisor", "activation.close", {**close, "activation_id": "foreign"}),
+        envelope(
+            "native",
+            "result.observe",
+            {"observation": _marshal(dataclasses.replace(obs, claim_id="foreign"))},
+        ),
+        envelope("native", "native.resolve", {**lookup, "native_call_id": "foreign"}),
+        {**envelope("relay", "request.cancel", cancel), "auth": ""},
+        envelope(
+            "relay", "request.open", {"binding": _marshal(other.binding), "schemas": [], "user_context": ""}
+        ),
+    ):
+        assert not (await raw_call(cfg, invalid))["ok"]
+        assert rows() == before
+
+    lookup_rpc = envelope("native", "native.resolve", lookup)
+    found = await raw_call(cfg, lookup_rpc)
+    assert found["ok"] and found["result"]["binding"]["claim_id"] == claim.claim_id
+    assert not (await raw_call(cfg, envelope("native", "native.resolve", lookup)))["ok"]
+    cancel_rpc = envelope("relay", "request.cancel", cancel)
+    assert (await raw_call(cfg, cancel_rpc))["ok"]
+    assert not (await raw_call(cfg, envelope("relay", "request.cancel", cancel)))["ok"]
+    observe_rpc = envelope("native", "result.observe", {"observation": _marshal(obs)})
+
+    # Force the reserved transaction to fail after applying its writes. Retrying
+    # this uncommitted ID must still be able to consume the same claim's slots.
+    def force_rollback(rpc, terminal_kind):
+        key = hashlib.sha256((rpc["role"] + ":" + rpc["id"]).encode()).hexdigest()
+        check = f["store"]._native_quota
+
+        def reject_write(scopes):
+            check(scopes)
+            db = f["store"].db
+            if (
+                db.execute("SELECT 1 FROM native_state WHERE kind='rpc' AND id=?", (key,)).fetchone()
+                and db.execute(
+                    "SELECT 1 FROM native_state WHERE kind=? AND state IN ('CERTIFIED','CLOSED')",
+                    (terminal_kind,),
+                ).fetchone()
+            ):
+                raise StoreError("native_state_conflict")
+
+        return key, reject_write
+
+    key, reject_write = force_rollback(observe_rpc, "evidence")
+    with monkeypatch.context() as patch:
+        patch.setattr(f["store"], "_native_quota", reject_write)
+        assert not (await raw_call(cfg, observe_rpc))["ok"]
+    assert core._get("rpc", key, required=False) is None
+    assert core._get("call", core._key(obs.call))["value"]["observation"] is None
+    result = await raw_call(cfg, observe_rpc)
+    assert result["ok"] and result["result"]["receipt"]["citable"]
+    after_observation = rows()
+    assert not (await raw_call(cfg, envelope("native", "result.observe", {"observation": _marshal(obs)})))[
+        "ok"
+    ]
+    assert rows() == after_observation
+    close_rpc = envelope("supervisor", "activation.close", close)
+    key, reject_write = force_rollback(close_rpc, "activation")
+    with monkeypatch.context() as patch:
+        patch.setattr(f["store"], "_native_quota", reject_write)
+        assert not (await raw_call(cfg, close_rpc))["ok"]
+    assert core._get("rpc", key, required=False) is None
+    assert core._get("request", core._key(other.binding))["state"] == "OPEN"
+    assert (await raw_call(cfg, close_rpc))["ok"]
+    assert core._get("request", core._key(other.binding))["state"] == "CANCELLED"
+    for used in (lookup_rpc, cancel_rpc, observe_rpc, close_rpc):
+        replayed = await raw_call(cfg, used)
+        assert not replayed["ok"] and replayed["error"]["code"] == "rpc_replay_denied"
+        # The envelope ID stays consumed even for a different method/payload.
+        assert not (await raw_call(cfg, {**used, "payload": {}}))["ok"]
+    f["now"][0] += f["settings"].limits.retention_seconds + 1
+    assert not (await raw_call(cfg, close_rpc))["ok"]
+    tombstone = f["store"].native_get("rpc", key, now=f["now"][0])
+    assert tombstone["critical"] and tombstone["expired"] and tombstone["value"] is None
