@@ -31,11 +31,14 @@ writs = ["langchain_result", "nomos_client", "records", "repository", "settings"
 [vendor_allowlist]
 cryptography = ["signing", "verify"]
 httpx = ["nomos_client"]
-mcp = ["nomos_client"]
+mcp = ["native_codex", "nomos_client"]
 jsonschema = ["settings", "verify"]
 nemo_relay = ["native_relay"]
 nemo_relay_plugin = ["native_relay", "plugin", "worker"]
 sqlite3 = ["plugin", "repository"]
+
+[allowed_symbols.native_codex]
+mcp = ["types.CallToolResult", "types.CallToolResult.model_validate"]
 
 # The plugin catches SQLite exceptions. Only the repository may use the SQL API.
 [allowed_symbols.plugin]

@@ -57,6 +57,7 @@ from .values import resolve
 
 _PROFILE = "native-claude-2.1.318-cooperative-v1"
 _UNAVAILABLE = "Nomos governance unavailable; action denied."
+_UNCONFIRMED = "Nomos could not confirm the tool outcome."
 _LIMITATIONS = (
     "final_input_binding",
     "protected_origin",
@@ -405,7 +406,7 @@ def _deny(binding: HookBinding, feedback: JsonObject | None = None, *, post: boo
             return HookReply(0, _bounded_denial(value, binding.limits.feedback_bytes), "", "deny")
         except (ValueError, TypeError, RecursionError, UnicodeError):
             pass
-    return HookReply(2, "", _UNAVAILABLE, "deny")
+    return HookReply(2, "", _UNCONFIRMED if post else _UNAVAILABLE, "deny")
 
 
 async def claude_pre(event: JsonObject, binding: HookBinding, broker: BrokerPort) -> HookReply:
@@ -470,7 +471,12 @@ async def claude_pre(event: JsonObject, binding: HookBinding, broker: BrokerPort
 
 
 async def _observe(
-    event: JsonObject, binding: HookBinding, broker: BrokerPort, *, failure: bool
+    event: JsonObject,
+    binding: HookBinding,
+    broker: BrokerPort,
+    *,
+    failure: bool,
+    readiness_expires_at: float | None = None,
 ) -> HookReply:
     try:
         kind = "PostToolUseFailure" if failure else "PostToolUse"
@@ -524,9 +530,12 @@ async def _observe(
             "finality": finality,
             "executed_arguments_sha256": None,
         }
-        result = _object(
-            await _rpc(broker, binding, "result.observe", {"observation": observation}), "receipt"
-        )
+        payload: JsonObject = {"observation": observation}
+        if readiness_expires_at is not None:
+            if time.time() >= readiness_expires_at:
+                raise _invalid()
+            payload["deadline"] = readiness_expires_at
+        result = _object(await _rpc(broker, binding, "result.observe", payload), "receipt")
         receipt = _object(
             result["receipt"], "observation_id evidence_id evidence_status captured_sha256 citable"
         )
@@ -638,6 +647,7 @@ def claude_capabilities(
     if (
         gateway.scheme not in ("http", "https")
         or not gateway.hostname
+        or (gateway.scheme == "http" and gateway.hostname not in ("localhost", "127.0.0.1", "::1"))
         or gateway.username
         or gateway.password
         or gateway.query
@@ -1013,8 +1023,11 @@ def _construct(expected: Any, value: Any) -> Any:
 def claude_main(argv: Sequence[str] | None = None) -> int:
     """Interpret protected operator files and dispatch the actual native CLI/hooks."""
 
+    command = "invalid"
+
     def diagnostic() -> int:
-        sys.stderr.write(_UNAVAILABLE + "\n")
+        message = _UNCONFIRMED if command in ("post", "failure") else _UNAVAILABLE
+        sys.stderr.write(message + "\n")
         return 2
 
     def directories(path: Path, *, scratch: Path | None = None) -> None:
@@ -1080,6 +1093,10 @@ def claude_main(argv: Sequence[str] | None = None) -> int:
                 "Usage: native-claude --manifest /absolute/native-manifest.json configuration|launch|pre|post|failure\n"
             )
             return 0
+        if args and args[0] in ("post", "failure"):
+            command = args[0]
+        elif args and args[-1] in ("post", "failure"):
+            command = args[-1]
         if args.count("--manifest") != 1:
             return diagnostic()
         index = args.index("--manifest")
@@ -1192,8 +1209,24 @@ def claude_main(argv: Sequence[str] | None = None) -> int:
         client = BrokerClient(str(endpoint), "native", credential, spec.activation, spec.binding.limits)
         if command in ("pre", "post", "failure"):
             event = _strict_json(sys.stdin.buffer.read(65537))
-            hook = {"pre": claude_pre, "post": claude_post, "failure": claude_failure}[command]
-            reply = asyncio.run(hook(event, spec.binding, client))
+            if command == "pre":
+                reply = asyncio.run(claude_pre(event, spec.binding, client))
+            else:
+                expires_at = cast(float, readiness["expires_at"])
+                reply = asyncio.run(
+                    asyncio.wait_for(
+                        _observe(
+                            event,
+                            spec.binding,
+                            client,
+                            failure=command == "failure",
+                            readiness_expires_at=expires_at,
+                        ),
+                        timeout=max(0.0, expires_at - time.time()),
+                    )
+                )
+                if time.time() >= expires_at:
+                    return diagnostic()
             sys.stdout.write(reply.stdout)
             sys.stderr.write(reply.stderr)
             return reply.exit_code

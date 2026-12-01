@@ -160,6 +160,8 @@ class _NativeCancellationBroker:
         self._lock = asyncio.Lock()
         self._cancellations: dict[RequestBinding, tuple[RequestHandle, asyncio.Task]] = {}
         self._opening: set[asyncio.Task] = set()
+        self._opens_drained = asyncio.Event()
+        self._opens_drained.set()
         self._closed = self._uncertain = False
 
     async def _cancel_once(self, payload: dict) -> dict:
@@ -183,16 +185,19 @@ class _NativeCancellationBroker:
         except BaseException:
             self._uncertain = True
             _join_fail("native_binding_uncertain", "unknown")
-        if self._closed or self._uncertain:
-            await self.call(
-                "request.cancel", {"request": asdict(handle), "reason": "native_binding_uncertain"}
-            )
-            _join_fail("native_binding_uncertain", "unknown")
         return result
+
+    async def _cancel_undelivered(self, opening: asyncio.Task) -> None:
+        result = await opening  # Only _open can produce a validated, exact handle.
+        await self.call(
+            "request.cancel", {"request": result["request"], "reason": "native_binding_uncertain"}
+        )
 
     def _opened(self, task: asyncio.Task) -> None:
         self._opening.discard(task)
-        if not task.cancelled():
+        if not self._opening:
+            self._opens_drained.set()
+        if task.done() and not task.cancelled():
             task.exception()  # Retrieve failures even when the original waiter was cancelled.
 
     async def call(self, method: str, payload: dict) -> dict:
@@ -224,12 +229,23 @@ class _NativeCancellationBroker:
                 _join_fail("native_binding_capacity")
             task = asyncio.create_task(self._open(deepcopy(payload)))
             self._opening.add(task)
-            task.add_done_callback(self._opened)
+            self._opens_drained.clear()
             try:
-                return await asyncio.shield(task)
+                result = await asyncio.shield(task)
+                if self._closed or self._uncertain:
+                    await self._cancel_undelivered(task)
+                    _join_fail("native_binding_uncertain", "unknown")
+                return result
             except asyncio.CancelledError:
-                self._uncertain = True  # A late opened handle is for cleanup only.
+                self._uncertain = True
+                # Hand ownership to cleanup even if the exact reply was already
+                # ready when the caller lost the shield. The caller can exit now.
+                cleanup = asyncio.create_task(self._cancel_undelivered(task))
+                self._opening.add(cleanup)
+                cleanup.add_done_callback(self._opened)
                 raise
+            finally:
+                self._opened(task)
         result = await self._broker.call(method, payload)
         if self._closed or self._uncertain:
             _join_fail("native_binding_uncertain", "unknown")
@@ -237,8 +253,8 @@ class _NativeCancellationBroker:
 
     async def close(self) -> None:
         self._closed = True
-        # Open replies may allocate new cancellation tasks; drain them first.
-        await asyncio.gather(*tuple(self._opening), return_exceptions=True)
+        # An opening can transfer its reply to a cleanup task during this wait.
+        await self._opens_drained.wait()
         await asyncio.gather(*(item[1] for item in self._cancellations.values()), return_exceptions=True)
 
 
@@ -367,13 +383,18 @@ class _NativeBindingResolver:
 
     async def close(self) -> None:
         async with self._lock:
-            try:
-                for entry in self._entries.values():
-                    if entry.stage in ("request", "awaiting_execution", "executing"):
-                        self._retire(entry, "cancelled")
+            self._poisoned = True
+            first_error = None
+            for entry in self._entries.values():
+                if entry.stage in ("request", "awaiting_execution", "executing"):
+                    self._retire(entry, "cancelled")
+                    try:
                         await self._cancel(entry, "native_worker_stopped")
-            finally:
-                self._poisoned = True
+                    except NativeError as exc:
+                        if first_error is None:
+                            first_error = exc
+            if first_error is not None:
+                raise first_error
 
     def _scope(self, scope: Any) -> tuple[str, dict]:
         if type(scope) is not dict or type(scope.get("phase")) is not str:
@@ -433,7 +454,10 @@ class _NativeBindingResolver:
             self._poisoned = True
             _join_fail("native_binding_uncertain", "unknown")
 
-    async def _expire(self, now: float) -> None:
+    async def _expire(self) -> float:
+        # Entries are inserted in monotonic admission order. Refresh after
+        # every wait so later entries cannot use a pre-cancellation deadline.
+        now = self._now()
         for entry in self._entries.values():
             if (
                 entry.stage in ("request", "awaiting_execution", "executing")
@@ -441,6 +465,8 @@ class _NativeBindingResolver:
             ):
                 self._retire(entry, "expired")
                 await self._cancel(entry, "native_binding_expired")
+                now = self._now()
+        return now
 
     def _expected_augmented(self, original: list[dict], token: str) -> bytes:
         expected = deepcopy(original)
@@ -478,9 +504,7 @@ class _NativeBindingResolver:
                 entry.handle = data["handle"]
                 await self._cancel(entry, "native_binding_expired")
                 _join_fail("native_binding_expired")
-            now = self._now()
-            await self._expire(now)
-            self._now()  # Cancellation awaited above may have made the whole route uncertain.
+            now = await self._expire()
             if phase == "request":
                 live = sum(
                     entry.stage in ("request", "awaiting_execution", "executing")

@@ -520,6 +520,8 @@ class ResponseCodec:
         elif event in (
             "response.output_text.delta",
             "response.output_text.done",
+            "response.refusal.delta",
+            "response.refusal.done",
             "response.content_part.added",
             "response.content_part.done",
             "response.reasoning_summary_part.added",

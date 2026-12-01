@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 --- a/src/codec/openai_responses.rs
 +++ b/src/codec/openai_responses.rs
 @@ -1630,7 +1630,7 @@

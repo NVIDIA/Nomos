@@ -544,6 +544,7 @@ def test_config_prerequisite_refusal(launch, change):
     "change",
     [
         {"relay_gateway_url": "file:///root"},
+        {"relay_gateway_url": "http://relay.example.test:8000"},
         {"relay_gateway_url": "https://secret:credential@example.test"},
         {"relay_registration_digest": "bad"},
         {"synchronous": 1},
@@ -1011,6 +1012,7 @@ def test_main_hook_uses_frozen_binding_and_native_role(operator_case, monkeypatc
         assert json.loads(output.out)["hookSpecificOutput"]["permissionDecision"] == "allow"
     else:
         assert output.out == "{}"
+        assert broker.calls[-1][1]["deadline"] == case["readiness"]["expires_at"]
 
 
 @pytest.mark.parametrize(
@@ -1043,8 +1045,22 @@ def test_main_readiness_denies_before_native_process(operator_case, monkeypatch,
 @pytest.mark.parametrize(
     "bad", ["wrong-role", "version", "extra", "mode", "symlink", "missing", "blank", "credential-mode"]
 )
-def test_main_protected_client_and_credentials(operator_case, bad):
+def test_main_protected_client_and_credentials(operator_case, event, monkeypatch, bad):
+    import io
+
+    import nemo_relay_nomos.native_claude as module
+
     case = operator_case
+    actual_event = event | {
+        "session_id": case["spec"].binding.session.native_session_id,
+        "cwd": str(case["root"]),
+    }
+    monkeypatch.setattr(module.sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(actual_event).encode())))
+    monkeypatch.setattr(
+        module,
+        "BrokerClient",
+        lambda *args: pytest.fail("invalid credentials must be refused before broker construction"),
+    )
     value = json.loads(case["client_file"].read_text())
     if bad == "wrong-role":
         case["write"]("broker-native-client.json", {**value, "role": "supervisor"})
@@ -1534,3 +1550,68 @@ async def test_known_effort_does_not_relax_security_fields(binding, event, chang
     broker = Broker(binding)
     reply = await claude_pre({**event, "effort": {"level": "high"}, **change}, binding, broker)
     assert reply.decision == "deny" and broker.calls == []
+
+
+@pytest.mark.parametrize("command", ["post", "failure"])
+def test_terminal_refusal_diagnostic(operator_case, capsys, command):
+    case = operator_case
+    case["write"]("native-readiness.json", case["readiness"] | {"ready": False})
+    assert claude_main([command, "--manifest", case["manifest"]]) == 2
+    assert capsys.readouterr().err.strip() == "Nomos could not confirm the tool outcome."
+
+
+@pytest.mark.parametrize(
+    "gateway",
+    ["https://relay.example.test", "http://localhost:8000", "http://127.0.0.1:8000", "http://[::1]:8000"],
+)
+def test_supported_gateway_transports(launch, gateway):
+    spec = mutate_config(launch, {"relay_gateway_url": gateway})
+    spec = replace(spec, gateway_url=gateway)
+    assert claude_configuration(spec).child_environ["ANTHROPIC_BASE_URL"] == gateway
+
+
+@pytest.mark.parametrize("command", ["post", "failure"])
+def test_main_terminal_receipt_wait_ends_at_readiness_deadline(operator_case, monkeypatch, capsys, command):
+    import asyncio
+    import io
+    from types import SimpleNamespace
+
+    import nemo_relay_nomos.native_claude as module
+
+    case = operator_case
+    binding = case["spec"].binding
+    pre = {
+        "hook_event_name": "PreToolUse",
+        "tool_use_id": "call-1",
+        "session_id": binding.session.native_session_id,
+        "tool_name": TOOL,
+        "tool_input": {"value": "marker"},
+        "cwd": str(case["root"]),
+    }
+    event = pre | (
+        {"hook_event_name": "PostToolUse", "tool_response": {"ok": True}}
+        if command == "post"
+        else {"hook_event_name": "PostToolUseFailure", "error": "fixture", "is_interrupt": False}
+    )
+    submitted = []
+    cancelled = []
+
+    class NoReceipt(Broker):
+        async def call(self, method, payload):
+            if method == "result.observe":
+                submitted.append(payload["deadline"])
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.append(True)
+            return await super().call(method, payload)
+
+    broker = NoReceipt(binding)
+    assert asyncio.run(claude_pre(pre, binding, broker)).decision == "allow"
+    case["write"]("native-readiness.json", case["readiness"] | {"checked_at": 999.0, "expires_at": 1000.05})
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: 1000.0))
+    monkeypatch.setattr(module, "BrokerClient", lambda *args: broker)
+    monkeypatch.setattr(module.sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(event).encode())))
+    assert claude_main([command, "--manifest", case["manifest"]]) == 2
+    assert submitted == [1000.05] and cancelled == [True]
+    assert capsys.readouterr().err.strip() == "Nomos could not confirm the tool outcome."

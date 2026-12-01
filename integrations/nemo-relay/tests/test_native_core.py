@@ -326,14 +326,90 @@ async def test_cancel_during_council_never_produces_permit(fixture):
     assert (await pending).status == "denied"
 
 
+def another_call(f):
+    core = f["core"]
+    request = core.open_request(
+        dataclasses.replace(f["request"].binding, request_id="another-request"),
+        (c.ToolSchema(TOOL_NAME, TOOL_SCHEMA, True),),
+        "next tool",
+    )
+    key = dataclasses.replace(f["capture"].key, request=request.binding, provider_call_id="another-call")
+    capture = dataclasses.replace(
+        f["capture"],
+        key=key,
+        request=request,
+        native_call_alias="another-call",
+        intent={**INTENT, "turn": request.turn_token},
+    )
+    native = dataclasses.replace(f["invocation"].native, native_call_id="another-call")
+    core.capture(capture)
+    return dataclasses.replace(f["invocation"], call=key, native=native)
+
+
+async def test_oversized_council_denial_releases_lane(fixture):
+    core, council = fixture["core"], fixture["council"]
+    core.capture(fixture["capture"])
+    ordinary = council.reply
+    council.reply = {"status": "μ" * 8000}
+    denied = await core.authorize(fixture["invocation"])
+    assert denied.status == "denied" and denied.feedback["feedback_truncated"]
+    assert len(canonical(denied.feedback)) <= fixture["settings"].limits.feedback_bytes
+    council.reply = ordinary
+    assert (await core.authorize(another_call(fixture))).status == "authorized"
+    assert len(council.calls) == 2
+
+
+@pytest.mark.parametrize("phase", ["authorizing", "authorized", "claimed"])
+async def test_quarantine_remains_sticky_across_another_calls_completion(fixture, phase):
+    f = fixture
+    core = f["core"]
+    first = observed(f, await claimed(f))
+    core.observe(first)
+    second = another_call(f)
+    f["council"].reply = Council().reply
+    if phase == "authorizing":
+        f["council"].pause = asyncio.Event()
+    pending = asyncio.create_task(core.authorize(second))
+    await asyncio.sleep(0)
+    if phase != "authorizing":
+        decision = await pending
+        assert decision.status == "authorized"
+    if phase == "claimed":
+        claim = core.claim(decision.permit_id, second)
+
+    conflict = dataclasses.replace(first, outcome="failure")
+    assert core.observe(conflict).evidence_status == "quarantined"
+    if phase == "authorizing":
+        f["council"].pause.set()
+        assert (await pending).permit_id is None
+    elif phase == "authorized":
+        with pytest.raises(c.NativeError) as error:
+            core.claim(decision.permit_id, second)
+        assert error.value.code == "session_requires_reconciliation"
+    else:
+        receipt = core.observe(
+            dataclasses.replace(first, call=second.call, native=second.native, claim_id=claim.claim_id)
+        )
+        assert receipt.citable
+    assert core._session(f["session"])["state"] == "QUARANTINED"
+    with pytest.raises(c.NativeError) as error:
+        core.open_request(f["request"].binding, (), "next")
+    assert error.value.code == "session_requires_reconciliation"
+
+
 async def test_expiry_refuses_claim_and_preserves_nonce_authority(fixture):
     f = fixture
     core = f["core"]
     core.capture(f["capture"])
     decision = await core.authorize(f["invocation"])
     f["now"][0] = 1061
-    with pytest.raises(c.NativeError):
+    with pytest.raises(c.NativeError) as error:
         core.claim(decision.permit_id, f["invocation"])
+    assert error.value.code == "native_state_expired"
+    assert core._get("call", core._key(f["capture"].key))["state"] == "CANCELLED_BEFORE_CLAIM"
+    f["council"].reply = {"status": "denied"}
+    assert (await core.authorize(another_call(f))).feedback["code"] == "council_denied"
+    assert len(f["council"].calls) == 2
 
 
 def test_enforced_profile_refuses_without_any_council_activity(fixture):
@@ -662,6 +738,39 @@ async def test_invalid_or_incomplete_observations_cannot_claim_terminal_success(
     else:
         with pytest.raises(c.NativeError):
             f["core"].observe(observation)
+
+
+async def test_unrelated_cancellation_preserves_current_claim_reservation(fixture):
+    core = fixture["core"]
+    other = core.open_request(
+        dataclasses.replace(fixture["request"].binding, request_id="other"),
+        (c.ToolSchema(TOOL_NAME, TOOL_SCHEMA, True),),
+        "other",
+    )
+    claim = await claimed(fixture)
+    core.cancel_request(other, "other turn ended")
+    core.observe(observed(fixture, claim))
+    assert core._session(fixture["session"])["state"] == "ACTIVE"
+
+
+async def test_observation_crossing_deadline_before_commit_creates_no_receipt(fixture, monkeypatch):
+    f = fixture
+    core = f["core"]
+    observation = observed(f, await claimed(f))
+    deadline = f["now"][0] + 1
+    certify = core.signer.certify
+
+    def advance_clock(*args, **kwargs):
+        signed = certify(*args, **kwargs)
+        f["now"][0] = deadline
+        return signed
+
+    monkeypatch.setattr(core.signer, "certify", advance_clock)
+    with pytest.raises(c.NativeError) as error:
+        core.observe(observation, deadline=deadline)
+    assert error.value.code == "observation_deadline_expired" and error.value.execution_status == "unknown"
+    assert core._get("call", core._key(observation.call))["value"]["receipt"] is None
+    assert core._session(f["session"])["state"] == "CLAIMED"
 
 
 async def test_close_after_claim_and_transport_cancellation_stay_unknown(fixture):

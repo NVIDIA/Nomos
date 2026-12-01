@@ -16,6 +16,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import signal
@@ -125,7 +126,7 @@ async def _dispatch(core: NativeCore, method: str, payload: dict, activation: st
                 )
             )
         }
-    core._activation(activation)
+    core._activation(activation, cleanup=method in ("request.cancel", "activation.close"))
     if epoch != core.epoch:
         raise _refuse("rpc_activation_mismatch")
     if method == "session.bind":
@@ -186,11 +187,14 @@ async def _dispatch(core: NativeCore, method: str, payload: dict, activation: st
             raise _refuse()
         return {"claim": _marshal(core.claim(payload["permit_id"], invocation))}
     if method == "result.observe":
-        _keys(payload, ("observation",))
+        _keys(payload, ("observation", "deadline") if "deadline" in payload else ("observation",))
+        deadline = payload.get("deadline")
+        if "deadline" in payload and (type(deadline) not in (int, float) or not 0 < deadline < math.inf):
+            raise _refuse("invalid_observation_deadline", uncertain=True)
         observation = _record(c.NativeObservation, payload["observation"])
         _session_scope(observation.native.session, activation, epoch)
         _session_scope(observation.call.request.session, activation, epoch)
-        return {"receipt": _marshal(core.observe(observation))}
+        return {"receipt": _marshal(core.observe(observation, deadline=deadline))}
     if method == "evidence.catalog":
         _keys(payload, ("binding", "visible_ids"))
         binding = _record(c.SessionBinding, payload["binding"])
@@ -222,9 +226,9 @@ async def _serve(
         or config.limits != core._s.limits
     ):
         raise _refuse("invalid_native_configuration")
-    active: set[asyncio.Task] = set()
+    active: dict[asyncio.Task, asyncio.StreamWriter] = {}
 
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def exchange(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> c.JsonObject:
         request_id = ""
         method = ""
         response: c.JsonObject
@@ -303,7 +307,11 @@ async def _serve(
                 "id": request_id,
                 "ok": False,
                 "result": None,
-                "error": {"code": exc.code, "execution_status": exc.execution_status, "message": exc.message},
+                "error": {
+                    "code": exc.code,
+                    "execution_status": "unknown" if method == "result.observe" else exc.execution_status,
+                    "message": exc.message,
+                },
             }
         except Exception:
             response = {
@@ -319,17 +327,25 @@ async def _serve(
                     "message": "Native broker operation failed",
                 },
             }
+        return response
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            writer.write(_encode(response, config.limits))
-            await writer.drain()
+            response = await exchange(reader, writer)
+            async with asyncio.timeout(config.limits.rpc_seconds):
+                writer.write(_encode(response, config.limits))
+                await writer.drain()
         except (OSError, c.NativeError):
             # A claim already blocks its session until a correctly bound terminal
             # observation; losing this reply can never regenerate permission.
             pass
         finally:
             writer.close()
-            with contextlib.suppress(OSError):
-                await writer.wait_closed()
+            try:
+                async with asyncio.timeout(config.limits.rpc_seconds):
+                    await writer.wait_closed()
+            except OSError:
+                writer.transport.abort()
 
     def connected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         # At most eight request/reply frame pairs (16 MiB at hard caps).
@@ -338,8 +354,8 @@ async def _serve(
             writer.close()
             return
         task = asyncio.create_task(handle(reader, writer))
-        active.add(task)
-        task.add_done_callback(active.discard)
+        active[task] = writer
+        task.add_done_callback(active.pop)
 
     server = await asyncio.start_unix_server(connected, str(path), start_serving=False)
     inode = path.lstat().st_ino
@@ -351,10 +367,11 @@ async def _serve(
         await stop.wait()
     finally:
         server.close()
-        await server.wait_closed()
-        for task in tuple(active):
+        for task, writer in tuple(active.items()):
+            writer.transport.abort()
             task.cancel()
         await asyncio.gather(*active, return_exceptions=True)
+        await server.wait_closed()
         if path.exists() and path.lstat().st_ino == inode:
             path.unlink()
 

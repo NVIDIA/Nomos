@@ -81,14 +81,15 @@ def test_worker_policy_refuses_exclusion_drift(mutation):
 )
 def test_broker_settings_exclusion_authority(fixture, mutation):
     f = fixture
+    tool_binding = dataclasses.replace(f["settings"].tool_bindings[0], native_name="native_alias")
     rows = (offer(),)
     profile = "native-codex-0.166-cooperative-v1"
     if mutation == "profile":
         profile = f["settings"].profile
     if mutation == "provider_overlap":
-        rows = (dataclasses.replace(offer(), name=f["settings"].tool_bindings[0].provider_name),)
+        rows = (dataclasses.replace(offer(), name=tool_binding.provider_name),)
     if mutation == "native_overlap":
-        rows = (dataclasses.replace(offer(), name=f["settings"].tool_bindings[0].native_name),)
+        rows = (dataclasses.replace(offer(), name=tool_binding.native_name),)
     if mutation == "duplicate":
         rows = (offer(), offer())
     if mutation == "capacity":
@@ -97,7 +98,9 @@ def test_broker_settings_exclusion_authority(fixture, mutation):
         rows = (dataclasses.replace(offer(), api="openai_chat"),)
     if mutation == "digest":
         rows = (dataclasses.replace(offer(), definition_sha256="not a digest"),)
-    settings = dataclasses.replace(f["settings"], profile=profile, excluded_offers=rows)
+    settings = dataclasses.replace(
+        f["settings"], profile=profile, tool_bindings=(tool_binding,), excluded_offers=rows
+    )
 
     def build():
         return NativeCore(
@@ -136,6 +139,7 @@ def test_codex_metadata_pairs_and_exact_digest(launch, mutation):
         content["profile"] = "native-claude-2.1.318-cooperative-v1"
     if mutation == "extra":
         content["excluded_offers"][0]["extra"] = True
+        content["excluded_offers_sha256"] = hashlib.sha256(canonical(rows)).hexdigest()
     digest = hashlib.sha256(
         json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
     ).hexdigest()

@@ -7,7 +7,7 @@ import json
 from copy import deepcopy
 
 import pytest
-from test_native_relay import adapter, arguments, handle, response, stream_matrix, tool
+from test_native_relay import Broker, adapter, arguments, handle, iterate, response, stream_matrix, tool
 
 from nemo_relay_nomos.native_codec import (
     ResponseCodec,
@@ -447,3 +447,32 @@ def test_initial_responses_snapshots_with_untracked_calls_are_refused():
         frame = ProviderFrame("openai_responses", event, {"response": response("openai_responses")})
         with pytest.raises(NativeError):
             codec("openai_responses").frame(frame)
+
+
+async def test_completed_refusal_stream_preserves_text_without_captures():
+    broker = Broker()
+    refusal = "I cannot complete that request."
+    message = {
+        "id": "message",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "refusal", "refusal": refusal}],
+    }
+    events = [
+        ("response.created", {"response": {"id": "reply", "output": []}}),
+        ("response.output_item.added", {"output_index": 0, "item": dict(message, content=[])}),
+        (
+            "response.refusal.delta",
+            {"item_id": "message", "output_index": 0, "content_index": 0, "delta": refusal},
+        ),
+        (
+            "response.refusal.done",
+            {"item_id": "message", "output_index": 0, "content_index": 0, "refusal": refusal},
+        ),
+        ("response.output_item.done", {"output_index": 0, "item": message}),
+        ("response.completed", {"response": {"id": "reply", "status": "completed", "output": [message]}}),
+    ]
+    frames = [ProviderFrame("openai_responses", event, {"type": event, **body}) for event, body in events]
+    expected = deepcopy(frames)
+    assert [frame async for frame in adapter(broker).strip_stream(handle(), iterate(frames))] == expected
+    assert broker.calls == []

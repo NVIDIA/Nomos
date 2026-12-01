@@ -31,6 +31,7 @@ from uuid import UUID, uuid4
 
 from .native_contracts import (
     BrokerPort,
+    CallKey,
     CapabilityReport,
     ClaimReceipt,
     EffectiveConfig,
@@ -51,6 +52,7 @@ from .native_contracts import (
     NativeObservation,
     NativeToolBinding,
     ObservationReceipt,
+    RequestBinding,
     RuntimeManifest,
 )
 from .native_rpc import BrokerClient, require_native_host
@@ -182,6 +184,39 @@ def _inner(reply: Any, name: str, kind: Any) -> Any:
     return _decode(kind, reply[name])
 
 
+def _observation_record(
+    call: CallKey, native: NativeKey, claim_id: str, outcome: Literal["success", "failure", "unknown"]
+) -> JsonObject:
+    source = "codex.PostToolUse"
+    event_id = hashlib.sha256(_json({"native": _wire(native), "source": source}).encode()).hexdigest()
+    observation = NativeObservation(
+        call,
+        native,
+        claim_id,
+        event_id,
+        source,
+        outcome,
+        "hook_json",
+        b"",
+        False,
+        False,
+        None,
+        "terminal",
+        None,
+    )
+    record = asdict(observation)
+    record.pop("captured")
+    record["captured_base64"] = ""
+    return record
+
+
+def _minimum_report(binding: HookBinding) -> JsonObject:
+    # Request, provider and claim IDs are assigned later. Check the smallest possible ones now.
+    call = CallKey(RequestBinding(binding.session, "x", "x", "x"), "x", "x")
+    native = NativeKey(binding.session, "x", "0" * 32)
+    return {"observation": _observation_record(call, native, "x", "success")}
+
+
 def _binding(binding: HookBinding) -> None:
     _decode(HookBinding, _wire(binding))
     if binding.profile != "native-codex-0.166-cooperative-v1" or binding.runtime.version != "0.166.0":
@@ -192,6 +227,8 @@ def _binding(binding: HookBinding) -> None:
     for name, value in asdict(binding.limits).items():
         if not 0 < value <= defaults[name]:
             raise _error()
+    if len(_json(_minimum_report(binding)).encode()) > binding.limits.rpc_bytes:
+        raise _error()
     if not binding.supported_tools or len(set(binding.supported_tools)) != len(binding.supported_tools):
         raise _error()
     if set(binding.supported_tools) != {tool.provider_name for tool in binding.tool_bindings}:
@@ -258,7 +295,8 @@ def _event(event: JsonObject, binding: HookBinding, post: bool) -> NativeToolBin
     for name in required - {"tool_input", "tool_response"}:
         _text(event[name])
     for name in optional & event.keys() - {"duration_ms"}:
-        _text(event[name])
+        if name != "transcript_path" or event[name] is not None:
+            _text(event[name])
     duration = event.get("duration_ms", 0)
     if type(duration) not in (int, float) or cast(float, duration) < 0:
         raise _error()
@@ -465,11 +503,8 @@ async def codex_pre(event: JsonObject, binding: HookBinding, broker: BrokerPort)
                 or claim.boundary != "prehook_claimed"
             ):
                 raise _error("invalid_broker_reply")
-        output = _json(
-            {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}},
-            binding.limits.feedback_bytes,
-        )
-        return HookReply(0, output, "", "allow")
+        # Codex continues its own permission checks when a synchronous pre-hook exits silently.
+        return HookReply(0, "", "", "allow")
     except NativeError as exc:
         return _deny(
             binding,
@@ -500,39 +535,31 @@ async def codex_post(event: JsonObject, binding: HookBinding, broker: BrokerPort
             if resolved.native is None or resolved.claim_id is None:
                 raise _error("unclaimed_native_result")
             captured = _json(event["tool_response"], binding.limits.rpc_bytes).encode()
-            shortened = len(captured) > binding.limits.observation_bytes
-            captured = captured[: binding.limits.observation_bytes]
-            source = "codex.PostToolUse"
-            event_id = hashlib.sha256(
-                _json({"native": _wire(resolved.native), "source": source}).encode()
-            ).hexdigest()
             response = event["tool_response"]
-            # The pinned post event supplies no authenticated exit status. An explicit
-            # MCP error is a failure; other content remains an unknown observation.
-            outcome: Literal["success", "failure", "unknown"] = "unknown"
-            if isinstance(response, dict) and type(response.get("isError")) is bool:
-                outcome = "failure" if response["isError"] else "success"
-            observation = NativeObservation(
-                resolved.call,
-                resolved.native,
-                resolved.claim_id,
-                event_id,
-                source,
-                outcome,
-                "hook_json",
-                captured,
-                False,
-                shortened,
-                None,
-                "terminal",
-                None,
-            )
-            record = asdict(observation)
-            record.pop("captured")
+            # MCP defaults an omitted isError to false only on a valid CallToolResult.
+            from mcp.types import CallToolResult
+
+            outcome: Literal["success", "failure", "unknown"]
+            try:
+                result = CallToolResult.model_validate(response, strict=True)
+                outcome = "failure" if result.isError else "success"
+            except ValueError:
+                outcome = "unknown"
+            record = _observation_record(resolved.call, resolved.native, resolved.claim_id, outcome)
+            payload: JsonObject = {"observation": record}
+            if hasattr(broker, "remaining_request_bytes"):
+                remaining = broker.remaining_request_bytes("result.observe", payload)
+            else:
+                # In-process ports send just the payload.
+                remaining = binding.limits.rpc_bytes - len(_json(payload).encode())
+            if remaining < 0:
+                raise _error("rpc_frame_too_large")
+            # Base64 uses four wire bytes per group of up to three input bytes.
+            maximum = min(binding.limits.observation_bytes, 3 * (remaining // 4))
+            record["truncated"] = len(captured) > maximum
+            captured = captured[:maximum]
             record["captured_base64"] = base64.b64encode(captured).decode()
-            receipt = _inner(
-                await broker.call("result.observe", {"observation": record}), "receipt", ObservationReceipt
-            )
+            receipt = _inner(await broker.call("result.observe", payload), "receipt", ObservationReceipt)
             if receipt.captured_sha256 != hashlib.sha256(captured).hexdigest():
                 raise _error("invalid_broker_reply")
         return HookReply(0, "{}", "", "observed")
@@ -622,7 +649,11 @@ def codex_capabilities(
         _digest(content["runtime_sha256"])
         _digest(content["relay_registration_digest"])
         timeout = content["hook_timeout_seconds"]
-        if type(timeout) not in (int, float) or type(content["acknowledge_cooperative_limits"]) is not bool:
+        if (
+            type(timeout) is not int
+            or not 0 <= timeout < 2**64
+            or type(content["acknowledge_cooperative_limits"]) is not bool
+        ):
             raise _error()
         tools = _decode(tuple[NativeToolBinding, ...], content["tool_bindings"])
         paths = _decode(tuple[str, ...], content["unsupported_reachable"])
@@ -671,7 +702,7 @@ def codex_capabilities(
         hook_ok = (
             settings_ok
             and content["synchronous"] is True
-            and cast(float, timeout) >= 20
+            and timeout >= 20
             and content["on_failure"] == "runtime_cooperative"
         )
         predicates: dict[str, Literal["verified", "unsupported", "unknown"]] = {
@@ -956,7 +987,10 @@ def _client(record: JsonObject, spec: LaunchSpec) -> BrokerClient:
     credential = _file_text(record["credential"], _scratch(spec.scratch_root)).encode("utf-8", "strict")
     if not credential.strip():
         raise _error()
-    return BrokerClient(str(socket), "native", credential, spec.activation, spec.binding.limits)
+    client = BrokerClient(str(socket), "native", credential, spec.activation, spec.binding.limits)
+    if client.remaining_request_bytes("result.observe", _minimum_report(spec.binding)) < 0:
+        raise _error()
+    return client
 
 
 def _directories(path: Path, root: Path) -> None:

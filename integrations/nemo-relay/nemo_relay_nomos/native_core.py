@@ -287,25 +287,34 @@ class NativeCore:
         }
         return row, (kind, key, old["digest"] if old else None)
 
-    def _commit(self, changes: list[tuple], *, nonce: tuple[str, str] | None = None) -> None:
+    def _commit(
+        self, changes: list[tuple], *, nonce: tuple[str, str] | None = None, deadline: float | None = None
+    ) -> None:
+        now = self.clock()
+        if deadline is not None and now >= deadline:
+            raise _error("observation_deadline_expired", "unknown")
         try:
             self.store.native_commit(
-                [item[0] for item in changes], [item[1] for item in changes], now=self.clock(), nonce=nonce
+                [item[0] for item in changes], [item[1] for item in changes], now=now, nonce=nonce
             )
         except StoreError as exc:
             code = str(exc) if re.fullmatch("[a-z_]+", str(exc)) else "native_state_unavailable"
             raise _error(code) from exc
 
-    def _activation(self, activation_id: str) -> dict:
+    def _activation(self, activation_id: str, *, cleanup: bool = False) -> dict:
         row = self._get("activation", activation_id)
-        if row["value"]["epoch"] != self.epoch or row["value"]["closed"] or row["value"]["blocked"]:
+        if (
+            row["value"]["epoch"] != self.epoch
+            or row["value"]["closed"]
+            or (row["value"]["blocked"] and not cleanup)
+        ):
             raise _error("activation_unavailable")
         return row
 
-    def _session(self, session: c.SessionBinding) -> dict:
+    def _session(self, session: c.SessionBinding, *, cleanup: bool = False) -> dict:
         for value in dataclasses.astuple(session):
             _identifier(value)
-        activation = self._activation(session.activation_id)
+        activation = self._activation(session.activation_id, cleanup=cleanup)
         if session.epoch != self.epoch or activation["value"]["binding"] != _data(session):
             raise _error("native_session_mismatch")
         return self._get("session", self._key(session))
@@ -452,8 +461,8 @@ class NativeCore:
         self._commit([self._change("request", self._key(binding), self._key(binding.session), value, "OPEN")])
         return handle
 
-    def _request(self, handle: c.RequestHandle) -> dict:
-        self._session(handle.binding.session)
+    def _request(self, handle: c.RequestHandle, *, cleanup: bool = False) -> dict:
+        self._session(handle.binding.session, cleanup=cleanup)
         row = self._get("request", self._key(handle.binding))
         if row["value"]["handle"] != _data(handle) or row["value"]["cancelled"]:
             raise _error("request_unavailable")
@@ -624,7 +633,13 @@ class NativeCore:
             if not candidates:
                 candidates = [(len(canonical(v)), k) for k, v in safe.items() if k != "status"]
             if not candidates:
-                raise _error("feedback_budget_unavailable")
+                feedback.update(
+                    council={"status": "error"},
+                    decision_id=None,
+                    omitted_paths=["council"],
+                    feedback_truncated=True,
+                )
+                break
             _, key = max(candidates)
             safe.pop(key)
             feedback["feedback_truncated"] = True
@@ -646,11 +661,12 @@ class NativeCore:
             scope = _hash(sessiondata)
             session = self._get("session", scope)
             value = session["value"]
-            value["busy"] = None
+            if value["busy"] == call["key"]:
+                value["busy"] = None
             self._commit(
                 [
                     self._change("call", call["key"], scope, data, "DENIED", call),
-                    self._change("session", scope, scope, value, "ACTIVE", session),
+                    self._change("session", scope, scope, value, session["state"], session),
                 ]
             )
         return c.GateDecision("denied", feedback, None, None, "cooperative")
@@ -719,7 +735,9 @@ class NativeCore:
             current = self._get("call", row["key"])
             if current["state"] != "AUTHORIZING":
                 return self._deny("request_unavailable")
-            self._actual(invocation)
+            _, session = self._actual(invocation)
+            if session["value"]["blocked"] or session["value"]["busy"] != current["key"]:
+                return self._deny("session_requires_reconciliation", call=current, execution="unknown")
             if safe.get("status") != "approved":
                 return self._deny("council_denied", safe, current)
             try:
@@ -772,20 +790,32 @@ class NativeCore:
 
     def claim(self, permit_id: str, invocation: c.NativeInvocation) -> c.ClaimReceipt:
         row, session = self._actual(invocation)
-        permit = self._get("permit", permit_id)
         value = row["value"]
+        if value["claim"] is not None:
+            raise _error("already_claimed", "unknown")
+        if session["value"]["blocked"] or session["value"]["busy"] != row["key"]:
+            raise _error("session_requires_reconciliation", "unknown")
+        if value["permit"] != permit_id or value["invocation"] != _data(invocation):
+            raise _error("native_binding_mismatch")
+        try:
+            permit = self._get("permit", permit_id)
+        except c.NativeError as exc:
+            if exc.code == "native_state_expired":
+                handle = value["capture"]["request"]
+                self.cancel_request(
+                    c.RequestHandle(
+                        invocation.call.request, **{k: v for k, v in handle.items() if k != "binding"}
+                    ),
+                    "permit_expired",
+                )
+            raise
         if (
             row["state"] != "AUTHORIZED"
             or permit["state"] != "AUTHORIZED"
-            or value["permit"] != permit_id
             or permit["value"]["call"] != row["key"]
             or permit["value"]["invocation"] != _data(invocation)
-            or value["invocation"] != _data(invocation)
         ):
-            raise _error(
-                "already_claimed" if value["claim"] else "native_binding_mismatch",
-                "unknown" if value["claim"] else "not_executed",
-            )
+            raise _error("native_binding_mismatch")
         verified = verify_tool_call_writ(
             value["writ"],
             self._s.trust,
@@ -832,7 +862,11 @@ class NativeCore:
             and _hex(observer.acceptance_evidence_sha256)
         )
 
-    def observe(self, observation: c.NativeObservation) -> c.ObservationReceipt:
+    def observe(
+        self, observation: c.NativeObservation, *, deadline: float | None = None
+    ) -> c.ObservationReceipt:
+        if deadline is not None and not self.clock() < deadline:
+            raise _error("observation_deadline_expired", "unknown")
         session = self._session(observation.native.session)
         row = self._get("call", self._key(observation.call))
         data = row["value"]
@@ -894,7 +928,8 @@ class NativeCore:
                 [
                     self._change("call", row["key"], scope, data, "QUARANTINED", row),
                     self._change("session", scope, scope, state, "QUARANTINED", session),
-                ]
+                ],
+                deadline=deadline,
             )
             return receipt
         if observation.executed_arguments_sha256 not in (None, data["operation"]["arguments_sha256"]):
@@ -964,8 +999,11 @@ class NativeCore:
         )
         data.update(observation=snapshot, receipt=_data(receipt))
         state = session["value"]
-        state["blocked"] = not terminal
-        state["busy"] = None if terminal else row["key"]
+        session_state = session["state"]
+        if session_state == "CLAIMED" and state["busy"] == row["key"]:
+            state["blocked"] = not terminal
+            state["busy"] = None if terminal else row["key"]
+            session_state = "ACTIVE" if terminal else "OUTCOME_UNKNOWN"
         scope = self._key(observation.native.session)
         changes = [
             self._change(
@@ -976,9 +1014,7 @@ class NativeCore:
                 "CERTIFIED" if citable else ("OBSERVED" if terminal else "OUTCOME_UNKNOWN"),
                 row,
             ),
-            self._change(
-                "session", scope, scope, state, "ACTIVE" if terminal else "OUTCOME_UNKNOWN", session
-            ),
+            self._change("session", scope, scope, state, session_state, session),
         ]
         if evidence_id:
             entry = c.EvidenceEntry(
@@ -1000,7 +1036,7 @@ class NativeCore:
                     "evidence", evidence_id, scope, evidence, "CERTIFIED" if citable else "UNACCEPTED"
                 )
             )
-        self._commit(changes)
+        self._commit(changes, deadline=deadline)
         return receipt
 
     def _certificates(self, binding: c.SessionBinding, visible_ids: tuple[str, ...]) -> list[dict]:
@@ -1043,12 +1079,13 @@ class NativeCore:
         )
 
     def cancel_request(self, request: c.RequestHandle, reason: str) -> None:
-        held = self._request(request)
+        held = self._request(request, cleanup=True)
         value = held["value"]
         value["cancelled"] = True
         scope = self._key(request.binding.session)
         session = self._get("session", scope)
         state = session["value"]
+        session_state = session["state"]
         changes = [self._change("request", held["key"], scope, value, "CANCELLED", held)]
         for row in self.store.native_scan("call", scope, now=self.clock()):
             if row["value"]["capture"]["key"]["request"] != _data(request.binding):
@@ -1066,18 +1103,18 @@ class NativeCore:
                     row,
                 )
             )
-            state["blocked"] = state["blocked"] or unknown
-            if not unknown and state["busy"] == row["key"]:
-                state["busy"] = None
-        changes.append(
-            self._change(
-                "session", scope, scope, state, "OUTCOME_UNKNOWN" if state["blocked"] else "ACTIVE", session
-            )
-        )
+            if state["busy"] == row["key"]:
+                if unknown:
+                    state["blocked"] = True
+                    if session_state != "QUARANTINED":
+                        session_state = "OUTCOME_UNKNOWN"
+                else:
+                    state["busy"] = None
+        changes.append(self._change("session", scope, scope, state, session_state, session))
         self._commit(changes)
 
     def close_activation(self, activation_id: str, reason: str) -> None:
-        row = self._activation(activation_id)
+        row = self._activation(activation_id, cleanup=True)
         value = row["value"]
         binding = value["binding"]
         if binding:

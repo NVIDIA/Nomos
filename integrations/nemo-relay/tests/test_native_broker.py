@@ -274,7 +274,15 @@ async def test_all_rpc_methods_keep_one_authority_and_return_exact_wrappers(brok
         "terminal",
         None,
     )
-    receipt = (await native.call("result.observe", {"observation": _marshal(observation)}))["receipt"]
+    payload = {"observation": _marshal(observation)}
+    for deadline, code in (
+        (None, "invalid_observation_deadline"),
+        (f["now"][0], "observation_deadline_expired"),
+    ):
+        with pytest.raises(c.NativeError) as error:
+            await native.call("result.observe", {**payload, "deadline": deadline})
+        assert error.value.code == code and error.value.execution_status == "unknown"
+    receipt = (await native.call("result.observe", {**payload, "deadline": f["now"][0] + 1}))["receipt"]
     assert receipt["citable"] is True
     catalog = await relay.call(
         "evidence.catalog", {"binding": _marshal(session), "visible_ids": [receipt["evidence_id"]]}
@@ -296,6 +304,7 @@ async def test_raw_protocol_confusion_is_denied(broker, change):
     import base64
 
     f, cfg = broker
+    f["core"].capture(f["capture"])
     request = {
         "v": "nomos-native-rpc/v1",
         "id": "10" * 16,
@@ -303,9 +312,11 @@ async def test_raw_protocol_confusion_is_denied(broker, change):
         "method": "native.resolve",
         "activation": f["activation"].activation_id,
         "epoch": f["activation"].epoch,
-        "payload": {"binding": _marshal(f["session"]), "native_call_id": "absent"},
+        "payload": {"binding": _marshal(f["session"]), "native_call_id": "call-test-1"},
         "auth": base64.b64encode(cfg.role_credentials["native"]).decode(),
     }
+    control = await raw_call(cfg, {**request, "id": "11" * 16})
+    assert control["ok"] and control["result"]["binding"]["call"] == _marshal(f["capture"].key)
     if change == "version":
         request["v"] = "future"
     if change == "id":
@@ -314,6 +325,7 @@ async def test_raw_protocol_confusion_is_denied(broker, change):
         request["method"] = {}
     if change == "role":
         request["role"] = "supervisor"
+        request["auth"] = base64.b64encode(cfg.role_credentials["supervisor"]).decode()
     if change == "auth-type":
         request["auth"] = False
     if change == "auth-base64":
@@ -326,6 +338,8 @@ async def test_raw_protocol_confusion_is_denied(broker, change):
         request["epoch"] = False
     result = await raw_call(cfg, request)
     assert result["ok"] is False and result["result"] is None
+    if change == "role":
+        assert result["error"]["code"] == "rpc_role_denied"
 
 
 @pytest.fixture
@@ -411,6 +425,7 @@ def test_main_protected_composition_publishes_only_after_listen_and_cleans(
     ["version", "unknown", "inline-secret", "settings", "environment", "credential-mode", "native", "stale"],
 )
 def test_main_invalid_protected_records_refuse_safely(startup_files, monkeypatch, capsys, change):
+    monkeypatch.delenv("NOMOS_NATIVE_BROKER_CONFIG", raising=False)
     path, config, root = startup_files
     if change == "version":
         config["schema_version"] = True
@@ -528,6 +543,65 @@ def test_actual_broker_main_process_listens_and_stops_without_secrets(
             child.communicate(timeout=5)
 
 
+@pytest.mark.parametrize("claimed", [True, False])
+async def test_supervisor_can_retire_a_quarantined_activation(broker, claimed):
+    f, cfg = broker
+    core, activation = f["core"], f["activation"]
+    core.capture(f["capture"])
+    if claimed:
+        decision = await core.authorize(f["invocation"])
+        core.claim(decision.permit_id, f["invocation"])
+    with pytest.raises(c.NativeError):
+        core.capture(dataclasses.replace(f["capture"], source_response_sha256="12" * 32))
+    supervisor = BrokerClient(
+        cfg.socket_path, "supervisor", cfg.role_credentials["supervisor"], activation, cfg.limits
+    )
+    await supervisor.call(
+        "activation.close", {"activation_id": activation.activation_id, "reason": "test cleanup"}
+    )
+    assert core._get("activation", activation.activation_id)["state"] == "CLOSED"
+    state = core._get("call", core._key(f["capture"].key))["state"]
+    assert state == ("OUTCOME_UNKNOWN" if claimed else "CANCELLED_BEFORE_CLAIM")
+    native = BrokerClient(cfg.socket_path, "native", cfg.role_credentials["native"], activation, cfg.limits)
+    with pytest.raises(c.NativeError) as error:
+        await native.call("result.observe", {})
+    assert error.value.code == "activation_unavailable" and error.value.execution_status == "unknown"
+
+
+async def test_broker_shutdown_joins_client_stuck_in_reply_drain(
+    fixture, native_test_dir, linux_native_host, monkeypatch
+):
+    socket = native_test_dir / "shutdown.sock"
+    cfg = c.BrokerConfig(
+        str(socket), os.getuid(), {"supervisor": b"s", "relay": b"r", "native": b"n"}, c.NativeLimits()
+    )
+    stop, writing = asyncio.Event(), asyncio.Event()
+    from nemo_relay_nomos.native_broker import _serve
+
+    ready = asyncio.Event()
+    task = asyncio.create_task(_serve(fixture["core"], cfg, stop, ready.set))
+    await asyncio.wait_for(ready.wait(), 1)
+    reader, writer = await asyncio.open_unix_connection(str(socket))
+
+    async def pause_reply(self):
+        writing.set()
+        await asyncio.Event().wait()
+
+    try:
+        monkeypatch.setattr(asyncio.StreamWriter, "drain", pause_reply)
+        writer.write_eof()
+        await asyncio.wait_for(writing.wait(), 1)
+        stop.set()
+        await asyncio.wait_for(task, 1)
+        await asyncio.wait_for(reader.read(), 1)
+        assert not socket.exists()
+    finally:
+        stop.set()
+        writer.close()
+        await writer.wait_closed()
+        await task
+
+
 def test_protected_files_refuse_empty_wrong_keys_and_symlink(startup_files):
     from nemo_relay_nomos.native_broker import _file_reference, _json_file, _text_file
 
@@ -605,13 +679,25 @@ async def test_real_broker_process_restart_has_fresh_epoch_and_refuses_old_bindi
             )
             activation = _record(c.Activation, opened["activation"])
             if activations:
-                stale = BrokerClient(
-                    config["socket_path"], "native", b"native-dummy-key", activations[0], c.NativeLimits()
-                )
-                with pytest.raises(c.NativeError):
-                    await stale.call(
-                        "native.resolve", {"binding": _marshal(fixture["session"]), "native_call_id": "old"}
+                session_payload = {
+                    "activation_id": activation.activation_id,
+                    "route_id": fixture["spec"].route_id,
+                    "native_session_id": "second-session",
+                    "native_agent_id": "root",
+                }
+
+                def scoped(scope):
+                    return BrokerClient(
+                        config["socket_path"], "supervisor", b"supervisor-dummy-key", scope, c.NativeLimits()
                     )
+
+                assert (await scoped(activation).call("session.bind", session_payload))["binding"][
+                    "epoch"
+                ] == activation.epoch
+                stale = dataclasses.replace(activation, epoch=activations[0].epoch)
+                with pytest.raises(c.NativeError) as error:
+                    await scoped(stale).call("session.bind", session_payload)
+                assert error.value.code == "rpc_activation_mismatch"
             activations.append(activation)
         finally:
             child.terminate()

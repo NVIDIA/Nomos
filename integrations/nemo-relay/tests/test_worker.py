@@ -4,8 +4,9 @@
 """Exact private worker transport joins from the frozen operator recipe."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from itertools import count
 from uuid import UUID
 
@@ -15,6 +16,9 @@ from nemo_relay_nomos import worker
 from nemo_relay_nomos.llm_request import nomos_field
 from nemo_relay_nomos.native_contracts import (
     Activation,
+    CallKey,
+    CapturedCall,
+    ExcludedToolOffer,
     NativeError,
     NativeLimits,
     RelayPolicy,
@@ -502,13 +506,16 @@ async def test_worker_handle_shape_or_owner_mismatch_cannot_cancel_live_request(
     assert await resolver.resolve(scope("complete", augmented_schemas=schemas)) == handle.binding
 
 
-async def test_worker_unknown_handle_cannot_select_pending_entry():
+async def test_worker_unknown_handle_cannot_finish_executing_entry():
     resolver, _, broker = setup_resolver()
-    handle, _ = await admitted(resolver)
+    handle, schemas = await admitted(resolver)
+    assert await resolver.resolve(scope("complete", augmented_schemas=schemas)) == handle.binding
     bad = asdict(handle)
     bad["binding"]["request_id"] = str(UUID(int=9000))
-    with pytest.raises(NativeError):
+    with pytest.raises(NativeError) as error:
         await resolver.resolve(scope("finished", request=bad))
+    assert error.value.code == "native_binding_unavailable"
+    assert await resolver.resolve(scope("finished", request=asdict(handle))) == handle.binding
     assert broker.calls == []
 
 
@@ -916,7 +923,7 @@ def test_worker_refuses_mismatched_operator_records_before_registration(operator
         if change == "role":
             data["role"] = "native"
         elif change == "credential":
-            data["credential"] = write("other-credential", "same-value-different-source")
+            data["credential"] = write("other-credential", (root / "credential").read_text())
         else:
             data["socket_path"] = str(root / "foreign.sock")
         write("client.json", data)
@@ -1155,6 +1162,29 @@ async def test_exact_handle_cancel_coalesces_adapter_expiry_and_stop():
     assert len(upstream.calls) == 1, "expiry/stop must reuse the exact already-acknowledged cancellation"
 
 
+@asynccontextmanager
+async def worker_race(broker, release):
+    """Bound progress and always release the fake transport and drain its callers."""
+    tasks = []
+
+    def start(awaitable):
+        task = asyncio.create_task(awaitable)
+        tasks.append(task)
+        return task
+
+    try:
+        async with asyncio.timeout(5):
+            yield start
+    finally:
+        release.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        async with asyncio.timeout(5):
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await broker.close()
+
+
 async def test_cancel_coordinator_serializes_same_handle_and_preserves_distinct_handles():
     resolver, _, upstream = setup_resolver()
     first, _ = await admitted(resolver)
@@ -1169,31 +1199,30 @@ async def test_cancel_coordinator_serializes_same_handle_and_preserves_distinct_
 
     upstream.call = held
     broker = worker._NativeCancellationBroker(upstream)
-    one = asyncio.create_task(
-        broker.call("request.cancel", {"request": asdict(first), "reason": "response_refused"})
-    )
-    await entered.wait()
-    two = asyncio.create_task(
-        broker.call("request.cancel", {"request": asdict(first), "reason": "native_worker_stopped"})
-    )
-    three = asyncio.create_task(
-        broker.call("request.cancel", {"request": asdict(second), "reason": "native_binding_expired"})
-    )
-    await asyncio.sleep(0)
-    release.set()
-    replies = await asyncio.gather(one, two, three)
-    assert replies == [{"cancelled": True}] * 3
-    assert len(upstream.calls) == 2
-    assert {call[1]["request"]["binding"]["request_id"] for call in upstream.calls} == {
-        first.binding.request_id,
-        second.binding.request_id,
-    }
-    replies[0]["cancelled"] = False
-    assert await broker.call("request.cancel", {"request": asdict(first), "reason": "execution_failed"}) == {
-        "cancelled": True
-    }
-    assert len(upstream.calls) == 2
-    await broker.close()
+    async with worker_race(broker, release) as start:
+        one = start(broker.call("request.cancel", {"request": asdict(first), "reason": "response_refused"}))
+        await entered.wait()
+        two = start(
+            broker.call("request.cancel", {"request": asdict(first), "reason": "native_worker_stopped"})
+        )
+        three = start(
+            broker.call("request.cancel", {"request": asdict(second), "reason": "native_binding_expired"})
+        )
+        await asyncio.sleep(0)
+        release.set()
+        replies = await asyncio.gather(one, two, three)
+        assert replies == [{"cancelled": True}] * 3
+        assert len(upstream.calls) == 2
+        assert {call[1]["request"]["binding"]["request_id"] for call in upstream.calls} == {
+            first.binding.request_id,
+            second.binding.request_id,
+        }
+        replies[0]["cancelled"] = False
+        assert await broker.call(
+            "request.cancel", {"request": asdict(first), "reason": "execution_failed"}
+        ) == {"cancelled": True}
+        assert len(upstream.calls) == 2
+        await broker.close()
 
 
 async def test_cancelled_waiter_cannot_retry_inflight_actual_rpc_and_close_drains():
@@ -1209,24 +1238,25 @@ async def test_cancelled_waiter_cannot_retry_inflight_actual_rpc_and_close_drain
 
     upstream.call = held
     broker = worker._NativeCancellationBroker(upstream)
-    waiting = asyncio.create_task(
-        broker.call("request.cancel", {"request": asdict(handle), "reason": "response_refused"})
-    )
-    await entered.wait()
-    waiting.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiting
-    closing = asyncio.create_task(broker.close())
-    await asyncio.sleep(0)
-    assert not closing.done(), "worker stop must drain the already-started cancellation"
-    release.set()
-    await closing
-    assert len(upstream.calls) == 1
-    assert await broker.call(
-        "request.cancel", {"request": asdict(handle), "reason": "native_worker_stopped"}
-    ) == {"cancelled": True}
-    with pytest.raises(NativeError):
-        await broker.call("request.open", {})
+    async with worker_race(broker, release) as start:
+        waiting = start(
+            broker.call("request.cancel", {"request": asdict(handle), "reason": "response_refused"})
+        )
+        await entered.wait()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        closing = start(broker.close())
+        await asyncio.sleep(0)
+        assert not closing.done(), "worker stop must drain the already-started cancellation"
+        release.set()
+        await closing
+        assert len(upstream.calls) == 1
+        assert await broker.call(
+            "request.cancel", {"request": asdict(handle), "reason": "native_worker_stopped"}
+        ) == {"cancelled": True}
+        with pytest.raises(NativeError):
+            await broker.call("request.open", {})
 
 
 @pytest.mark.parametrize(
@@ -1294,7 +1324,8 @@ async def test_cancel_coordinator_rejects_changed_handle_for_same_binding():
     await broker.close()
 
 
-async def test_late_open_reply_after_cancelled_waiter_is_cleanup_only_on_stop():
+@pytest.mark.parametrize("cancel_waiter", [False, True])
+async def test_late_open_reply_is_cleanup_only_on_stop(cancel_waiter):
     resolver, _, upstream = setup_resolver()
     handle, _ = await admitted(resolver)
     entered, release = asyncio.Event(), asyncio.Event()
@@ -1309,20 +1340,26 @@ async def test_late_open_reply_after_cancelled_waiter_is_cleanup_only_on_stop():
 
     upstream.call = held
     broker = worker._NativeCancellationBroker(upstream)
-    opening = asyncio.create_task(broker.call("request.open", {"binding": asdict(handle.binding)}))
-    await entered.wait()
-    opening.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await opening
-    closing = asyncio.create_task(broker.close())
-    await asyncio.sleep(0)
-    assert not closing.done()
-    release.set()
-    await closing
-    assert [m for m, _ in upstream.calls] == ["request.open", "request.cancel"]
-    assert upstream.calls[1][1]["request"] == asdict(handle)
-    with pytest.raises(NativeError):
-        await broker.call("intent.capture_batch", {"captures": []})
+    async with worker_race(broker, release) as start:
+        opening = start(broker.call("request.open", {"binding": asdict(handle.binding)}))
+        await entered.wait()
+        if cancel_waiter:
+            opening.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await opening
+        closing = start(broker.close())
+        await asyncio.sleep(0)
+        assert not closing.done()
+        release.set()
+        if not cancel_waiter:
+            with pytest.raises(NativeError) as refused:
+                await opening
+            assert refused.value.code == "native_binding_uncertain"
+        await closing
+        assert [m for m, _ in upstream.calls] == ["request.open", "request.cancel"]
+        assert upstream.calls[1][1]["request"] == asdict(handle)
+        with pytest.raises(NativeError):
+            await broker.call("intent.capture_batch", {"captures": []})
 
 
 @pytest.mark.parametrize("terminal", ["expiry", "stop"])
@@ -1400,57 +1437,80 @@ async def test_adapter_cleanup_races_lifecycle_both_orders_one_actual_cancel(eve
     async def adapter():
         return await broker.call("request.cancel", {"request": asdict(handle), "reason": "response_refused"})
 
-    first = asyncio.create_task(adapter() if adapter_first else lifecycle())
-    await entered.wait()
-    second = asyncio.create_task(lifecycle() if adapter_first else adapter())
-    await asyncio.sleep(0)
-    release.set()
-    await asyncio.gather(first, second)
-    assert len(upstream.calls) == 1
-    assert upstream.calls[0][1]["request"] == asdict(handle)
-    assert await resolver.resolve(scope("cancelled", request=asdict(handle))) == handle.binding
-    with pytest.raises(NativeError):
-        await resolver.resolve(scope("finished", request=asdict(handle)))
-    if event != "stop":
-        await admitted(resolver, 2)  # Confirmed cancellation must not poison unrelated admission.
-    await broker.close()
+    async with worker_race(broker, release) as start:
+        first = start(adapter() if adapter_first else lifecycle())
+        await entered.wait()
+        second = start(lifecycle() if adapter_first else adapter())
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(first, second)
+        assert len(upstream.calls) == 1
+        assert upstream.calls[0][1]["request"] == asdict(handle)
+        assert await resolver.resolve(scope("cancelled", request=asdict(handle))) == handle.binding
+        with pytest.raises(NativeError):
+            await resolver.resolve(scope("finished", request=asdict(handle)))
+        if event != "stop":
+            await admitted(resolver, 2)  # Confirmed cancellation must not poison unrelated admission.
+        await broker.close()
 
 
-@pytest.mark.parametrize("event", ["expiry", "stop"])
-async def test_capture_ack_racing_lifecycle_cannot_finish_old_mapping(event):
+@pytest.mark.parametrize("event", ["finish", "expiry", "stop"])
+async def test_capture_ack_is_bound_to_the_request_across_finish_expiry_and_stop(event):
     resolver, clock, upstream = setup_resolver()
     handle, schemas = await admitted(resolver)
     broker = worker._NativeCancellationBroker(upstream)
     resolver._broker = broker
-    await resolver.resolve(scope("complete", augmented_schemas=schemas))
+    assert await resolver.resolve(scope("complete", augmented_schemas=schemas)) == handle.binding
     entered, release = asyncio.Event(), asyncio.Event()
+    key = CallKey(handle.binding, "response", "call")
+    capture = CapturedCall(
+        key,
+        handle,
+        "toy_append",
+        {"value": "test"},
+        {
+            "turn": handle.turn_token,
+            "description": "append",
+            "justification": "test",
+            "target_resource": "fixture",
+            "blast_radius": "local",
+        },
+        "44" * 32,
+        "call",
+    )
+    ack = {"receipts": [{"key": asdict(key), "committed": True, "capture_id": "capture"}]}
 
     async def held(method, payload):
         upstream.calls.append((method, deepcopy(payload)))
         if method == "intent.capture_batch":
+            assert payload == {"captures": [asdict(capture)]}
             entered.set()
             await release.wait()
-            return {"receipts": []}
+            return ack
+        assert method == "request.cancel"
         return {"cancelled": True}
 
     upstream.call = held
-    capturing = asyncio.create_task(broker.call("intent.capture_batch", {"captures": []}))
-    await entered.wait()
-    if event == "stop":
-        await resolver.close()
-        await broker.close()
-    else:
-        clock.now = 31
+    async with worker_race(broker, release) as start:
+        capturing = start(broker.call("intent.capture_batch", {"captures": [asdict(capture)]}))
+        await entered.wait()
+        if event == "stop":
+            await resolver.close()
+            await broker.close()
+            release.set()
+            with pytest.raises(NativeError):
+                await capturing
+        else:
+            release.set()
+            assert await capturing == ack
+            if event == "finish":
+                assert await resolver.resolve(scope("finished", request=asdict(handle))) == handle.binding
+                assert len(upstream.calls) == 1
+                return
+            clock.now = 31
         with pytest.raises(NativeError):
-            await resolver.resolve(scope("complete", augmented_schemas=schemas))
-    release.set()
-    result = await asyncio.gather(capturing, return_exceptions=True)
-    if event == "stop":
-        assert isinstance(result[0], NativeError)
-    with pytest.raises(NativeError):
-        await resolver.resolve(scope("finished", request=asdict(handle)))
-    assert len([m for m, _ in upstream.calls if m == "request.cancel"]) == 1
-    await broker.close()
+            await resolver.resolve(scope("finished", request=asdict(handle)))
+        assert [p["request"] for m, p in upstream.calls if m == "request.cancel"] == [asdict(handle)]
 
 
 @pytest.mark.parametrize("outcome", ["valid", "malformed", "foreign_binding", "exception", "cancelled"])
@@ -1504,18 +1564,16 @@ async def test_pending_open_budget_is_bounded_before_new_dispatch():
 
     upstream.call = opening
     broker = worker._NativeCancellationBroker(upstream)
-    pending = [
-        asyncio.create_task(broker.call("request.open", {"binding": asdict(handle.binding)}))
-        for _ in range(64)
-    ]
-    await entered.wait()
-    with pytest.raises(NativeError) as error:
-        await broker.call("request.open", {"binding": asdict(handle.binding)})
-    assert error.value.code == "native_binding_capacity"
-    release.set()
-    assert len(await asyncio.gather(*pending)) == 64
-    assert len(upstream.calls) == 64
-    await broker.close()
+    async with worker_race(broker, release) as start:
+        pending = [start(broker.call("request.open", {"binding": asdict(handle.binding)})) for _ in range(64)]
+        await entered.wait()
+        with pytest.raises(NativeError) as error:
+            await broker.call("request.open", {"binding": asdict(handle.binding)})
+        assert error.value.code == "native_binding_capacity"
+        release.set()
+        assert len(await asyncio.gather(*pending)) == 64
+        assert len(upstream.calls) == 64
+        await broker.close()
 
 
 async def test_other_cancel_uncertainty_during_expiry_blocks_finished_fence():
@@ -1538,20 +1596,31 @@ async def test_other_cancel_uncertainty_during_expiry_blocks_finished_fence():
         return {"cancelled": False}
 
     upstream.call = held
-    finishing = asyncio.create_task(resolver.resolve(scope("finished", request=asdict(live))))
-    await entered.wait()
-    with pytest.raises(NativeError):
-        await broker.call("request.cancel", {"request": asdict(live), "reason": "response_refused"})
-    release.set()
-    with pytest.raises(NativeError) as error:
-        await finishing
-    assert error.value.execution_status == "unknown"
-    assert len(upstream.calls) == 2
-    await broker.close()
+    async with worker_race(broker, release) as start:
+        finishing = start(resolver.resolve(scope("finished", request=asdict(live))))
+        await entered.wait()
+        with pytest.raises(NativeError):
+            await broker.call("request.cancel", {"request": asdict(live), "reason": "response_refused"})
+        release.set()
+        with pytest.raises(NativeError) as error:
+            await finishing
+        assert error.value.execution_status == "unknown"
+        assert len(upstream.calls) == 2
+        await broker.close()
 
 
 @pytest.mark.parametrize(
-    "mutation", [None, "options", "digest", "missing", "empty_extra", "profile", "native_overlap"]
+    "mutation",
+    [
+        None,
+        "options",
+        "digest",
+        "missing",
+        "empty_extra",
+        "profile",
+        "claude_no_exclusions",
+        "native_overlap",
+    ],
 )
 def test_worker_exact_exclusion_activation_authority(operator_files, mutation):
     from nemo_relay_nomos.wire import canonical, sha256_hex
@@ -1572,8 +1641,28 @@ def test_worker_exact_exclusion_activation_authority(operator_files, mutation):
     if mutation == "empty_extra":
         record["relay_policy"]["excluded_offers"] = []
         config["native"]["excluded_offers"] = []
-    if mutation == "profile":
-        record["activation"]["profile"] = "native-claude-2.1.318-cooperative-v1"
+    if mutation in ("profile", "claude_no_exclusions"):
+        from nemo_relay_nomos.settings import SettingsError
+
+        profile = "native-claude-2.1.318-cooperative-v1"
+        record["activation"]["profile"] = config["native"]["profile"] = profile
+        if mutation == "profile":
+            with pytest.raises(SettingsError, match="excluded_offers"):
+                settings()
+            # Exercise the worker's independent check behind settings validation.
+            config["native"]["excluded_offers"] = []
+            parsed = settings()
+            parsed = replace(
+                parsed, native=replace(parsed.native, excluded_offers=(ExcludedToolOffer(**row),))
+            )
+            with pytest.raises(NativeError):
+                worker._NativeWorkerFactory().create(parsed)
+        else:
+            config["native"]["excluded_offers"] = []
+            record["relay_policy"]["excluded_offers"] = []
+            del record["excluded_offers_sha256"]
+            assert worker._NativeWorkerFactory().create(settings()).policy.excluded_offers == ()
+        return
     if mutation == "native_overlap":
         record["tool_bindings"][0]["native_name"] = row["name"]
     factory = worker._NativeWorkerFactory()
@@ -1582,3 +1671,76 @@ def test_worker_exact_exclusion_activation_authority(operator_files, mutation):
     else:
         with pytest.raises(NativeError):
             factory.create(settings())
+
+
+async def test_worker_shutdown_attempts_every_handle_after_cancel_refusal():
+    resolver, _, broker = setup_resolver()
+    first, _ = await admitted(resolver)
+    second, _ = await admitted(resolver, 2)
+
+    async def cancel(method, payload):
+        broker.calls.append((method, deepcopy(payload)))
+        return {"cancelled": payload["request"] != asdict(first)}
+
+    broker.call = cancel
+    with pytest.raises(NativeError) as refused:
+        await resolver.close()
+    assert (refused.value.code, refused.value.execution_status) == ("native_binding_uncertain", "unknown")
+    assert broker.calls == [
+        ("request.cancel", {"request": asdict(handle), "reason": "native_worker_stopped"})
+        for handle in (first, second)
+    ]
+
+
+async def test_worker_execution_deadline_is_rechecked_after_other_cancellation():
+    resolver, clock, broker = setup_resolver(response_seconds=5)
+    older, _ = await admitted(resolver)
+    clock.now = 1
+    target, schemas = await admitted(resolver, 2)
+    clock.now = 5.5
+
+    async def cancel(method, payload):
+        broker.calls.append((method, deepcopy(payload)))
+        if payload["request"] == asdict(older):
+            await asyncio.sleep(0)
+            clock.now = 6
+        return {"cancelled": True}
+
+    broker.call = cancel
+    with pytest.raises(NativeError) as expired:
+        await resolver.resolve(scope("complete", augmented_schemas=schemas))
+    assert expired.value.code == "native_binding_expired"
+    assert [p["request"] for _, p in broker.calls] == [asdict(older), asdict(target)]
+
+
+async def test_cancelled_waiter_after_open_reply_cancels_exact_handle_and_drains():
+    resolver, _, upstream = setup_resolver()
+    handle, _ = await admitted(resolver)
+    cancelling, release = asyncio.Event(), asyncio.Event()
+
+    async def respond(method, payload):
+        upstream.calls.append((method, deepcopy(payload)))
+        if method == "request.open":
+            # The current open task returns before this callback runs. Its waiter
+            # receives cancellation before the shield delivers the completed reply.
+            asyncio.get_running_loop().call_soon(waiter.cancel)
+            return {"request": asdict(handle)}
+        cancelling.set()
+        await release.wait()
+        return {"cancelled": True}
+
+    upstream.call = respond
+    broker = worker._NativeCancellationBroker(upstream)
+    async with worker_race(broker, release) as start:
+        waiter = start(broker.call("request.open", {"binding": asdict(handle.binding)}))
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        closing = start(broker.close())
+        await cancelling.wait()
+        assert not closing.done()
+        release.set()
+        await closing
+    assert upstream.calls == [
+        ("request.open", {"binding": asdict(handle.binding)}),
+        ("request.cancel", {"request": asdict(handle), "reason": "native_binding_uncertain"}),
+    ]

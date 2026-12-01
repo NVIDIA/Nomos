@@ -19,8 +19,8 @@ pkg-config and protoc. Verify each SHA-256 before building.
 | [nemo-relay 0.11.2 crate](https://crates.io/api/v1/crates/nemo-relay/0.11.2/download) | `56eb70dabdd64f8b51b58edc7a7708ff21bef3e4d9803c02b82c278133ab6ff1` |
 | [nemo-relay-cli 0.11.2 crate](https://crates.io/api/v1/crates/nemo-relay-cli/0.11.2/download) | `dd3178d63dde2b35c06e02a6e5dc8d5d73e32e9e589c4773f3db169de6dd19a0` |
 | [nemo-relay-types 0.11.2 crate](https://crates.io/api/v1/crates/nemo-relay-types/0.11.2/download) | `4c32a7682f245f615f2024910ed0f436687154c89c9171545732563a7627c0e9` |
-| [Production patch](../patches/relay-0.11.2-responses-eof.patch) | `2a6c9c321afbcba670d0203d59ddd26a7719203b48f893dcd0dccb6eb5629667` |
-| [Regression tests](../patches/relay-0.11.2-responses-eof-tests.patch) | `ff24d5a0c0d3c681c5ac1bed87822c935b3f4cf3524eafa094f48350c7e2cf41` |
+| [Production patch](../patches/relay-0.11.2-responses-eof.patch) | `2c331f8a7d839865ce6b9c22546cc37f34ad39611831e2dc448bea4eba746ddc` |
+| [Regression tests](../patches/relay-0.11.2-responses-eof-tests.patch) | `12a2fc4019e23b1912a467742a55f90d9f903a8545289f62d2f8c43673d85d7a` |
 
 Extract each archive into its own directory, accepting only directories and regular files inside
 the expected package root. Set `RELAY_CORE` and `RELAY_CLI` to the absolute paths of the two

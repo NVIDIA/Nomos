@@ -4,11 +4,14 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import json
 from dataclasses import asdict, replace
 
 import pytest
+from test_native_core import fixture as fixture
 
 from nemo_relay_nomos.native_codex import codex_post, codex_pre
 from nemo_relay_nomos.native_contracts import (
@@ -70,10 +73,14 @@ class Broker:
         self.native = None
         self.claim_id = None
         self.fail = None
+        self.lose_claim_reply = False
         self.denied = False
         self.call_key = asdict(
             CallKey(RequestBinding(binding.session, "request", "attempt", "route"), "response", "call-1")
         )
+
+    def remaining_request_bytes(self, method, payload):
+        return self.binding.limits.rpc_bytes - len(canonical(payload).encode())
 
     async def call(self, method, payload):
         self.calls.append((method, payload))
@@ -94,6 +101,8 @@ class Broker:
         if method == "call.claim":
             self.native = payload["invocation"]["native"]
             self.claim_id = "claim"
+            if self.lose_claim_reply:
+                raise RuntimeError("claim reply lost")
             return {
                 "claim": {
                     "claim_id": "claim",
@@ -110,7 +119,7 @@ class Broker:
                     "evidence_id": None,
                     "evidence_status": "signed_unaccepted",
                     "captured_sha256": hashlib.sha256(
-                        canonical({"ok": True, "written": 1}).encode()
+                        base64.b64decode(payload["observation"]["captured_base64"])
                     ).hexdigest(),
                     "citable": False,
                 }
@@ -118,14 +127,14 @@ class Broker:
         raise AssertionError(method)
 
 
-async def test_pre_claim_before_allow(binding):
+@pytest.mark.parametrize("budget", [1, 24576])
+async def test_pre_claim_before_allow(binding, budget):
+    binding = replace(binding, limits=replace(binding.limits, feedback_bytes=budget))
     broker = Broker(binding)
     reply = await codex_pre(event(), binding, broker)
     assert reply.decision == "allow"
     assert [m for m, _ in broker.calls] == ["native.resolve", "call.authorize", "call.claim"]
-    assert json.loads(reply.stdout) == {
-        "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}
-    }
+    assert (reply.exit_code, reply.stdout, reply.stderr) == (0, "", "")
     invocation = broker.calls[1][1]["invocation"]
     assert invocation["arguments"] == {"value": "marker"}
     assert invocation["context"] == json.loads(canonical(asdict(binding.tool_bindings[0].context)))
@@ -286,7 +295,9 @@ def test_configuration_is_native_and_isolated(launch):
     import shlex
 
     for name, verb in (("PreToolUse", "pre"), ("PostToolUse", "post")):
-        command = hooks["hooks"][name][0]["hooks"][0]["command"]
+        entry = hooks["hooks"][name][0]["hooks"][0]
+        assert type(entry["timeout"]) is int and entry["timeout"] == 30
+        command = entry["command"]
         assert shlex.split(command) == [*launch.hook_command, verb]
 
     assert config.child_environ["XDG_RUNTIME_DIR"] == launch.runtime_dir
@@ -508,26 +519,57 @@ def test_invalid_capability_shapes(launch):
 
 
 @pytest.mark.parametrize(
-    "change",
+    "change,predicate",
     [
-        {"native_settings": {}},
-        {"native_settings": {"model": "toy", "features": []}},
-        {"acknowledge_cooperative_limits": False},
-        {"runtime_sha256": "0" * 64},
-        {"tool_bindings": []},
-        {"synchronous": False},
-        {"hook_timeout_seconds": 1},
+        ({"native_settings": {}}, "managed_relay_capture"),
+        ({"native_settings": {"model": "toy", "features": []}}, "managed_relay_capture"),
+        ({"acknowledge_cooperative_limits": False}, "scratch_path_conformance"),
+        ({"runtime_sha256": "0" * 64}, "scratch_path_conformance"),
+        ({"tool_bindings": []}, "native_id_mapping"),
+        ({"synchronous": False}, "synchronous_hook"),
+        ({"hook_timeout_seconds": 1}, "synchronous_hook"),
     ],
 )
-def test_capability_nonverified_config_mismatch(launch, change):
+def test_capability_nonverified_config_mismatch(launch, change, predicate):
     from nemo_relay_nomos.native_codex import codex_capabilities, codex_configuration
     from nemo_relay_nomos.native_contracts import NativeError
 
-    config = replace(launch.config, content=launch.config.content | change)
-    report = codex_capabilities(launch.runtime, config, launch.isolation)
-    assert report.supports_enforced is False
+    content = launch.config.content | change
+    digest = hashlib.sha256(canonical(content).encode()).hexdigest()
+    spec = replace(
+        launch,
+        config=replace(launch.config, content=content, sha256=digest),
+        binding=replace(launch.binding, effective_config_sha256=digest),
+        isolation=replace(launch.isolation, config_sha256=digest),
+    )
+    report = codex_capabilities(spec.runtime, spec.config, spec.isolation)
+    assert report.predicates[predicate] != "verified"
     with pytest.raises(NativeError):
-        codex_configuration(replace(launch, config=config))
+        codex_configuration(spec)
+
+
+def test_stale_config_digest_is_refused(launch):
+    from nemo_relay_nomos.native_codex import codex_configuration
+    from nemo_relay_nomos.native_contracts import NativeError
+
+    changed = launch.config.content | {"hook_timeout_seconds": 31}
+    with pytest.raises(NativeError):
+        codex_configuration(replace(launch, config=replace(launch.config, content=changed)))
+
+
+@pytest.mark.parametrize("timeout", [True, 30.0, 30.5, -1, 2**64])
+def test_hooks_require_unsigned_integer_timeout(launch, timeout):
+    from nemo_relay_nomos.native_codex import codex_capabilities
+    from nemo_relay_nomos.native_contracts import NativeError
+
+    content = launch.config.content | {"hook_timeout_seconds": timeout}
+    digest = hashlib.sha256(canonical(content).encode()).hexdigest()
+    with pytest.raises(NativeError):
+        codex_capabilities(
+            launch.runtime,
+            replace(launch.config, content=content, sha256=digest),
+            replace(launch.isolation, config_sha256=digest),
+        )
 
 
 @pytest.mark.parametrize(
@@ -559,13 +601,20 @@ async def test_exact_provider_native_alias(binding):
 
 async def test_invalid_limits_refuse_before_rpc(binding):
     broker = Broker(binding)
-    for field, value in [("rpc_bytes", 2097152), ("observation_bytes", -1), ("rpc_seconds", 0.0)]:
+    for field, value in [
+        ("rpc_bytes", 2097152),
+        ("rpc_bytes", 64),
+        ("observation_bytes", -1),
+        ("rpc_seconds", 0.0),
+    ]:
         altered = replace(binding, limits=replace(binding.limits, **{field: value}))
         assert (await codex_pre(event(), altered, broker)).decision == "deny"
     assert not broker.calls
 
 
-@pytest.mark.parametrize("is_error,outcome", [(True, "failure"), (False, "success"), (None, "unknown")])
+@pytest.mark.parametrize(
+    "is_error,outcome", [(True, "failure"), (False, "success"), (None, "success"), ("false", "unknown")]
+)
 async def test_native_mcp_status_observation(binding, is_error, outcome):
     from base64 import b64decode
 
@@ -588,10 +637,12 @@ async def test_native_mcp_status_observation(binding, is_error, outcome):
 
 async def test_lost_claim_reply_reports_unknown_without_retry(binding):
     broker = Broker(binding)
-    broker.fail = "call.claim"
+    broker.lose_claim_reply = True
     reply = await codex_pre(event(), binding, broker)
     details = json.loads(json.loads(reply.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
     assert details["execution_status"] == "unknown"
+    assert reply.decision == "deny" and broker.claim_id == "claim"
+    assert broker.native is not None
     assert [m for m, _ in broker.calls].count("call.claim") == 1
 
 
@@ -602,7 +653,8 @@ async def test_utf8_and_integer_protocol_bounds(binding, value):
     assert not broker.calls
 
 
-async def test_actual_broker_client_socket_seam(binding, native_test_dir):
+@pytest.mark.parametrize("bounded", [False, True])
+async def test_actual_broker_client_socket_seam(binding, native_test_dir, bounded):
     import asyncio
     import base64
     import os
@@ -616,6 +668,7 @@ async def test_actual_broker_client_socket_seam(binding, native_test_dir):
     parent.mkdir(mode=0o700, exist_ok=True)
     parent.chmod(0o700)
     socket = parent / (uuid4().hex[:8] + ".sock")
+    binding = replace(binding, limits=replace(binding.limits, rpc_bytes=2048)) if bounded else binding
     fake = Broker(binding)
     envelopes = []
 
@@ -644,7 +697,18 @@ async def test_actual_broker_client_socket_seam(binding, native_test_dir):
             binding.limits,
         )
         assert (await codex_pre(event(), binding, client)).decision == "allow"
-        assert (await codex_post(event(True), binding, client)).decision == "observed"
+        post_event = event(True)
+        if bounded:
+            post_event["tool_response"] = {"content": [{"type": "text", "text": "x" * 1450}]}
+        assert (await codex_post(post_event, binding, client)).decision == "observed"
+        record = envelopes[-1]["payload"]["observation"]
+        assert record["truncated"] is bounded
+        assert len(canonical(envelopes[-1]).encode()) <= binding.limits.rpc_bytes
+        full = canonical(post_event["tool_response"]).encode()
+        preview = base64.b64decode(record["captured_base64"])
+        assert preview and full.startswith(preview)
+        if bounded:
+            assert len(preview) < len(full) <= binding.limits.observation_bytes
         assert [item["method"] for item in envelopes] == [
             "native.resolve",
             "call.authorize",
@@ -813,7 +877,7 @@ def test_main_protected_hook_composition(operator, monkeypatch, capsys, command)
     assert module.codex_main([command, "--manifest", str(root / "native-manifest.json")]) == 0
     output = capsys.readouterr()
     assert output.err == ""
-    assert ("allow" in output.out) if command == "pre" else output.out == "{}"
+    assert output.out == ("" if command == "pre" else "{}")
     assert seen[0][1:3] == ("native", b"generated-native-role")
 
 
@@ -832,12 +896,22 @@ def test_main_protected_hook_composition(operator, monkeypatch, capsys, command)
         {"unknown": 1},
     ],
 )
-def test_main_readiness_refusal_before_hook(operator, capsys, change):
-    from nemo_relay_nomos.native_codex import codex_main
+def test_main_readiness_refusal_before_hook(operator, monkeypatch, capsys, change):
+    from nemo_relay_nomos import native_codex
 
     _, root, write, ready, _ = operator
+    monkeypatch.setattr(
+        native_codex.sys,
+        "stdin",
+        io.TextIOWrapper(io.BytesIO(canonical(event() | {"cwd": str(root)}).encode())),
+    )
+    monkeypatch.setattr(
+        native_codex,
+        "_client",
+        lambda *args: pytest.fail("readiness must be checked before reading the broker client"),
+    )
     write(root / "native-readiness.json", ready | change)
-    assert codex_main(["pre", "--manifest", str(root / "native-manifest.json")]) == 0
+    assert native_codex.codex_main(["pre", "--manifest", str(root / "native-manifest.json")]) == 0
     assert_pre_denial(capsys.readouterr())
 
 
@@ -852,12 +926,22 @@ def test_main_readiness_refusal_before_hook(operator, capsys, change):
         {"unknown": True},
     ],
 )
-def test_main_client_scope_refusal(operator, capsys, change):
-    from nemo_relay_nomos.native_codex import codex_main
+def test_main_client_scope_refusal(operator, monkeypatch, capsys, change):
+    from nemo_relay_nomos import native_codex
 
     _, root, write, _, client = operator
+    monkeypatch.setattr(
+        native_codex.sys,
+        "stdin",
+        io.TextIOWrapper(io.BytesIO(canonical(event() | {"cwd": str(root)}).encode())),
+    )
+    monkeypatch.setattr(
+        native_codex,
+        "BrokerClient",
+        lambda *args: pytest.fail("client scope must be checked before constructing the broker client"),
+    )
     write(root / "broker-native-client.json", client | change)
-    assert codex_main(["pre", "--manifest", str(root / "native-manifest.json")]) == 0
+    assert native_codex.codex_main(["pre", "--manifest", str(root / "native-manifest.json")]) == 0
     output = capsys.readouterr()
     assert_pre_denial(output)
     assert "secret" not in output.out + output.err
@@ -1600,3 +1684,72 @@ def test_portable_runtime_root_refused_before_sidecar_read(operator, monkeypatch
         assert reads == [str(root / "native-manifest.json")]
     finally:
         runtime_root.chmod(0o700)
+
+
+async def test_nullable_codex_transcript_path(binding):
+    broker = Broker(binding)
+    assert (await codex_pre(event() | {"transcript_path": None}, binding, broker)).decision == "allow"
+    assert (await codex_post(event(True) | {"transcript_path": None}, binding, broker)).decision == "observed"
+    assert (await codex_pre(event() | {"model": None}, binding, Broker(binding))).decision == "deny"
+
+
+@pytest.mark.parametrize(
+    "response", [{"ok": True}, {"content": [{}]}, {"content": "text"}, {"isError": False}]
+)
+async def test_unrecognized_mcp_result_stays_unknown(binding, response):
+    broker = Broker(binding)
+    assert (await codex_pre(event(), binding, broker)).decision == "allow"
+    assert (
+        await codex_post(event(True) | {"tool_response": response}, binding, broker)
+    ).decision == "observed"
+    assert broker.calls[-1][1]["observation"]["outcome"] == "unknown"
+
+
+async def test_mcp_result_without_is_error_releases_next_governed_call(binding, fixture):
+    from nemo_relay_nomos.native_broker import _dispatch
+
+    service = fixture
+    core, activation = service["core"], service["activation"]
+    (tool,) = service["settings"].tool_bindings
+    binding = replace(
+        binding, session=service["session"], supported_tools=(tool.provider_name,), tool_bindings=(tool,)
+    )
+    first = service["capture"]
+    second = replace(
+        first, key=replace(first.key, provider_call_id="call-test-2"), native_call_alias="call-test-2"
+    )
+    core.capture_batch((first, second))
+
+    class Port:
+        async def call(self, method, payload):
+            return await _dispatch(core, method, payload, activation.activation_id, activation.epoch)
+
+    broker = Port()
+    pre = event() | {
+        "session_id": binding.session.native_session_id,
+        "cwd": tool.context.cwd,
+        "tool_use_id": first.native_call_alias,
+    }
+    assert (await codex_pre(pre, binding, broker)).decision == "allow"
+    post = pre | {
+        "hook_event_name": "PostToolUse",
+        "tool_response": {"content": [{"type": "text", "text": "done"}]},
+    }
+    assert (await codex_post(post, binding, broker)).decision == "observed"
+    # Each fresh approval gets a distinct signed writ/nonce from the fixture Council.
+    service["council"].reply = type(service["council"])().reply
+    assert (
+        await codex_pre(pre | {"tool_use_id": second.native_call_alias}, binding, broker)
+    ).decision == "allow"
+    assert len(service["council"].calls) == 2
+
+
+def test_client_rejects_budget_too_small_for_authenticated_report(operator):
+    from nemo_relay_nomos import native_codex as module
+    from nemo_relay_nomos.native_contracts import NativeError
+
+    spec, _, _, _, record = operator
+    size = len(canonical(module._minimum_report(spec.binding)).encode())
+    binding = replace(spec.binding, limits=replace(spec.binding.limits, rpc_bytes=size))
+    with pytest.raises(NativeError):
+        module._client(record, replace(spec, binding=binding))

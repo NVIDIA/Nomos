@@ -1863,3 +1863,109 @@ async def test_excluded_response_invocations_never_capture_or_release(kind, mode
             await anext(relay.strip_stream(held.request, iterate(frames)))
     assert not any(method == "intent.capture_batch" for method, _ in broker.calls)
     assert sum(method == "request.cancel" for method, _ in broker.calls) == 1
+
+
+class PausingBroker(Broker):
+    def __init__(self, pause_method):
+        super().__init__()
+        self.pause_method = pause_method
+        self.started = asyncio.Event()
+        self.resume = asyncio.Event()
+
+    async def call(self, method, payload):
+        result = await super().call(method, payload)
+        if method == "request.open":
+            result["request"]["binding"] = deepcopy(payload["binding"])
+        if method == self.pause_method:
+            self.started.set()
+            await self.resume.wait()
+        return result
+
+
+def admission(name):
+    return ModelRequest(dataclasses.replace(binding(), request_id=name), "openai_chat", {"tools": [tool()]})
+
+
+async def test_expiry_skips_replaced_and_removed_handles_during_cancel():
+    broker = PausingBroker("request.cancel")
+    relay = adapter(broker)
+    handles = [(await relay.augment(admission(name))).request for name in ("first", "removed", "reopened")]
+    relay.clock = lambda: 100
+    expiry = asyncio.create_task(relay._expire())
+    await asyncio.wait_for(broker.started.wait(), 1)
+    relay._drop(handles[1])
+    replacement = dataclasses.replace(handles[2], turn_token="nt_" + "2" * 32)
+    relay._requests[replacement.binding] = replacement
+    relay._created[replacement.binding] = relay.clock()
+    broker.resume.set()
+    await expiry
+    assert relay._requests == {replacement.binding: replacement}
+    assert [p["request"] for method, p in broker.calls if method == "request.cancel"] == [
+        dataclasses.asdict(handles[0])
+    ]
+
+
+async def test_inflight_admissions_reserve_capacity_and_the_exact_binding():
+    broker = PausingBroker("request.open")
+    relay = adapter(broker)
+    openings = [asyncio.create_task(relay.augment(admission(str(i)))) for i in range(64)]
+    try:
+        await asyncio.wait_for(broker.started.wait(), 1)
+        for name, expected in [("0", "request_conflict"), ("overflow", "native_request_capacity")]:
+            with pytest.raises(NativeError) as error:
+                await relay.augment(admission(name))
+            assert error.value.code == expected
+        assert len(broker.calls) == 64
+    finally:
+        broker.resume.set()
+        await asyncio.gather(*openings)
+    assert len(relay._requests) == 64
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_expiry_while_provider_is_running_cancels_once(stream):
+    relay = adapter()
+    context = RealisticRegistration()
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+
+    class ExpiringProvider(NextModel):
+        async def call(self, request):
+            relay.clock = lambda: 100
+            await relay._expire()
+            return await super().call(request)
+
+    provider = ExpiringProvider({}, frames=[] if stream else None)
+    hook = "native-intent-stream-h2" if stream else "native-intent-h2"
+    result = context.hooks[hook][0]("model", {"content": out.annotated_request}, execution(), provider)
+    with pytest.raises(NativeError) as error:
+        await (anext(result) if stream else result)
+    assert error.value.code == "request_expired"
+    assert [m for m, _ in relay.broker.calls] == ["request.open", "request.cancel"]
+    assert not relay._closed
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_failed_cancellation_blocks_provider_dispatch_for_other_admission(stream):
+    class Unconfirmed(Broker):
+        async def call(self, method, payload):
+            if method == "request.cancel":
+                return {"cancelled": False}
+            return await super().call(method, payload)
+
+    relay = adapter(Unconfirmed())
+    context = RealisticRegistration()
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+    other = dataclasses.replace(handle(), binding=dataclasses.replace(binding(), request_id="other"))
+    await relay._cancel(other, "request_expired")
+    provider = NextModel()
+    hook = "native-intent-stream-h2" if stream else "native-intent-h2"
+    result = context.hooks[hook][0]("model", {"content": out.annotated_request}, execution(), provider)
+    with pytest.raises(NativeError) as error:
+        await (anext(result) if stream else result)
+    assert error.value.code == "native_route_closed" and provider.calls == 0

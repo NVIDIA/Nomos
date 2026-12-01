@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator, Callable
 from copy import deepcopy
 from enum import Enum
 from typing import Any, cast
+from weakref import WeakValueDictionary
 
 from .llm_request import render_message, transcript_ids
 from .native_codec import (
@@ -165,6 +166,8 @@ class NativeRelayAdapter:
         self._requests: dict[RequestBinding, RequestHandle] = {}
         self._created: dict[RequestBinding, float] = {}
         self._response_tools: dict[RequestBinding, dict[str, tuple[str | None, str]]] = {}
+        self._opening: set[RequestBinding] = set()
+        self._cancelled: WeakValueDictionary[int, RequestHandle] = WeakValueDictionary()
         self._closed = False
         self._registered = False
         groups = (policy.guarded_tools, policy.control_tools, policy.supported_tools, policy.allowed_apis)
@@ -180,22 +183,41 @@ class NativeRelayAdapter:
             raise refuse("invalid_relay_policy")
 
     def _drop(self, request: RequestHandle) -> None:
-        self._requests.pop(request.binding, None)
+        if self._requests.get(request.binding) is not request:
+            return
+        self._requests.pop(request.binding)
         self._created.pop(request.binding, None)
         self._response_tools.pop(request.binding, None)
 
     async def _expire(self) -> None:
         now = self.clock()
-        for binding, created in tuple(self._created.items()):
-            if now - created >= self.limits.response_seconds:
-                await self._cancel(self._requests[binding], "request_expired")
+        for binding, handle in tuple(self._requests.items()):
+            if (
+                self._requests.get(binding) is handle
+                and now - self._created[binding] >= self.limits.response_seconds
+            ):
+                await self._cancel(handle, "request_expired")
+
+    def _check_route(self, request: RequestHandle | None = None) -> None:
+        if self._closed:
+            raise refuse("native_route_closed")
+        if request is not None and id(request) in self._cancelled:
+            raise refuse("request_expired")
 
     async def augment(self, request: ModelRequest) -> AugmentedRequest:
         await self._expire()
-        if self._closed:
-            raise refuse("native_route_closed")
-        if len(self._requests) >= 64:
+        self._check_route()
+        if request.binding in self._opening or request.binding in self._requests:
+            raise refuse("request_conflict")
+        if len(self._requests) + len(self._opening) >= 64:
             raise refuse("native_request_capacity")
+        self._opening.add(request.binding)
+        try:
+            return await self._open(request)
+        finally:
+            self._opening.remove(request.binding)
+
+    async def _open(self, request: ModelRequest) -> AugmentedRequest:
         if request.api not in self.policy.allowed_apis:
             raise refuse("unsupported_provider_api")
         body = deepcopy(request.body)
@@ -225,8 +247,6 @@ class NativeRelayAdapter:
                 raise
             raise refuse("native_request_failed") from exc
         try:
-            if request.binding in self._requests:
-                raise refuse("request_conflict")
             text = render_message(handle.turn_token, [])
             if self.policy.evidence_enabled:
                 messages = body.get("input" if request.api == "openai_responses" else "messages", [])
@@ -245,6 +265,7 @@ class NativeRelayAdapter:
                 for entry in entries:
                     _exact(entry, {"evidence_id", "tool_name", "arguments", "outcome", "created_at"})
                 text = render_message(handle.turn_token, entries)
+            self._check_route(handle)
             body["tools"] = cast(Any, tools)
             _instruct(body, request.api, text)
             if request.api == "openai_responses":
@@ -257,6 +278,10 @@ class NativeRelayAdapter:
             raise
 
     async def _cancel(self, request: RequestHandle, reason: str) -> None:
+        # In-flight callbacks retain the handle, and therefore its cancellation receipt.
+        if id(request) in self._cancelled:
+            return
+        self._cancelled[id(request)] = request
         self._drop(request)
         try:
             reply = _exact(
@@ -298,8 +323,7 @@ class NativeRelayAdapter:
 
     async def strip_complete(self, request: RequestHandle, response: ProviderResponse) -> ProviderResponse:
         try:
-            if self._closed:
-                raise refuse("native_route_closed")
+            self._check_route(request)
             original = json_bytes(response.body)
             if len(original) > self.limits.response_bytes:
                 raise refuse("response_size_exceeded")
@@ -310,6 +334,7 @@ class NativeRelayAdapter:
             codec.complete(body)
             captures = codec.finish(sha256_hex(original), False)
             await self._capture(captures)
+            self._check_route(request)
             self._drop(request)
             return ProviderResponse(response.api, body)
         except BaseException as exc:
@@ -325,8 +350,7 @@ class NativeRelayAdapter:
         size = 0
         started = self.clock()
         try:
-            if self._closed:
-                raise refuse("native_route_closed")
+            self._check_route(request)
             async with asyncio.timeout(self.limits.response_seconds):
                 async for frame in frames:
                     if self.clock() - started > self.limits.response_seconds:
@@ -348,7 +372,9 @@ class NativeRelayAdapter:
                 for frame in collected:
                     codec.frame(frame)
                 captures = codec.finish(digest, True)
+                self._check_route(request)
                 await self._capture(captures)
+                self._check_route(request)
             self._drop(request)
         except BaseException as exc:
             await self._cancel(request, "stream_refused")
@@ -658,6 +684,7 @@ def register_native_relay(
             api == "openai_responses" and adapter._response_tools.get(binding) != response_identities(body)
         ):
             raise refuse("native_binding_unavailable")
+        adapter._check_route(handle)
         return handle, cast(Api, api)
 
     async def retire(handle, phase):
@@ -683,7 +710,7 @@ def register_native_relay(
         except BaseException as exc:
             # strip_* already cancels on capture/codec failure. A second broker
             # cancellation is a replay, not another cleanup acknowledgment.
-            if adapter._requests.get(handle.binding) == handle:
+            if adapter._requests.get(handle.binding) is handle:
                 await adapter._cancel(handle, "execution_failed")
             try:
                 await retire(handle, "cancelled")
@@ -753,7 +780,7 @@ def register_native_relay(
         except BaseException as exc:
             # strip_* already cancels on capture/codec failure. A second broker
             # cancellation is a replay, not another cleanup acknowledgment.
-            if adapter._requests.get(handle.binding) == handle:
+            if adapter._requests.get(handle.binding) is handle:
                 await adapter._cancel(handle, "execution_failed")
             try:
                 await retire(handle, "cancelled")

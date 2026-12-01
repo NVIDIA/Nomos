@@ -99,17 +99,21 @@ def _decode(raw: bytes, limits: c.NativeLimits) -> c.JsonObject:
         raise _refuse() from exc
 
 
-def _encode(value: c.JsonObject, limits: c.NativeLimits) -> bytes:
+def _encode_body(value: c.JsonObject) -> bytes:
     try:
         _json(value)
         if not isinstance(value, dict):
             raise _refuse()
-        raw = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-        if not raw or len(raw) > min(limits.rpc_bytes, 1048576):
-            raise _refuse("rpc_frame_too_large")
-        return struct.pack("!I", len(raw)) + raw
+        return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
         raise _refuse() from exc
+
+
+def _encode(value: c.JsonObject, limits: c.NativeLimits) -> bytes:
+    raw = _encode_body(value)
+    if len(raw) > min(limits.rpc_bytes, 1048576):
+        raise _refuse("rpc_frame_too_large")
+    return struct.pack("!I", len(raw)) + raw
 
 
 async def _read(reader: asyncio.StreamReader, limits: c.NativeLimits) -> c.JsonObject:
@@ -279,16 +283,8 @@ class BrokerClient:
         self.socket_path, self.role = socket_path, role
         self._credential, self.activation, self.limits = credential, activation, limits
 
-    async def call(self, method: str, payload: c.JsonObject) -> c.JsonObject:
-        role_methods = {
-            "supervisor": ("activation.open", "session.bind", "activation.close"),
-            "relay": ("request.open", "request.cancel", "intent.capture_batch", "evidence.catalog"),
-            "native": ("native.resolve", "call.authorize", "call.claim", "result.observe"),
-        }
-        if method not in role_methods[self.role] or (self.activation is None and method != "activation.open"):
-            raise _refuse("rpc_role_denied")
-        request_id = uuid.uuid4().hex
-        request: c.JsonObject = {
+    def _envelope(self, method: str, payload: c.JsonObject, request_id: str) -> c.JsonObject:
+        return {
             "v": _VERSION,
             "id": request_id,
             "method": method,
@@ -298,11 +294,31 @@ class BrokerClient:
             "payload": payload,
             "auth": base64.b64encode(self._credential).decode("ascii"),
         }
+
+    def remaining_request_bytes(self, method: str, payload: c.JsonObject) -> int:
+        """Available body bytes in an authenticated frame, including its complete envelope."""
+        return self.limits.rpc_bytes - len(_encode_body(self._envelope(method, payload, "0" * 32)))
+
+    async def call(self, method: str, payload: c.JsonObject) -> c.JsonObject:
+        role_methods = {
+            "supervisor": ("activation.open", "session.bind", "activation.close"),
+            "relay": ("request.open", "request.cancel", "intent.capture_batch", "evidence.catalog"),
+            "native": ("native.resolve", "call.authorize", "call.claim", "result.observe"),
+        }
+        if method not in role_methods[self.role] or (self.activation is None and method != "activation.open"):
+            raise _refuse("rpc_role_denied")
+        request_id = uuid.uuid4().hex
+        request = self._envelope(method, payload, request_id)
         writer = None
+        sent = False
+        broker_refusal = None
+        may_commit = method in ("call.authorize", "call.claim", "result.observe")
+        deadline = asyncio.get_running_loop().time() + self.limits.rpc_seconds
         try:
-            async with asyncio.timeout(self.limits.rpc_seconds):
+            async with asyncio.timeout_at(deadline):
                 reader, writer = await asyncio.open_unix_connection(self.socket_path)
                 writer.write(_encode(request, self.limits))
+                sent = True
                 await writer.drain()
                 writer.write_eof()
                 response = await _read(reader, self.limits)
@@ -338,12 +354,14 @@ class BrokerClient:
                     or error["execution_status"] not in ("not_executed", "unknown")
                 ):
                     raise _refuse()
-                raise c.NativeError(
+                broker_refusal = c.NativeError(
                     error["code"],
                     "unknown" if error["execution_status"] == "unknown" else "not_executed",
                     error["message"],
                 )
-        except c.NativeError:
+        except c.NativeError as exc:
+            if sent and may_commit:
+                raise _refuse(exc.code, "unknown") from exc
             raise
         except (
             OSError,
@@ -353,9 +371,14 @@ class BrokerClient:
             TypeError,
             UnicodeError,
         ) as exc:
-            uncertain = method in ("call.authorize", "call.claim", "result.observe")
-            raise _refuse("broker_unavailable", "unknown" if uncertain else "not_executed") from exc
+            raise _refuse("broker_unavailable", "unknown" if may_commit and sent else "not_executed") from exc
         finally:
             if writer is not None:
-                writer.close()
-                await writer.wait_closed()
+                try:
+                    writer.close()
+                    async with asyncio.timeout_at(deadline):
+                        await writer.wait_closed()
+                except OSError:
+                    writer.transport.abort()
+        assert broker_refusal is not None
+        raise broker_refusal

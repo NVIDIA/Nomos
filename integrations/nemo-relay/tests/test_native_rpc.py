@@ -39,11 +39,21 @@ async def peer(reply):
                 writer.close()
                 await writer.wait_closed()
 
-        server = await asyncio.start_unix_server(handle, str(socket))
+        tasks = set()
+
+        def connected(reader, writer):
+            task = asyncio.create_task(handle(reader, writer))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+
+        server = await asyncio.start_unix_server(connected, str(socket))
         try:
             yield str(socket), seen
         finally:
             server.close()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             await server.wait_closed()
             socket.unlink(missing_ok=True)
 
@@ -122,8 +132,9 @@ async def test_client_sends_exact_scope_and_auth_and_returns_typed_result():
 )
 async def test_malformed_or_oversized_reply_never_allows(raw):
     async with peer(lambda req: raw) as (path, _):
-        with pytest.raises(NativeError):
+        with pytest.raises(NativeError) as error:
             await client(path).call("call.claim", {})
+        assert error.value.execution_status == "unknown"
 
 
 @pytest.mark.parametrize("change", ["id", "ok", "extra", "result", "error", "trailing", "permit"])
@@ -157,8 +168,9 @@ async def test_protocol_and_authorized_decision_mismatches_deny(change):
         return raw + b"x" if change == "trailing" else raw
 
     async with peer(reply) as (path, _):
-        with pytest.raises(NativeError):
+        with pytest.raises(NativeError) as error:
             await client(path).call("call.authorize", {})
+        assert error.value.execution_status == "unknown"
 
 
 async def test_timeout_and_lost_reply_are_uncertain():
@@ -169,15 +181,16 @@ async def test_timeout_and_lost_reply_are_uncertain():
     assert "dummy-rpc-secret" not in str(caught.value)
 
 
-async def test_broker_error_remains_refusal():
+@pytest.mark.parametrize("status", ["unknown", "not_executed"])
+async def test_broker_error_remains_refusal(status):
     async with peer(
         lambda req: _encode(
             envelope(
                 req,
                 error={
                     "code": "already_claimed",
-                    "execution_status": "unknown",
-                    "message": "Call was previously claimed",
+                    "execution_status": status,
+                    "message": "Test refusal",
                 },
             ),
             NativeLimits(),
@@ -186,7 +199,42 @@ async def test_broker_error_remains_refusal():
         with pytest.raises(NativeError) as caught:
             await client(path).call("call.claim", {})
     assert caught.value.code == "already_claimed"
-    assert caught.value.execution_status == "unknown"
+    assert caught.value.execution_status == status
+
+
+@pytest.mark.parametrize("close_mode", ["error", "timeout"])
+async def test_cleanup_preserves_lost_claim_outcome(monkeypatch, close_mode):
+    from unittest.mock import AsyncMock, Mock
+
+    reader, writer = asyncio.StreamReader(), Mock()
+    reader.feed_eof()
+    writer.drain = AsyncMock()
+    if close_mode == "error":
+        writer.wait_closed = AsyncMock(side_effect=ConnectionResetError)
+    else:
+        writer.wait_closed = asyncio.Event().wait
+    monkeypatch.setattr(asyncio, "open_unix_connection", AsyncMock(return_value=(reader, writer)))
+    with pytest.raises(NativeError) as error:
+        await asyncio.wait_for(client("/unused.sock", 0.02).call("call.claim", {}), 1)
+    assert error.value.code == "broker_unavailable" and error.value.execution_status == "unknown"
+    writer.transport.abort.assert_called_once()
+
+
+async def test_frame_budget_counts_authenticated_envelope_and_utf8():
+    method, payload = "native.resolve", {"binding": {"subject": "μ"}, "native_call_id": "a"}
+    async with peer(
+        lambda req: _encode(
+            envelope(
+                req, error={"code": "refused", "execution_status": "not_executed", "message": "stopped"}
+            ),
+            NativeLimits(),
+        )
+    ) as (path, seen):
+        native = client(path)
+        with pytest.raises(NativeError):
+            await native.call(method, payload)
+    actual = len(_encode(seen[0], native.limits)) - 4
+    assert native.remaining_request_bytes(method, payload) == native.limits.rpc_bytes - actual
 
 
 @pytest.mark.parametrize("value", [float("nan"), {"bad": object()}, {"x": "\ud800"}, {"x": [0] * 1025}])
