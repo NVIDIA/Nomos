@@ -25,18 +25,12 @@ tool definitions and gives the model a fresh turn token to include in its call. 
 `tools.execute`. The execution hook (H3) now holds the actual dispatch. It can return a Council denial
 directly to the framework before the tool runs.
 
-![Direct workflow. H1 prepares the model request. The framework submits the proposed tool to H3, which asks the Council. On approval H3 verifies and claims the writ, then invokes the application tool through Relay or sends the writ to the Nomos Executor.](docs/figures/direct-workflow.svg)
+[![Direct workflow from model request to Council decision, verified dispatch, evidence citation and replay.](docs/figures/direct-lifecycle.svg)](docs/figures/direct-lifecycle.svg)
 
 For example, an application can expose an `echo` tool two ways.
 A `local` binding resumes the application’s implementation through Relay and can produce a plugin-signed
 record. A `nomos_http` binding sends the writ to the Executor, which runs the command and signs the result.
 H3 returns the outcome through the original tool call. LangChain wraps it in a correlated tool message.
-<details>
-<summary>Direct workflow in detail · follow a tool call and its evidence</summary>
-
-[![Direct workflow from model request to Council decision, verified dispatch, evidence citation and replay.](docs/figures/direct-lifecycle.svg)](docs/figures/direct-lifecycle.svg)
-
-</details>
 
 [Direct dispatch and evidence](docs/architecture/06-writ-handling-and-executors.md) · [LangChain result format](docs/langchain-relay-compatibility.md)
 
@@ -49,7 +43,7 @@ its provider call ID, before releasing the sanitized response to the CLI. This w
 and streamed responses. Capturing a proposal records what the model asked for. Authorization happens
 when the CLI is about to act.
 
-![Native workflow. Relay captures the provider proposal. The CLI’s pre-tool hook asks the broker to match the actual invocation and obtain a Council decision. After a verified writ and a one-use claim, the CLI runs the tool. Its post-hook reports the outcome. A missing report leaves execution uncertain.](docs/figures/native-workflow.svg)
+[![Wrapped CLI workflow showing capture before release, the pre-tool claim, the post-tool observation and the missing-report path.](docs/figures/wrapped-lifecycle.svg)](docs/figures/wrapped-lifecycle.svg)
 
 For example, when Claude Code is about to run `Bash`, its pre-tool hook presents the actual invocation
 to the broker. The broker matches the session, call ID, tool and arguments, asks the Council, verifies
@@ -57,15 +51,9 @@ the writ, and issues a permit the hook must claim once. A denial or Council erro
 After a successful claim, Claude dispatches the tool. A post-hook
 reports what the CLI observed, which the broker can sign. Independent confirmation of execution requires
 a separate trusted source. A native worker receiving an ordinary H3 call returns `unsupported_native_path`.
-<details>
-<summary>Wrapped workflow in detail · follow a CLI hook, claim and observation</summary>
-
-[![Wrapped CLI workflow showing capture before release, the pre-tool claim, the post-tool observation and the missing-report path.](docs/figures/wrapped-lifecycle.svg)](docs/figures/wrapped-lifecycle.svg)
 
 The control branch applies only to the reviewed inventory. Tool names in the figure illustrate the protocol.
 The Codex profile supports reviewed MCP tools. An execution with no terminal report remains uncertain.
-
-</details>
 
 [Worker registration](nemo_relay_nomos/plugin.py) · [Broker authorization and claims](nemo_relay_nomos/native_core.py)
 
