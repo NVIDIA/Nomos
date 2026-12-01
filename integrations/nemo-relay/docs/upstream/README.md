@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 # Proposed upstream patches (not applied)
 
 The plugin runs against **unmodified** NeMo Relay 0.11.x (`nemo-relay-plugin` and `nemo-relay` from PyPI,
-`>=0.11.0,<0.12`) and the enclosing Nomos. The patches below were written against Relay 0.10.0 and the test bed's
+`>=0.11.2,<0.12`) and the enclosing Nomos. The patches below were written against Relay 0.10.0 and the test bed's
 Nomos (`vendor/nomos` @ `54bf5ed`); they record upstream fixes for limitations the plugin worked around then. Each
 one:
 
