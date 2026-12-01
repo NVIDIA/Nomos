@@ -299,6 +299,38 @@ async def test_replay_model_overload_applies_only_with_denial_questions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+@pytest.mark.parametrize("deny_rules", [False, True])
+@pytest.mark.parametrize("opa_asks", [False, True])
+async def test_replay_policy_timing_samples_only_when_screening_ran(
+    tmp_path, monkeypatch, mode, deny_rules, opa_asks
+):
+    rules = RULES if deny_rules else {ASK: RULES[ASK]}
+    decision = "requires_human_approval" if opa_asks else "deny"
+    service, client = _service(
+        tmp_path, mode=mode, rules=rules, opa=OPAPolicyDecision(allow=False, decision=decision)
+    )
+    _no_council(monkeypatch, service)
+    service._intent_latency_ewma_s = 10.0
+    telemetry = []
+    monkeypatch.setattr(service._telemetry, "publish_later", telemetry.append)
+    try:
+        result = await service.authorize(_request(policy_only=True))
+        assert result.status == ("requires_human_approval" if opa_asks else "denied")
+        assert len(telemetry) == 1
+        if opa_asks and deny_rules:
+            assert client.calls == [{DENY}]
+            assert service._intent_latency_ewma_s == pytest.approx(
+                8.0 + 0.2 * telemetry[0]["stages"]["total"] / 1000, abs=0.0001
+            )
+        else:
+            assert client.calls == []
+            assert service._intent_latency_ewma_s == 10.0
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
 async def test_replay_without_deny_rules_does_not_call_model(tmp_path, monkeypatch):
     service, client = _service(tmp_path, rules={ASK: RULES[ASK]})
     _no_council(monkeypatch, service)

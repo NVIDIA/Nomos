@@ -3308,9 +3308,10 @@ class CouncilService:
     ) -> None:
         """Publish timing telemetry, optionally sampling model-overload latency.
 
-        Policy-only inspections set ``include_in_model_latency=False``: their
-        timings remain visible, but do not dilute model-review latency or seed
-        its cold-start average. Ordinary review requests retain existing sampling.
+        Model-free policy inspections set ``include_in_model_latency=False``:
+        their timings remain visible without diluting model latency or seeding
+        its cold-start average. Replay that runs denial screening is model work.
+        Ordinary review requests retain existing sampling.
         """
         if not intent_id:
             return
@@ -4852,7 +4853,8 @@ class CouncilService:
                 outcome=outcome,
                 stages=stages,
                 actors=actors,
-                include_in_model_latency=not input_data.policy_only,
+                # OPA's human-review result can follow denial-only model screening.
+                include_in_model_latency=not input_data.policy_only or (opa_asks and needs_model),
             )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
