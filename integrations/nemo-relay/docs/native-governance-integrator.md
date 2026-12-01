@@ -124,7 +124,7 @@ and RPC frame limits. MCP resource links require MCP SDK 1.10.0 or later.
 
 If only the tool result exceeds a structural limit, a hook that can identify the claimed call
 reports an unknown outcome with an empty capture. The claim stays blocked for reconciliation.
-A missing hook, unparseable input, invalid identity, expired readiness or an event over 2 MiB
+A missing hook, invalid JSON, an invalid identity, expired readiness or an event over 2 MiB
 can leave the broker without an observation.
 
 The terminal observation and its receipt must arrive before readiness expires, within 60 seconds of
