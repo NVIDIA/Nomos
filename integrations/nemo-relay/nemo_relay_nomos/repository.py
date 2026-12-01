@@ -592,11 +592,14 @@ class EvidenceStore:
                 if scope is None
                 else ("scope=?", (scope,), self.limits.conversation_share_percent / 100)
             )
+            # A claimed call reserves a first observation only until it is recorded.
+            # An interrupted call can remain OUTCOME_UNKNOWN after spending that reservation.
             count, calls, records, size, pending, reserved = self.db.execute(
                 "SELECT count(*),coalesce(sum(kind='call'),0),"
                 "coalesce(sum((kind='evidence' AND payload IS NOT NULL) + reserved_records),0),"
                 "coalesce(sum(length(payload)),0),"
-                "coalesce(sum(kind='call' AND payload IS NOT NULL AND state IN ('AUTHORIZING','AUTHORIZED','CLAIMED','OUTCOME_UNKNOWN')),0),"
+                "coalesce(sum(kind='call' AND payload IS NOT NULL AND "
+                "(state IN ('AUTHORIZING','AUTHORIZED') OR reserved_rows>0)),0),"
                 "coalesce(sum(reserved_rows),0) "
                 f"FROM native_state WHERE {where}",
                 params,

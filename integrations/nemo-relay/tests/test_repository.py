@@ -133,3 +133,30 @@ def test_expired_claim_releases_completion_budget_but_keeps_its_lifetime_identit
             store.native_commit([first], [("call", "first", None)], now=1003)
     finally:
         store.close()
+
+
+@pytest.mark.parametrize(
+    ("share", "next_scope"), [(100, "session-b"), (1, "session-a")], ids=["global", "scope"]
+)
+def test_recorded_unknown_releases_first_observation_budget_without_releasing_call(share, next_scope):
+    limits = Limits(conversation_share_percent=share)
+    one_pending = limits.reserve_bytes + 32768
+    # Exercise both the global cap above the frame allowance and a single scope's share.
+    storage = 16 * 1048576 + one_pending if share == 100 else 100 * one_pending
+    store = EvidenceStore(("agent", "council", "broker"), replace(limits, max_storage_bytes=storage))
+    first = entry("first", state="OUTCOME_UNKNOWN")
+    second = entry("second", scope=next_scope, state="CLAIMED")
+    try:
+        store.native_commit([first], [("call", "first", None)], now=1000)
+        with pytest.raises(StoreError, match="storage_quota_exceeded"):
+            store.native_commit([second], [("call", "second", None)], now=1001)
+        held = store.native_get("call", "first", now=1001)
+        recorded = {**first, "value": {"observation": {"outcome": "cancelled"}}}
+        store.native_commit([recorded], [("call", "first", held["digest"])], now=1001)
+        store.native_commit([second], [("call", "second", None)], now=1001)
+        held = store.native_get("call", "first", now=1001)
+        assert held["state"] == "OUTCOME_UNKNOWN" and held["value"] == recorded["value"]
+        with pytest.raises(StoreError, match="native_state_conflict"):
+            store.native_commit([first], [("call", "first", None)], now=1001)
+    finally:
+        store.close()

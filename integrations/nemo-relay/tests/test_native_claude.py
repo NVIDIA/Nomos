@@ -491,8 +491,10 @@ async def test_known_inert_metadata_and_replayed_pre(binding, event):
     }
     assert (await claude_pre(enriched, binding, broker)).decision == "allow"
     count = len(broker.calls)
-    assert (await claude_pre(enriched, binding, broker)).decision == "deny"
-    assert len(broker.calls) == count + 1
+    replay = await claude_pre(enriched, binding, broker)
+    reason = json.loads(json.loads(replay.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+    assert replay.decision == "deny" and reason["execution_status"] == "unknown"
+    assert [method for method, _ in broker.calls[count:]] == ["native.resolve"]
 
 
 async def test_failure_schema_invalid_and_observe_rpc_error(binding, event):
@@ -756,6 +758,24 @@ async def test_noncanonical_json_never_reaches_rpc(binding, event, arguments):
     broker = Broker(binding)
     reply = await claude_pre({**event, "tool_input": arguments}, binding, broker)
     assert reply.decision == "deny" and not broker.calls
+
+
+@pytest.mark.parametrize("status", ["not_executed", "unknown"])
+async def test_broker_correlation_refusal_keeps_execution_status(binding, event, status):
+    from nemo_relay_nomos.native_contracts import NativeError
+
+    class Refusal:
+        calls = []
+
+        async def call(self, method, payload):
+            self.calls.append(method)
+            raise NativeError("native_correlation_unavailable", status, "private diagnostic")
+
+    broker = Refusal()
+    reply = await claude_pre(event, binding, broker)
+    reason = json.loads(json.loads(reply.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+    assert reply.decision == "deny" and reason["execution_status"] == status
+    assert broker.calls == ["native.resolve"] and "private diagnostic" not in reply.stdout
 
 
 async def test_claim_reply_uncertainty_never_retries_or_claims_no_execution(binding, event):

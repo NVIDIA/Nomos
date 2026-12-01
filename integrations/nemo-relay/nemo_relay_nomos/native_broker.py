@@ -136,7 +136,10 @@ async def _dispatch(
         }
     core._activation(activation, cleanup=method in ("request.cancel", "activation.close"))
     if epoch != core.epoch:
-        raise _refuse("rpc_activation_mismatch")
+        raise _refuse(
+            "rpc_activation_mismatch",
+            uncertain=method in ("native.resolve", "call.authorize", "call.claim", "result.observe"),
+        )
     if method == "session.bind":
         _keys(payload, ("activation_id", "native_session_id", "native_agent_id", "route_id"))
         if payload["activation_id"] != activation:
@@ -350,7 +353,7 @@ async def _serve(
                 "error": {
                     "code": "internal_error",
                     "execution_status": "unknown"
-                    if method in ("call.authorize", "call.claim", "result.observe")
+                    if method in ("native.resolve", "call.authorize", "call.claim", "result.observe")
                     else "not_executed",
                     "message": "Native broker operation failed",
                 },

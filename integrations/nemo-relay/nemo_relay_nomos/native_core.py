@@ -257,9 +257,12 @@ class NativeCore:
         except StoreError as exc:
             raise _error("native_state_unavailable", "unknown") from exc
         if row is not None and row["expired"]:
-            raise _error("native_state_expired")
+            # A correlation tombstone has lost the payload needed to establish prior dispatch.
+            uncertain = kind in ("activation", "session", "request", "alias", "call")
+            raise _error("native_state_expired", "unknown" if uncertain else "not_executed")
         if required and row is None:
-            raise _error("correlation_unavailable")
+            # A former broker epoch may have held claims for this activation.
+            raise _error("correlation_unavailable", "unknown" if kind == "activation" else "not_executed")
         return row
 
     def _change(
@@ -323,14 +326,16 @@ class NativeCore:
             or row["value"]["closed"]
             or (row["value"]["blocked"] and not cleanup)
         ):
-            raise _error("activation_unavailable")
+            raise _error("activation_unavailable", "unknown")
         return row
 
     def _session(self, session: c.SessionBinding, *, cleanup: bool = False) -> dict:
         for value in dataclasses.astuple(session):
             _identifier(value)
         activation = self._activation(session.activation_id, cleanup=cleanup)
-        if session.epoch != self.epoch or activation["value"]["binding"] != _data(session):
+        if session.epoch != self.epoch:
+            raise _error("native_session_mismatch", "unknown")
+        if activation["value"]["binding"] != _data(session):
             raise _error("native_session_mismatch")
         return self._get("session", self._key(session))
 
@@ -601,7 +606,7 @@ class NativeCore:
                 or value["observation"] is not None
                 or value.get("post_lookup_consumed")
             ):
-                raise _error("storage_quota_exceeded")
+                raise _error("storage_quota_exceeded", "unknown" if claim is not None else "not_executed")
             value["post_lookup_consumed"] = True
             self._commit(
                 [self._change("call", call["key"], call["scope"], value, call["state"], call)],
@@ -629,6 +634,10 @@ class NativeCore:
             or canonical(_data(invocation.context)) != canonical(_data(template.context))
         ):
             raise _error("native_binding_mismatch")
+        # A request may have been cancelled after the claim. Its cancellation cannot
+        # establish a prior execution outcome or authorize the same action again.
+        if row["value"]["claim"] is not None:
+            raise _error("already_claimed", "unknown")
         self._request(
             c.RequestHandle(
                 invocation.call.request, **{k: v for k, v in capture["request"].items() if k != "binding"}
@@ -726,7 +735,7 @@ class NativeCore:
             row, session = self._actual(invocation)
             data, state = row["value"], session["value"]
             if row["state"] != "CAPTURED":
-                return self._deny("already_claimed" if data["claim"] else "native_attempt_replayed")
+                return self._deny("native_attempt_replayed")
             if state["blocked"]:
                 return self._deny("session_requires_reconciliation", execution="unknown")
             if state["busy"] is not None:
@@ -857,8 +866,6 @@ class NativeCore:
     def claim(self, permit_id: str, invocation: c.NativeInvocation) -> c.ClaimReceipt:
         row, session = self._actual(invocation)
         value = row["value"]
-        if value["claim"] is not None:
-            raise _error("already_claimed", "unknown")
         if session["value"]["blocked"] or session["value"]["busy"] != row["key"]:
             raise _error("session_requires_reconciliation", "unknown")
         if value["permit"] != permit_id or value["invocation"] != _data(invocation):
@@ -973,19 +980,26 @@ class NativeCore:
             raise _error("invalid_native_observation", "unknown")
         _identifier(observation.event_id)
         snapshot = dataclasses.asdict(observation)
-        snapshot["captured"] = base64.b64encode(observation.captured).decode()
+        del snapshot["captured"]
+        # Keep an exact replay comparison without duplicating the captured bytes
+        # in the journal. A retained certificate owns the only full output copy.
+        audit = {
+            **snapshot,
+            "captured_sha256": sha256_hex(observation.captured),
+            "captured_bytes": len(observation.captured),
+        }
         if reserved_rpc is not None and (
             row["state"] not in ("CLAIMED", "OUTCOME_UNKNOWN") or data["observation"] is not None
         ):
             raise _error("storage_quota_exceeded", "unknown")
         if data["observation"] is not None:
-            if data["observation"] == snapshot and row["state"] != "QUARANTINED":
+            if data["observation"] == audit and row["state"] != "QUARANTINED":
                 return c.ObservationReceipt(**data["receipt"])
             receipt = c.ObservationReceipt(
                 data["receipt"]["observation_id"],
                 data["receipt"]["evidence_id"],
                 "quarantined",
-                sha256_hex(observation.captured),
+                audit["captured_sha256"],
                 False,
             )
             data["receipt"] = _data(receipt)
@@ -1020,9 +1034,9 @@ class NativeCore:
             "tool_binding": _data(self._tools[data["capture"]["tool_name"]]),
             "operation": data["operation"],
             "writ_sha256": data["writ_sha256"],
-            "observation": snapshot,
-            "captured_sha256": sha256_hex(observation.captured),
-            "captured_bytes": len(observation.captured),
+            "observation": {**snapshot, "captured": base64.b64encode(observation.captured).decode()},
+            "captured_sha256": audit["captured_sha256"],
+            "captured_bytes": audit["captured_bytes"],
         }
         # A measured foreground final event resolves execution independently of how
         # much output the hook exposes. Previews and interruption are not final.
@@ -1032,11 +1046,11 @@ class NativeCore:
             and observation.representation in ("hook_json", "hook_text")
         )
         disabled = self._s.observer_trust.status in ("disabled", "revoked")
-        signed = (
-            None
-            if disabled or self.signer is None
-            else self.signer.certify(
-                canonical({"nomos.native_observation": metadata}).decode(),
+        signed = None
+        stdout = canonical({"nomos.native_observation": metadata})
+        if not disabled and self.signer is not None and len(stdout) <= self._s.store_limits.max_output_chars:
+            signed = self.signer.certify(
+                stdout.decode(),
                 command="Observe native tool " + data["capture"]["tool_name"],
                 agent_id=self._s.agent_id,
                 council_id=self._s.council_id,
@@ -1047,25 +1061,23 @@ class NativeCore:
                 else "Native hook reported a non-success outcome",
                 writ=data["verified"],
             )
-        )
         within_bounds = bool(
             signed
             and len(canonical(signed)) <= self._s.store_limits.max_result_bytes
             and len(canonical([signed])) <= self._s.store_limits.max_citation_bytes
-            and len(signed["stdout"].encode("utf-8")) <= self._s.store_limits.max_output_chars
         )
         citable = bool(signed and within_bounds and self._observer_accepted() and terminal)
-        evidence_id = self._id("ev_") if signed else None
+        evidence_id = self._id("ev_") if within_bounds else None
         receipt = c.ObservationReceipt(
             self._id("observation_"),
             evidence_id,
             "plugin_certified"
             if citable
             else ("signed_unaccepted" if signed and within_bounds else "unavailable"),
-            sha256_hex(observation.captured),
+            audit["captured_sha256"],
             citable,
         )
-        data.update(observation=snapshot, receipt=_data(receipt))
+        data.update(observation=audit, receipt=_data(receipt))
         state = session["value"]
         session_state = session["state"]
         if session_state in ("CLAIMED", "OUTCOME_UNKNOWN") and state["busy"] == row["key"]:

@@ -73,10 +73,36 @@ async def test_real_socket_scope_and_role_capabilities(broker):
         dataclasses.replace(f["activation"], epoch="old"),
         cfg.limits,
     )
-    with pytest.raises(c.NativeError):
+    with pytest.raises(c.NativeError) as error:
         await stale.call(
             "native.resolve", {"binding": _marshal(f["session"]), "native_call_id": "call-test-1"}
         )
+    assert error.value.code == "rpc_activation_mismatch" and error.value.execution_status == "unknown"
+
+
+async def test_replay_and_expired_native_lookups_report_prior_outcome_unknown(broker):
+    f, cfg = broker
+    core = f["core"]
+    core.capture(f["capture"])
+    native = BrokerClient(
+        cfg.socket_path, "native", cfg.role_credentials["native"], f["activation"], cfg.limits
+    )
+    payload = {"invocation": _marshal(f["invocation"])}
+    approved = (await native.call("call.authorize", payload))["decision"]
+    await native.call("call.claim", {**payload, "permit_id": approved["permit_id"]})
+    replay = (await native.call("call.authorize", payload))["decision"]
+    assert replay["status"] == "denied" and replay["permit_id"] is None
+    assert (
+        replay["feedback"]["code"] == "already_claimed"
+        and replay["feedback"]["execution_status"] == "unknown"
+    )
+    f["now"][0] += cfg.limits.retention_seconds
+    with pytest.raises(c.NativeError) as error:
+        await native.call(
+            "native.resolve", {"binding": _marshal(f["session"]), "native_call_id": "call-test-1"}
+        )
+    assert error.value.code == "native_state_expired" and error.value.execution_status == "unknown"
+    assert len(f["council"].calls) == 1
 
 
 async def test_two_short_lived_hooks_share_single_claim_and_epoch(broker):

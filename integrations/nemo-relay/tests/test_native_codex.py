@@ -430,8 +430,10 @@ async def test_replay_pre_and_cross_native_post_refused(binding):
     broker = Broker(binding)
     assert (await codex_pre(event(), binding, broker)).decision == "allow"
     before = len(broker.calls)
-    assert (await codex_pre(event(), binding, broker)).decision == "deny"
-    assert len(broker.calls) == before + 1
+    replay = await codex_pre(event(), binding, broker)
+    reason = json.loads(json.loads(replay.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+    assert replay.decision == "deny" and reason["execution_status"] == "unknown"
+    assert [method for method, _ in broker.calls[before:]] == ["native.resolve"]
     broker.native = broker.native | {"native_call_id": "other"}
     assert (await codex_post(event(True), binding, broker)).decision == "deny"
 
@@ -633,6 +635,24 @@ async def test_native_mcp_status_observation(binding, is_error, outcome):
     assert observation["outcome"] == outcome
     assert b64decode(observation["captured_base64"]) == canonical(response).encode()
     assert observation["complete"] is False
+
+
+@pytest.mark.parametrize("status", ["not_executed", "unknown"])
+async def test_broker_correlation_refusal_keeps_execution_status(binding, status):
+    from nemo_relay_nomos.native_contracts import NativeError
+
+    class Refusal:
+        calls = []
+
+        async def call(self, method, payload):
+            self.calls.append(method)
+            raise NativeError("native_correlation_unavailable", status, "private diagnostic")
+
+    broker = Refusal()
+    reply = await codex_pre(event(), binding, broker)
+    reason = json.loads(json.loads(reply.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+    assert reply.decision == "deny" and reason["execution_status"] == status
+    assert broker.calls == ["native.resolve"] and "private diagnostic" not in reply.stdout
 
 
 async def test_lost_claim_reply_reports_unknown_without_retry(binding):
@@ -1712,7 +1732,8 @@ async def test_unrecognized_mcp_result_stays_unknown(binding, response):
     assert broker.calls[-1][1]["observation"]["outcome"] == "unknown"
 
 
-async def test_mcp_result_without_is_error_releases_next_governed_call(binding, fixture):
+@pytest.mark.parametrize("representable", [True, False])
+async def test_next_governed_call_requires_representable_mcp_outcome(binding, fixture, representable):
     from nemo_relay_nomos.native_broker import _dispatch
 
     service = fixture
@@ -1740,15 +1761,14 @@ async def test_mcp_result_without_is_error_releases_next_governed_call(binding, 
     assert (await codex_pre(pre, binding, broker)).decision == "allow"
     post = pre | {
         "hook_event_name": "PostToolUse",
-        "tool_response": {"content": [{"type": "text", "text": "done"}]},
+        "tool_response": {"content": [{"type": "text", "text": "done"}] * (1 if representable else 1025)},
     }
     assert (await codex_post(post, binding, broker)).decision == "observed"
     # Each fresh approval gets a distinct signed writ/nonce from the fixture Council.
     service["council"].reply = type(service["council"])().reply
-    assert (
-        await codex_pre(pre | {"tool_use_id": second.native_call_alias}, binding, broker)
-    ).decision == "allow"
-    assert len(service["council"].calls) == 2
+    following = await codex_pre(pre | {"tool_use_id": second.native_call_alias}, binding, broker)
+    assert following.decision == ("allow" if representable else "deny")
+    assert len(service["council"].calls) == (2 if representable else 1)
 
 
 def test_client_rejects_budget_too_small_for_authenticated_report(operator):
@@ -1793,6 +1813,103 @@ def test_main_post_bounds_cli_input_separately_from_rpc(operator, monkeypatch, c
         assert record["truncated"] and record["outcome"] == "success"
         assert len(preview) == binding.limits.observation_bytes
         assert canonical(response).encode().startswith(preview)
+
+
+@pytest.mark.parametrize("limit", ["array", "object", "depth", "nodes", "deep"])
+def test_main_records_only_empty_unknown_for_unrepresentable_response(operator, monkeypatch, capsys, limit):
+    import asyncio
+
+    from nemo_relay_nomos import native_codex as module
+
+    spec, root, _, ready, _ = operator
+    broker = Broker(spec.binding)
+    pre = event() | {"cwd": str(root)}
+    assert asyncio.run(codex_pre(pre, spec.binding, broker)).decision == "allow"
+    if limit == "array":
+        value = [None] * 1025
+    elif limit == "object":
+        value = {str(i): None for i in range(1025)}
+    elif limit in {"depth", "deep"}:
+        value = None
+        for _ in range(900 if limit == "deep" else 32):
+            value = [value]
+    else:
+        value = [[None] * 1000 for _ in range(10)]
+    response = {"content": [], "isError": False, "_meta": {"value": value}}
+    post = pre | {"hook_event_name": "PostToolUse", "tool_response": response}
+    raw = canonical(post).encode()
+    assert len(raw) < module._MAX_POST_HOOK_INPUT_BYTES
+    broker.calls.clear()
+    monkeypatch.setattr(module, "BrokerClient", lambda *args: broker)
+    monkeypatch.setattr(module.sys, "stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    assert module.codex_main(["post", "--manifest", str(root / "native-manifest.json")]) == 0
+    assert capsys.readouterr().out == "{}"
+    assert [method for method, _ in broker.calls] == ["native.resolve", "result.observe"]
+    report = broker.calls[-1][1]
+    assert report["deadline"] == ready["expires_at"]
+    observation = report["observation"]
+    assert observation["claim_id"] == broker.claim_id
+    assert observation["outcome"] == observation["finality"] == "unknown"
+    assert observation["representation"] == "unrepresentable"
+    assert observation["captured_base64"] == ""
+    assert observation["complete"] is observation["truncated"] is False
+    assert observation["original_bytes"] is None
+
+
+@pytest.mark.parametrize("value", [None, False, True, -25, 1e-8, "🌍", [], {}, {"名": ["a\nb", None, 12]}])
+def test_hook_compact_utf8_budget_matches_wire_size(value):
+    from nemo_relay_nomos import native_codex as module
+    from nemo_relay_nomos.native_contracts import NativeError
+
+    size = len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+    assert module._check_json(value, size, allow_unrepresentable=True)
+    with pytest.raises(NativeError) as exc:
+        module._check_json(value, size - 1, allow_unrepresentable=True)
+    assert exc.value.code == "native_payload_too_large"
+
+
+async def test_deep_in_process_result_records_unknown_without_recursive_encoding(binding):
+    response = None
+    for _ in range(1500):
+        response = [response]
+    broker = Broker(binding)
+    assert (await codex_pre(event(), binding, broker)).decision == "allow"
+    broker.calls.clear()
+    assert (
+        await codex_post(event(True) | {"tool_response": response}, binding, broker)
+    ).decision == "observed"
+    assert [method for method, _ in broker.calls] == ["native.resolve", "result.observe"]
+    report = broker.calls[-1][1]["observation"]
+    assert report["outcome"] == report["finality"] == "unknown"
+    assert report["representation"] == "unrepresentable" and report["captured_base64"] == ""
+
+
+@pytest.mark.parametrize("invalid", ["session", "arguments", "bytes", "value"])
+def test_unrepresentable_response_keeps_other_validation_strict(operator, monkeypatch, invalid):
+    import asyncio
+
+    from nemo_relay_nomos import native_codex as module
+
+    spec, root, _, _, _ = operator
+    broker = Broker(spec.binding)
+    pre = event() | {"cwd": str(root)}
+    assert asyncio.run(codex_pre(pre, spec.binding, broker)).decision == "allow"
+    post = pre | {"hook_event_name": "PostToolUse", "tool_response": [None] * 1025}
+    if invalid == "session":
+        post["session_id"] = "different"
+    elif invalid == "arguments":
+        post["tool_input"] = {"value": [None] * 1025}
+    elif invalid == "bytes":
+        post["tool_response"].append("x" * module._MAX_POST_HOOK_INPUT_BYTES)
+    else:
+        post["tool_response"].append(10**640)
+    broker.calls.clear()
+    assert asyncio.run(codex_post(post, spec.binding, broker)).decision == "deny"
+    monkeypatch.setattr(module, "BrokerClient", lambda *args: broker)
+    raw = canonical(post).encode()
+    monkeypatch.setattr(module.sys, "stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    assert module.codex_main(["post", "--manifest", str(root / "native-manifest.json")]) == 2
+    assert broker.calls == []
 
 
 async def test_valid_mcp_resource_link_uses_default_success(binding):

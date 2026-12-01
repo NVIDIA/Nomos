@@ -447,7 +447,7 @@ async def test_expiry_refuses_claim_and_preserves_nonce_authority(fixture):
     f["now"][0] = 1061
     with pytest.raises(c.NativeError) as error:
         core.claim(decision.permit_id, f["invocation"])
-    assert error.value.code == "native_state_expired"
+    assert error.value.code == "native_state_expired" and error.value.execution_status == "not_executed"
     assert core._get("call", core._key(f["capture"].key))["state"] == "CANCELLED_BEFORE_CLAIM"
     f["council"].reply = {"status": "denied"}
     assert (await core.authorize(another_call(f))).feedback["code"] == "council_denied"
@@ -686,7 +686,9 @@ async def test_session_serialization_no_duplicate_council_and_immutable_claim(fi
         core.claim(decision.permit_id, changed)
     claim = core.claim(decision.permit_id, f["invocation"])
     assert core.resolve_native(f["session"], "call-test-1").claim_id == claim.claim_id
-    assert (await core.authorize(f["invocation"])).feedback["code"] == "already_claimed"
+    replay = await core.authorize(f["invocation"])
+    assert replay.feedback["code"] == "already_claimed" and replay.feedback["execution_status"] == "unknown"
+    assert replay.permit_id is None and len(f["council"].calls) == 1
 
 
 @pytest.mark.parametrize("change", ["signature", "missing", "unknown", "oversize", "raised"])
@@ -820,17 +822,36 @@ async def test_bound_late_terminal_observation_reconciles_cancelled_claim(fixtur
     claim = await claimed(fixture)
     core.cancel_request(fixture["request"], "interrupted")
     assert core._session(fixture["session"])["state"] == "OUTCOME_UNKNOWN"
-    with pytest.raises(c.NativeError):
-        core.open_request(fixture["request"].binding, (), "next")
+    next_binding = dataclasses.replace(fixture["request"].binding, request_id="follow-up")
+    offered = (c.ToolSchema(TOOL_NAME, TOOL_SCHEMA, True),)
+    with pytest.raises(c.NativeError) as error:
+        core.open_request(next_binding, offered, "next")
+    assert error.value.code == "session_requires_reconciliation"
     assert core.observe(observed(fixture, claim)).citable
     assert core._session(fixture["session"])["state"] == "ACTIVE"
+    assert core.open_request(next_binding, offered, "next").binding == next_binding
     assert (await core.authorize(another_call(fixture))).status == "authorized"
+
+
+async def test_expired_claim_correlation_preserves_uncertainty(fixture):
+    f = fixture
+    core = f["core"]
+    await claimed(f)
+    f["now"][0] += f["settings"].limits.retention_seconds
+    with pytest.raises(c.NativeError) as error:
+        core.resolve_native(f["session"], "call-test-1")
+    assert error.value.code == "native_state_expired" and error.value.execution_status == "unknown"
+    replay = await core.authorize(f["invocation"])
+    assert replay.permit_id is None and replay.feedback["execution_status"] == "unknown"
+    assert len(f["council"].calls) == 1
 
 
 async def test_close_after_claim_and_transport_cancellation_stay_unknown(fixture):
     f = fixture
     await claimed(f)
     f["core"].cancel_request(f["request"], "transport lost")
+    replay = await f["core"].authorize(f["invocation"])
+    assert replay.feedback["code"] == "already_claimed" and replay.feedback["execution_status"] == "unknown"
     f["core"].close_activation(f["activation"].activation_id, "operator ended CLI")
     with pytest.raises(c.NativeError):
         f["core"].resolve_native(f["session"], "call-test-1")
@@ -928,6 +949,10 @@ async def test_terminal_result_allows_distinct_next_call_and_authentic_citation(
     assert receipt.citable
     evidence = f["store"].native_get("evidence", receipt.evidence_id, now=f["now"][0])["value"]["result"]
     metadata = json.loads(evidence["stdout"])["nomos.native_observation"]
+    assert base64.b64decode(metadata["observation"]["captured"], validate=True) == b'{"ok":true}'
+    journal = core._get("call", core._key(f["capture"].key))["value"]["observation"]
+    assert "captured" not in journal
+    assert journal["captured_sha256"] == metadata["captured_sha256"] == receipt.captured_sha256
     assert metadata["observation"]["complete"] is complete
     assert metadata["observation"]["original_bytes"] == (11 if complete else None)
     assert evidence["success"] is True
@@ -1034,25 +1059,69 @@ async def test_terminal_hook_visible_capture_preserves_limits_without_blocking_n
     indirect=True,
     ids=["citation", "signed-result", "output"],
 )
-async def test_overquota_certificate_is_unavailable_without_shortening_captured_metadata(fixture):
+async def test_overquota_certificate_keeps_exact_audit_without_retaining_uncitable_output(fixture):
     f = fixture
     core = f["core"]
     claim = await claimed(f)
     observation = dataclasses.replace(observed(f, claim), complete=False, original_bytes=None)
     receipt = core.observe(observation)
-    assert not receipt.citable and receipt.evidence_status == "unavailable"
-    assert receipt.evidence_id
-    evidence = f["store"].native_get("evidence", receipt.evidence_id, now=f["now"][0])["value"]["result"]
-    metadata = json.loads(evidence["stdout"])["nomos.native_observation"]
-    assert metadata["observation"]["captured"] == base64.b64encode(observation.captured).decode()
-    assert metadata["observation"]["original_bytes"] is None
-    with pytest.raises(c.NativeError) as failure:
-        core.catalog(f["session"], (receipt.evidence_id,))
-    assert failure.value.code == "evidence_unavailable"
+    assert not receipt.citable and receipt.evidence_status == "unavailable" and receipt.evidence_id is None
+    assert core.observe(observation) == receipt
+    row = core._get("call", core._key(observation.call))
+    audit = row["value"]["observation"]
+    assert audit["captured_sha256"] == receipt.captured_sha256 == sha256_hex(observation.captured)
+    assert audit["captured_bytes"] == len(observation.captured) and audit["original_bytes"] is None
+    assert audit["complete"] is False and "captured" not in audit
+    assert not f["store"].native_scan("evidence", row["scope"], now=f["now"][0])
     binding = dataclasses.replace(f["request"].binding, request_id="next", attempt_id="next")
     assert (
         core.open_request(binding, (c.ToolSchema(f["capture"].tool_name, TOOL_SCHEMA, True),), "next").binding
         == binding
+    )
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    [{"max_result_bytes": 1024, "max_output_chars": 256, "max_storage_bytes": 16 * 1048576 + 160 * 1024}],
+    indirect=True,
+)
+@pytest.mark.parametrize("interrupt", [False, True], ids=["terminal", "interrupted"])
+@pytest.mark.parametrize("signing", [False, True], ids=["unsigned", "signed"])
+async def test_maximum_hook_capture_with_small_store_commits_only_bounded_audit(fixture, interrupt, signing):
+    f = fixture
+    core = f["core"]
+    if not signing:
+        core.signer = None
+    claim = await claimed(f)
+    captured = b"x" * f["settings"].limits.observation_bytes
+    observation = dataclasses.replace(
+        observed(f, claim),
+        captured=captured,
+        outcome="cancelled" if interrupt else "success",
+        original_bytes=len(captured),
+    )
+    receipt = core.observe(observation)
+    assert receipt.evidence_status == "unavailable" and not receipt.citable and receipt.evidence_id is None
+    assert core.observe(observation) == receipt
+    row = core._get("call", core._key(observation.call))
+    audit = row["value"]["observation"]
+    assert audit["source"] == observation.source and audit["outcome"] == observation.outcome
+    assert audit["captured_bytes"] == len(captured) and audit["original_bytes"] == len(captured)
+    assert audit["captured_sha256"] == receipt.captured_sha256 == sha256_hex(captured)
+    assert row["state"] == ("OUTCOME_UNKNOWN" if interrupt else "OBSERVED")
+    assert len(canonical(audit)) < 4096
+    assert not f["store"].native_scan("evidence", row["scope"], now=f["now"][0])
+    binding = dataclasses.replace(f["request"].binding, request_id="next", attempt_id="next")
+    schemas = (c.ToolSchema(f["capture"].tool_name, TOOL_SCHEMA, True),)
+    if interrupt:
+        with pytest.raises(c.NativeError) as refused:
+            core.open_request(binding, schemas, "next")
+        assert refused.value.code == "session_requires_reconciliation"
+    else:
+        assert core.open_request(binding, schemas, "next").binding == binding
+    # The same bytes with different event metadata are a conflicting observation.
+    assert (
+        core.observe(dataclasses.replace(observation, event_id="different")).evidence_status == "quarantined"
     )
 
 

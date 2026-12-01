@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 import types
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Union, cast, get_args, get_origin, get_type_hints
@@ -72,42 +72,69 @@ def _dump(value: Any, *, ensure_ascii: bool = True) -> str:
     )
 
 
-def _json(value: Any, maximum: int = 1048576, *, ensure_ascii: bool = True) -> str:
+def _check_json(value: Any, remaining: int, *, allow_unrepresentable: bool = False) -> bool:
+    """Validate JSON and charge its compact UTF-8 bytes without recursing into oversized results."""
     nodes = 0
+    representable = True
+    active: set[int] = set()
+    stack: list[tuple[int, Iterator[Any]]] = [(0, iter((value,)))]
 
-    def check(item: Any, depth: int) -> None:
-        nonlocal nodes
+    def string_size(value: str) -> int:
+        if len(value) > remaining:
+            raise _error("native_payload_too_large")
+        return len(_dump(value, ensure_ascii=False).encode())
+
+    while stack:
+        owner, children = stack[-1]
+        try:
+            item = next(children)
+        except StopIteration:
+            stack.pop()
+            active.discard(owner)
+            continue
         nodes += 1
-        if depth > 32 or nodes > 10000:
+        collection = type(item) in (dict, list)
+        if len(stack) - 1 > 32 or nodes > 10000 or (collection and len(item) > 1024):
+            if not allow_unrepresentable:
+                raise _error()
+            representable = False
+        if collection:
+            remaining -= 2 + max(0, len(item) - 1)  # braces/brackets and commas
+            if id(item) in active:
+                raise _error()
+            active.add(id(item))
+            if isinstance(item, dict):
+                for key in item:
+                    if type(key) is not str:
+                        raise _error()
+                    remaining -= string_size(key) + 1  # quoted key and colon
+                stack.append((id(item), iter(item.values())))
+            else:
+                stack.append((id(item), iter(item)))
+        elif type(item) is str:
+            remaining -= string_size(item)
+        elif item is None or type(item) is bool:
+            remaining -= 5 if item is False else 4  # false, true, null
+        elif (type(item) is int and -(10**640) < item < 10**640) or (
+            type(item) is float and math.isfinite(item)
+        ):
+            remaining -= len(str(item))
+        else:
             raise _error()
-        if item is None or type(item) is bool:
-            return
-        if type(item) is str:
-            item.encode("utf-8", "strict")
-            return
-        if type(item) is int and -(10**640) < item < 10**640:
-            return
-        if type(item) is float and math.isfinite(item):
-            return
-        if type(item) is list and len(item) <= 1024:
-            for child in item:
-                check(child, depth + 1)
-            return
-        if type(item) is dict and len(item) <= 1024 and all(type(k) is str for k in item):
-            for key, child in item.items():
-                key.encode("utf-8", "strict")
-                check(child, depth + 1)
-            return
-        raise _error()
+        if remaining < 0:
+            raise _error("native_payload_too_large")
+    return representable
 
-    check(value, 0)
+
+def _json(value: Any, maximum: int = 1048576, *, ensure_ascii: bool = True) -> str:
+    _check_json(value, maximum)
     text = _dump(value, ensure_ascii=ensure_ascii)
     if len(text.encode()) > maximum:
         raise _error("native_payload_too_large")
     return text
 
 
-def _load(text: str, maximum: int = 1048576, *, ensure_ascii: bool = True) -> JsonObject:
+def _parse_object(text: str) -> JsonObject:
     def unique(pairs: list[tuple[str, JsonValue]]) -> JsonObject:
         result: JsonObject = {}
         for key, value in pairs:
@@ -117,9 +144,14 @@ def _load(text: str, maximum: int = 1048576, *, ensure_ascii: bool = True) -> Js
         return result
 
     value = json.loads(text, object_pairs_hook=unique)
-    _json(value, maximum, ensure_ascii=ensure_ascii)
     if type(value) is not dict:
         raise _error()
+    return value
+
+
+def _load(text: str) -> JsonObject:
+    value = _parse_object(text)
+    _json(value)
     return value
 
 
@@ -284,7 +316,8 @@ def _tool(tool: NativeToolBinding) -> None:
 
 def _event(event: JsonObject, binding: HookBinding, post: bool) -> NativeToolBinding:
     _binding(binding)
-    _json(event, _MAX_POST_HOOK_INPUT_BYTES if post else binding.limits.rpc_bytes, ensure_ascii=not post)
+    if not post:
+        _json(event, binding.limits.rpc_bytes)
     required = {"hook_event_name", "session_id", "cwd", "tool_name", "tool_input", "tool_use_id", "turn_id"}
     optional = {
         "agent_id",
@@ -482,6 +515,8 @@ async def codex_pre(event: JsonObject, binding: HookBinding, broker: BrokerPort)
         async with asyncio.timeout(binding.limits.rpc_seconds):
             resolved = await _resolve(event, binding, broker)
             if resolved.native is not None or resolved.claim_id is not None:
+                if resolved.claim_id is not None:
+                    execution_status = "unknown"
                 raise _error("native_call_replayed")
             native = NativeKey(binding.session, _text(event["tool_use_id"]), uuid4().hex)
             invocation = NativeInvocation(
@@ -543,6 +578,12 @@ async def codex_post(
     """Record only the hook-visible observation; never assert independent execution."""
     try:
         _event(event, binding, True)
+        response = event["tool_response"]
+        # Account for metadata separately, so an over-depth response never
+        # reaches a recursive serializer. The placeholder contributes four bytes.
+        maximum = _MAX_POST_HOOK_INPUT_BYTES + len(b"null")
+        envelope = _json(event | {"tool_response": None}, maximum, ensure_ascii=False)
+        representable = _check_json(response, maximum - len(envelope.encode()), allow_unrepresentable=True)
         timeout = binding.limits.rpc_seconds
         if deadline is not None:
             now = time.time()
@@ -553,20 +594,23 @@ async def codex_post(
             resolved = await _resolve(event, binding, broker)
             if resolved.native is None or resolved.claim_id is None:
                 raise _error("unclaimed_native_result")
-            # The full UTF-8 hook event passed its separate input limit in _event.
-            # Keep the canonical bytes used by existing observation receipts.
-            captured = _dump(event["tool_response"]).encode()
-            response = event["tool_response"]
-            # MCP defaults an omitted isError to false only on a valid CallToolResult.
-            from mcp.types import CallToolResult
+            captured = b""
+            outcome: Literal["success", "failure", "unknown"] = "unknown"
+            if representable:
+                # Receipts hash the canonical preview. MCP defaults an omitted isError
+                # to false only for a valid CallToolResult.
+                from mcp.types import CallToolResult
 
-            outcome: Literal["success", "failure", "unknown"]
-            try:
-                result = CallToolResult.model_validate(response, strict=True)
-                outcome = "failure" if result.isError else "success"
-            except ValueError:
-                outcome = "unknown"
+                captured = _dump(response).encode()
+                try:
+                    result = CallToolResult.model_validate(response, strict=True)
+                    outcome = "failure" if result.isError else "success"
+                except ValueError:
+                    pass
             record = _observation_record(resolved.call, resolved.native, resolved.claim_id, outcome)
+            if not representable:
+                record["representation"] = "unrepresentable"
+                record["finality"] = "unknown"
             payload: JsonObject = {"observation": record}
             if deadline is not None:
                 payload["deadline"] = deadline
@@ -1105,7 +1149,8 @@ def codex_main(argv: Sequence[str] | None = None) -> int:
             raw = sys.stdin.buffer.read(maximum + 1)
             if len(raw) > maximum:
                 raise _error()
-            event = _load(raw.decode("utf-8", "strict"), maximum, ensure_ascii=not post)
+            # The hook validates the identity envelope and tool response separately.
+            event = _parse_object(raw.decode("utf-8", "strict"))
             reply = asyncio.run(
                 codex_post(event, binding, client, deadline=deadline)
                 if post

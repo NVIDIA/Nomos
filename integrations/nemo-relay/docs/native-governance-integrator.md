@@ -116,10 +116,16 @@ After readiness, run `nomos-native-codex launch --manifest "$NATIVE_MANIFEST"` o
 equivalent. The generated hooks invoke `pre` and `post`. Claude also uses `failure`. Codex
 reports supported failure observations through `PostToolUse`.
 
-Codex accepts post-hook input up to 2 MiB. For a valid MCP tool result, the hook classifies
-the full result before trimming the captured bytes to both the observation limit and the available
-space in the authenticated RPC. MCP resource links require the plugin's minimum MCP SDK, 1.10.0.
-When the CLI omits the post-hook or the input exceeds 2 MiB, the broker has no terminal report.
+Codex accepts up to 2 MiB (2,097,152 bytes) of UTF-8 JSON on its post-hook input. The tool
+result can contain up to 10,000 JSON values, with a maximum nesting depth of 32 (the root is
+depth 0) and up to 1,024 entries in each object or array. For a valid MCP result within these
+limits, the hook classifies the full result before trimming captured bytes to the observation
+and RPC frame limits. MCP resource links require MCP SDK 1.10.0 or later.
+
+If only the tool result exceeds a structural limit, a hook that can identify the claimed call
+reports an unknown outcome with an empty capture. The claim stays blocked for reconciliation.
+A missing hook, unparseable input, invalid identity, expired readiness or an event over 2 MiB
+can leave the broker without an observation.
 
 The terminal observation and its receipt must arrive before readiness expires, within 60 seconds of
 the check. A missing post-hook leaves the claim uncertain. A new session after uncertainty requires
@@ -127,14 +133,21 @@ a fresh activation and readiness checks. Leave the worker's startup marker in pl
 worker shutdown cancels open requests, and the supervisor closes the activation. Broker shutdown
 discards its in-memory state.
 
-Each authenticated RPC that consumes a replay ID keeps that ID for the broker's lifetime.
+A broker retains consumed RPC IDs for its lifetime. Authenticated requests share that budget
+across activations, including requests that later fail payload or activation validation.
 When ordinary storage reaches its limit, the broker refuses new admissions. Live activations
 and requests reserve space for closing and cancellation. A claimed call also reserves space
 for its post-hook lookup and first observation, including the evidence record. Further lookups
-or reports with fresh RPC IDs need ordinary capacity. A correctly
+or reports with fresh RPC IDs need ordinary capacity. If the reserved lookup succeeds and
+its reply is lost, the hook can no longer recover that claim at saturation. A correctly
 bound terminal observation can settle its own uncertain claim. A quarantined session remains
 blocked. Before replacing a broker, reconcile any outstanding claims with the application that
 owns tool execution.
+
+The first stored observation spends the call's reserved storage even when the session remains
+blocked. The journal retains the capture's SHA-256, byte length and hook metadata. When a signed
+result exceeds the output, result or citation limit, its receipt has no evidence ID. A verified
+terminal outcome can still release its session. An interrupted or unknown outcome keeps it blocked.
 
 A successful post-hook writes `{}` to stdout. Autonomous first use of a native evidence ID requires an independent,
 permitted way to expose it to the model. The broker limits retained state and returned outputs.

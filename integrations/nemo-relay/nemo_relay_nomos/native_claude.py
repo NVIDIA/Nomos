@@ -416,6 +416,7 @@ async def claude_pre(event: JsonObject, binding: HookBinding, broker: BrokerPort
         tool = _event(event, binding, "PreToolUse")
         resolved = await _resolve(event, binding, broker)
         if resolved.native is not None or resolved.claim_id is not None:
+            claim_pending = resolved.claim_id is not None
             raise _invalid()
         native = NativeKey(binding.session, _text(event["tool_use_id"]), str(uuid4()))
         invocation = NativeInvocation(
@@ -457,14 +458,15 @@ async def claude_pre(event: JsonObject, binding: HookBinding, broker: BrokerPort
             "",
             "allow",
         )
-    except Exception:
-        # Diagnostics never include native input, credentials or broker exception text.
+    except Exception as exc:
+        # A broker refusal may describe an earlier claim even before this hook attempts one.
+        uncertain = claim_pending or (isinstance(exc, NativeError) and exc.execution_status == "unknown")
         return _deny(
             binding,
             {
                 "status": "denied",
-                "code": "claim_status_unknown" if claim_pending else "native_governance_unavailable",
-                "execution_status": "unknown" if claim_pending else "not_executed",
+                "code": "claim_status_unknown" if uncertain else "native_governance_unavailable",
+                "execution_status": "unknown" if uncertain else "not_executed",
                 "message": _UNAVAILABLE,
             },
         )
