@@ -1,0 +1,115 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Own native transaction tests sharing the existing EvidenceStore connection."""
+
+from dataclasses import replace
+
+import pytest
+
+from nemo_relay_nomos.repository import EvidenceStore, StoreError
+from nemo_relay_nomos.settings import Limits
+
+
+def entry(key="call-a", *, scope="session-a", state="CAPTURED", expires=1100, value=None):
+    return {
+        "kind": "call",
+        "key": key,
+        "scope": scope,
+        "state": state,
+        "value": {"marker": key} if value is None else value,
+        "created": 1000.0,
+        "expires": float(expires),
+        "critical": True,
+    }
+
+
+@pytest.fixture
+def store():
+    store = EvidenceStore(("agent", "council", "broker"), Limits())
+    yield store
+    store.close()
+
+
+def test_native_rows_use_existing_single_connection_and_detached_bytes(store):
+    connection = store.db
+    record = entry(value={"nested": ["original"]})
+    store.native_commit([record], [("call", "call-a", None)], now=1000)
+    record["value"]["nested"].clear()
+    held = store.native_get("call", "call-a", now=1001)
+    assert held["value"] == {"nested": ["original"]}
+    held["value"].clear()
+    assert store.native_get("call", "call-a", now=1001)["value"] == {"nested": ["original"]}
+    assert store.db is connection
+    assert connection.execute("PRAGMA database_list").fetchone()[2] == ""
+
+
+def test_atomic_compare_swap_rolls_back_every_write(store):
+    store.native_commit([entry()], [("call", "call-a", None)], now=1000)
+    with pytest.raises(StoreError, match="native_state_conflict"):
+        store.native_commit(
+            [entry("call-b"), entry(state="CLAIMED")],
+            [("call", "call-b", None), ("call", "call-a", "wrong-digest")],
+            now=1001,
+        )
+    assert store.native_get("call", "call-b", now=1001) is None
+    assert store.native_get("call", "call-a", now=1001)["state"] == "CAPTURED"
+
+
+def test_nonce_and_call_transition_commit_together_once(store):
+    store.native_commit([entry()], [("call", "call-a", None)], now=1000)
+    old = store.native_get("call", "call-a", now=1001)
+    store.native_commit(
+        [entry(state="CLAIMED")], [("call", "call-a", old["digest"])], now=1001, nonce=("writ-a", "01" * 32)
+    )
+    assert store.native_get("call", "call-a", now=1001)["state"] == "CLAIMED"
+    with pytest.raises(StoreError, match="writ_replayed"):
+        store.native_commit(
+            [entry("call-b")], [("call", "call-b", None)], now=1001, nonce=("writ-a", "01" * 32)
+        )
+    assert store.native_get("call", "call-b", now=1001) is None
+
+
+def test_retention_removes_private_content_but_preserves_replay_fences(store):
+    store.native_commit(
+        [entry(expires=1002)], [("call", "call-a", None)], now=1000, nonce=("writ-a", "01" * 32)
+    )
+    expired = store.native_get("call", "call-a", now=1003)
+    assert expired["value"] is None and expired["expired"] is True
+    assert store.native_scan("call", "session-a", now=1003) == []
+    with pytest.raises(StoreError, match="native_state_conflict"):
+        store.native_commit([entry()], [("call", "call-a", None)], now=1003)
+    assert not store.claim_writ("writ-a", "01" * 32)
+
+
+def test_quota_refusal_rolls_back_and_does_not_consume_nonce():
+    store = EvidenceStore(("agent", "council", "broker"), replace(Limits(), max_storage_bytes=4096))
+    try:
+        with pytest.raises(StoreError, match="storage_quota_exceeded"):
+            store.native_commit(
+                [entry(value={"oversize": "x" * 5000})],
+                [("call", "call-a", None)],
+                now=1000,
+                nonce=("writ-a", "01" * 32),
+            )
+        assert store.native_get("call", "call-a", now=1001) is None
+        assert store.claim_writ("writ-a", "01" * 32)
+    finally:
+        store.close()
+
+
+def test_integrity_failure_does_not_return_changed_content(store):
+    store.native_commit([entry()], [("call", "call-a", None)], now=1000)
+    store.db.execute("UPDATE native_state SET payload=?", (b'{"modified":true}',))
+    with pytest.raises(StoreError, match="native_integrity_failure"):
+        store.native_get("call", "call-a", now=1001)
+
+
+def test_native_quota_reserves_all_broker_frame_buffers():
+    store = EvidenceStore(("agent", "council", "broker"), replace(Limits(), max_storage_bytes=16 * 1048576))
+    try:
+        with pytest.raises(StoreError, match="storage_quota_exceeded"):
+            store.native_commit([entry()], [("call", "call-a", None)], now=1000)
+        assert store.native_get("call", "call-a", now=1001) is None
+    finally:
+        store.close()

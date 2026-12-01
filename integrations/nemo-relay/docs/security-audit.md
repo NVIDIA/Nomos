@@ -20,7 +20,7 @@ SPDX-License-Identifier: Apache-2.0
 > unchanged.
 >
 > **Paths:** the audit was run in the integration test bed, where the package lived under `plugins/nomos-plugin/`; in
-> this repository that directory is the root. Files it names outside that directory (`src/nri/…`, `scripts/lib.sh`)
+> this checkout the package is under `integrations/nemo-relay/`. Files it names outside that directory (`src/nri/…`, `scripts/lib.sh`)
 > belong to the test bed.
 
 - **Date:** 2026-10-12

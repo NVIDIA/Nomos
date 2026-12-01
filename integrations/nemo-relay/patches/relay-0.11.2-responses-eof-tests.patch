@@ -1,0 +1,75 @@
+--- a/tests/unit/codec/openai_responses_tests.rs
++++ b/tests/unit/codec/openai_responses_tests.rs
+@@ -1986,3 +1986,72 @@
+     };
+     assert!(custom_tool_message(&message).is_none());
+ }
++
++
++/// Buffering middleware sees EOF before the downstream collector receives any frame.
++#[tokio::test]
++async fn responses_completion_validation_precedes_downstream_collection() {
++    use futures_util::StreamExt;
++    for kind in ["response.completed", "response.failed", "response.incomplete"] {
++        let codec = OpenAIResponsesStreamingCodec::new();
++        let expected = vec![
++            json!({"type": "response.created", "response": {"id": "resp_buffer", "status": "in_progress"}}),
++            json!({"type": kind, "response": {"id": "resp_buffer", "status": kind.strip_prefix("response.").unwrap(), "output": []}}),
++        ];
++        let source = LlmJsonStream::new(tokio_stream::iter(expected.clone().into_iter().map(Ok)));
++        let buffered: Vec<_> = codec.validate_stream(source).collect().await;
++        assert_eq!(buffered.len(), expected.len());
++        let mut collector = codec.collector();
++        for (actual, expected_frame) in buffered.into_iter().zip(expected.iter()) {
++            let actual = actual.expect("terminal source must validate before collection");
++            assert_eq!(&actual, expected_frame);
++            collector(actual).unwrap();
++        }
++        assert_eq!(codec.finalizer()()["id"], "resp_buffer");
++    }
++}
++
++/// A terminal snapshot from an older source is not completion of a new source.
++#[tokio::test]
++async fn responses_completion_validation_does_not_share_collector_completion() {
++    use futures_util::StreamExt;
++    let codec = OpenAIResponsesStreamingCodec::new();
++    codec.collector()(json!({"type": "response.completed", "response": {"id": "old", "status": "completed"}})).unwrap();
++    let source = LlmJsonStream::new(tokio_stream::empty());
++    let results: Vec<_> = codec.validate_stream(source).collect().await;
++    assert_eq!(results.len(), 1);
++    assert!(matches!(&results[0], Err(crate::error::FlowError::Internal(message)) if message == "stream ended before its final response event"));
++}
++
++/// Missing or structurally malformed terminal data still fails exactly once.
++#[tokio::test]
++async fn responses_completion_validation_refuses_missing_terminal_before_collection() {
++    use futures_util::StreamExt;
++    for event in [
++        json!({"type": "response.created", "response": {"id": "resp_buffer"}}),
++        json!({"type": "response.completed"}),
++        json!({"type": "response.completed", "response": "malformed"}),
++    ] {
++        let codec = OpenAIResponsesStreamingCodec::new();
++        let source = LlmJsonStream::new(tokio_stream::iter(vec![Ok(event.clone())]));
++        let results: Vec<_> = codec.validate_stream(source).collect().await;
++        assert_eq!(results.len(), 2);
++        assert_eq!(results[0].as_ref().unwrap(), &event);
++        assert!(results[1].is_err());
++    }
++}
++
++/// Producer failures remain visible even after a terminal frame was observed.
++#[tokio::test]
++async fn responses_completion_validation_preserves_producer_error_after_terminal() {
++    use futures_util::StreamExt;
++    let codec = OpenAIResponsesStreamingCodec::new();
++    let terminal = json!({"type": "response.completed", "response": {"id": "resp_buffer", "status": "completed"}});
++    let source = LlmJsonStream::new(tokio_stream::iter(vec![
++        Ok(terminal.clone()), Err(crate::error::FlowError::Internal("producer failed".into())),
++    ]));
++    let results: Vec<_> = codec.validate_stream(source).collect().await;
++    assert_eq!(results.len(), 2);
++    assert_eq!(results[0].as_ref().unwrap(), &terminal);
++    assert!(matches!(&results[1], Err(crate::error::FlowError::Internal(message)) if message == "producer failed"));
++}

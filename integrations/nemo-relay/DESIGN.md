@@ -37,6 +37,10 @@ then governed by Nomos, with no application code changes:
    Conversations must never share evidence, the user request sent to the Council, or session state. Where the
    plugin cannot tell which conversation a call belongs to, it refuses rather than guesses.
 
+This design describes direct mode. The optional cooperative native route has a dedicated worker and broker.
+See the [operator guide](docs/native-governance-integrator.md) for broker and worker settings, readiness checks
+and the limits of native evidence.
+
 **Constraints:** Relay worker SDK `nemo-relay-plugin==0.11.2` (`grpc-v1`) · Nomos command-v1 and structured-tool-v2
 wire contracts (writ, `ExecutionResult`, `council_authorize`) · guarded calls sequential within a conversation, concurrent across
 conversations · POSIX only (`O_NOFOLLOW`) · no disk and no external service (SQLite `:memory:` in the worker).

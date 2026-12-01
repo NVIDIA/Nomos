@@ -111,13 +111,13 @@ the plugin's `certified_result` and `certified: true`):
 
 The `local` executor:
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._local` · lines 215–265](../../nemo_relay_nomos/writs.py#L215-L265)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._local` · lines 218–289](../../nemo_relay_nomos/writs.py#L218-L289)
 
 ```python
 async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
     if call.next_ is None:
         raise RuntimeError("a local executor needs the tool continuation")
-    annotation = None
+    annotation = framework_result = None
     try:
         result = await call.next_(call.arguments)
     except asyncio.CancelledError:
@@ -127,6 +127,23 @@ async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
     else:
         output = getattr(result, "result", result)
         annotation = getattr(result, "annotation", None)
+        if self.s.tool_result_format == "langchain" or (
+            self.s.tool_result_format == "auto"
+            and isinstance(output, dict)
+            and output.get("schema") == RELAY_RESULT_SCHEMA
+        ):
+            if not valid_continuation(output, call.tool_call_id):
+                out, record = self._outcome(
+                    call,
+                    "execution_unknown",
+                    "execution_unknown",
+                    writ_id=writ["writ_id"],
+                    execution="unknown",
+                    message="The tool returned an invalid Relay LangChain result after dispatch.",
+                )
+                return HandlerResult(out, record, annotation)
+            framework_result = output
+            output = framework_result["content"]
         try:
             encoded = canonical(output)
         except (TypeError, ValueError):  # not JSON: its repr, bounded the same way
@@ -134,7 +151,11 @@ async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
             encoded = canonical(output)
         if len(encoded) > self.s.limits.max_result_bytes:
             output = bounded(encoded.decode("utf-8", "replace"), self.s.limits.max_output_chars)
-        content = {"status": "executed", "output": output}
+        if framework_result is not None and framework_result["is_error"]:
+            error = output if isinstance(output, str) else canonical(output).decode()
+            content = {"status": "failed", "error": bounded(error, 2048)}
+        else:
+            content = {"status": "executed", "output": output}
     executed = content["status"] == "executed"
     result_fields = {"output": content["output"]} if executed else {"error": content["error"]}
     if self.signer is None:  # no signing key: the result is returned, never stored
@@ -144,7 +165,7 @@ async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
             writ_id=writ["writ_id"],
             **result_fields,
         )
-        return HandlerResult(out, None, annotation)
+        return HandlerResult(out, None, annotation, framework_result=framework_result)
     certified = self._certify_local(call, writ, content)
     record = self._plugin(
         call,
@@ -164,7 +185,7 @@ async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
         content_sha256=record["content_sha256"],
         **result_fields,
     )
-    return HandlerResult(out, record, annotation)
+    return HandlerResult(out, record, annotation, framework_result=framework_result)
 ```
 
 ### 🌐 Paired Nomos support required for a `local` tool
@@ -193,7 +214,7 @@ Single use, where the writ is consumed:
 
 Real ledger rows: [the evidence store](07-storage-and-recovery.md#writ_claims-the-plugins-nonce-ledger).
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 69–121](../../nemo_relay_nomos/writs.py#L69-L121)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 72–124](../../nemo_relay_nomos/writs.py#L72-L124)
 
 ```python
 async def handle(self, call: WritCall, encoded_writ: str, writ: dict) -> HandlerResult:
@@ -268,7 +289,7 @@ Configuration reserves the fields a custom handler will need:
 
 Today `validate()` reports `custom writ handlers are not implemented yet` and `register()` refuses. The interface:
 
-[`nemo_relay_nomos/writs.py` · `WritCall` · lines 37–48](../../nemo_relay_nomos/writs.py#L37-L48)
+[`nemo_relay_nomos/writs.py` · `WritCall` · lines 39–50](../../nemo_relay_nomos/writs.py#L39-L50)
 
 ```python
 @dataclass(frozen=True)
@@ -285,7 +306,7 @@ class WritCall:
     structured: StructuredToolCall | None = None  # exact held v2 operation and canonical argument bytes
 ```
 
-[`nemo_relay_nomos/writs.py` · `WritHandler` · lines 59–60](../../nemo_relay_nomos/writs.py#L59-L60)
+[`nemo_relay_nomos/writs.py` · `WritHandler` · lines 62–63](../../nemo_relay_nomos/writs.py#L62-L63)
 
 ```python
 class WritHandler(Protocol):

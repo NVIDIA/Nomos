@@ -2,3 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 include README.md DESIGN.md CHANGELOG.md LICENSE NOTICE relay-plugin.toml uv.lock
 recursive-include tests *.py
+include scripts/native_gates.py scripts/test.sh scripts/wheelhouse.sh
+include .ci/native-imports.toml .ci/coverage.toml
+include docs/native-*.md docs/langchain-relay-compatibility.md
+recursive-include patches *.patch

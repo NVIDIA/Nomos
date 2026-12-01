@@ -74,6 +74,12 @@ class EvidenceStore:
                 outcome BLOB, digest TEXT, created REAL NOT NULL, PRIMARY KEY (conversation, id));
             CREATE TABLE writ_claims (
                 nonce TEXT PRIMARY KEY, writ_id TEXT NOT NULL, claimed REAL NOT NULL);
+            CREATE TABLE native_state (
+                kind TEXT NOT NULL, id TEXT NOT NULL, scope TEXT NOT NULL,
+                state TEXT NOT NULL, payload BLOB, digest TEXT NOT NULL,
+                created REAL NOT NULL, expires REAL NOT NULL, critical INTEGER NOT NULL,
+                PRIMARY KEY(kind, id));
+            CREATE INDEX native_scope ON native_state(kind, scope);
         """)
 
     def close(self) -> None:
@@ -440,5 +446,134 @@ class EvidenceStore:
                 calls + extra_calls > self.limits.max_invocations * fraction
                 or count >= self.limits.max_records * fraction
                 or size + journal + reserve > self.limits.max_storage_bytes * fraction
+            ):
+                raise StoreError("storage_quota_exceeded")
+
+    # Native broker state uses this SAME connection, never a per-hook database.
+    # Every transition has an immutable expected digest and all writes/nonce
+    # insertion either commit together or roll back together.
+
+    def _native_purge(self, now: float) -> None:
+        self.db.execute("DELETE FROM native_state WHERE critical=0 AND expires<=?", (now,))
+        self.db.execute("UPDATE native_state SET payload=NULL WHERE expires<=?", (now,))
+
+    def native_get(self, kind: str, key: str, *, now: float) -> dict | None:
+        with self.db:
+            self._native_purge(now)
+            row = self.db.execute("SELECT * FROM native_state WHERE kind=? AND id=?", (kind, key)).fetchone()
+            if row is None:
+                return None
+            return self._native_row(row, now)
+
+    @staticmethod
+    def _native_row(row: sqlite3.Row, now: float) -> dict:
+        blob = row["payload"]
+        if blob is not None and sha256_hex(blob) != row["digest"]:
+            raise StoreError("native_integrity_failure")
+        return {
+            "kind": row["kind"],
+            "key": row["id"],
+            "scope": row["scope"],
+            "state": row["state"],
+            "value": None if blob is None else json.loads(blob),
+            "digest": row["digest"],
+            "created": row["created"],
+            "expires": row["expires"],
+            "critical": bool(row["critical"]),
+            "expired": now >= row["expires"],
+        }
+
+    def native_scan(self, kind: str, scope: str, *, now: float) -> list[dict]:
+        with self.db:
+            self._native_purge(now)
+            return [
+                self._native_row(row, now)
+                for row in self.db.execute(
+                    "SELECT * FROM native_state WHERE kind=? AND scope=? AND expires>? AND payload IS NOT NULL ORDER BY id",
+                    (kind, scope, now),
+                )
+            ]
+
+    def native_commit(
+        self,
+        writes: list[dict],
+        expected: list[tuple[str, str, str | None]],
+        *,
+        now: float,
+        nonce: tuple[str, str] | None = None,
+    ) -> None:
+        if self.db is None:
+            raise StoreError("native_store_closed")
+        if len({(item[0], item[1]) for item in expected}) != len(expected):
+            raise StoreError("native_state_conflict")
+        if {(item["kind"], item["key"]) for item in writes} != {(item[0], item[1]) for item in expected}:
+            raise StoreError("native_state_conflict")
+        if len({(item["kind"], item["key"]) for item in writes}) != len(writes):
+            raise StoreError("native_state_conflict")
+        with self.db:
+            self._native_purge(now)
+            for kind, key, digest in expected:
+                held = self.db.execute(
+                    "SELECT digest FROM native_state WHERE kind=? AND id=?", (kind, key)
+                ).fetchone()
+                if (held[0] if held else None) != digest:
+                    raise StoreError("native_state_conflict")
+            for item in writes:
+                blob = canonical(item["value"])
+                self.db.execute(
+                    "INSERT INTO native_state VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET "
+                    "scope=excluded.scope,state=excluded.state,payload=excluded.payload,digest=excluded.digest,"
+                    "expires=excluded.expires,critical=excluded.critical",
+                    (
+                        item["kind"],
+                        item["key"],
+                        item["scope"],
+                        item["state"],
+                        blob,
+                        sha256_hex(blob),
+                        item["created"],
+                        item["expires"],
+                        int(item["critical"]),
+                    ),
+                )
+            if nonce is not None:
+                writ_id, value = nonce
+                cursor = self.db.execute(
+                    "INSERT OR IGNORE INTO writ_claims VALUES(?,?,?)", (value, writ_id, now)
+                )
+                if cursor.rowcount != 1:
+                    raise StoreError("writ_replayed")
+            self._native_quota({item["scope"] for item in writes})
+
+    def _native_quota(self, scopes: set[str]) -> None:
+        for scope in [None, *sorted(scopes)]:
+            where, params, fraction = (
+                ("1", (), 1.0)
+                if scope is None
+                else ("scope=?", (scope,), self.limits.conversation_share_percent / 100)
+            )
+            count, calls, records, size, pending = self.db.execute(
+                "SELECT count(*),coalesce(sum(kind='call'),0),"
+                "coalesce(sum(kind='evidence' AND payload IS NOT NULL),0),"
+                "coalesce(sum(length(payload)),0),"
+                "coalesce(sum(kind='call' AND state IN ('AUTHORIZING','AUTHORIZED','CLAIMED','OUTCOME_UNKNOWN')),0) "
+                f"FROM native_state WHERE {where}",
+                params,
+            ).fetchone()
+            size += count * 1024 + pending * self.limits.reserve_bytes
+            if scope is None:
+                # Eight bounded broker request/reply pairs, including in-flight
+                # framing buffers, count against the SAME total storage budget.
+                size += 16 * 1048576
+                # Include direct records and nonce tombstones if this store is
+                # deliberately composed for both lanes; neither can evade caps.
+                size += self.db.execute("SELECT coalesce(sum(length(record)),0) FROM records").fetchone()[0]
+                size += self.db.execute("SELECT count(*)*256 FROM writ_claims").fetchone()[0]
+                calls += self.db.execute("SELECT count(*) FROM calls").fetchone()[0]
+            if (
+                count > self.limits.max_invocations * 8 * fraction
+                or calls > self.limits.max_invocations * fraction
+                or records > self.limits.max_records * fraction
+                or size > self.limits.max_storage_bytes * fraction
             ):
                 raise StoreError("storage_quota_exceeded")

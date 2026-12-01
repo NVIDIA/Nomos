@@ -1,0 +1,504 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""One authenticated Unix broker owning one injected native authority/store.
+
+The CLI composition root alone resolves protected files and loads a signing seed.
+Hooks connect to this process; they never create another database or broker.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+import re
+import signal
+import socket
+import stat
+import struct
+import sys
+import time
+import uuid
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+from . import native_contracts as c
+from .native_core import NativeCore
+from .native_rpc import _decode, _encode, _marshal, _read, _record, require_native_host
+from .nomos_client import McpCouncil
+from .repository import EvidenceStore
+from .settings import Settings
+from .signing import PluginSigner
+from .values import resolve
+
+
+def _refuse(code: str = "invalid_broker_protocol", *, uncertain: bool = False) -> c.NativeError:
+    return c.NativeError(
+        code, "unknown" if uncertain else "not_executed", "Native broker refused this operation"
+    )
+
+
+def _keys(value: Any, names: tuple[str, ...]) -> dict:
+    if type(value) is not dict or set(value) != set(names):
+        raise _refuse()
+    return value
+
+
+def _path(path: str, *, endpoint: bool = False) -> Path:
+    if (
+        not isinstance(path, str)
+        or not Path(path).is_absolute()
+        or (endpoint and len(path.encode("utf-8")) > 100)
+    ):
+        raise _refuse("invalid_native_configuration")
+    result = Path(path)
+    for parent in [result.parent, *result.parent.parents]:
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022:
+            raise _refuse("unsafe_native_directory")
+    parent_info = result.parent.lstat()
+    if parent_info.st_uid != os.getuid() or stat.S_IMODE(parent_info.st_mode) != 0o700:
+        raise _refuse("unsafe_native_directory")
+    return result
+
+
+def _file_reference(value: Any) -> str:
+    ref = _keys(value, ("file",))
+    path = ref["file"]
+    _path(path)
+    return path
+
+
+def _text_file(path: str) -> str:
+    _path(path)
+    value = resolve({"file": path}, field="native protected file")
+    if not isinstance(value, str) or not value.strip():
+        raise _refuse("invalid_native_configuration")
+    return value
+
+
+def _json_file(path: str) -> dict:
+    return _decode(_text_file(path).encode("utf-8"), c.NativeLimits())
+
+
+def _publish(path: str, value: dict) -> None:
+    target = _path(path)
+    if target.exists() or target.is_symlink():
+        raise _refuse("native_listening_file_exists")
+    temporary = target.parent / ("." + target.name + "." + uuid.uuid4().hex)
+    fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(
+                json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+            )
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            temporary.unlink()
+
+
+def _session_scope(session: c.SessionBinding, activation: str, epoch: str) -> None:
+    if session.activation_id != activation or session.epoch != epoch:
+        raise _refuse("rpc_activation_mismatch")
+
+
+async def _dispatch(core: NativeCore, method: str, payload: dict, activation: str, epoch: str) -> dict:
+    if method == "activation.open":
+        _keys(payload, ("spec", "capabilities"))
+        if activation or epoch:
+            raise _refuse("rpc_activation_mismatch")
+        return {
+            "activation": _marshal(
+                core.open_activation(
+                    _record(c.ActivationSpec, payload["spec"]),
+                    _record(c.CapabilityReport, payload["capabilities"]),
+                )
+            )
+        }
+    core._activation(activation)
+    if epoch != core.epoch:
+        raise _refuse("rpc_activation_mismatch")
+    if method == "session.bind":
+        _keys(payload, ("activation_id", "native_session_id", "native_agent_id", "route_id"))
+        if payload["activation_id"] != activation:
+            raise _refuse("rpc_activation_mismatch")
+        return {"binding": _marshal(core.bind_session(**payload))}
+    if method == "activation.close":
+        _keys(payload, ("activation_id", "reason"))
+        if payload["activation_id"] != activation or not isinstance(payload["reason"], str):
+            raise _refuse("rpc_activation_mismatch")
+        core.close_activation(**payload)
+        return {"closed": True}
+    if method == "request.open":
+        _keys(payload, ("binding", "schemas", "user_context"))
+        binding = _record(c.RequestBinding, payload["binding"])
+        _session_scope(binding.session, activation, epoch)
+        if not isinstance(payload["schemas"], list) or not isinstance(payload["user_context"], str):
+            raise _refuse()
+        return {
+            "request": _marshal(
+                core.open_request(
+                    binding,
+                    tuple(_record(c.ToolSchema, item) for item in payload["schemas"]),
+                    payload["user_context"],
+                )
+            )
+        }
+    if method == "request.cancel":
+        _keys(payload, ("request", "reason"))
+        request = _record(c.RequestHandle, payload["request"])
+        _session_scope(request.binding.session, activation, epoch)
+        if not isinstance(payload["reason"], str):
+            raise _refuse()
+        core.cancel_request(request, payload["reason"])
+        return {"cancelled": True}
+    if method == "intent.capture_batch":
+        _keys(payload, ("captures",))
+        if not isinstance(payload["captures"], list):
+            raise _refuse()
+        captures = tuple(_record(c.CapturedCall, item) for item in payload["captures"])
+        for capture in captures:
+            _session_scope(capture.key.request.session, activation, epoch)
+        return {"receipts": _marshal(core.capture_batch(captures))}
+    if method == "native.resolve":
+        _keys(payload, ("binding", "native_call_id"))
+        binding = _record(c.SessionBinding, payload["binding"])
+        _session_scope(binding, activation, epoch)
+        return {"binding": _marshal(core.resolve_native(binding, payload["native_call_id"]))}
+    if method in ("call.authorize", "call.claim"):
+        _keys(payload, ("invocation",) if method == "call.authorize" else ("permit_id", "invocation"))
+        invocation = _record(c.NativeInvocation, payload["invocation"])
+        _session_scope(invocation.native.session, activation, epoch)
+        _session_scope(invocation.call.request.session, activation, epoch)
+        if method == "call.authorize":
+            return {"decision": _marshal(await core.authorize(invocation))}
+        if not isinstance(payload["permit_id"], str):
+            raise _refuse()
+        return {"claim": _marshal(core.claim(payload["permit_id"], invocation))}
+    if method == "result.observe":
+        _keys(payload, ("observation",))
+        observation = _record(c.NativeObservation, payload["observation"])
+        _session_scope(observation.native.session, activation, epoch)
+        _session_scope(observation.call.request.session, activation, epoch)
+        return {"receipt": _marshal(core.observe(observation))}
+    if method == "evidence.catalog":
+        _keys(payload, ("binding", "visible_ids"))
+        binding = _record(c.SessionBinding, payload["binding"])
+        _session_scope(binding, activation, epoch)
+        if not isinstance(payload["visible_ids"], list) or not all(
+            isinstance(item, str) for item in payload["visible_ids"]
+        ):
+            raise _refuse()
+        return {"entries": _marshal(core.catalog(binding, tuple(payload["visible_ids"])))}
+    raise _refuse("rpc_method_denied")
+
+
+async def _serve(
+    core: NativeCore, config: c.BrokerConfig, stop: asyncio.Event, listening: Callable[[], None] | None
+) -> None:
+    require_native_host()
+    path = _path(config.socket_path, endpoint=True)
+    if path.exists() or path.is_symlink():
+        raise _refuse("native_socket_exists")
+    if (
+        type(config.expected_uid) is not int
+        or config.expected_uid != os.getuid()
+        or set(config.role_credentials) != {"supervisor", "relay", "native"}
+        or any(
+            type(value) is not bytes or not value or len(value) > 65536
+            for value in config.role_credentials.values()
+        )
+        or len(set(config.role_credentials.values())) != 3
+        or config.limits != core._s.limits
+    ):
+        raise _refuse("invalid_native_configuration")
+    active: set[asyncio.Task] = set()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        request_id = ""
+        method = ""
+        response: c.JsonObject
+        try:
+            async with asyncio.timeout(config.limits.rpc_seconds):
+                peer = writer.get_extra_info("socket")
+                if peer is None:
+                    raise _refuse("rpc_peer_denied")
+                _, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                if uid != config.expected_uid:
+                    raise _refuse("rpc_peer_denied")
+                request = await _read(reader, config.limits)
+                _keys(request, ("v", "id", "method", "activation", "epoch", "role", "payload", "auth"))
+                if (
+                    request["v"] != "nomos-native-rpc/v1"
+                    or not isinstance(request["id"], str)
+                    or not re.fullmatch("[0-9a-f]{32}", request["id"])
+                ):
+                    raise _refuse()
+                request_id = request["id"]
+                role, request_method = request["role"], request["method"]
+                if not isinstance(request_method, str):
+                    raise _refuse()
+                method = request_method
+                roles = {
+                    "supervisor": ("activation.open", "session.bind", "activation.close"),
+                    "relay": ("request.open", "request.cancel", "intent.capture_batch", "evidence.catalog"),
+                    "native": ("native.resolve", "call.authorize", "call.claim", "result.observe"),
+                }
+                if not isinstance(role, str) or role not in roles or method not in roles[role]:
+                    raise _refuse("rpc_role_denied")
+                if not isinstance(request["auth"], str):
+                    raise _refuse("rpc_auth_denied")
+                try:
+                    credential = base64.b64decode(request["auth"], validate=True)
+                except ValueError as exc:
+                    raise _refuse("rpc_auth_denied") from exc
+                if not hmac.compare_digest(credential, config.role_credentials[role]):
+                    raise _refuse("rpc_auth_denied")
+                if (
+                    not isinstance(request["activation"], str)
+                    or not isinstance(request["epoch"], str)
+                    or not isinstance(request["payload"], dict)
+                ):
+                    raise _refuse()
+                # Lifetime replay fence, containing neither credentials nor executable results.
+                replay_key = hashlib.sha256((role + ":" + request_id).encode()).hexdigest()
+                if core._get("rpc", replay_key, required=False) is not None:
+                    raise _refuse("rpc_replay_denied", uncertain=True)
+                core._commit(
+                    [
+                        core._change(
+                            "rpc",
+                            replay_key,
+                            request["activation"] or core.epoch,
+                            {"method": method, "request_id": request_id},
+                            "CONSUMED",
+                        )
+                    ]
+                )
+                result = await _dispatch(
+                    core, method, request["payload"], request["activation"], request["epoch"]
+                )
+                response = {
+                    "v": "nomos-native-rpc/v1",
+                    "id": request_id,
+                    "ok": True,
+                    "result": result,
+                    "error": None,
+                }
+        except asyncio.CancelledError:
+            raise
+        except c.NativeError as exc:
+            response = {
+                "v": "nomos-native-rpc/v1",
+                "id": request_id,
+                "ok": False,
+                "result": None,
+                "error": {"code": exc.code, "execution_status": exc.execution_status, "message": exc.message},
+            }
+        except Exception:
+            response = {
+                "v": "nomos-native-rpc/v1",
+                "id": request_id,
+                "ok": False,
+                "result": None,
+                "error": {
+                    "code": "internal_error",
+                    "execution_status": "unknown"
+                    if method in ("call.authorize", "call.claim", "result.observe")
+                    else "not_executed",
+                    "message": "Native broker operation failed",
+                },
+            }
+        try:
+            writer.write(_encode(response, config.limits))
+            await writer.drain()
+        except (OSError, c.NativeError):
+            # A claim already blocks its session until a correctly bound terminal
+            # observation; losing this reply can never regenerate permission.
+            pass
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+
+    def connected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # At most eight request/reply frame pairs (16 MiB at hard caps).
+        # Repository native quota permanently reserves this buffer allowance.
+        if len(active) >= 8:
+            writer.close()
+            return
+        task = asyncio.create_task(handle(reader, writer))
+        active.add(task)
+        task.add_done_callback(active.discard)
+
+    server = await asyncio.start_unix_server(connected, str(path), start_serving=False)
+    inode = path.lstat().st_ino
+    try:
+        path.chmod(0o600)
+        await server.start_serving()
+        if listening is not None:
+            listening()
+        await stop.wait()
+    finally:
+        server.close()
+        await server.wait_closed()
+        for task in tuple(active):
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+        if path.exists() and path.lstat().st_ino == inode:
+            path.unlink()
+
+
+async def serve_broker(core: NativeCore, config: c.BrokerConfig, stop: asyncio.Event) -> None:
+    await _serve(core, config, stop, None)
+
+
+class _CredentialCouncil:
+    """Attach protected agent auth at composition; all transport stays McpCouncil."""
+
+    def __init__(self, council: McpCouncil, auth_token: str) -> None:
+        self._council, self._auth_token = council, auth_token
+
+    async def authorize(self, **fields: Any) -> dict:
+        fields["auth_token"] = self._auth_token
+        return await self._council.authorize(**fields)
+
+    async def public_key(self, council_id: str) -> dict:
+        return await self._council.public_key(council_id)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run one private native governance broker")
+    parser.add_argument("--config")
+    args = parser.parse_args(argv)
+    store = None
+    listening_path = None
+    published_inode = None
+    try:
+        environment_path = os.environ.get("NOMOS_NATIVE_BROKER_CONFIG")
+        if bool(args.config) == bool(environment_path):
+            raise _refuse("invalid_native_configuration")
+        config = _json_file(args.config or environment_path)
+        _keys(
+            config,
+            (
+                "schema_version",
+                "kind",
+                "native_settings",
+                "council_settings_file",
+                "socket_path",
+                "expected_uid",
+                "role_credentials",
+                "listening_file",
+            ),
+        )
+        if (
+            type(config["schema_version"]) is not int
+            or config["schema_version"] != 1
+            or config["kind"] != "native-broker"
+        ):
+            raise _refuse("invalid_native_configuration")
+        settings = _record(c.NativeSettings, config["native_settings"])
+        raw = _json_file(_file_reference(config["council_settings_file"]))
+        if (raw.get("native") or {}).get("enabled", False):
+            raise _refuse("invalid_native_configuration")
+        for key in ("auth_token", "proxy_token"):
+            if key in raw.get("connection", {}):
+                _file_reference(raw["connection"][key])
+        _file_reference(raw["signing_key"])
+        council_settings = Settings.from_config(raw, environ={})
+        if (
+            council_settings.connection.agent_id != settings.agent_id
+            or council_settings.connection.council_id != settings.council_id
+            or council_settings.tool_call.subject != settings.subject
+            or council_settings.limits != settings.store_limits
+            or council_settings.trust.as_dict() != settings.trust
+        ):
+            raise _refuse("native_broker_settings_mismatch")
+        refs = _keys(config["role_credentials"], ("supervisor", "relay", "native"))
+        credentials = {role: _text_file(_file_reference(ref)).encode("utf-8") for role, ref in refs.items()}
+        seed = council_settings.signing_key
+        signer = PluginSigner(bytes.fromhex(seed)) if seed else None
+        instance = "broker_" + uuid.uuid4().hex
+        store = EvidenceStore((settings.agent_id, settings.council_id, instance), settings.store_limits)
+        secrets = [
+            council_settings.connection.auth_token,
+            council_settings.connection.proxy_token,
+            seed or "",
+        ]
+        secrets.extend(value.decode("utf-8") for value in credentials.values())
+        core = NativeCore(
+            settings,
+            store,
+            _CredentialCouncil(
+                McpCouncil(council_settings.connection), council_settings.connection.auth_token
+            ),
+            signer,
+            time.time,
+            lambda: uuid.uuid4().hex,
+            tuple(secrets),
+        )
+        broker_config = c.BrokerConfig(
+            config["socket_path"], config["expected_uid"], credentials, settings.limits
+        )
+        listening_path = _file_reference(config["listening_file"])
+        if Path(listening_path).exists() or Path(listening_path).is_symlink():
+            raise _refuse("native_listening_file_exists")
+
+        def notify() -> None:
+            nonlocal published_inode
+            _publish(
+                listening_path,
+                {
+                    "schema_version": 1,
+                    "kind": "native-broker-listening",
+                    "broker_instance_id": instance,
+                    "socket_path": broker_config.socket_path,
+                    "pid": os.getpid(),
+                },
+            )
+            published_inode = Path(listening_path).lstat().st_ino
+
+        async def run() -> None:
+            stop = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                loop.add_signal_handler(sig, stop.set)
+            try:
+                await _serve(core, broker_config, stop, notify)
+            finally:
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    loop.remove_signal_handler(sig)
+
+        asyncio.run(run())
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except Exception:
+        # No raw config, credentials, filenames, Council bodies or exception text.
+        sys.stderr.write(
+            '{"status":"denied","code":"native_broker_startup_refused","execution_status":"not_executed"}\n'
+        )
+        return 2
+    finally:
+        if store is not None:
+            store.close()
+        if listening_path and published_inode is not None:
+            with contextlib.suppress(FileNotFoundError):
+                target = Path(listening_path)
+                if target.lstat().st_ino == published_inode:
+                    target.unlink()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

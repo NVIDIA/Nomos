@@ -1,0 +1,88 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: NeMo Relay plugin
+
+"on":
+  pull_request:
+    paths:
+      - integrations/nemo-relay/**
+      - .github/workflows/nemo-relay.yml
+  push:
+    branches: [main, develop]
+    paths:
+      - integrations/nemo-relay/**
+      - .github/workflows/nemo-relay.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: integrations/nemo-relay
+
+jobs:
+  structure-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          version: "0.12.1"
+          enable-cache: false
+      - run: uv lock --check
+      - run: make lint native-gates
+      - name: Require paired module tests for pull request changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: uv run --frozen python scripts/native_gates.py modules --base "$BASE_SHA"
+      - run: make build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: nemo-relay-dist
+          path: integrations/nemo-relay/dist/
+          if-no-files-found: error
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          version: "0.12.1"
+          enable-cache: false
+      - name: Create a private directory for native test sockets and manifests
+        # /run is short and root-owned on the hosted Linux VM. The fixtures
+        # reject group-writable ancestors, which can include the runner home.
+        run: |
+          native_root=$(sudo mktemp -d /run/nr.XXXXXXXX)
+          sudo chown "$(id -u):$(id -g)" "$native_root"
+          echo "NOMOS_NATIVE_TEST_ROOT=$native_root" >> "$GITHUB_ENV"
+      - run: uv sync --locked
+      - run: make test-native-modules test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: nemo-relay-coverage-${{ matrix.python }}
+          path: |
+            integrations/nemo-relay/.cache/coverage.xml
+            integrations/nemo-relay/.cache/coverage.json
+            integrations/nemo-relay/.cache/coverage-native_*.json
+          include-hidden-files: true

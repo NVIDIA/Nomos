@@ -33,6 +33,11 @@ dependencies = [
   "nemo-relay-plugin==0.11.2",
 ]
 
+[project.scripts]
+nomos-native-broker = "nemo_relay_nomos.native_broker:main"
+nomos-native-codex = "nemo_relay_nomos.native_codex:codex_main"
+nomos-native-claude = "nemo_relay_nomos.native_claude:claude_main"
+
 [project.urls]
 Repository = "https://github.com/NVIDIA/Nomos"
 Documentation = "https://github.com/NVIDIA/Nomos/tree/main/integrations/nemo-relay/docs/architecture"
@@ -72,7 +77,7 @@ branch = true
 source = ["nemo_relay_nomos"]
 
 [tool.coverage.report]
-# The floor `make test` enforces. worker.py runs only inside Relay's worker process, which is not measured.
+# Minimum branch-inclusive coverage for the offline suite.
 fail_under = 90
 show_missing = true
 skip_covered = true
@@ -83,7 +88,7 @@ where = ["."]
 include = ["nemo_relay_nomos"]
 
 [tool.setuptools.package-data]
-nemo_relay_nomos = ["config.schema.json"]
+nemo_relay_nomos = ["config.schema.json", "harnesses.example.toml", "native-config.example.toml"]
 
 [tool.ruff]
 line-length = 110

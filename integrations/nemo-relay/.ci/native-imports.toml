@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Allowed direct imports within nemo_relay_nomos. Cycles are rejected.
+[dependencies]
+__init__ = ["plugin"]
+langchain_result = ["wire"]
+llm_request = []
+native_broker = ["native_contracts", "native_core", "native_rpc", "nomos_client", "repository", "settings", "signing", "values"]
+native_claude = ["native_contracts", "native_rpc", "values"]
+native_codec = ["llm_request", "native_contracts", "tool_call", "wire"]
+native_codex = ["native_contracts", "native_rpc", "values"]
+native_contracts = ["settings", "values"]
+native_core = ["llm_request", "native_contracts", "nomos_client", "repository", "signing", "tool_call", "values", "verify", "wire"]
+native_relay = ["llm_request", "native_codec", "native_contracts", "wire"]
+native_rpc = ["native_contracts"]
+nomos_client = ["settings"]
+plugin = ["langchain_result", "llm_request", "native_contracts", "native_relay", "nomos_client", "records", "repository", "settings", "signing", "tool_call", "verify", "wire", "writs"]
+records = ["signing", "wire"]
+repository = ["records", "settings", "wire"]
+settings = ["tool_call", "values"]
+signing = ["wire"]
+tool_call = ["wire"]
+values = []
+verify = ["wire"]
+wire = []
+worker = ["llm_request", "native_contracts", "native_relay", "native_rpc", "plugin", "values", "wire"]
+writs = ["langchain_result", "nomos_client", "records", "repository", "settings", "signing", "tool_call", "verify", "wire"]
+
+# Only these modules may import a particular external package.
+[vendor_allowlist]
+cryptography = ["signing", "verify"]
+httpx = ["nomos_client"]
+mcp = ["nomos_client"]
+jsonschema = ["settings", "verify"]
+nemo_relay = ["native_relay"]
+nemo_relay_plugin = ["native_relay", "plugin", "worker"]
+sqlite3 = ["plugin", "repository"]
+
+# The plugin catches SQLite exceptions. Only the repository may use the SQL API.
+[allowed_symbols.plugin]
+sqlite3 = ["Error"]
+
+# Runtime configuration may only be read by an entrypoint.
+[environment_readers]
+native_broker = ["main"]
+native_claude = ["claude_main"]
+native_codex = ["codex_main"]
+worker = ["main"]
