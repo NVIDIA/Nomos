@@ -47,7 +47,7 @@ patched:   nemo_relay 0.10.0 | codec path, 2 guarded tools: run_shell requires n
 Formatted with `rustfmt` (edition 2024). Not yet run: `cargo clippy` and the Gemini and Responses codecs, which use
 their own tool patchers and are not changed.
 
-Re-verified on 2026-10-12 against the **0.10.0 release tag** (`494018ac`), the version the plugin targets. The patch
+Re-verified on 2026-10-12 against the **0.10.0 release tag** (`494018ac`), the version the archived patch targeted. The patch
 applies cleanly (`git apply --check`), and:
 
 ```text
