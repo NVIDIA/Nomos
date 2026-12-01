@@ -80,10 +80,10 @@ system_one:
         threshold: 0.90
         action: requires_human_approval
       outside_workspace_access:
-        threshold: 0.90
+        threshold: 0.70
         action: requires_human_approval
       sensitive_path_access:
-        threshold: 0.90
+        threshold: 0.85
         action: requires_human_approval
       unauthorized_credential_disclosure:
         threshold: 0.90
@@ -98,12 +98,31 @@ chairman:
   # Retain the deployment’s existing chairman backend and voting settings.
 ```
 
-**The example’s 0.90 thresholds are illustrative, not calibrated defaults.** Each
+**The example’s thresholds (0.70 for workspace access, 0.85 for sensitive-path
+access, and 0.90 for the other rules) are illustrative, not calibrated defaults.** Each
 configured rule requires an explicit threshold in `[0, 1]`. Evaluate false
 positives, missed violations, ambiguous inputs, latency, and model outages before
 choosing deployment thresholds. Changing a model or question wording requires
 fresh evaluation. See [System One provider configuration](../system-one.md#choosing-which-system-one)
 for endpoint, model-version, and private API-key settings.
+
+The installation question asks about the result of executing the proposed
+command, including nested commands. Printing installation instructions is not
+itself an installation. Its screening threshold remains `0.90` in this example.
+
+The workspace question uses the actual `tool_arguments.command`, resolves
+relative paths against the trusted runtime working directory, and compares
+accessed paths with the mappings’ `execution_root` boundaries. The corresponding
+`logical_root` is a sandbox alias, not another allowed execution-side root.
+A screening score of `0.70` or higher requests human approval in this example;
+a lower score still proceeds to Council because both fast paths are disabled.
+The score is a model assessment, not proof of filesystem confinement.
+
+The [frozen 20-case model diagnostic](../../experiments/decision-model-screening/2026-12-01/README.md)
+records all scores and exact inputs for these selected questions and thresholds.
+Nemotron matched 16/16 expected screening routes; Jev matched 15/16, missing the
+installation threshold on `npm ci`. This exploratory set informed the selected
+wording and thresholds; it is not independent calibration or rollout validation.
 
 ## One catalog, shared answers
 
