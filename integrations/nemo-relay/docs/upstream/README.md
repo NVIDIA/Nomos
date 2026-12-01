@@ -5,10 +5,14 @@ SPDX-License-Identifier: Apache-2.0
 
 # Proposed upstream patches (not applied)
 
-Direct mode uses the stock NeMo Relay 0.11.2 SDK and host. The patch below records a historical Relay 0.10
-codec fix. Native OpenAI Responses streaming has a separate [0.11.2 compatibility build](../native-relay-compatibility.md).
+The [bundle manifest](../../relay-plugin.toml) accepts Relay hosts in the range
+`>=0.11.2,<0.12`. The [Python package](../../pyproject.toml) pins the worker SDK to
+`nemo-relay-plugin==0.11.2`. The tests use the 0.11.2 host bindings and CLI.
+Direct mode works with the stock host. See the [LangChain error-status patch](../langchain-relay-compatibility.md)
+for provider error flags and the [native Responses compatibility build](../native-relay-compatibility.md)
+for native streaming.
 
-The archived patch:
+The archived Relay 0.10 codec patch:
 
 - applies cleanly to the named upstream commit (`git apply --check`);
 - was verified in a scratch `git worktree` of the upstream repository, never in a checked-in copy;
@@ -44,7 +48,7 @@ patched:   nemo_relay 0.10.0 | codec path, 2 guarded tools: run_shell requires n
 Formatted with `rustfmt` (edition 2024). Not yet run: `cargo clippy` and the Gemini and Responses codecs, which use
 their own tool patchers and are not changed.
 
-Re-verified on 2026-10-12 against the **0.10.0 release tag** (`494018ac`), the original target version. The patch
+Re-verified on 2026-10-12 against the **0.10.0 release tag** (`494018ac`), the version the archived patch targeted. The patch
 applies cleanly (`git apply --check`), and:
 
 ```text
