@@ -260,3 +260,12 @@ symlink resolution, changed files, or an unknown destination may require facts
 the model does not have. These questions do not replace runtime confinement,
 credential controls, network enforcement, or the application’s verification of
 the final action.
+
+
+### Attribution in authorization responses
+
+Enforced screening outcomes include informational `policy` feedback with
+`source: decision_model`, the returned `reason`, and matched `question_ids`.
+An OPA outcome instead reports `source: opa` and its configured `policy_id`.
+These labels explain the decision; only the existing top-level `status` controls
+routing. Shadow findings remain audit observations and do not request approval.

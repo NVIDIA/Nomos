@@ -142,6 +142,12 @@ async def test_authorization_stops_before_council_or_writ(tmp_path, monkeypatch,
     try:
         result = await service.authorize(_request())
         assert result.status == expected
+        assert result.policy.source == "decision_model"
+        assert result.policy.policy_id is None
+        assert result.policy.reason == result.error
+        assert set(result.policy.question_ids) == {
+            key for key, score in scores.items() if score >= 0.8
+        }
         assert result.writ is None
         assert len(client.calls) == 1
         assert service.council.get_workflow(result.decision_id) is None
