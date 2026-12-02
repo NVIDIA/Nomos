@@ -636,3 +636,27 @@ opa test policies/intent_filter.rego policies/intent_filter_test.rego
 Without `NOMOS_TEST_OPA_BINARY`, Python tests requiring the external Rego engine
 are explicitly skipped. The bundled policy and its Kubernetes chart copy must
 remain identical.
+
+
+### Explain a policy outcome to the caller
+
+OPA denials and human-approval requirements include service-owned attribution:
+
+```json
+{
+  "status": "requires_human_approval",
+  "policy": {
+    "source": "opa",
+    "policy_id": "local-bash",
+    "reason": "Human approval required by OPA policy: Deletion requires human approval.",
+    "question_ids": []
+  }
+}
+```
+
+The reason comes from the matched Rego rules. `policy_id` identifies the
+configured policy, not an individual rule. This metadata explains the outcome;
+it does not grant permission or replace the top-level `status`. Clients should
+use a generic Nomos label for older responses without attribution, rather than
+infer a source from prose. Decision-model screening uses `source: decision_model`
+and matched question IDs instead of an OPA policy identifier.

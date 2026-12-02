@@ -828,6 +828,19 @@ _DENIAL_RETRY_GUIDANCE = (
 )
 
 
+class PolicyFeedback(BaseModel):
+    """Service-owned explanation for a policy outcome, never execution authority.
+
+    OPA names its configured policy; decision-model screening names the matched
+    questions. Consumers must not infer either source by parsing reason text.
+    """
+
+    source: Literal["opa", "decision_model"]
+    reason: str
+    policy_id: str | None = None
+    question_ids: list[str] = Field(default_factory=list)
+
+
 class AuthorizeOutput(_LoadSheddingOutput):
     """Output for council_authorize."""
 
@@ -847,6 +860,9 @@ class AuthorizeOutput(_LoadSheddingOutput):
     )
     writ_id: str = Field(default="", description="Writ ID for status checking")
     decision_id: str = Field(default="", description="Intent/decision ID")
+    policy: PolicyFeedback | None = Field(
+        default=None, description="Informational attribution for a policy outcome"
+    )
     guidance: list[str] = Field(
         default_factory=list,
         description="Council or policy guidance when authorization does not approve",
@@ -4690,6 +4706,9 @@ class CouncilService:
                 status=outcome,
                 decision_id=intent.intent_id,
                 error=policy_message,
+                policy=PolicyFeedback(
+                    source="opa", policy_id=self._settings.opa.policy_id, reason=policy_message
+                ),
                 guidance=self._opa_denial_guidance(opa_decision),
             )
 
