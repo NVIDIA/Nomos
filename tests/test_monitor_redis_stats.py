@@ -48,6 +48,31 @@ async def test_ingest_record_builds_completion_and_outcome():
 
 
 @pytest.mark.asyncio
+async def test_unverified_caller_does_not_change_authenticated_agent_totals():
+    reg = MetricsRegistry(window_seconds=60.0)
+    now = 1_000_000.0
+    approved = _rec("council_authorize", "approved", 50.0)
+    approved.update(agent_id="agent-1", agent_authenticated=True, decision={})
+    refused = _rec("council_authorize", "error", 5.0)
+    refused.update(agent_id="agent-1", agent_authenticated=False, intent_id="", error_class="auth")
+    await reg.ingest_council_record(approved, entry_ts=now)
+    await reg.ingest_council_record(refused, entry_ts=now + 1)
+
+    snapshot = (await reg.snapshot(now=now + 1)).to_dict()
+    assert snapshot["by_agent_total"] == {"agent-1": 1}
+    assert snapshot["by_agent"] == {"agent-1": 1}
+    agent = snapshot["agent_activity"]["agent-1"]
+    assert agent["last_seen_ms"] == int(now * 1000)
+    assert agent["error_total"] == 0
+    assert snapshot["completed_total"] == 2
+    assert snapshot["error_total"] == 1
+    recent = await reg.recent(now=now + 1, limit=2)
+    assert recent[0].request is not None
+    assert recent[0].request.agent_id == "agent-1"
+    assert recent[0].request.agent_authenticated is False
+
+
+@pytest.mark.asyncio
 async def test_window_excludes_old_entries():
     reg = MetricsRegistry(window_seconds=60.0)
     now = 1_000_000.0
