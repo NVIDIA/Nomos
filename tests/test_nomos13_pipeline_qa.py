@@ -740,28 +740,33 @@ async def test_p05_registry_reload_removal_invalid_and_inflight_snapshots(harnes
     path = tmp_path / "catalog-pipeline_qa.yaml"
     write_catalog(path, [definition()])
     registry = CouncilRegistry(load_council_catalog(str(path)), catalog_path=path)
-    old = await registry.get("qa_a")
-    write_catalog(path, [definition(maximum=1, marker=MARK_A + "_REV2")])
-    new = await registry.get("qa_a")
-    assert new is not old
-    result = await new.authorize(authorize_request(tool_call()))
-    assert result.status == "error" and not result.writ
-    assert not harness.opa_calls and not harness.backend.calls and not harness.mint_calls
-    old_ok = await old.authorize(authorize_request(tool_call()))
-    assert old_ok.status == "approved"
-    assert harness.opa_calls[-1]["council"]["tools"] == [definition()]
-    harness.clear()
-    write_catalog(path, [])
-    removed = await registry.get("qa_a")
-    assert (
-        await removed.authorize(authorize_request(tool_call(args=arguments(limit=1))))
-    ).status == "error"
-    assert not harness.opa_calls and not harness.backend.calls and not harness.mint_calls
-    write_catalog(path, None)
-    with pytest.raises((ValueError, RuntimeError)):
-        await registry.get("qa_a")
-    # An invalid acquisition cannot destroy an already held snapshot.
-    assert (await old.authorize(authorize_request(tool_call()))).status == "approved"
+    try:
+        # The original request owns its service lease while reloads select newer snapshots.
+        async with registry.request_scope():
+            old = await registry.get("qa_a")
+            write_catalog(path, [definition(maximum=1, marker=MARK_A + "_REV2")])
+            new = await registry.get("qa_a")
+            assert new is not old
+            result = await new.authorize(authorize_request(tool_call()))
+            assert result.status == "error" and not result.writ
+            assert not harness.opa_calls and not harness.backend.calls and not harness.mint_calls
+            old_ok = await old.authorize(authorize_request(tool_call()))
+            assert old_ok.status == "approved"
+            assert harness.opa_calls[-1]["council"]["tools"] == [definition()]
+            harness.clear()
+            write_catalog(path, [])
+            removed = await registry.get("qa_a")
+            assert (
+                await removed.authorize(authorize_request(tool_call(args=arguments(limit=1))))
+            ).status == "error"
+            assert not harness.opa_calls and not harness.backend.calls and not harness.mint_calls
+            write_catalog(path, None)
+            with pytest.raises((ValueError, RuntimeError)):
+                await registry.get("qa_a")
+            # An invalid acquisition cannot destroy an already held snapshot.
+            assert (await old.authorize(authorize_request(tool_call()))).status == "approved"
+    finally:
+        await registry.aclose()
 
 
 @pytest.mark.asyncio
