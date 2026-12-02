@@ -17,6 +17,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from .langchain_result import SCHEMA as RELAY_RESULT_SCHEMA
+from .langchain_result import valid_continuation
 from .nomos_client import Executor
 from .records import executor_record, executor_signer, plugin_record, response
 from .repository import EvidenceStore
@@ -54,6 +56,7 @@ class HandlerResult:
     record: dict | None  # stored evidence for this response; None when the plugin has no signing key
     annotation: dict | None = None  # extra host-only annotation (e.g. the local tool's own)
     writ_valid: bool = True  # False when the writ was refused before dispatch
+    framework_result: dict | None = None  # opaque host result, separate from model and Council evidence
 
 
 class WritHandler(Protocol):
@@ -215,7 +218,7 @@ class DefaultWritHandler:
     async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
         if call.next_ is None:
             raise RuntimeError("a local executor needs the tool continuation")
-        annotation = None
+        annotation = framework_result = None
         try:
             result = await call.next_(call.arguments)
         except asyncio.CancelledError:
@@ -225,6 +228,23 @@ class DefaultWritHandler:
         else:
             output = getattr(result, "result", result)
             annotation = getattr(result, "annotation", None)
+            if self.s.tool_result_format == "langchain" or (
+                self.s.tool_result_format == "auto"
+                and isinstance(output, dict)
+                and output.get("schema") == RELAY_RESULT_SCHEMA
+            ):
+                if not valid_continuation(output, call.tool_call_id):
+                    out, record = self._outcome(
+                        call,
+                        "execution_unknown",
+                        "execution_unknown",
+                        writ_id=writ["writ_id"],
+                        execution="unknown",
+                        message="The tool returned an invalid Relay LangChain result after dispatch.",
+                    )
+                    return HandlerResult(out, record, annotation)
+                framework_result = output
+                output = framework_result["content"]
             try:
                 encoded = canonical(output)
             except (TypeError, ValueError):  # not JSON: its repr, bounded the same way
@@ -232,7 +252,11 @@ class DefaultWritHandler:
                 encoded = canonical(output)
             if len(encoded) > self.s.limits.max_result_bytes:
                 output = bounded(encoded.decode("utf-8", "replace"), self.s.limits.max_output_chars)
-            content = {"status": "executed", "output": output}
+            if framework_result is not None and framework_result["is_error"]:
+                error = output if isinstance(output, str) else canonical(output).decode()
+                content = {"status": "failed", "error": bounded(error, 2048)}
+            else:
+                content = {"status": "executed", "output": output}
         executed = content["status"] == "executed"
         result_fields = {"output": content["output"]} if executed else {"error": content["error"]}
         if self.signer is None:  # no signing key: the result is returned, never stored
@@ -242,7 +266,7 @@ class DefaultWritHandler:
                 writ_id=writ["writ_id"],
                 **result_fields,
             )
-            return HandlerResult(out, None, annotation)
+            return HandlerResult(out, None, annotation, framework_result=framework_result)
         certified = self._certify_local(call, writ, content)
         record = self._plugin(
             call,
@@ -262,7 +286,7 @@ class DefaultWritHandler:
             content_sha256=record["content_sha256"],
             **result_fields,
         )
-        return HandlerResult(out, record, annotation)
+        return HandlerResult(out, record, annotation, framework_result=framework_result)
 
     def _certify_local(self, call: WritCall, writ: dict, content: dict) -> dict:
         """The local result as an ExecutionResult signed with signing_key, bound to the verified writ ``writ``.

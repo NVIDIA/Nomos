@@ -7,7 +7,8 @@ SPDX-License-Identifier: Apache-2.0
 
 [← Architecture index](README.md) · previous: [Testing](09-testing.md)
 
-What, why, and what removes it.
+What, why, and what removes it. These rows describe default direct mode.
+The dedicated cooperative native route has additional [native profile and readiness limits](../native-governance-integrator.md).
 
 | # | Limit | Why | What removes it |
 |---|---|---|---|

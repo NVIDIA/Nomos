@@ -23,7 +23,7 @@ import json
 import re
 import sqlite3
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from typing import Any
 
@@ -35,6 +35,7 @@ from nemo_relay_plugin import (
     WorkerPlugin,
 )
 
+from .langchain_result import project
 from .llm_request import (
     MAX_CITATIONS,
     TEACH_TURN,
@@ -46,6 +47,8 @@ from .llm_request import (
     teach_nomos,
     transcript_ids,
 )
+from .native_contracts import RegistrationManifest
+from .native_relay import NativeRelayAdapter, register_native_relay
 from .nomos_client import Council, Executor, HttpExecutor, McpCouncil
 from .records import catalog_entry, citation, integrity_ok, plugin_record, response
 from .repository import EvidenceStore, StoreError, Turn
@@ -121,8 +124,13 @@ class NomosPlugin(WorkerPlugin):
         executor: Executor | None = None,
         store: EvidenceStore | None = None,
         environ: Mapping[str, str] | None = None,
+        native_adapter_factory: Callable[[Settings], NativeRelayAdapter] | None = None,
+        native_registration_callback: Callable[[Settings, RegistrationManifest], None] | None = None,
     ):
         self._council, self._executor, self.store, self.environ = council, executor, store, environ
+        self._native_adapter_factory = native_adapter_factory
+        self._native_registration_callback = native_registration_callback
+        self._native_adapter: NativeRelayAdapter | None = None
         self.settings: Settings | None = None
         self.signer: PluginSigner | None = None
         self.handler: WritHandler | None = None
@@ -205,6 +213,20 @@ class NomosPlugin(WorkerPlugin):
         if problems:
             raise ValueError(f"{problems[0].field}: {problems[0].message}")
         s = self.settings = Settings.from_config(plugin_config, environ=self.environ)
+        if s.native.enabled:
+            if self._native_adapter_factory is None:
+                raise ValueError("native adapter factory is required for dedicated native worker")
+            if self.store is not None or self._council is not None or self._executor is not None:
+                raise ValueError("native worker cannot share direct execution state")
+            self._native_adapter = self._native_adapter_factory(s)
+            registration = register_native_relay(context, self._native_adapter)
+            context.register_tool_execution_intercept(
+                "authorize-execution", self.h3, priority=EXECUTION_PRIORITY
+            )
+            context.register_scope_sanitize_end_guardrail("export-annotation", sanitize_exported_annotation)
+            if self._native_registration_callback is not None:
+                self._native_registration_callback(s, registration)
+            return
         owner = (s.connection.agent_id, s.connection.council_id, s.session.id)
         if self.store is None:
             self.store = EvidenceStore(owner, s.limits)
@@ -283,6 +305,8 @@ class NomosPlugin(WorkerPlugin):
     # ── H3: the tool call ────────────────────────────────────────────────
 
     async def h3(self, ctx: Any, next_: Any) -> ToolExecutionInterceptOutcome:
+        if self._native_adapter is not None:
+            return self._out(ctx, response("unsupported_native_path", execution="not_executed"))
         if not self.settings.guard.matches(ctx.tool_name):
             inner = await next_.call(ctx.args)
             return ToolExecutionInterceptOutcome(inner.result, annotation=inner.annotation)
@@ -314,7 +338,7 @@ class NomosPlugin(WorkerPlugin):
                 None,
             )
         trace["timings_ms"]["total"] = (time.monotonic() - started) * 1000
-        return self._out(out, trace=trace, extra=extra)
+        return self._out(ctx, out, trace=trace, extra=extra)
 
     async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
         s, store = self.settings, self.store
@@ -505,6 +529,20 @@ class NomosPlugin(WorkerPlugin):
             store.mark_citations(ids, "accepted")
             store.set_denials(conversation, 0)
         out = {**result.response, "decision_id": decision.get("decision_id")}
+        framework = result.framework_result
+        if framework is not None:
+            # Cache only portable, bounded JSON. A call-local object belongs to the
+            # host codec instance that produced it. A retry still gets the receipt.
+            live = {**out, "_langchain_result": framework}
+            replay = {**out, "_langchain_result": None}
+            if (
+                framework["cache"]["replayable"]
+                and len(canonical(framework)) <= s.limits.max_result_bytes
+                and len(canonical(live)) + len(canonical(result.record)) <= s.limits.reserve_bytes
+            ):
+                replay = live
+            store.finish(conversation, call_id, replay, result.record)
+            return live, result.annotation
         store.finish(conversation, call_id, out, result.record)
         return out, result.annotation
 
@@ -724,8 +762,9 @@ class NomosPlugin(WorkerPlugin):
         self.store.finish(conversation, ctx.tool_call_id, out, record)
         return out
 
-    @staticmethod
-    def _out(result: dict, *, trace: dict | None = None, extra: Any = None) -> ToolExecutionInterceptOutcome:
+    def _out(
+        self, ctx: Any, result: dict, *, trace: dict | None = None, extra: Any = None
+    ) -> ToolExecutionInterceptOutcome:
         """The tool result plus a host-only ``nomos`` annotation (never shown to the model)."""
         nomos = {k: result[k] for k in _ANNOTATED_KEYS if k in result}
         if trace:
@@ -734,6 +773,17 @@ class NomosPlugin(WorkerPlugin):
         annotation = {"nomos": nomos}
         if extra is not None:
             annotation["tool"] = extra
+        if self.settings is not None and self._native_adapter is None:
+            mode = self.settings.tool_result_format
+            if "_langchain_result" in result or mode == "langchain":
+                result = dict(result)
+                original = result.pop("_langchain_result", None)
+                result = project(result, ctx.tool_call_id, ctx.tool_name, original)
+            elif mode == "auto" and "output" not in result:
+                # A successful plain local callback returned its own output. For refusals, remote
+                # execution and exceptions there is no callback value to identify the host's codec.
+                # Retain the JSON receipt fields and add the representation a typed host decodes.
+                result = {**result, **project(result, ctx.tool_call_id, ctx.tool_name, None)}
         return ToolExecutionInterceptOutcome(result, annotation=annotation)
 
 

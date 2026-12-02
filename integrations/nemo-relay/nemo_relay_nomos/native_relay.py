@@ -1,0 +1,800 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Native-route Relay boundary: capture privately before releasing cleaned JSON."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import inspect
+from collections.abc import AsyncIterator, Callable
+from copy import deepcopy
+from enum import Enum
+from typing import Any, cast
+from weakref import WeakValueDictionary
+
+from .llm_request import render_message, transcript_ids
+from .native_codec import (
+    ResponseCodec,
+    array,
+    bind_schema_token,
+    identifier,
+    json_bytes,
+    namespace_members,
+    obj,
+    prepare_tools,
+    refuse,
+    response_identities,
+    schema_inventory,
+    source_digest,
+)
+from .native_contracts import (
+    Api,
+    AugmentedRequest,
+    BindingResolver,
+    BrokerPort,
+    ExcludedToolOffer,
+    JsonObject,
+    ModelRequest,
+    NativeError,
+    NativeLimits,
+    ProviderFrame,
+    ProviderResponse,
+    RegistrationManifest,
+    RelayPolicy,
+    RelayRegistrationPort,
+    RequestBinding,
+    RequestHandle,
+)
+from .wire import canonical, sha256_hex
+
+
+def _record(value: Any) -> JsonObject:
+    return cast(JsonObject, dataclasses.asdict(value))
+
+
+def _exact(value: Any, fields: set[str]) -> dict:
+    value = obj(value)
+    if set(value) != fields:
+        raise refuse("broker_protocol_error")
+    return value
+
+
+def _request_handle(value: Any, binding: RequestBinding) -> RequestHandle:
+    value = _exact(value, {"binding", "turn_token", "schemas_sha256", "policy_sha256", "context_sha256"})
+    if value["binding"] != _record(binding):
+        raise refuse("broker_protocol_error")
+    token = identifier(value["turn_token"])
+    if len(token) != 35 or not token.startswith("nt_") or any(c not in "0123456789abcdef" for c in token[3:]):
+        raise refuse("broker_protocol_error")
+    for key in ("schemas_sha256", "policy_sha256", "context_sha256"):
+        digest = value[key]
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)
+        ):
+            raise refuse("broker_protocol_error")
+    return RequestHandle(
+        binding, token, value["schemas_sha256"], value["policy_sha256"], value["context_sha256"]
+    )
+
+
+def _user_text(body: JsonObject, api: Api) -> str:
+    if api == "openai_responses" and isinstance(body.get("input"), str):
+        return cast(str, body["input"])
+    messages = array(body.get("input" if api == "openai_responses" else "messages", []))
+    for message in reversed(messages):
+        message = obj(message)
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+        texts = []
+        if isinstance(content, list):
+            for block in content:
+                block = obj(block)
+                if block.get("type") in ("text", "input_text") and isinstance(block.get("text"), str):
+                    texts.append(block["text"])
+        return "\n".join(texts) if texts else "[non-text user content]"
+    return ""
+
+
+def _instruct(body: JsonObject, api: Api, text: str) -> None:
+    if api == "anthropic_messages":
+        system = body.get("system", "")
+        if isinstance(system, list):
+            body["system"] = [*system, {"type": "text", "text": text}]
+        elif isinstance(system, str):
+            body["system"] = system + "\n\n" + text if system else text
+        else:
+            raise refuse("unsupported_request_shape")
+    elif api == "openai_responses":
+        inputs = body.get("input", [])
+        if isinstance(inputs, str):
+            inputs = [{"role": "user", "content": inputs}]
+        body["input"] = [*array(inputs), {"role": "developer", "content": text}]
+    else:
+        body["messages"] = [*array(body.get("messages", [])), {"role": "system", "content": text}]
+
+
+class NativeRelayAdapter:
+    def __init__(
+        self,
+        broker: BrokerPort,
+        bindings: BindingResolver,
+        limits: NativeLimits,
+        policy: RelayPolicy,
+        clock: Callable[[], float],
+    ) -> None:
+        self.broker, self.bindings, self.limits, self.policy, self.clock = (
+            broker,
+            bindings,
+            limits,
+            policy,
+            clock,
+        )
+        self.policy = policy = dataclasses.replace(
+            policy,
+            guarded_tools=tuple(policy.guarded_tools),
+            control_tools=tuple(policy.control_tools),
+            supported_tools=tuple(policy.supported_tools),
+            allowed_apis=tuple(policy.allowed_apis),
+            excluded_offers=tuple(policy.excluded_offers),
+        )
+        excluded_names = set()
+        if len(policy.excluded_offers) > 16:
+            raise refuse("invalid_relay_policy")
+        for entry in policy.excluded_offers:
+            if type(entry) is ExcludedToolOffer and isinstance(entry.name, str):
+                json_bytes(entry.name)
+            if (
+                type(entry) is not ExcludedToolOffer
+                or entry.api != "openai_responses"
+                or not isinstance(entry.name, str)
+                or not entry.name.strip()
+                or len(entry.name.encode("utf-8")) > 256
+                or not isinstance(entry.definition_sha256, str)
+                or len(entry.definition_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in entry.definition_sha256)
+                or entry.name in excluded_names
+                or entry.name in policy.supported_tools
+            ):
+                raise refuse("invalid_relay_policy")
+            excluded_names.add(entry.name)
+        self._requests: dict[RequestBinding, RequestHandle] = {}
+        self._created: dict[RequestBinding, float] = {}
+        self._response_tools: dict[RequestBinding, dict[str, tuple[str | None, str]]] = {}
+        self._opening: set[RequestBinding] = set()
+        self._cancelled: WeakValueDictionary[int, RequestHandle] = WeakValueDictionary()
+        self._closed = False
+        self._registered = False
+        groups = (policy.guarded_tools, policy.control_tools, policy.supported_tools, policy.allowed_apis)
+        if any(len(set(group)) != len(group) for group in groups):
+            raise refuse("invalid_relay_policy")
+        if set(policy.guarded_tools) & set(policy.control_tools) or set(policy.guarded_tools) | set(
+            policy.control_tools
+        ) != set(policy.supported_tools):
+            raise refuse("invalid_relay_policy")
+        if not policy.allowed_apis or any(
+            a not in ("openai_chat", "openai_responses", "anthropic_messages") for a in policy.allowed_apis
+        ):
+            raise refuse("invalid_relay_policy")
+
+    def _drop(self, request: RequestHandle) -> None:
+        if self._requests.get(request.binding) is not request:
+            return
+        self._requests.pop(request.binding)
+        self._created.pop(request.binding, None)
+        self._response_tools.pop(request.binding, None)
+
+    async def _expire(self) -> None:
+        now = self.clock()
+        for binding, handle in tuple(self._requests.items()):
+            if (
+                self._requests.get(binding) is handle
+                and now - self._created[binding] >= self.limits.response_seconds
+            ):
+                await self._cancel(handle, "request_expired")
+
+    def _check_route(self, request: RequestHandle | None = None) -> None:
+        if self._closed:
+            raise refuse("native_route_closed")
+        if request is not None and id(request) in self._cancelled:
+            raise refuse("request_expired")
+
+    async def augment(self, request: ModelRequest) -> AugmentedRequest:
+        await self._expire()
+        self._check_route()
+        if request.binding in self._opening or request.binding in self._requests:
+            raise refuse("request_conflict")
+        if len(self._requests) + len(self._opening) >= 64:
+            raise refuse("native_request_capacity")
+        self._opening.add(request.binding)
+        try:
+            return await self._open(request)
+        finally:
+            self._opening.remove(request.binding)
+
+    async def _open(self, request: ModelRequest) -> AugmentedRequest:
+        if request.api not in self.policy.allowed_apis:
+            raise refuse("unsupported_provider_api")
+        body = deepcopy(request.body)
+        json_bytes(body)
+        body = _filter_offers(body, request.api, self.policy, self.limits)
+        schemas, tools = prepare_tools(request.api, body, self.policy, self.limits)
+        user_text = _user_text(body, request.api)
+        if len(user_text.encode("utf-8")) > self.limits.schema_bytes:
+            raise refuse("user_context_size_exceeded")
+        try:
+            reply = _exact(
+                await self.broker.call(
+                    "request.open",
+                    {
+                        "binding": _record(request.binding),
+                        "schemas": [_record(s) for s in schemas],
+                        "user_context": user_text,
+                    },
+                ),
+                {"request"},
+            )
+            handle = _request_handle(reply["request"], request.binding)
+        except BaseException as exc:
+            # A lost/malformed open reply may have created a broker request whose handle we cannot cancel.
+            self._closed = True
+            if isinstance(exc, asyncio.CancelledError | NativeError):
+                raise
+            raise refuse("native_request_failed") from exc
+        try:
+            text = render_message(handle.turn_token, [])
+            if self.policy.evidence_enabled:
+                messages = body.get("input" if request.api == "openai_responses" else "messages", [])
+                _, visible = transcript_ids(messages if isinstance(messages, list) else [])
+                catalog = _exact(
+                    await self.broker.call(
+                        "evidence.catalog",
+                        {
+                            "binding": _record(request.binding.session),
+                            "visible_ids": cast(Any, visible),
+                        },
+                    ),
+                    {"entries"},
+                )
+                entries = array(catalog["entries"])
+                for entry in entries:
+                    _exact(entry, {"evidence_id", "tool_name", "arguments", "outcome", "created_at"})
+                text = render_message(handle.turn_token, entries)
+            self._check_route(handle)
+            body["tools"] = cast(Any, tools)
+            _instruct(body, request.api, text)
+            if request.api == "openai_responses":
+                self._response_tools[request.binding] = response_identities(body)
+            self._requests[request.binding] = handle
+            self._created[request.binding] = self.clock()
+            return AugmentedRequest(handle, request.api, body)
+        except BaseException:
+            await self._cancel(handle, "request_augmentation_failed")
+            raise
+
+    async def _cancel(self, request: RequestHandle, reason: str) -> None:
+        # In-flight callbacks retain the handle, and therefore its cancellation receipt.
+        if id(request) in self._cancelled:
+            return
+        self._cancelled[id(request)] = request
+        self._drop(request)
+        try:
+            reply = _exact(
+                await self.broker.call("request.cancel", {"request": _record(request), "reason": reason}),
+                {"cancelled"},
+            )
+            if reply["cancelled"] is not True:
+                raise refuse("broker_protocol_error")
+        except BaseException:
+            self._closed = True
+            # Route remains unavailable even if cancellation could not be confirmed.
+
+    async def _capture(self, captures: tuple) -> None:
+        if not captures:
+            return
+        reply = _exact(
+            await self.broker.call(
+                "intent.capture_batch",
+                {
+                    "captures": [_record(capture) for capture in captures],
+                },
+            ),
+            {"receipts"},
+        )
+        receipts = array(reply["receipts"])
+        if len(receipts) != len(captures):
+            raise refuse("broker_protocol_error")
+        ids = set()
+        for receipt, capture in zip(receipts, captures, strict=True):
+            receipt = _exact(receipt, {"key", "capture_id", "committed"})
+            capture_id = identifier(receipt["capture_id"])
+            if (
+                receipt["committed"] is not True
+                or receipt["key"] != _record(capture.key)
+                or capture_id in ids
+            ):
+                raise refuse("broker_protocol_error")
+            ids.add(capture_id)
+
+    async def strip_complete(self, request: RequestHandle, response: ProviderResponse) -> ProviderResponse:
+        try:
+            self._check_route(request)
+            original = json_bytes(response.body)
+            if len(original) > self.limits.response_bytes:
+                raise refuse("response_size_exceeded")
+            body = deepcopy(response.body)
+            codec = ResponseCodec(
+                request, response.api, self.policy, self.limits, self._response_tools.get(request.binding)
+            )
+            codec.complete(body)
+            captures = codec.finish(sha256_hex(original), False)
+            await self._capture(captures)
+            self._check_route(request)
+            self._drop(request)
+            return ProviderResponse(response.api, body)
+        except BaseException as exc:
+            await self._cancel(request, "response_refused")
+            if isinstance(exc, asyncio.CancelledError | NativeError):
+                raise
+            raise refuse("native_capture_failed") from exc
+
+    async def strip_stream(
+        self, request: RequestHandle, frames: AsyncIterator[ProviderFrame]
+    ) -> AsyncIterator[ProviderFrame]:
+        collected = []
+        size = 0
+        started = self.clock()
+        try:
+            self._check_route(request)
+            async with asyncio.timeout(self.limits.response_seconds):
+                async for frame in frames:
+                    if self.clock() - started > self.limits.response_seconds:
+                        raise refuse("response_deadline_exceeded")
+                    size += len(json_bytes({"event": frame.event, "body": frame.body}))
+                    if size > self.limits.response_bytes:
+                        raise refuse("response_size_exceeded")
+                    collected.append(ProviderFrame(frame.api, frame.event, frame.body))
+                if not collected:
+                    raise refuse("provider_incomplete")
+                digest = source_digest(collected)
+                codec = ResponseCodec(
+                    request,
+                    collected[0].api,
+                    self.policy,
+                    self.limits,
+                    self._response_tools.get(request.binding),
+                )
+                for frame in collected:
+                    codec.frame(frame)
+                captures = codec.finish(digest, True)
+                self._check_route(request)
+                await self._capture(captures)
+                self._check_route(request)
+            self._drop(request)
+        except BaseException as exc:
+            await self._cancel(request, "stream_refused")
+            if isinstance(exc, asyncio.CancelledError | NativeError | GeneratorExit):
+                raise
+            raise refuse("native_capture_failed") from exc
+        finally:
+            try:
+                close = cast(Any, frames).aclose
+            except AttributeError:
+                close = None
+            if close is not None:
+                await close()
+        for frame in collected:
+            yield frame
+
+
+async def _scope(context: Any, phase: str) -> JsonObject:
+    """Public SDK hints; only the injected route registry establishes authority."""
+    try:
+        runtime = context.runtime
+        snapshot = await runtime.current_scope_stack_snapshot()
+    except AttributeError as exc:
+        raise refuse("native_binding_unavailable") from exc
+    if snapshot is None:
+        raise refuse("native_binding_unavailable")
+    entries = snapshot.get("scopes") if isinstance(snapshot, dict) else snapshot.scopes
+    scopes = []
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            scope_id, scope_type = entry.get("scope_id"), entry.get("scope_type")
+        else:
+            scope_id, scope_type = entry.scope_id, entry.scope_type
+        scopes.append(
+            {
+                "scope_id": identifier(scope_id),
+                "scope_type": scope_type.value if isinstance(scope_type, Enum) else scope_type,
+            }
+        )
+    value = {
+        "phase": phase,
+        "scope_stack_id": runtime.current_scope_stack_id(),
+        "parent_scope_id": runtime.current_parent_scope_id(),
+        "scopes": scopes,
+    }
+    json_bytes(value)
+    return cast(JsonObject, value)
+
+
+def _filter_offers(
+    body: dict, api: Api, policy: RelayPolicy, limits: NativeLimits, *, annotated: bool = False
+) -> dict:
+    """Remove exact held offers; excluded definitions grant no execution authority."""
+    if not policy.excluded_offers:
+        return body
+    if api != "openai_responses":
+        raise refuse("unsupported_provider_api")
+    body = deepcopy(body)
+    offered = array(body.get("tools", []))
+    if len(json_bytes(offered)) > limits.schema_bytes:
+        raise refuse("schema_size_exceeded")
+    excluded = {entry.name: entry for entry in policy.excluded_offers}
+    names = set()
+    kept_names = set()
+    flat_names = set()
+    kept = []
+    for original in offered:
+        original = obj(original)
+        definition = original
+        if annotated:
+            if original.get("type") == "provider_native":
+                if (
+                    set(original) != {"type", "provider", "kind", "value"}
+                    or original["provider"] != api
+                    or original["kind"] not in ("custom", "namespace")
+                ):
+                    raise refuse("unsupported_tool_schema")
+                definition = obj(original["value"])
+                if definition.get("type") != original["kind"]:
+                    raise refuse("unsupported_tool_schema")
+            elif original.get("type") == "function":
+                if set(original) != {"type", "function"}:
+                    raise refuse("unsupported_tool_schema")
+                function = obj(original["function"])
+                if "type" in function:
+                    raise refuse("unsupported_tool_schema")
+                definition = {"type": "function", **function}
+            else:
+                raise refuse("unsupported_tool_schema")
+        if definition.get("type") == "namespace":
+            namespace = identifier(definition.get("name"))
+            if namespace in names:
+                raise refuse("duplicate_tool_schema")
+            names.add(namespace)
+            if namespace in excluded:
+                raise refuse("unsupported_tool_schema")
+            for qualified, _ in namespace_members(definition):
+                if qualified in names:
+                    raise refuse("duplicate_tool_schema")
+                if qualified not in policy.supported_tools:
+                    raise refuse("unsupported_native_path")
+                names.add(qualified)
+                kept_names.add(qualified)
+            kept.append(original)
+            continue
+        if definition.get("type") not in ("function", "custom"):
+            raise refuse("unsupported_tool_schema")
+        name = identifier(definition.get("name"))
+        if name in names:
+            raise refuse("duplicate_tool_schema")
+        names.add(name)
+        selection = excluded.get(name)
+        if selection is not None:
+            if selection.api != api or sha256_hex(canonical(definition)) != selection.definition_sha256:
+                raise refuse("excluded_offer_mismatch")
+            continue
+        if definition.get("type") != "function" or name not in policy.supported_tools:
+            raise refuse("unsupported_native_path")
+        kept_names.add(name)
+        flat_names.add(name)
+        kept.append(original)
+    if not kept_names.intersection(policy.guarded_tools):
+        raise refuse("native_binding_unavailable")
+    if "tool_choice" in body:
+        choice = body["tool_choice"]
+        if not (isinstance(choice, str) and choice in ("auto", "none", "required")):
+            choice = obj(choice)
+            if annotated:
+                if set(choice) != {"type", "function"} or choice["type"] != "function":
+                    raise refuse("unsupported_tool_choice")
+                function = obj(choice["function"])
+                if set(function) != {"name"}:
+                    raise refuse("unsupported_tool_choice")
+                name = identifier(function["name"])
+            else:
+                if set(choice) != {"type", "name"} or choice["type"] != "function":
+                    raise refuse("unsupported_tool_choice")
+                name = identifier(choice["name"])
+            if name not in flat_names:
+                raise refuse("unsupported_tool_choice")
+    body["tools"] = kept
+    return body
+
+
+def _provider_body(annotated: dict, api: Api) -> dict:
+    """Translate actual Relay canonical request tools into owned provider envelopes."""
+    body = deepcopy(annotated)
+    if api != "openai_chat":
+        tools = []
+        for tool in array(body.get("tools", [])):
+            tool = obj(tool)
+            if api == "openai_responses" and tool.get("type") == "provider_native":
+                if (
+                    set(tool) != {"type", "provider", "kind", "value"}
+                    or tool["provider"] != api
+                    or tool["kind"] != "namespace"
+                ):
+                    raise refuse("unsupported_tool_schema")
+                value = obj(tool["value"])
+                if value.get("type") != "namespace":
+                    raise refuse("unsupported_tool_schema")
+                tools.append(value)
+                continue
+            if tool.get("type") != "function":
+                raise refuse("unsupported_tool_schema")
+            fn = deepcopy(obj(tool.get("function")))
+            if api == "openai_responses":
+                tools.append({**{k: v for k, v in tool.items() if k != "function"}, **fn})
+            else:
+                fn["input_schema"] = fn.pop("parameters")
+                tools.append({**{k: v for k, v in tool.items() if k not in ("function", "type")}, **fn})
+        body["tools"] = tools
+    if api == "openai_responses":
+        body["input"] = body.pop("messages", [])
+        choice = body.get("tool_choice")
+        if type(choice) is dict and set(choice) == {"type", "function"} and choice["type"] == "function":
+            function = obj(choice["function"])
+            if set(function) == {"name"}:
+                body["tool_choice"] = {"type": "function", "name": function["name"]}
+    elif api == "anthropic_messages" and "instructions" in body:
+        body["system"] = body.pop("instructions")
+    return body
+
+
+def _annotated_body(body: dict, api: Api) -> dict:
+    annotated = deepcopy(body)
+    if api != "openai_chat":
+        tools = []
+        for tool in array(annotated.get("tools", [])):
+            fn = deepcopy(obj(tool))
+            if api == "openai_responses" and fn.get("type") == "namespace":
+                tools.append({"type": "provider_native", "provider": api, "kind": "namespace", "value": fn})
+                continue
+            if api == "anthropic_messages":
+                fn["parameters"] = fn.pop("input_schema")
+            fn.pop("type", None)
+            tools.append({"type": "function", "function": fn})
+        annotated["tools"] = tools
+    if api == "openai_responses":
+        annotated["messages"] = annotated.pop("input", [])
+        choice = annotated.get("tool_choice")
+        if type(choice) is dict and set(choice) == {"type", "name"} and choice["type"] == "function":
+            annotated["tool_choice"] = {"type": "function", "function": {"name": choice["name"]}}
+    elif api == "anthropic_messages" and "system" in annotated:
+        annotated["instructions"] = annotated.pop("system")
+    return annotated
+
+
+def _api(request: dict, annotated: dict | None = None) -> Api:
+    if annotated is not None:
+        api = obj(annotated.get("api_specific", {})).get("api")
+    else:
+        api = obj(request.get("api_specific", {})).get("api")
+    if api not in ("openai_chat", "openai_responses", "anthropic_messages"):
+        raise refuse("unsupported_provider_api")
+    return cast(Api, api)
+
+
+def register_native_relay(
+    context: RelayRegistrationPort, adapter: NativeRelayAdapter
+) -> RegistrationManifest:
+    """Register dedicated native middleware. Readiness still requires a real gateway canary."""
+    names = ("native-intent-h1", "native-intent-h2", "native-intent-stream-h2")
+    surfaces = ("llm.request", "llm.execute", "llm.stream.execute")
+    try:
+        methods = (
+            context.register_llm_request_intercept,
+            context.register_llm_execution_intercept,
+            context.register_llm_stream_execution_intercept,
+        )
+    except AttributeError as exc:
+        raise refuse("native_registration_unavailable") from exc
+    if any(not callable(method) for method in methods):
+        raise refuse("native_registration_unavailable")
+    if adapter._registered:
+        raise refuse("native_registration_conflict")
+
+    async def h1(model_name, request, annotated):
+        from nemo_relay_plugin import LlmRequestInterceptOutcome
+
+        api = _api(request, annotated)
+        if annotated is not None:
+            annotated = _filter_offers(annotated, api, adapter.policy, adapter.limits, annotated=True)
+        body = (
+            _provider_body(annotated, api) if annotated is not None else deepcopy(obj(request.get("content")))
+        )
+        body = _filter_offers(body, api, adapter.policy, adapter.limits)
+        original = schema_inventory(api, body, adapter.policy)
+        scope = await _scope(context, "request")
+        scope["original_schemas"] = [_record(schema) for schema in original]
+        binding = await adapter.bindings.resolve(scope)
+        augmented = await adapter.augment(ModelRequest(binding, api, body))
+        try:
+            body = deepcopy(augmented.body)
+            bind_schema_token(api, body, adapter.policy, augmented.request.turn_token)
+            inventory = schema_inventory(api, body, adapter.policy, augmented=True)
+            scope = await _scope(context, "request_bound")
+            scope.update(
+                {
+                    "request": _record(augmented.request),
+                    "original_schemas": [_record(schema) for schema in original],
+                    "augmented_schemas": [_record(schema) for schema in inventory],
+                }
+            )
+            if await adapter.bindings.resolve(scope) != binding:
+                raise refuse("native_binding_unavailable")
+            if annotated is not None:
+                return LlmRequestInterceptOutcome(request, _annotated_body(body, api))
+            return LlmRequestInterceptOutcome({**request, "content": body}, None)
+        except BaseException:
+            await adapter._cancel(augmented.request, "request_binding_failed")
+            await retire(augmented.request, "cancelled")
+            raise
+
+    async def bound(request, execution_context, phase):
+        await adapter._expire()
+        try:
+            codec = execution_context.request_codec
+            identity = codec.codec
+            api = identity.id
+        except AttributeError as exc:
+            raise refuse("unsupported_provider_api") from exc
+        if identity.kind != "builtin" or api not in adapter.policy.allowed_apis:
+            raise refuse("unsupported_provider_api")
+        public_codec = codec.resolve_codec()
+        if public_codec is None:
+            raise refuse("native_binding_unavailable")
+        try:
+            response_codec = execution_context.response_codec
+            # Stream contexts may omit the response codec in SDK 0.11.2.
+            # Stream frames are validated by our API-specific ResponseCodec below.
+            if response_codec is None:
+                if phase != "stream":
+                    raise refuse("unsupported_provider_api")
+            elif response_codec.codec.kind != "builtin" or response_codec.codec.id != api:
+                raise refuse("unsupported_provider_api")
+        except AttributeError as exc:
+            raise refuse("unsupported_provider_api") from exc
+        annotated = obj(await public_codec.decode(request))
+        body = _provider_body(annotated, api)
+        inventory = schema_inventory(api, body, adapter.policy, augmented=True)
+        scope = await _scope(context, phase)
+        scope["augmented_schemas"] = [_record(schema) for schema in inventory]
+        binding = await adapter.bindings.resolve(scope)
+        handle = adapter._requests.get(binding)
+        if handle is None or (
+            api == "openai_responses" and adapter._response_tools.get(binding) != response_identities(body)
+        ):
+            raise refuse("native_binding_unavailable")
+        adapter._check_route(handle)
+        return handle, cast(Api, api)
+
+    async def retire(handle, phase):
+        try:
+            scope = await _scope(context, phase)
+            scope["request"] = _record(handle)
+            if await adapter.bindings.resolve(scope) != handle.binding:
+                raise refuse("native_binding_unavailable")
+        except BaseException:
+            adapter._closed = True
+            if phase != "cancelled":
+                await adapter._cancel(handle, "binding_retirement_failed")
+            raise
+
+    async def h2(model_name, request, execution_context, next_call):
+        handle, api = await bound(request, execution_context, "complete")
+        try:
+            async with asyncio.timeout(adapter.limits.response_seconds):
+                response = await next_call.call(request)
+                clean = await adapter.strip_complete(handle, ProviderResponse(api, obj(response)))
+                await retire(handle, "finished")
+                return clean.body
+        except BaseException as exc:
+            # strip_* already cancels on capture/codec failure. A second broker
+            # cancellation is a replay, not another cleanup acknowledgment.
+            if adapter._requests.get(handle.binding) is handle:
+                await adapter._cancel(handle, "execution_failed")
+            try:
+                await retire(handle, "cancelled")
+            except BaseException:
+                if not isinstance(exc, asyncio.CancelledError | GeneratorExit):
+                    raise
+            if isinstance(exc, asyncio.CancelledError | NativeError | GeneratorExit):
+                raise
+            raise refuse("native_execution_failed") from None
+
+    async def stream_h2(model_name, request, execution_context, next_call):
+        handle, api = await bound(request, execution_context, "stream")
+        upstream = None
+        capture_complete = False
+        deadline = asyncio.get_running_loop().time() + adapter.limits.response_seconds
+
+        async def close_upstream():
+            try:
+                try:
+                    close = upstream.aclose
+                except AttributeError:
+                    close = None
+                if close is not None:
+                    async with asyncio.timeout_at(deadline):
+                        await close()
+            except BaseException as exc:
+                # Unconfirmed transport cleanup cannot leave this route reusable.
+                adapter._closed = True
+                # strip_stream drops admission after capture. Its exact broker request
+                # still needs cancellation when transport cleanup prevents release.
+                if capture_complete:
+                    await adapter._cancel(handle, "stream_close_failed")
+                if isinstance(exc, asyncio.CancelledError | GeneratorExit):
+                    raise
+                raise refuse("native_stream_close_failed") from None
+
+        try:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    upstream = next_call.call(request)
+                    if inspect.isawaitable(upstream):
+                        upstream = await upstream
+
+                    async def frames():
+                        async for chunk in upstream:
+                            chunk = obj(chunk)
+                            if api == "openai_chat":
+                                yield ProviderFrame(api, "chunk", chunk)
+                            else:
+                                yield ProviderFrame(api, identifier(chunk.get("type")), chunk)
+
+                    # Capture acknowledgment alone cannot fence worker expiry/stop.
+                    # Confirm exact live retirement before releasing the first frame.
+                    cleaned = [clean.body async for clean in adapter.strip_stream(handle, frames())]
+                    capture_complete = True
+            except BaseException as exc:
+                try:
+                    await close_upstream()
+                except BaseException:
+                    if not isinstance(exc, asyncio.CancelledError | GeneratorExit):
+                        raise
+                raise
+            else:
+                await close_upstream()
+            async with asyncio.timeout_at(deadline):
+                await retire(handle, "finished")
+        except BaseException as exc:
+            # strip_* already cancels on capture/codec failure. A second broker
+            # cancellation is a replay, not another cleanup acknowledgment.
+            if adapter._requests.get(handle.binding) is handle:
+                await adapter._cancel(handle, "execution_failed")
+            try:
+                await retire(handle, "cancelled")
+            except BaseException:
+                if not isinstance(exc, asyncio.CancelledError | GeneratorExit):
+                    raise
+            if isinstance(exc, asyncio.CancelledError | NativeError | GeneratorExit):
+                raise
+            raise refuse("native_execution_failed") from None
+        for body in cleaned:
+            yield body
+
+    context.register_llm_request_intercept(names[0], h1, priority=10)
+    context.register_llm_execution_intercept(names[1], h2, priority=-10000)
+    context.register_llm_stream_execution_intercept(names[2], stream_h2, priority=-10000)
+    adapter._registered = True
+    return RegistrationManifest(names, surfaces, "0.11.2", True)

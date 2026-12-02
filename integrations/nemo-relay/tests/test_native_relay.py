@@ -1,0 +1,1971 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Owned adapter tests: capture acknowledgment is the release boundary."""
+
+import asyncio
+import dataclasses
+import json
+from copy import deepcopy
+
+import pytest
+
+from nemo_relay_nomos.native_contracts import (
+    ModelRequest,
+    NativeError,
+    NativeLimits,
+    ProviderFrame,
+    ProviderResponse,
+    RelayPolicy,
+    RequestBinding,
+    RequestHandle,
+    SessionBinding,
+)
+from nemo_relay_nomos.native_relay import NativeRelayAdapter, register_native_relay
+
+
+def binding():
+    return RequestBinding(
+        SessionBinding("activation", "epoch", "subject", "session", "agent"), "request", "attempt", "route"
+    )
+
+
+def handle():
+    return RequestHandle(binding(), "nt_" + "1" * 32, "a" * 64, "b" * 64, "c" * 64)
+
+
+def intent():
+    return {
+        "turn": handle().turn_token,
+        "description": "read toy",
+        "justification": "test",
+        "target_resource": "toy",
+        "blast_radius": "none",
+    }
+
+
+def arguments():
+    return {"value": "日本語", "number": 1.0, "nomos": intent()}
+
+
+def tool(api="openai_chat", name="toy"):
+    schema = {"type": "object", "properties": {"value": {"type": "string"}}}
+    if api == "openai_chat":
+        return {"type": "function", "function": {"name": name, "parameters": schema, "opaque": 1}}
+    if api == "openai_responses":
+        return {"type": "function", "name": name, "parameters": schema, "opaque": 1}
+    return {"name": name, "input_schema": schema, "opaque": 1}
+
+
+class Resolver:
+    async def resolve(self, scope):
+        return binding()
+
+
+class Broker:
+    def __init__(self):
+        self.calls = []
+        self.bad = None
+
+    async def call(self, method, payload):
+        self.calls.append((method, deepcopy(payload)))
+        if method == "request.open":
+            return {"request": dataclasses.asdict(handle())}
+        if method == "intent.capture_batch":
+            receipts = [
+                {"key": c["key"], "capture_id": f"capture-{i}", "committed": True}
+                for i, c in enumerate(payload["captures"])
+            ]
+            return self.bad if self.bad is not None else {"receipts": receipts}
+        if method == "request.cancel":
+            return {"cancelled": True}
+        if method == "evidence.catalog":
+            return {"entries": []}
+        raise AssertionError(method)
+
+
+def adapter(broker=None, limits=None):
+    return NativeRelayAdapter(
+        broker or Broker(),
+        Resolver(),
+        limits or NativeLimits(),
+        RelayPolicy(
+            ("toy",),
+            ("control",),
+            ("toy", "control"),
+            False,
+            ("openai_chat", "openai_responses", "anthropic_messages"),
+        ),
+        lambda: 0.0,
+    )
+
+
+def response(api, args=None):
+    args = arguments() if args is None else args
+    if api == "openai_chat":
+        return {
+            "id": "response",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "call",
+                                "type": "function",
+                                "function": {"name": "toy", "arguments": json.dumps(args)},
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            "usage": {"total_tokens": 20},
+        }
+    if api == "openai_responses":
+        return {
+            "id": "response",
+            "status": "completed",
+            "output": [
+                {
+                    "type": "function_call",
+                    "id": "item",
+                    "call_id": "call",
+                    "name": "toy",
+                    "arguments": json.dumps(args),
+                }
+            ],
+        }
+    return {
+        "id": "response",
+        "type": "message",
+        "content": [
+            {"type": "thinking", "thinking": "opaque", "signature": "signed"},
+            {"type": "tool_use", "id": "call", "name": "toy", "input": args},
+        ],
+        "stop_reason": "tool_use",
+    }
+
+
+@pytest.mark.parametrize("api", ["openai_chat", "openai_responses", "anthropic_messages"])
+async def test_h1_records_clean_schema_and_uses_broker_turn(api):
+    broker = Broker()
+    body = {
+        "tools": [tool(api), tool(api, "control")],
+        "messages": [{"role": "user", "content": "read the toy"}],
+    }
+    if api == "openai_responses":
+        body["input"] = body.pop("messages")
+    original = deepcopy(body)
+    out = await adapter(broker).augment(ModelRequest(binding(), api, body))
+    assert out.request == handle()
+    assert broker.calls[0][0] == "request.open"
+    schemas = broker.calls[0][1]["schemas"]
+    assert schemas[0]["guarded"] is True and schemas[1]["guarded"] is False
+    assert "nomos" not in json.dumps(schemas)
+    assert "nomos" in json.dumps(out.body["tools"][0])
+    assert "nomos" not in json.dumps(out.body["tools"][1])
+    assert handle().turn_token in json.dumps(out.body)
+    assert body == original
+
+
+@pytest.mark.parametrize("api", ["openai_chat", "openai_responses", "anthropic_messages"])
+async def test_unary_strips_before_release_and_commits_exact_call(api):
+    broker = Broker()
+    original = response(api)
+    out = await adapter(broker).strip_complete(handle(), ProviderResponse(api, original))
+    assert '"nomos"' not in json.dumps(out.body)
+    assert original == response(api)
+    capture = broker.calls[0][1]["captures"][0]
+    assert capture["business_arguments"] == {"value": "日本語", "number": 1.0}
+    assert capture["intent"] == intent()
+    assert capture["key"]["provider_response_id"] == "response"
+    assert capture["key"]["provider_call_id"] == capture["native_call_alias"] == "call"
+    assert len(capture["source_response_sha256"]) == 64
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {},
+        {"receipts": []},
+        {"receipts": [{"committed": True}]},
+        {"receipts": "yes"},
+        {"receipts": [], "extra": 1},
+    ],
+)
+async def test_malformed_capture_ack_releases_nothing_and_cancels(bad):
+    broker = Broker()
+    broker.bad = bad
+    with pytest.raises(NativeError):
+        await adapter(broker).strip_complete(
+            handle(), ProviderResponse("openai_chat", response("openai_chat"))
+        )
+    assert broker.calls[-1][0] == "request.cancel"
+
+
+async def chat_frames():
+    raw = json.dumps(arguments())
+    for piece in (raw[:30], raw[30:]):
+        yield ProviderFrame(
+            "openai_chat",
+            "chunk",
+            {
+                "id": "response",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call",
+                                    "type": "function",
+                                    "function": {"name": "toy", "arguments": piece},
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ],
+            },
+        )
+    yield ProviderFrame(
+        "openai_chat",
+        "chunk",
+        {
+            "id": "response",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+            "usage": {"total_tokens": 20},
+        },
+    )
+
+
+async def test_stream_buffers_all_frames_and_removes_private_fragments():
+    broker = Broker()
+    stream = adapter(broker).strip_stream(handle(), chat_frames())
+    first = await anext(stream)
+    assert broker.calls[0][0] == "intent.capture_batch"
+    frames = [first, *[frame async for frame in stream]]
+    rendered = json.dumps([f.body for f in frames])
+    assert "nomos" not in rendered and "justification" not in rendered
+    text = "".join(
+        f.body["choices"][0]["delta"].get("tool_calls", [{}])[0].get("function", {}).get("arguments", "")
+        for f in frames
+    )
+    assert json.loads(text) == {"value": "日本語", "number": 1.0}
+    assert frames[-1].body["usage"] == {"total_tokens": 20}
+
+
+async def test_stream_unknown_event_refuses_before_first_frame():
+    async def frames():
+        async for frame in chat_frames():
+            yield frame
+        yield ProviderFrame("openai_chat", "future-event", {})
+
+    broker = Broker()
+    with pytest.raises(NativeError):
+        await anext(adapter(broker).strip_stream(handle(), frames()))
+    assert all(method != "intent.capture_batch" for method, _ in broker.calls)
+    assert broker.calls[-1][0] == "request.cancel"
+
+
+async def test_cancelled_stream_closes_source_and_cancels_request():
+    closed = asyncio.Event()
+
+    async def frames():
+        try:
+            yield ProviderFrame("openai_chat", "chunk", {"id": "response", "choices": []})
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    broker = Broker()
+    task = asyncio.create_task(anext(adapter(broker).strip_stream(handle(), frames())))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed.is_set()
+    assert broker.calls[-1][0] == "request.cancel"
+
+
+class Registration:
+    def __init__(self):
+        self.hooks = {}
+
+    def register_llm_request_intercept(self, name, callback, **kwargs):
+        self.hooks[name] = (callback, kwargs)
+
+    register_llm_execution_intercept = register_llm_request_intercept
+    register_llm_stream_execution_intercept = register_llm_request_intercept
+
+
+def test_register_all_three_hooks():
+    context = Registration()
+    manifest = register_native_relay(context, adapter())
+    assert manifest.sdk_version == "0.11.2" and manifest.capture_registered
+    assert tuple(context.hooks) == ("native-intent-h1", "native-intent-h2", "native-intent-stream-h2")
+    assert [v[1]["priority"] for v in context.hooks.values()] == [10, -10000, -10000]
+
+
+def stream_matrix(api):
+    raw = json.dumps(arguments(), ensure_ascii=False)
+    if api == "openai_responses":
+        item = response(api)["output"][0]
+        return [
+            ProviderFrame(api, "response.created", {"response": {"id": "response"}}),
+            ProviderFrame(api, "response.in_progress", {"response": {"id": "response"}}),
+            ProviderFrame(
+                api, "response.output_item.added", {"output_index": 0, "item": {**item, "arguments": ""}}
+            ),
+            *[
+                ProviderFrame(
+                    api,
+                    "response.function_call_arguments.delta",
+                    {"item_id": "item", "output_index": 0, "delta": part},
+                )
+                for part in (raw[:30], raw[30:])
+            ],
+            ProviderFrame(
+                api,
+                "response.function_call_arguments.done",
+                {"item_id": "item", "output_index": 0, "name": "toy", "arguments": raw},
+            ),
+            ProviderFrame(api, "response.output_item.done", {"output_index": 0, "item": item}),
+            *[
+                ProviderFrame(api, event, {"opaque": "signed reasoning"})
+                for event in (
+                    "response.output_text.delta",
+                    "response.output_text.done",
+                    "response.content_part.added",
+                    "response.content_part.done",
+                    "response.reasoning_summary_part.added",
+                    "response.reasoning_summary_part.done",
+                    "response.reasoning_summary_text.delta",
+                    "response.reasoning_summary_text.done",
+                )
+            ],
+            ProviderFrame(
+                api,
+                "response.output_item.added",
+                {"item": {"type": "reasoning", "id": "reason", "encrypted_content": "signed"}},
+            ),
+            ProviderFrame(api, "response.completed", {"response": response(api)}),
+        ]
+    return [
+        ProviderFrame(api, "message_start", {"message": {"id": "response", "content": []}}),
+        ProviderFrame(api, "ping", {"opaque": True}),
+        ProviderFrame(
+            api, "content_block_start", {"index": 0, "content_block": {"type": "thinking", "thinking": ""}}
+        ),
+        ProviderFrame(
+            api,
+            "content_block_delta",
+            {"index": 0, "delta": {"type": "thinking_delta", "thinking": "opaque"}},
+        ),
+        ProviderFrame(
+            api,
+            "content_block_delta",
+            {"index": 0, "delta": {"type": "signature_delta", "signature": "signed"}},
+        ),
+        ProviderFrame(api, "content_block_stop", {"index": 0}),
+        ProviderFrame(
+            api, "content_block_start", {"index": 1, "content_block": {"type": "text", "text": ""}}
+        ),
+        ProviderFrame(
+            api, "content_block_delta", {"index": 1, "delta": {"type": "text_delta", "text": "safe"}}
+        ),
+        ProviderFrame(api, "content_block_stop", {"index": 1}),
+        ProviderFrame(
+            api,
+            "content_block_start",
+            {"index": 2, "content_block": {"type": "redacted_thinking", "data": "signed"}},
+        ),
+        ProviderFrame(api, "content_block_stop", {"index": 2}),
+        ProviderFrame(
+            api,
+            "content_block_start",
+            {"index": 3, "content_block": {"type": "tool_use", "id": "call", "name": "toy", "input": {}}},
+        ),
+        *[
+            ProviderFrame(
+                api,
+                "content_block_delta",
+                {"index": 3, "delta": {"type": "input_json_delta", "partial_json": part}},
+            )
+            for part in (raw[:30], raw[30:])
+        ],
+        ProviderFrame(api, "content_block_stop", {"index": 3}),
+        ProviderFrame(
+            api, "message_delta", {"delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 20}}
+        ),
+        ProviderFrame(api, "message_stop", {}),
+    ]
+
+
+async def iterate(frames):
+    for frame in frames:
+        yield frame
+
+
+@pytest.mark.parametrize("api", ["openai_responses", "anthropic_messages"])
+async def test_provider_stream_matrix_sanitizes_every_copy_preserving_opaque_content(api):
+    frames = stream_matrix(api)
+    broker = Broker()
+    out = [f async for f in adapter(broker).strip_stream(handle(), iterate(frames))]
+    assert len(out) == len(frames)
+    assert "nomos" not in json.dumps([f.body for f in out])
+    assert "signed" in json.dumps([f.body for f in out])
+    assert broker.calls[0][0] == "intent.capture_batch"
+    assert broker.calls[0][1]["captures"][0]["business_arguments"] == {"value": "日本語", "number": 1.0}
+    assert "nomos" in json.dumps([f.body for f in frames]), "caller input mutated"
+
+
+@pytest.mark.parametrize("api", ["openai_chat", "openai_responses", "anthropic_messages"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        {},
+        {"nomos": {}},
+        {"nomos": {"turn": "nt_" + "2" * 32}},
+        {"nomos": {**intent(), "evidence": []}},
+        {"nomos": {**intent(), "turn": "nt_" + "2" * 32}},
+    ],
+)
+async def test_unary_rejects_missing_or_invalid_intent(api, args):
+    broker = Broker()
+    with pytest.raises(NativeError):
+        await adapter(broker).strip_complete(handle(), ProviderResponse(api, response(api, args)))
+    assert broker.calls == [
+        ("request.cancel", {"request": dataclasses.asdict(handle()), "reason": "response_refused"})
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_receipt",
+    [
+        {"key": {}, "capture_id": "capture", "committed": True},
+        {"key": dataclasses.asdict(handle().binding), "capture_id": "capture", "committed": False},
+        {"key": {}, "capture_id": "", "committed": True},
+    ],
+)
+async def test_wrong_capture_receipt_never_releases(bad_receipt):
+    broker = Broker()
+    broker.bad = {"receipts": [bad_receipt]}
+    with pytest.raises(NativeError):
+        await adapter(broker).strip_complete(
+            handle(), ProviderResponse("openai_chat", response("openai_chat"))
+        )
+    assert broker.calls[-1][0] == "request.cancel"
+
+
+@pytest.mark.parametrize("api", ["openai_responses", "anthropic_messages"])
+@pytest.mark.parametrize("mutator", ["unknown", "incomplete", "conflict", "wrong_id", "wrong_api", "error"])
+async def test_provider_stream_refuses_before_release_on_invalid_terminal_or_conflict(api, mutator):
+    frames = stream_matrix(api)
+    if mutator == "unknown":
+        frames.insert(-1, ProviderFrame(api, "future", {}))
+    elif mutator == "incomplete":
+        frames.pop()
+    elif mutator == "wrong_api":
+        frames[-1] = ProviderFrame("openai_chat", frames[-1].event, frames[-1].body)
+    elif mutator == "error":
+        frames.insert(-1, ProviderFrame(api, "error", {"message": "failed"}))
+    elif mutator == "wrong_id":
+        frames.insert(
+            1,
+            ProviderFrame(
+                api,
+                "response.created" if api == "openai_responses" else "message_start",
+                {"response" if api == "openai_responses" else "message": {"id": "foreign"}},
+            ),
+        )
+    elif api == "openai_responses":
+        for i, f in enumerate(frames):
+            if f.event == "response.function_call_arguments.done":
+                frames[i] = ProviderFrame(
+                    api, f.event, {**f.body, "arguments": json.dumps({**arguments(), "value": "changed"})}
+                )
+    else:
+        for i, f in enumerate(frames):
+            if f.event == "content_block_start" and f.body["index"] == 3:
+                block = f.body["content_block"]
+                frames[i] = ProviderFrame(
+                    api,
+                    f.event,
+                    {**f.body, "content_block": {**block, "input": {**arguments(), "value": "changed"}}},
+                )
+    broker = Broker()
+    with pytest.raises(NativeError):
+        await anext(adapter(broker).strip_stream(handle(), iterate(frames)))
+    assert all(method != "intent.capture_batch" for method, _ in broker.calls)
+    assert broker.calls[-1][0] == "request.cancel"
+
+
+async def test_response_limits_and_deadline_cancel_and_close_route_on_cancel_failure():
+    for limits in (NativeLimits(response_bytes=10), NativeLimits(response_seconds=0.001)):
+        broker = Broker()
+
+        async def stalled():
+            yield ProviderFrame("openai_chat", "chunk", {"id": "response", "choices": []})
+            await asyncio.Event().wait()
+
+        with pytest.raises(NativeError):
+            await anext(adapter(broker, limits).strip_stream(handle(), stalled()))
+        assert broker.calls[-1][0] == "request.cancel"
+
+    class FailedCancel(Broker):
+        async def call(self, method, payload):
+            if method == "request.cancel":
+                raise OSError("unavailable")
+            return await super().call(method, payload)
+
+    relay = adapter(FailedCancel())
+    with pytest.raises(NativeError):
+        await relay.strip_complete(handle(), ProviderResponse("openai_chat", response("openai_chat", {})))
+    with pytest.raises(NativeError, match="Native response refused"):
+        await relay.augment(ModelRequest(binding(), "openai_chat", {"tools": []}))
+
+
+async def test_request_schema_unknown_collision_duplicate_and_context_refuse_before_provider():
+    cases = [
+        {"tools": [tool(name="unknown")]},
+        {"tools": [tool(), tool()]},
+        {"tools": [{"type": "custom", "name": "toy"}]},
+        {"tools": [tool()], "messages": [{"role": "user", "content": "x" * 262145}]},
+    ]
+    for schema in (
+        {"type": "array"},
+        {"type": "object", "properties": {"nomos": {"type": "number"}}},
+        {"type": "object", "required": [1]},
+        {"type": "object", "required": ["nomos"]},
+    ):
+        t = tool()
+        t["function"]["parameters"] = schema
+        cases.append({"tools": [t]})
+    for body in cases:
+        broker = Broker()
+        with pytest.raises(NativeError):
+            await adapter(broker).augment(ModelRequest(binding(), "openai_chat", body))
+        assert broker.calls == []
+
+
+@pytest.mark.parametrize("api", ["openai_chat", "openai_responses", "anthropic_messages"])
+async def test_control_call_passes_unchanged_and_private_control_intent_refuses(api):
+    body = response(api, {"value": "read only"})
+    if api == "openai_chat":
+        body["choices"][0]["message"]["tool_calls"][0]["function"]["name"] = "control"
+    elif api == "openai_responses":
+        body["output"][0]["name"] = "control"
+    else:
+        body["content"][1]["name"] = "control"
+    broker = Broker()
+    out = await adapter(broker).strip_complete(handle(), ProviderResponse(api, body))
+    assert broker.calls == []
+    assert "read only" in json.dumps(out.body)
+
+
+class Runtime:
+    def current_scope_stack_id(self):
+        return "stack"
+
+    def current_parent_scope_id(self):
+        return "parent"
+
+    async def current_scope_stack_snapshot(self):
+        return {"scopes": [{"scope_id": "session", "scope_type": "session"}]}
+
+
+class RealisticRegistration(Registration):
+    runtime = Runtime()
+
+
+class NextModel:
+    def __init__(self, value=None, frames=None, error=None):
+        self.value, self.frames, self.error, self.calls = value, frames, error, 0
+
+    async def call(self, request):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return (
+            self.value
+            if self.frames is None
+            else iterate(
+                [({**f.body, "type": f.event} if f.api != "openai_chat" else f.body) for f in self.frames]
+            )
+        )
+
+
+def execution(api="openai_chat"):
+    from types import SimpleNamespace
+
+    class Codec:
+        codec = SimpleNamespace(kind="builtin", id=api)
+
+        def resolve_codec(self):
+            return self
+
+        async def decode(self, request):
+            return request["content"]
+
+    return SimpleNamespace(request_codec=Codec(), response_codec=Codec())
+
+
+@pytest.mark.parametrize("annotated", [True, False])
+async def test_registered_unary_callbacks_bind_request_and_strip_real_shape(annotated):
+    relay = adapter()
+    context = RealisticRegistration()
+    register_native_relay(context, relay)
+    body = {
+        "tools": [tool()],
+        "messages": [{"role": "user", "content": "read"}],
+        "api_specific": {"api": "openai_chat"},
+    }
+    request = {"content": deepcopy(body), "api_specific": {"api": "openai_chat"}}
+    out = await context.hooks["native-intent-h1"][0]("model", request, body if annotated else None)
+    assert out.request == request if annotated else "nomos" in json.dumps(out.request)
+    if annotated:
+        assert "nomos" in json.dumps(out.annotated_request)
+    next_call = NextModel(response("openai_chat"))
+    effective = {"content": out.annotated_request} if annotated else out.request
+    result = await context.hooks["native-intent-h2"][0]("model", effective, execution(), next_call)
+    assert next_call.calls == 1 and "nomos" not in json.dumps(result)
+    with pytest.raises(NativeError):
+        await context.hooks["native-intent-h2"][0]("model", effective, execution(), next_call)
+    assert next_call.calls == 1
+
+
+async def test_registered_stream_callback_calls_once_and_cleans_every_frame():
+    context = RealisticRegistration()
+    relay = adapter()
+    register_native_relay(context, relay)
+    h1out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_responses"}, "tools": [tool()], "messages": []}
+    )
+    next_call = NextModel(frames=stream_matrix("openai_responses"))
+    result = [
+        part
+        async for part in context.hooks["native-intent-stream-h2"][0](
+            "model", {"content": h1out.annotated_request}, execution("openai_responses"), next_call
+        )
+    ]
+    assert next_call.calls == 1 and "nomos" not in json.dumps(result)
+
+
+async def test_registered_execution_error_cancels_without_fallback():
+    for stream in (False, True):
+        context = RealisticRegistration()
+        broker = Broker()
+        relay = adapter(broker)
+        register_native_relay(context, relay)
+        h1out = await context.hooks["native-intent-h1"][0](
+            "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()], "messages": []}
+        )
+        next_call = NextModel(error=OSError("provider unavailable"))
+        with pytest.raises(NativeError) as caught:
+            if stream:
+                await anext(
+                    context.hooks["native-intent-stream-h2"][0](
+                        "model", {"content": h1out.annotated_request}, execution(), next_call
+                    )
+                )
+            else:
+                await context.hooks["native-intent-h2"][0](
+                    "model", {"content": h1out.annotated_request}, execution(), next_call
+                )
+        assert next_call.calls == 1 and broker.calls[-1][0] == "request.cancel"
+    assert caught.value.code == "native_execution_failed"
+
+
+async def test_registration_requires_scope_and_refuses_duplicate_missing_and_unknown_api():
+    relay = adapter()
+    context = Registration()
+    register_native_relay(context, relay)
+    with pytest.raises(NativeError):
+        await context.hooks["native-intent-h1"][0]("model", {}, None)
+    with pytest.raises(NativeError):
+        register_native_relay(context, relay)
+    with pytest.raises(NativeError):
+        register_native_relay(object(), adapter())
+    context = RealisticRegistration()
+    relay = adapter()
+    register_native_relay(context, relay)
+    with pytest.raises(NativeError):
+        await context.hooks["native-intent-h1"][0]("model", {}, {"api_specific": {"api": "future"}})
+    await relay.augment(ModelRequest(binding(), "openai_chat", {"tools": [tool()]}))
+    with pytest.raises(NativeError):
+        await context.hooks["native-intent-h2"][0]("model", {}, execution("future"), NextModel())
+
+
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        (
+            [
+                {"type": "text", "text": "one"},
+                {"type": "image", "data": "opaque"},
+                {"type": "input_text", "text": "two"},
+            ],
+            "one\ntwo",
+        ),
+        ([{"type": "image", "data": "opaque"}], "[non-text user content]"),
+    ],
+)
+async def test_user_context_keeps_text_and_reports_nontext(content, expected):
+    broker = Broker()
+    await adapter(broker).augment(
+        ModelRequest(
+            binding(),
+            "openai_chat",
+            {
+                "tools": [],
+                "messages": [
+                    {"role": "assistant", "content": "ignore"},
+                    {"role": "user", "content": content},
+                ],
+            },
+        )
+    )
+    assert broker.calls[0][1]["user_context"] == expected
+
+
+async def test_response_input_string_system_parts_and_catalog():
+    broker = Broker()
+    out = await adapter(broker).augment(
+        ModelRequest(binding(), "openai_responses", {"tools": [], "input": "read toy"})
+    )
+    assert out.body["input"][0] == {"role": "user", "content": "read toy"}
+    assert broker.calls[0][1]["user_context"] == "read toy"
+    for system in ("existing", [{"type": "text", "text": "existing"}]):
+        out = await adapter().augment(
+            ModelRequest(binding(), "anthropic_messages", {"tools": [], "system": system})
+        )
+        assert "existing" in json.dumps(out.body["system"])
+    relay = adapter()
+    relay.policy = dataclasses.replace(relay.policy, evidence_enabled=True)
+    out = await relay.augment(ModelRequest(binding(), "openai_chat", {"tools": [tool()]}))
+    assert [method for method, _ in relay.broker.calls] == ["request.open", "evidence.catalog"]
+    assert "evidence" in json.dumps(out.body["tools"])
+
+
+async def test_duplicate_h1_or_instruction_failure_cancels():
+    relay = adapter()
+    await relay.augment(ModelRequest(binding(), "openai_chat", {"tools": [tool()]}))
+    with pytest.raises(NativeError):
+        await relay.augment(ModelRequest(binding(), "openai_chat", {"tools": [tool()]}))
+    with pytest.raises(NativeError):
+        await adapter().augment(ModelRequest(binding(), "anthropic_messages", {"tools": [], "system": 3}))
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"guarded_tools": ("toy", "toy")},
+        {"control_tools": ("toy",)},
+        {"supported_tools": ("toy",)},
+        {"allowed_apis": ()},
+        {"allowed_apis": ("future",)},
+    ],
+)
+def test_invalid_policy_refuses_construction(patch):
+    policy = dataclasses.replace(adapter().policy, **patch)
+    with pytest.raises(NativeError):
+        NativeRelayAdapter(Broker(), Resolver(), NativeLimits(), policy, lambda: 0)
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"binding": {}},
+        {"turn_token": "foreign"},
+        {"turn_token": "nt_" + "z" * 32},
+        {"schemas_sha256": "short"},
+        {"policy_sha256": "z" * 64},
+    ],
+)
+async def test_request_receipt_mismatch_refuses(patch):
+    class WrongRequest(Broker):
+        async def call(self, method, payload):
+            if method == "request.open":
+                return {"request": {**dataclasses.asdict(handle()), **patch}}
+            return await super().call(method, payload)
+
+    with pytest.raises(NativeError):
+        await adapter(WrongRequest()).augment(ModelRequest(binding(), "openai_chat", {"tools": []}))
+
+
+async def test_source_exception_empty_buffer_and_unary_size_cancel():
+    async def broken():
+        raise OSError("stream transport failed")
+        yield
+
+    for source in (broken(), iterate([])):
+        broker = Broker()
+        with pytest.raises(NativeError):
+            await anext(adapter(broker).strip_stream(handle(), source))
+        assert broker.calls[-1][0] == "request.cancel"
+    with pytest.raises(NativeError):
+        await adapter(limits=NativeLimits(response_bytes=10)).strip_complete(
+            handle(), ProviderResponse("openai_chat", response("openai_chat"))
+        )
+
+
+@pytest.mark.parametrize("api", ["openai_chat", "openai_responses", "anthropic_messages"])
+async def test_registered_actual_canonical_h1_h2_schema_const_and_phase_matrix(api):
+    class Phases(Resolver):
+        def __init__(self):
+            self.scopes = []
+
+        async def resolve(self, scope):
+            self.scopes.append(deepcopy(scope))
+            return binding()
+
+    context = RealisticRegistration()
+    relay = adapter()
+    phases = Phases()
+    relay.bindings = phases
+    register_native_relay(context, relay)
+    annotated = {
+        "api_specific": {"api": api},
+        "tools": [tool()],
+        "messages": [{"role": "user", "content": "read"}],
+    }
+    if api == "anthropic_messages":
+        annotated["instructions"] = "existing system"
+    out = await context.hooks["native-intent-h1"][0]("model", {}, annotated)
+    assert handle().turn_token in json.dumps(out.annotated_request["tools"])
+    next_call = NextModel(response(api))
+    cleaned = await context.hooks["native-intent-h2"][0](
+        "model", {"content": out.annotated_request}, execution(api), next_call
+    )
+    assert "nomos" not in json.dumps(cleaned)
+    assert [s["phase"] for s in phases.scopes] == ["request", "request_bound", "complete", "finished"]
+    assert phases.scopes[1]["augmented_schemas"] == phases.scopes[2]["augmented_schemas"]
+    assert all(set(s) >= {"phase", "scope_stack_id", "parent_scope_id", "scopes"} for s in phases.scopes)
+
+
+async def test_binding_scope_uses_public_dataclass_enum_and_rejects_missing_snapshot():
+    from enum import StrEnum
+    from types import SimpleNamespace
+
+    class Kind(StrEnum):
+        SESSION = "session"
+
+    @dataclasses.dataclass
+    class Entry:
+        scope_id: str = "session"
+        scope_type: Kind = Kind.SESSION
+
+    class SnapshotRuntime(Runtime):
+        async def current_scope_stack_snapshot(self):
+            return SimpleNamespace(scopes=[Entry()])
+
+    for runtime in (SnapshotRuntime(), SimpleNamespace(), None):
+        context = RealisticRegistration()
+        context.runtime = runtime
+        relay = adapter()
+        register_native_relay(context, relay)
+        if runtime is not None and hasattr(runtime, "current_scope_stack_snapshot"):
+            out = await context.hooks["native-intent-h1"][0](
+                "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+            )
+            assert out.annotated_request
+        else:
+            with pytest.raises(NativeError):
+                await context.hooks["native-intent-h1"][0](
+                    "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+                )
+
+    class EmptyRuntime(Runtime):
+        async def current_scope_stack_snapshot(self):
+            return None
+
+    context = RealisticRegistration()
+    context.runtime = EmptyRuntime()
+    register_native_relay(context, adapter())
+    with pytest.raises(NativeError):
+        await context.hooks["native-intent-h1"][0](
+            "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+        )
+
+
+async def test_request_bound_or_retire_binding_mismatch_closes_route():
+    class WrongPhase(Resolver):
+        def __init__(self, phase):
+            self.phase = phase
+
+        async def resolve(self, scope):
+            if scope["phase"] == self.phase:
+                return dataclasses.replace(binding(), attempt_id="foreign")
+            return binding()
+
+    for phase in ("request_bound", "finished"):
+        context = RealisticRegistration()
+        relay = adapter()
+        relay.bindings = WrongPhase(phase)
+        register_native_relay(context, relay)
+        try:
+            out = await context.hooks["native-intent-h1"][0](
+                "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+            )
+            with pytest.raises(NativeError):
+                await context.hooks["native-intent-h2"][0](
+                    "model",
+                    {"content": out.annotated_request},
+                    execution(),
+                    NextModel(response("openai_chat")),
+                )
+        except NativeError:
+            assert phase == "request_bound"
+        assert relay.broker.calls[-1][0] == "request.cancel"
+
+
+async def test_missing_codec_unsupported_annotation_and_missing_handle_refuse_before_next():
+    from types import SimpleNamespace
+
+    context = RealisticRegistration()
+    relay = adapter()
+    register_native_relay(context, relay)
+    with pytest.raises(NativeError):
+        await context.hooks["native-intent-h1"][0](
+            "model", {}, {"api_specific": {"api": "openai_responses"}, "tools": [{"type": "custom"}]}
+        )
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+
+    class Missing:
+        codec = SimpleNamespace(kind="builtin", id="openai_chat")
+
+        def resolve_codec(self):
+            return None
+
+    with pytest.raises(NativeError):
+        await context.hooks["native-intent-h2"][0](
+            "model", {}, SimpleNamespace(request_codec=Missing()), NextModel()
+        )
+    relay._requests.clear()
+    with pytest.raises(NativeError):
+        await context.hooks["native-intent-h2"][0](
+            "model", {"content": out.annotated_request}, execution(), NextModel()
+        )
+
+
+async def test_bad_catalog_cancel_reply_and_uncommitted_receipt_close_without_release():
+    class Malformed(Broker):
+        async def call(self, method, payload):
+            if method == "evidence.catalog":
+                return {"entries": [{"evidence_id": "foreign"}]}
+            if method == "request.cancel":
+                return {"cancelled": False}
+            return await super().call(method, payload)
+
+    relay = adapter(Malformed())
+    relay.policy = dataclasses.replace(relay.policy, evidence_enabled=True)
+    with pytest.raises(NativeError):
+        await relay.augment(ModelRequest(binding(), "openai_chat", {"tools": [tool()]}))
+    assert relay._closed
+    for method in ("strip_complete", "strip_stream"):
+        with pytest.raises(NativeError):
+            if method == "strip_complete":
+                await relay.strip_complete(handle(), ProviderResponse("openai_chat", response("openai_chat")))
+            else:
+                await anext(relay.strip_stream(handle(), chat_frames()))
+
+    class NotCommitted(Broker):
+        async def call(self, method, payload):
+            result = await super().call(method, payload)
+            if method == "intent.capture_batch":
+                result["receipts"][0]["committed"] = False
+            return result
+
+    with pytest.raises(NativeError):
+        await adapter(NotCommitted()).strip_complete(
+            handle(), ProviderResponse("openai_chat", response("openai_chat"))
+        )
+
+
+async def test_api_policy_fake_clock_and_capture_transport_failures_refuse():
+    with pytest.raises(NativeError):
+        await adapter().augment(ModelRequest(binding(), "future", {"tools": []}))
+    relay = adapter()
+    ticks = iter([0, 31])
+    relay.clock = lambda: next(ticks)
+    with pytest.raises(NativeError):
+        await anext(relay.strip_stream(handle(), chat_frames()))
+
+    class BrokenCapture(Broker):
+        async def call(self, method, payload):
+            if method == "intent.capture_batch":
+                raise OSError("capture unavailable")
+            return await super().call(method, payload)
+
+    with pytest.raises(NativeError):
+        await adapter(BrokenCapture()).strip_complete(
+            handle(), ProviderResponse("openai_chat", response("openai_chat"))
+        )
+
+
+async def test_pending_handle_capacity_and_expiry_cancel_exact_requests():
+    class PerRequestBroker(Broker):
+        async def call(self, method, payload):
+            result = await super().call(method, payload)
+            if method == "request.open":
+                result["request"]["binding"] = deepcopy(payload["binding"])
+                result["request"]["turn_token"] = "nt_" + format(len(self.calls), "032x")
+            return result
+
+    broker = PerRequestBroker()
+    relay = adapter(broker)
+    now = [0.0]
+    relay.clock = lambda: now[0]
+    for i in range(64):
+        b = dataclasses.replace(binding(), request_id=f"request-{i}", attempt_id=f"attempt-{i}")
+        await relay.augment(ModelRequest(b, "openai_chat", {"tools": [tool()]}))
+    with pytest.raises(NativeError):
+        await relay.augment(
+            ModelRequest(
+                dataclasses.replace(binding(), request_id="overflow"), "openai_chat", {"tools": [tool()]}
+            )
+        )
+    assert len([m for m, _ in broker.calls if m == "request.open"]) == 64
+    now[0] = 30.0
+    await relay.augment(
+        ModelRequest(dataclasses.replace(binding(), request_id="fresh"), "openai_chat", {"tools": [tool()]})
+    )
+    cancelled = [
+        payload["request"]["binding"]["request_id"]
+        for method, payload in broker.calls
+        if method == "request.cancel"
+    ]
+    assert set(cancelled) == {f"request-{i}" for i in range(64)}
+    assert len(relay._requests) == 1 and len(relay._created) == 1
+
+
+async def test_missing_open_receipt_closes_route_and_codec_mismatch_never_calls_provider():
+    class LostOpen(Broker):
+        async def call(self, method, payload):
+            if method == "request.open":
+                raise OSError("reply lost")
+            return await super().call(method, payload)
+
+    relay = adapter(LostOpen())
+    with pytest.raises(NativeError):
+        await relay.augment(ModelRequest(binding(), "openai_chat", {"tools": [tool()]}))
+    assert relay._closed
+    context = RealisticRegistration()
+    relay = adapter()
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+    execution_context = execution()
+    execution_context.response_codec = execution("openai_responses").response_codec
+    next_call = NextModel(response("openai_chat"))
+    with pytest.raises(NativeError):
+        await context.hooks["native-intent-h2"][0](
+            "model", {"content": out.annotated_request}, execution_context, next_call
+        )
+    assert next_call.calls == 0
+
+
+@pytest.mark.parametrize("api", ["openai_chat", "openai_responses", "anthropic_messages"])
+async def test_sdk_stream_context_without_response_codec_captures_before_release(api):
+    from nemo_relay_plugin import LlmExecutionContext
+
+    context = RealisticRegistration()
+    broker = Broker()
+    relay = adapter(broker)
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": api}, "tools": [tool()], "messages": []}
+    )
+    sdk_context = LlmExecutionContext(request_codec=execution(api).request_codec, response_codec=None)
+    next_call = NextModel(
+        frames=[f async for f in chat_frames()] if api == "openai_chat" else stream_matrix(api)
+    )
+    released = []
+    async for part in context.hooks["native-intent-stream-h2"][0](
+        "model", {"content": out.annotated_request}, sdk_context, next_call
+    ):
+        assert any(method == "intent.capture_batch" for method, _ in broker.calls)
+        released.append(part)
+    assert released and next_call.calls == 1 and '"nomos"' not in json.dumps(released)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure", ["provider", "malformed", "capture"])
+async def test_callback_failure_cancels_exactly_once_with_single_use_broker(stream, failure):
+    class SingleCancel(Broker):
+        cancel_attempts = 0
+
+        async def call(self, method, payload):
+            if method == "request.cancel":
+                self.cancel_attempts += 1
+                if self.cancel_attempts > 1:
+                    raise RuntimeError("request_unavailable")
+            if method == "intent.capture_batch" and failure == "capture":
+                raise OSError("capture unavailable")
+            return await super().call(method, payload)
+
+    context = RealisticRegistration()
+    broker = SingleCancel()
+    relay = adapter(broker)
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+    next_call = NextModel(
+        value={} if failure == "malformed" else response("openai_chat"),
+        frames=[ProviderFrame("openai_chat", "chunk", {})]
+        if stream and failure == "malformed"
+        else [f async for f in chat_frames()]
+        if stream
+        else None,
+        error=OSError("provider unavailable") if failure == "provider" else None,
+    )
+    with pytest.raises((NativeError, OSError)):
+        if stream:
+            async for _ in context.hooks["native-intent-stream-h2"][0](
+                "model", {"content": out.annotated_request}, execution(), next_call
+            ):
+                pytest.fail("failed response released a frame")
+        else:
+            await context.hooks["native-intent-h2"][0](
+                "model", {"content": out.annotated_request}, execution(), next_call
+            )
+    assert next_call.calls == 1
+    assert broker.cancel_attempts == 1
+    assert sum(method == "request.cancel" for method, _ in broker.calls) == 1
+    assert not relay._closed
+    assert not relay._requests
+    await relay.augment(ModelRequest(binding(), "openai_chat", {"tools": [tool()]}))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("identity", ["absent", "foreign", "runtime", "missing"])
+async def test_sdk_response_codec_limits_remain_strict(stream, identity):
+    from types import SimpleNamespace
+
+    context = RealisticRegistration()
+    relay = adapter()
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+    sdk_context = execution()
+    if identity == "absent":
+        sdk_context.response_codec = None
+    elif identity == "foreign":
+        sdk_context.response_codec = execution("anthropic_messages").response_codec
+    elif identity == "runtime":
+        sdk_context.response_codec.codec = SimpleNamespace(kind="runtime", id="openai_chat")
+    else:
+        del sdk_context.response_codec
+    next_call = NextModel(
+        response("openai_chat"), frames=[f async for f in chat_frames()] if stream else None
+    )
+    if stream and identity == "absent":
+        result = [
+            p
+            async for p in context.hooks["native-intent-stream-h2"][0](
+                "model", {"content": out.annotated_request}, sdk_context, next_call
+            )
+        ]
+        assert result and next_call.calls == 1
+    else:
+        with pytest.raises(NativeError):
+            if stream:
+                await anext(
+                    context.hooks["native-intent-stream-h2"][0](
+                        "model", {"content": out.annotated_request}, sdk_context, next_call
+                    )
+                )
+            else:
+                await context.hooks["native-intent-h2"][0](
+                    "model", {"content": out.annotated_request}, sdk_context, next_call
+                )
+        assert next_call.calls == 0
+
+
+async def test_registered_stream_waits_for_finished_fence_before_first_frame():
+    class ReleaseFence(Resolver):
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def resolve(self, scope):
+            if scope["phase"] == "finished":
+                self.started.set()
+                await self.release.wait()
+            return binding()
+
+    context = RealisticRegistration()
+    relay = adapter()
+    relay.bindings = fence = ReleaseFence()
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+    stream = context.hooks["native-intent-stream-h2"][0](
+        "model",
+        {"content": out.annotated_request},
+        execution(),
+        NextModel(frames=[f async for f in chat_frames()]),
+    )
+    first = asyncio.create_task(anext(stream))
+    fence_started = asyncio.create_task(fence.started.wait())
+    try:
+        await asyncio.wait_for(asyncio.wait({first, fence_started}, return_when=asyncio.FIRST_COMPLETED), 1)
+        assert fence.started.is_set(), "first frame escaped before finished fence was entered"
+        assert not first.done(), "first frame escaped before finished fence was confirmed"
+        fence.release.set()
+        assert await first
+        assert [part async for part in stream]
+    finally:
+        fence.release.set()
+        for task in (first, fence_started):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(first, fence_started, return_exceptions=True)
+        await stream.aclose()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_retired_during_capture_ack_cannot_release_success(stream):
+    class ExpiringFence(Resolver):
+        expired = False
+
+        async def resolve(self, scope):
+            if scope["phase"] == "finished" and self.expired:
+                raise NativeError("native_binding_expired", "expired", "Native transport binding refused.")
+            return binding()
+
+    fence = ExpiringFence()
+
+    class CaptureBarrier(Broker):
+        async def call(self, method, payload):
+            result = await super().call(method, payload)
+            if method == "intent.capture_batch":
+                fence.expired = True
+            return result
+
+    context = RealisticRegistration()
+    broker = CaptureBarrier()
+    relay = adapter(broker)
+    relay.bindings = fence
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+    next_call = NextModel(
+        response("openai_chat"), frames=[f async for f in chat_frames()] if stream else None
+    )
+    with pytest.raises(NativeError):
+        if stream:
+            await anext(
+                context.hooks["native-intent-stream-h2"][0](
+                    "model", {"content": out.annotated_request}, execution(), next_call
+                )
+            )
+        else:
+            await context.hooks["native-intent-h2"][0](
+                "model", {"content": out.annotated_request}, execution(), next_call
+            )
+    assert fence.expired and relay._closed and next_call.calls == 1
+    assert sum(method == "request.cancel" for method, _ in broker.calls) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_upstream_exception_details_are_private_and_bounded(stream):
+    sentinel = "PRIVATE_PROVIDER_INTENT_SENTINEL"
+    context = RealisticRegistration()
+    broker = Broker()
+    relay = adapter(broker)
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+    next_call = NextModel(error=OSError(sentinel * 1000))
+    with pytest.raises(Exception) as caught:
+        if stream:
+            await anext(
+                context.hooks["native-intent-stream-h2"][0](
+                    "model", {"content": out.annotated_request}, execution(), next_call
+                )
+            )
+        else:
+            await context.hooks["native-intent-h2"][0](
+                "model", {"content": out.annotated_request}, execution(), next_call
+            )
+    assert next_call.calls == 1, "provider path must actually be reached"
+    assert sum(method == "request.cancel" for method, _ in broker.calls) == 1
+    assert sentinel not in str(caught.value), "upstream error disclosed private provider details"
+    assert len(str(caught.value).encode()) < 256
+    assert isinstance(caught.value, NativeError)
+    assert not relay._closed
+
+
+@pytest.mark.parametrize("api", ["openai_chat", "openai_responses", "anthropic_messages"])
+@pytest.mark.parametrize("close_mode", ["normal", "error", "delay"])
+async def test_registered_final_close_is_bounded_private_and_precedes_retirement(api, close_mode):
+    sentinel = "TOY_PRIVATE_FINAL_CLOSE" * 1000
+    phases = []
+
+    class Fence(Resolver):
+        async def resolve(self, scope):
+            phases.append(scope["phase"])
+            if scope["phase"] == "finished":
+                assert source.closed, "finished retirement preceded upstream close"
+            return binding()
+
+    class Source:
+        closes = 0
+        closed = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self.parts)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+        async def aclose(self):
+            self.closes += 1
+            if close_mode == "error":
+                raise OSError(sentinel)
+            if close_mode == "delay":
+                await asyncio.sleep(0.3)
+            self.closed = True
+
+    class Next:
+        calls = 0
+
+        def call(self, request):
+            self.calls += 1
+            return source
+
+    context = RealisticRegistration()
+    broker = Broker()
+    relay = adapter(broker, NativeLimits(response_seconds=0.05))
+    relay.bindings = Fence()
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": api}, "tools": [tool()], "messages": []}
+    )
+    source = Source()
+    frames = [f async for f in chat_frames()] if api == "openai_chat" else stream_matrix(api)
+    source.parts = iter([f.body if api == "openai_chat" else {**f.body, "type": f.event} for f in frames])
+    next_call = Next()
+    released = []
+    started = asyncio.get_running_loop().time()
+    caught = None
+    try:
+        async for part in context.hooks["native-intent-stream-h2"][0](
+            "model", {"content": out.annotated_request}, execution(api), next_call
+        ):
+            assert source.closed
+            released.append(part)
+    except Exception as exc:
+        caught = exc
+    elapsed = asyncio.get_running_loop().time() - started
+    assert next_call.calls == 1 and source.closes == 1
+    assert sum(m == "intent.capture_batch" for m, _ in broker.calls) == 1
+    assert sum(m == "request.cancel" for m, _ in broker.calls) == (close_mode != "normal"), (
+        "pre-release close failure must cancel committed capture exactly once"
+    )
+    if close_mode == "normal":
+        assert caught is None and released
+        assert phases[-1] == "finished" and not relay._closed
+    else:
+        assert isinstance(caught, NativeError), "upstream close escaped the native error boundary"
+        assert sentinel not in str(caught) and len(str(caught).encode()) < 256
+        assert not released and phases.count("cancelled") == 1 and "finished" not in phases
+        assert relay._closed, "unconfirmed upstream close must quarantine the route"
+        assert elapsed < 0.2, "upstream close exceeded the response deadline"
+
+
+@pytest.mark.parametrize("interruption", ["cancel", "generator_exit"])
+@pytest.mark.parametrize("close_mode", ["normal", "error", "delay"])
+async def test_registered_close_preserves_control_exit_and_single_cancellation(interruption, close_mode):
+    started = asyncio.Event()
+    phases = []
+
+    class Fence(Resolver):
+        async def resolve(self, scope):
+            phases.append(scope["phase"])
+            return binding()
+
+    class Source:
+        closes = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            started.set()
+            if interruption == "generator_exit":
+                raise GeneratorExit
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            self.closes += 1
+            if close_mode == "error":
+                raise OSError("TOY_PRIVATE_CONTROL_CLOSE")
+            if close_mode == "delay":
+                await asyncio.sleep(0.3)
+
+    class Next:
+        def call(self, request):
+            return source
+
+    context = RealisticRegistration()
+    broker = Broker()
+    relay = adapter(broker, NativeLimits(response_seconds=0.05))
+    relay.bindings = Fence()
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+    source = Source()
+    stream = context.hooks["native-intent-stream-h2"][0](
+        "model", {"content": out.annotated_request}, execution(), Next()
+    )
+    task = asyncio.create_task(anext(stream))
+    await started.wait()
+    if interruption == "cancel":
+        task.cancel()
+    expected = asyncio.CancelledError if interruption == "cancel" else GeneratorExit
+    try:
+        with pytest.raises(expected):
+            await asyncio.wait_for(task, 0.2)
+    finally:
+        await stream.aclose()
+    assert source.closes == 1
+    assert phases.count("cancelled") == 1 and "finished" not in phases
+    assert sum(method == "request.cancel" for method, _ in broker.calls) == 1
+    assert relay._closed == (close_mode != "normal")
+
+
+@pytest.mark.parametrize("interruption", ["cancel", "generator_exit"])
+@pytest.mark.parametrize("cancel_ack", ["confirmed", "lost", "false"])
+@pytest.mark.parametrize("retirement_fails", [False, True])
+async def test_postcapture_control_exit_cancels_exactly_and_preserves_exit(
+    interruption, cancel_ack, retirement_fails
+):
+    closing = asyncio.Event()
+    phases = []
+
+    class CleanupBroker(Broker):
+        async def call(self, method, payload):
+            result = await super().call(method, payload)
+            if method == "request.cancel":
+                if cancel_ack == "lost":
+                    raise OSError("TOY_PRIVATE_CANCEL_TRANSPORT")
+                if cancel_ack == "false":
+                    return {"cancelled": False}
+            return result
+
+    class Fence(Resolver):
+        async def resolve(self, scope):
+            phases.append(scope["phase"])
+            if scope["phase"] == "cancelled" and retirement_fails:
+                raise NativeError("native_binding_expired", "expired", "Native transport binding refused.")
+            return binding()
+
+    class Source:
+        closes = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self.parts)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+        async def aclose(self):
+            self.closes += 1
+            closing.set()
+            if interruption == "generator_exit":
+                raise GeneratorExit
+            await asyncio.Event().wait()
+
+    class Next:
+        def call(self, request):
+            return source
+
+    context = RealisticRegistration()
+    broker = CleanupBroker()
+    relay = adapter(broker)
+    relay.bindings = Fence()
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+    source = Source()
+    source.parts = iter([f.body async for f in chat_frames()])
+    stream = context.hooks["native-intent-stream-h2"][0](
+        "model", {"content": out.annotated_request}, execution(), Next()
+    )
+    task = asyncio.create_task(anext(stream))
+    await closing.wait()
+    assert sum(method == "intent.capture_batch" for method, _ in broker.calls) == 1
+    if interruption == "cancel":
+        task.cancel()
+    expected = asyncio.CancelledError if interruption == "cancel" else GeneratorExit
+    try:
+        with pytest.raises(expected):
+            await asyncio.wait_for(task, 0.2)
+    finally:
+        await stream.aclose()
+    cancellations = [payload for method, payload in broker.calls if method == "request.cancel"]
+    assert len(cancellations) == 1
+    assert cancellations[0]["request"] == dataclasses.asdict(handle())
+    assert source.closes == 1 and phases.count("cancelled") == 1 and "finished" not in phases
+    assert relay._closed
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("interruption", ["cancel", "generator_exit"])
+async def test_retirement_failure_cannot_mask_provider_control_exit(stream, interruption):
+    entered = asyncio.Event()
+
+    class Fence(Resolver):
+        async def resolve(self, scope):
+            if scope["phase"] == "cancelled":
+                raise NativeError("native_binding_expired", "expired", "Native transport binding refused.")
+            return binding()
+
+    class Next:
+        async def call(self, request):
+            entered.set()
+            if interruption == "generator_exit":
+                raise GeneratorExit
+            await asyncio.Event().wait()
+
+    context = RealisticRegistration()
+    broker = Broker()
+    relay = adapter(broker)
+    relay.bindings = Fence()
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+    args = ("model", {"content": out.annotated_request}, execution(), Next())
+    pending = context.hooks["native-intent-stream-h2"][0](*args) if stream else None
+    task = asyncio.create_task(anext(pending) if stream else context.hooks["native-intent-h2"][0](*args))
+    await entered.wait()
+    if interruption == "cancel":
+        task.cancel()
+    expected = asyncio.CancelledError if interruption == "cancel" else GeneratorExit
+    try:
+        with pytest.raises(expected):
+            await asyncio.wait_for(task, 0.2)
+    finally:
+        if pending is not None:
+            await pending.aclose()
+    assert sum(method == "request.cancel" for method, _ in broker.calls) == 1
+    assert relay._closed
+
+
+def excluded_offer(kind="custom", name="synthetic_edit"):
+    if kind == "custom":
+        return {
+            "type": "custom",
+            "name": name,
+            "description": "Synthetic excluded grammar",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /toy/"},
+        }
+    return {
+        "type": "function",
+        "name": name,
+        "description": "Synthetic excluded JSON",
+        "parameters": {"type": "object", "properties": {}},
+        "strict": False,
+    }
+
+
+def exclusion_policy(*offers):
+    from nemo_relay_nomos.native_contracts import ExcludedToolOffer
+    from nemo_relay_nomos.wire import canonical, sha256_hex
+
+    return dataclasses.replace(
+        adapter().policy,
+        excluded_offers=tuple(
+            ExcludedToolOffer("openai_responses", x["name"], sha256_hex(canonical(x))) for x in offers
+        ),
+    )
+
+
+def exclusion_adapter(broker, policy):
+    return NativeRelayAdapter(broker, Resolver(), NativeLimits(), policy, lambda: 0.0)
+
+
+@pytest.mark.parametrize("present", [False, True])
+async def test_raw_exact_offer_exclusion_keeps_guarded_tool_and_original(present):
+    blocked = [excluded_offer(), excluded_offer("function", "synthetic_control")]
+    body = {
+        "tools": [*deepcopy(blocked), tool("openai_responses")],
+        "input": "read toy",
+        "tool_choice": "auto",
+    }
+    if not present:
+        body["tools"] = [tool("openai_responses")]
+    original = deepcopy(body)
+    broker = Broker()
+    relay = exclusion_adapter(broker, exclusion_policy(*blocked))
+    result = await relay.augment(ModelRequest(binding(), "openai_responses", body))
+    assert body == original
+    assert [t["name"] for t in result.body["tools"]] == ["toy"]
+    assert "nomos" in result.body["tools"][0]["parameters"]["properties"]
+    opened = [p for m, p in broker.calls if m == "request.open"]
+    assert len(opened) == 1 and [x["tool_name"] for x in opened[0]["schemas"]] == ["toy"]
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "description",
+        "grammar",
+        "extra",
+        "type",
+        "name",
+        "duplicate_excluded",
+        "duplicate_supported",
+        "unknown",
+        "forced",
+        "ambiguous_choice",
+        "no_guarded",
+        "wrong_api",
+    ],
+)
+async def test_raw_offer_exclusion_drift_refuses_before_open(mutation):
+    blocked = excluded_offer()
+    policy = exclusion_policy(blocked)
+    changed = deepcopy(blocked)
+    body = {"tools": [changed, tool("openai_responses")]}
+    api = "openai_responses"
+    if mutation == "description":
+        changed["description"] += " drift"
+    elif mutation == "grammar":
+        changed["format"]["definition"] += " drift"
+    elif mutation == "extra":
+        changed["extra"] = True
+    elif mutation == "type":
+        changed["type"] = "function"
+    elif mutation == "name":
+        changed["name"] += "_drift"
+    elif mutation == "duplicate_excluded":
+        body["tools"].append(deepcopy(changed))
+    elif mutation == "duplicate_supported":
+        body["tools"].append(tool("openai_responses"))
+    elif mutation == "unknown":
+        body["tools"].append(excluded_offer(name="unknown_edit"))
+    elif mutation == "forced":
+        body["tool_choice"] = {"type": "custom", "name": blocked["name"]}
+    elif mutation == "ambiguous_choice":
+        body["tool_choice"] = {"type": "function", "name": "toy", "extra": True}
+    elif mutation == "no_guarded":
+        body["tools"] = [changed]
+    else:
+        api = "openai_chat"
+    broker = Broker()
+    with pytest.raises(NativeError):
+        await exclusion_adapter(broker, policy).augment(ModelRequest(binding(), api, body))
+    assert broker.calls == []
+
+
+@pytest.mark.parametrize(
+    "mutation", ["digest", "api", "duplicate", "overlap", "blank", "long", "many", "record_shape"]
+)
+def test_relay_policy_exclusion_records_are_strict(mutation):
+    policy = exclusion_policy(excluded_offer())
+    record = policy.excluded_offers[0]
+    entries = [record]
+    if mutation == "digest":
+        entries = [dataclasses.replace(record, definition_sha256="A" * 64)]
+    elif mutation == "api":
+        entries = [dataclasses.replace(record, api="openai_chat")]
+    elif mutation == "duplicate":
+        entries.append(record)
+    elif mutation == "overlap":
+        entries = [dataclasses.replace(record, name="toy")]
+    elif mutation == "blank":
+        entries = [dataclasses.replace(record, name=" ")]
+    elif mutation == "long":
+        entries = [dataclasses.replace(record, name="x" * 257)]
+    elif mutation == "many":
+        entries = [dataclasses.replace(record, name="item" + str(i)) for i in range(17)]
+    else:
+        entries = [{"api": "openai_responses", "name": "bad", "definition_sha256": "a" * 64}]
+    with pytest.raises(NativeError):
+        exclusion_adapter(Broker(), dataclasses.replace(policy, excluded_offers=entries))
+
+
+@pytest.mark.parametrize("mutation", ["provider", "kind", "value", "extra"])
+async def test_registered_unknown_native_wrapper_refuses_before_open(mutation):
+    blocked = excluded_offer()
+    wrapper = {
+        "type": "provider_native",
+        "provider": "openai_responses",
+        "kind": "custom",
+        "value": deepcopy(blocked),
+    }
+    if mutation in ("provider", "kind", "value"):
+        wrapper.pop(mutation)
+    else:
+        wrapper["extra"] = True
+    annotated = {"api_specific": {"api": "openai_responses"}, "tools": [wrapper, tool()]}
+    broker = Broker()
+    context = RealisticRegistration()
+    register_native_relay(context, exclusion_adapter(broker, exclusion_policy(blocked)))
+    with pytest.raises(NativeError):
+        await context.hooks["native-intent-h1"][0]("model", {}, annotated)
+    assert broker.calls == []
+
+
+@pytest.mark.parametrize(
+    ("choice", "namespaced"), [("auto", False), ({"type": "function", "name": "toy"}, False), ("auto", True)]
+)
+async def test_registered_sdk_exact_exclusion_round_trip_and_h2_reintroduction_refusal(choice, namespaced):
+    from types import SimpleNamespace
+
+    from nemo_relay import AnnotatedLLMRequest, LLMRequest
+    from nemo_relay.codecs import OpenAIResponsesCodec
+
+    def normalized(a):
+        return {
+            k: getattr(a, k)
+            for k in (
+                "messages",
+                "instructions",
+                "model",
+                "params",
+                "tools",
+                "tool_choice",
+                "api_specific",
+                "extra",
+            )
+            if getattr(a, k) is not None
+        }
+
+    blocked = [excluded_offer(), excluded_offer("function", "synthetic_control")]
+    member = tool("openai_responses")
+    offer = (
+        {"type": "namespace", "name": "mcp__lab", "description": "Tools in this namespace", "tools": [member]}
+        if namespaced
+        else member
+    )
+    original_body = {
+        "model": "toy-model",
+        "input": "read toy",
+        "tools": [*deepcopy(blocked), offer],
+        "tool_choice": choice,
+    }
+    original = deepcopy(original_body)
+    raw = LLMRequest({}, original_body)
+    sdk_codec = OpenAIResponsesCodec()
+    annotated = normalized(sdk_codec.decode(raw))
+    context = RealisticRegistration()
+    broker = Broker()
+    policy = exclusion_policy(*blocked)
+    if namespaced:
+        policy = dataclasses.replace(
+            policy, guarded_tools=("mcp__lab__toy",), supported_tools=("mcp__lab__toy", "control")
+        )
+    relay = exclusion_adapter(broker, policy)
+    register_native_relay(context, relay)
+    outcome = await context.hooks["native-intent-h1"][0]("model", {"content": original_body}, annotated)
+    encoded = sdk_codec.encode(AnnotatedLLMRequest(**outcome.annotated_request), raw)
+    assert original_body == original
+    assert [x["name"] for x in encoded.content["tools"]] == [offer["name"]]
+    wire_tool = encoded.content["tools"][0]
+    if namespaced:
+        assert wire_tool["description"] == offer["description"]
+        wire_tool = wire_tool["tools"][0]
+        assert wire_tool["name"] == member["name"]
+    assert "nomos" in wire_tool["parameters"]["properties"]
+
+    class Codec:
+        codec = SimpleNamespace(kind="builtin", id="openai_responses")
+
+        def resolve_codec(self):
+            return self
+
+        async def decode(self, request):
+            return normalized(sdk_codec.decode(LLMRequest({}, request["content"])))
+
+    execution_context = SimpleNamespace(request_codec=Codec(), response_codec=Codec())
+    reply = response("openai_responses")
+    if namespaced:
+        reply["output"][0]["namespace"] = "mcp__lab"
+    next_call = NextModel(reply)
+    tampered = deepcopy(encoded.content)
+    tampered["tools"].append(deepcopy(blocked[1]))
+    with pytest.raises(NativeError):
+        await context.hooks["native-intent-h2"][0](
+            "model", {"content": tampered}, execution_context, next_call
+        )
+    assert next_call.calls == 0
+    assert not any(method == "intent.capture_batch" for method, _ in broker.calls)
+    if namespaced:
+        flat = {**wire_tool, "name": "mcp__lab__toy"}
+        changed = {**encoded.content, "tools": [flat]}
+        with pytest.raises(NativeError):
+            await context.hooks["native-intent-h2"][0](
+                "model", {"content": changed}, execution_context, next_call
+            )
+        assert next_call.calls == 0
+    clean = await context.hooks["native-intent-h2"][0](
+        "model", {"content": encoded.content}, execution_context, next_call
+    )
+    assert next_call.calls == 1 and "nomos" not in json.dumps(clean)
+
+
+@pytest.mark.parametrize("kind", ["function", "custom"])
+@pytest.mark.parametrize("mode", ["complete", "mixed", "split", "terminal_snapshot"])
+async def test_excluded_response_invocations_never_capture_or_release(kind, mode):
+    excluded = excluded_offer(kind)
+    broker = Broker()
+    relay = exclusion_adapter(broker, exclusion_policy(excluded))
+    held = await relay.augment(
+        ModelRequest(binding(), "openai_responses", {"tools": [tool("openai_responses"), excluded]})
+    )
+    forbidden = {**response("openai_responses")["output"][0], "name": excluded["name"]}
+    if kind == "custom":
+        forbidden = {
+            "id": "blocked",
+            "call_id": "blocked",
+            "name": excluded["name"],
+            "type": "custom_tool_call",
+            "input": "toy",
+        }
+    body = response("openai_responses")
+    body["output"] = [*body["output"], forbidden] if mode in ("mixed", "terminal_snapshot") else [forbidden]
+    with pytest.raises(NativeError):
+        if mode in ("complete", "mixed"):
+            await relay.strip_complete(held.request, ProviderResponse("openai_responses", body))
+        else:
+            frames = stream_matrix("openai_responses")
+            frames[-1] = ProviderFrame("openai_responses", "response.completed", {"response": body})
+            if mode == "split":
+                frames[2] = ProviderFrame(
+                    "openai_responses",
+                    "response.output_item.added",
+                    {"output_index": 0, "item": {**forbidden, "arguments": ""}},
+                )
+            await anext(relay.strip_stream(held.request, iterate(frames)))
+    assert not any(method == "intent.capture_batch" for method, _ in broker.calls)
+    assert sum(method == "request.cancel" for method, _ in broker.calls) == 1
+
+
+class PausingBroker(Broker):
+    def __init__(self, pause_method):
+        super().__init__()
+        self.pause_method = pause_method
+        self.started = asyncio.Event()
+        self.resume = asyncio.Event()
+
+    async def call(self, method, payload):
+        result = await super().call(method, payload)
+        if method == "request.open":
+            result["request"]["binding"] = deepcopy(payload["binding"])
+        if method == self.pause_method:
+            self.started.set()
+            await self.resume.wait()
+        return result
+
+
+def admission(name):
+    return ModelRequest(dataclasses.replace(binding(), request_id=name), "openai_chat", {"tools": [tool()]})
+
+
+async def test_expiry_skips_replaced_and_removed_handles_during_cancel():
+    broker = PausingBroker("request.cancel")
+    relay = adapter(broker)
+    handles = [(await relay.augment(admission(name))).request for name in ("first", "removed", "reopened")]
+    relay.clock = lambda: 100
+    expiry = asyncio.create_task(relay._expire())
+    await asyncio.wait_for(broker.started.wait(), 1)
+    relay._drop(handles[1])
+    replacement = dataclasses.replace(handles[2], turn_token="nt_" + "2" * 32)
+    relay._requests[replacement.binding] = replacement
+    relay._created[replacement.binding] = relay.clock()
+    broker.resume.set()
+    await expiry
+    assert relay._requests == {replacement.binding: replacement}
+    assert [p["request"] for method, p in broker.calls if method == "request.cancel"] == [
+        dataclasses.asdict(handles[0])
+    ]
+
+
+async def test_inflight_admissions_reserve_capacity_and_the_exact_binding():
+    broker = PausingBroker("request.open")
+    relay = adapter(broker)
+    openings = [asyncio.create_task(relay.augment(admission(str(i)))) for i in range(64)]
+    try:
+        await asyncio.wait_for(broker.started.wait(), 1)
+        for name, expected in [("0", "request_conflict"), ("overflow", "native_request_capacity")]:
+            with pytest.raises(NativeError) as error:
+                await relay.augment(admission(name))
+            assert error.value.code == expected
+        assert len(broker.calls) == 64
+    finally:
+        broker.resume.set()
+        await asyncio.gather(*openings)
+    assert len(relay._requests) == 64
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_expiry_while_provider_is_running_cancels_once(stream):
+    relay = adapter()
+    context = RealisticRegistration()
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+
+    class ExpiringProvider(NextModel):
+        async def call(self, request):
+            relay.clock = lambda: 100
+            await relay._expire()
+            return await super().call(request)
+
+    provider = ExpiringProvider({}, frames=[] if stream else None)
+    hook = "native-intent-stream-h2" if stream else "native-intent-h2"
+    result = context.hooks[hook][0]("model", {"content": out.annotated_request}, execution(), provider)
+    with pytest.raises(NativeError) as error:
+        await (anext(result) if stream else result)
+    assert error.value.code == "request_expired"
+    assert [m for m, _ in relay.broker.calls] == ["request.open", "request.cancel"]
+    assert not relay._closed
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_failed_cancellation_blocks_provider_dispatch_for_other_admission(stream):
+    class Unconfirmed(Broker):
+        async def call(self, method, payload):
+            if method == "request.cancel":
+                return {"cancelled": False}
+            return await super().call(method, payload)
+
+    relay = adapter(Unconfirmed())
+    context = RealisticRegistration()
+    register_native_relay(context, relay)
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": "openai_chat"}, "tools": [tool()]}
+    )
+    other = dataclasses.replace(handle(), binding=dataclasses.replace(binding(), request_id="other"))
+    await relay._cancel(other, "request_expired")
+    provider = NextModel()
+    hook = "native-intent-stream-h2" if stream else "native-intent-h2"
+    result = context.hooks[hook][0]("model", {"content": out.annotated_request}, execution(), provider)
+    with pytest.raises(NativeError) as error:
+        await (anext(result) if stream else result)
+    assert error.value.code == "native_route_closed" and provider.calls == 0

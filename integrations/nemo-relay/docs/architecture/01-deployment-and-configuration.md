@@ -81,7 +81,7 @@ manifest_root = "."
 artifact = "nemo_relay_nomos/worker.py"
 
 [integrity]
-sha256 = "sha256:55a3196f49690b3ba17d8e975043b47d7b0c39a0111c2e06211dd97675618e5d"
+sha256 = "sha256:a5cd9b2074fc478d705b5495a8592cb6761597b0760d072e1454e0f0fe3a498c"
 
 [load]
 runtime = "python"
@@ -177,7 +177,7 @@ flowchart LR
   enc --> todo([⛔ &quot;not supported yet&quot; · TODO])
 ```
 
-[`nemo_relay_nomos/values.py` · `_from_file` · lines 76–100](../../nemo_relay_nomos/values.py#L76-L100)
+[`nemo_relay_nomos/values.py` · `_from_file` · lines 77–101](../../nemo_relay_nomos/values.py#L77-L101)
 
 ```python
 def _from_file(path: Any, field: str) -> str:
@@ -252,7 +252,7 @@ fail closed until the host initializes again.
 | `inject-intent` | LLM request intercept | 10 | early: edits the request before other request intercepts |
 | `authorize-execution` | tool execution intercept | 90 | before Relay's caches (150) and guardrails (100): a cache hit never skips the Council ([DESIGN](../../DESIGN.md#plugin)) |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 203–221](../../nemo_relay_nomos/plugin.py#L203-L221)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 211–243](../../nemo_relay_nomos/plugin.py#L211-L243)
 
 ```python
 def register(self, context: Any, plugin_config: dict) -> None:
@@ -260,6 +260,20 @@ def register(self, context: Any, plugin_config: dict) -> None:
     if problems:
         raise ValueError(f"{problems[0].field}: {problems[0].message}")
     s = self.settings = Settings.from_config(plugin_config, environ=self.environ)
+    if s.native.enabled:
+        if self._native_adapter_factory is None:
+            raise ValueError("native adapter factory is required for dedicated native worker")
+        if self.store is not None or self._council is not None or self._executor is not None:
+            raise ValueError("native worker cannot share direct execution state")
+        self._native_adapter = self._native_adapter_factory(s)
+        registration = register_native_relay(context, self._native_adapter)
+        context.register_tool_execution_intercept(
+            "authorize-execution", self.h3, priority=EXECUTION_PRIORITY
+        )
+        context.register_scope_sanitize_end_guardrail("export-annotation", sanitize_exported_annotation)
+        if self._native_registration_callback is not None:
+            self._native_registration_callback(s, registration)
+        return
     owner = (s.connection.agent_id, s.connection.council_id, s.session.id)
     if self.store is None:
         self.store = EvidenceStore(owner, s.limits)

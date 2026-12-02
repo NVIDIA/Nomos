@@ -169,8 +169,20 @@ The [integration guide](docs/integrate-your-agent.md) has the complete adapter,
 the values to get from your operator, denial handling, IDE agents, application
 tools and custom executors.
 
-Already running NeMo Relay? The [NeMo Relay plugin](integrations/nemo-relay/README.md)
-does the adapter's work from configuration, with no change to the agent.
+### NeMo Relay plugin workflows
+
+**Direct mode for Hermes and LangChain.** Relay holds the tool call while Nomos asks the Council
+for a decision. A denial stops dispatch. After Nomos verifies the writ, it can resume the application's
+handler or send the call to a trusted executor. [Direct workflow and evidence](integrations/nemo-relay/README.md#direct-mode-for-hermes-and-langchain)
+
+[![Relay holds tool dispatch until Nomos verifies the Council writ.](integrations/nemo-relay/docs/figures/direct-workflow.svg)](integrations/nemo-relay/docs/figures/direct-lifecycle.svg)
+
+**Wrapped mode for Claude Code and Codex.** The CLI owns tool dispatch. Its pre-tool hook asks the
+Nomos broker for authorization. On approval, the broker verifies the writ and the hook claims a
+single-use permit. The post-tool hook reports what the CLI observed. A missing report leaves the
+outcome unknown. Both profiles are experimental and disabled by default. [Wrapped workflow and hook limits](integrations/nemo-relay/README.md#native-cli-mode-for-claude-code-and-codex)
+
+[![The CLI asks the broker before dispatch and reports the result afterward.](integrations/nemo-relay/docs/figures/native-workflow.svg)](integrations/nemo-relay/docs/figures/wrapped-lifecycle.svg)
 
 **Watch: Nomos through the NeMo Relay plugin (8 min).** What Relay is, how to
 configure the plugin on a system that already runs it, and how its two hooks

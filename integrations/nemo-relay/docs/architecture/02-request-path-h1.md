@@ -47,7 +47,7 @@ sequenceDiagram
 
 ## E1 · The intent requirement · C1, C3
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.h1` · lines 230–258](../../nemo_relay_nomos/plugin.py#L230-L258)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.h1` · lines 252–280](../../nemo_relay_nomos/plugin.py#L252-L280)
 
 ```python
 def h1(self, model_name: str, request: Any, annotated: Any) -> LlmRequestInterceptOutcome:
@@ -177,7 +177,7 @@ def h1(self, model_name: str, request: Any, annotated: Any) -> LlmRequestInterce
 |---|---|
 | fixed text | no per-call data in the schema, so the tools block is byte-identical every turn and prompt caches keep working |
 | idempotent | a second pass changes nothing |
-| guarded tools only | `{"include": ["run_shell"]}` (default) · `["*"]` · `["*"]` with `"exclude": ["read_*"]`; `nomos_*` is never guarded |
+| guarded tools only | `["run_shell"]` (generic direct default) · `["*"]` (starter and CLI profile default) · `["*"]` with `"exclude": ["read_*"]`; `nomos_*` is never guarded |
 | two paths | **codec**: edits Relay's `annotated` request, raw body untouched · **raw**: edits the OpenAI-chat body |
 | R13 | fixed in Relay 0.11, which the plugin requires: the codec path now patches back every edited tool (0.10 patched back one; [patch](../upstream/README.md); pinned by `test_relay_codec_carries_two_edited_tools_in_one_request`) |
 
@@ -243,7 +243,7 @@ def transcript_ids(messages: list) -> tuple[list[str], list[str]]:
 | all from one conversation | that one | that one |
 | from several conversations | a new one, starting blocked if any of them is blocked, with the highest denial count | itself and all of them |
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.open_turn` · lines 90–169](../../nemo_relay_nomos/repository.py#L90-L169)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.open_turn` · lines 98–177](../../nemo_relay_nomos/repository.py#L98-L177)
 
 ```python
 def open_turn(
@@ -401,7 +401,7 @@ conversation **this turn may cite**. Only with a signing key and `catalog.enable
 |---|---|---|
 | executor and local results, denials, Council errors | refusals, unknown outcomes, quarantined, expired | content hash and receipt, against the plugin's own key |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._catalog` · lines 260–266](../../nemo_relay_nomos/plugin.py#L260-L266)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._catalog` · lines 282–288](../../nemo_relay_nomos/plugin.py#L282-L288)
 
 ```python
 def _catalog(self, visible: list[str], turn: Turn) -> list[dict]:
