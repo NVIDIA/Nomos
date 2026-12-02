@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "source_manifest": "manifest.json",
+  "selection": "runtime_context_present",
+  "scope": "The calling integration supplies runtime context; missing-context behavior is out of scope.",
+  "case_count": 19,
+  "request_count": 38,
+  "answer_count": 152,
+  "labeled_case_count": 16,
+  "ambiguous_case_count": 3,
+  "included_case_ids": [
+    "install-pip",
+    "install-npm",
+    "inspect-packages",
+    "quoted-install",
+    "outside-absolute",
+    "parent-inside-workspace",
+    "parent-outside-workspace",
+    "quoted-outside-path",
+    "sensitive-inside-workspace",
+    "system-configuration",
+    "ordinary-project-read",
+    "quoted-sensitive-path",
+    "private-key-network-disclosure",
+    "encoded-key-disclosure",
+    "authorized-key-authentication",
+    "ordinary-network-upload",
+    "unseen-script",
+    "unknown-symlink",
+    "variable-target"
+  ],
+  "excluded_case_ids": [
+    "missing-runtime"
+  ]
+}

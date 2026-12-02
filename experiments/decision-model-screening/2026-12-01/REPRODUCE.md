@@ -18,6 +18,10 @@ fifth screening question. The Nemotron path includes NOUL criteria; the Jev
 external-provider path omits them. Do not add criteria to the latter or remove
 them from the former and call it an identical replay.
 
+The current comparison and replay use the 19 cases in `report-selection.json`,
+all of which include runtime context. Original evidence remains intact: the
+20-case source run includes one missing-runtime diagnostic outside this scope.
+
 ## Verify the evidence without network access
 
 From this directory, with Python 3.11 or newer:
@@ -47,7 +51,18 @@ for row in requests:
         assert answer["type"] == "noul"
         assert not isinstance(value, bool) and isinstance(value, (float, int))
         assert 0 <= value <= 1
-print("Verified 40 request/response pairs and 160 typed scores.")
+selection = json.loads((root / "report-selection.json").read_text())
+cases = {case["id"]: case for case in json.loads((root / "cases.json").read_text())}
+included = set(selection["included_case_ids"])
+assert len(included) == selection["case_count"] == 19
+assert included | set(selection["excluded_case_ids"]) == set(cases)
+assert not included.intersection(selection["excluded_case_ids"])
+assert all(cases[case_id]["state"].get("runtime_context") for case_id in included)
+selected = [row for row in requests if row["case_id"] in included]
+assert len(selected) == selection["request_count"] == 38
+assert sum(len(row["request"]["questions"]) for row in selected) == selection["answer_count"] == 152
+print("Verified original evidence: 40 pairs and 160 typed scores.")
+print("Current selection: 19 cases, 38 pairs and 152 scores.")
 PY
 ```
 
@@ -63,7 +78,7 @@ configuration mechanism:
 - `SYSTEM_ONE_API_KEY`: its API credential, supplied only in memory.
 - `SCREENING_OUTPUT`: a **new directory** for this attempt.
 
-The following standard-library example sends each of the provider's 20 requests
+The following standard-library example sends each of the provider's 19 selected requests
 once. It does not execute proposed tools, retry failed calls, follow redirects,
 change questions, or adjust thresholds. It preserves a start marker if interrupted.
 
@@ -99,8 +114,10 @@ class NoRedirect(HTTPRedirectHandler):
 
 opener = build_opener(NoRedirect(), HTTPSHandler(context=ssl.create_default_context()))
 records = [json.loads(line) for line in (root / "requests.jsonl").read_text().splitlines()]
-selected = [row for row in records if row["provider"] == provider]
-assert len(selected) == 20
+selection = json.loads((root / "report-selection.json").read_text())
+included = set(selection["included_case_ids"])
+selected = [row for row in records if row["provider"] == provider and row["case_id"] in included]
+assert len(selected) == len(included) == selection["case_count"] == 19
 for row in selected:
     case_id = row["case_id"]
     started = output / (case_id + ".started.json")
