@@ -8,6 +8,10 @@ from typing import Any
 import yaml  # type: ignore[import-untyped]
 
 
+class _StrictYamlParseError(ValueError, yaml.YAMLError):
+    """Sanitized parse error compatible with callers of the legacy YAML loader."""
+
+
 class _StrictSafeLoader(yaml.SafeLoader):
     def __init__(self, stream: Any) -> None:
         super().__init__(stream)
@@ -79,9 +83,11 @@ def strict_safe_load(stream: Any) -> Any:
     except yaml.MarkedYAMLError as error:
         mark = error.problem_mark if error.problem_mark is not None else error.context_mark
         if mark is not None:
-            raise ValueError(
+            raise _StrictYamlParseError(
                 f"invalid operator YAML at line {mark.line + 1}, column {mark.column + 1}"
             ) from None
-        raise ValueError("invalid operator YAML") from None
-    except (yaml.YAMLError, RecursionError):
+        raise _StrictYamlParseError("invalid operator YAML") from None
+    except yaml.YAMLError:
+        raise _StrictYamlParseError("invalid operator YAML") from None
+    except RecursionError:
         raise ValueError("invalid operator YAML") from None
