@@ -137,8 +137,8 @@ has no per-item citation acknowledgement, so the plugin records acceptance only 
 At the old pin (0.10.0-alpha, a9226978) every worker RPC was bounded by `WORKER_RPC_TIMEOUT` (30 s), including a
 tool execution intercept. That would have cut off H3 while a Council with LLM members deliberated. The 0.10.0 tag
 (#1182, `crates/core/src/plugin/dynamic/worker.rs`, `invoke_async`) exempts `ToolExecutionIntercept` and
-`LlmExecutionIntercept`: "their caller owns cancellation". The integration test bed's `vendor/nemo-relay` was then pinned to 0.10.0; this plugin now requires Relay
-`>=0.11.0,<0.12` (`pyproject.toml`, `relay-plugin.toml`).
+`LlmExecutionIntercept`: "their caller owns cancellation". The worker SDK and test host/CLI now pin
+0.11.2, and the bundle manifest declares `>=0.11.2,<0.12`.
 
 **Pinned by:** `tests/test_installed_worker.py::test_a_slow_council_is_not_cut_off_by_a_worker_rpc_deadline`
 (opt-in, `NOMOS_TEST_SLOW=1`): a 35 s Council through the real host. It passed, with council timing ≥ 35000 ms.

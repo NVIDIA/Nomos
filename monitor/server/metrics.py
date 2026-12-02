@@ -435,6 +435,7 @@ class MetricsRegistry:
         self._by_code_review_total: Counter[str] = Counter()
         self._by_council_total: Counter[str] = Counter()
         self._last_record_ts = 0.0
+        self._last_record_ts_by_council: dict[str, float] = {}
         # Council latency tables aggregate the retained samples. The dashboard
         # exposes separate rolling-window views for trend charts.
         latency_limit = history_limit * LATENCY_SAMPLES_PER_REQUEST
@@ -519,7 +520,7 @@ class MetricsRegistry:
         """
         tool = _clean_label(telemetry.get("tool"))
         council_id = _clean_label(telemetry.get("council_id"))
-        self._last_record_ts = max(self._last_record_ts, ts)
+        self._track_record_time_unlocked(council_id, ts)
         stages = telemetry.get("stages", {})
         actors = telemetry.get("actors", [])
         # A request turned away before an intent existed (bad token, load
@@ -687,11 +688,10 @@ class MetricsRegistry:
                 view._limiter_gauges[council_id] = self._limiter_gauges[council_id]
             if council_id in self._timing_models:
                 view._timing_models[council_id] = self._timing_models[council_id]
-            view._last_record_ts = max(
-                [c.end_ts for c in view._history][-1:]
-                + [s.ts for s in view._stage_latency_history][-1:]
-                + [0.0]
-            )
+            if council_id in self._last_record_ts_by_council:
+                view._track_record_time_unlocked(
+                    council_id, self._last_record_ts_by_council[council_id]
+                )
             view._council_id = council_id
         return view
 
@@ -937,13 +937,20 @@ class MetricsRegistry:
         """
         self._record_unlocked(completion)
 
+    def _track_record_time_unlocked(self, council_id: str, ts: float) -> None:
+        self._last_record_ts = max(self._last_record_ts, ts)
+        if council_id:
+            self._last_record_ts_by_council[council_id] = max(
+                self._last_record_ts_by_council.get(council_id, 0.0), ts
+            )
+
     def _record_unlocked(self, completion: Completion) -> None:
         self._history.append(completion)
-        self._last_record_ts = max(self._last_record_ts, completion.end_ts)
+        council_id = _completion_council_id(completion)
+        self._track_record_time_unlocked(council_id, completion.end_ts)
         self._completed_total += 1
         if _failed(completion):
             self._error_total += 1
-        council_id = _completion_council_id(completion)
         if council_id:
             self._by_council_total[council_id] += 1
         self._by_source_total[completion.source] += 1

@@ -181,17 +181,64 @@ function dashboard() {
 test('the ledger starts a new council request and ignores the previous reply', async () => {
   const page = dashboard();
   page.run('activeTab = "ledger"; ledgerSource = "api"; selectedCouncil = "council-a"');
+  const chain = page.element('ledger-chain-filter');
+  chain.value = 'chain-a';
   const old = page.run('resetAndLoadLedger()');
   const selector = page.element('council-filter');
   selector.value = 'council-b';
   selector.listeners.get('input')();
-  page.reply((url) => url.startsWith('/api/ledger?') && url.endsWith('council_id=council-b'), {});
+  assert.equal(chain.value, 'all');
+  page.reply((url) => {
+    const { pathname, searchParams } = new URL(url, 'https://monitor.test');
+    return pathname === '/api/ledger' && searchParams.get('council_id') === 'council-b'
+      && searchParams.get('chain_id') === '';
+  }, {});
   await new Promise(setImmediate);
   page.reply((url) => url.startsWith('/api/ledger?') && url.endsWith('council_id=council-a'), {
     error: 'old response',
   });
   await old;
   assert.match(page.element('ledger-sub').textContent, /^council-b · no ledger found/);
+});
+
+test('seeded chart history precedes a live sample already received', async () => {
+  const page = dashboard();
+  const seed = page.run('loadHistory()');
+  page.run(`
+    Date.now = () => ${now};
+    pushHistory({
+      council_throughput_per_min: 6,
+      latency_ms: { p50: 30, p95: 50 },
+      council_stage_latency_window: { total: { p95_ms: 60 } },
+      council_actor_latency_window: { chairman: { p95_ms: 70 } },
+    });
+  `);
+  page.reply((url) => url === '/api/history', {
+    points: [{
+      ts_ms: now - 5000,
+      council_throughput_per_min: 4,
+      p50_ms: 20,
+      p95_ms: 40,
+      stages: { total: { p95_ms: 50 } },
+      actors: { chairman: { p95_ms: 60 } },
+    }],
+  });
+  await seed;
+
+  const series = JSON.parse(page.run(`
+    JSON.stringify([
+      history.throughput,
+      history.p50,
+      history.p95,
+      history.stageLatency.total,
+      history.actorLatency.chairman,
+    ])
+  `));
+  const expectedValues = [[4, 6], [20, 30], [40, 50], [50, 60], [60, 70]];
+  for (const [i, points] of series.entries()) {
+    assert.deepEqual(points.map(({ ts }) => ts), [now - 5000, now]);
+    assert.deepEqual(points.map(({ value }) => value), expectedValues[i]);
+  }
 });
 
 test('refresh invalidates a pending ledger verification', async () => {

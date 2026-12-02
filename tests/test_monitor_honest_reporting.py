@@ -324,6 +324,29 @@ async def test_the_newest_record_time_is_the_records_not_the_clocks():
 
 
 @pytest.mark.asyncio
+async def test_council_freshness_includes_inline_refusals_without_adding_latency(monkeypatch):
+    registry = MetricsRegistry()
+    registry._record(_proxied(200, "approved", council_id="council-completion-only"))
+    refusal = _record("error", intent_id="", error_class="auth")
+    monkeypatch.setattr("monitor.server.metrics.time.time", lambda: NOW + 10)
+    await registry.record_council_latency(refusal)
+    monkeypatch.setattr("monitor.server.metrics.time.time", lambda: NOW + 20)
+    await registry.record_council_latency({**refusal, "council_id": "council-staging"})
+
+    prod = await (await registry.for_council("council-prod")).snapshot(now=NOW + 30)
+    completion_only = await registry.for_council("council-completion-only")
+    completion = await completion_only.snapshot(now=NOW + 30)
+    missing = await (await registry.for_council("council-missing")).snapshot(now=NOW + 30)
+
+    assert prod.last_record_ms == int((NOW + 10) * 1000)
+    assert prod.completed_in_window == 0
+    assert not prod.council_stage_latency
+    assert not prod.council_actor_latency
+    assert completion.last_record_ms == int(NOW * 1000)
+    assert missing.last_record_ms is None
+
+
+@pytest.mark.asyncio
 async def test_history_replays_retained_samples_so_a_reload_does_not_start_empty():
     registry = MetricsRegistry(window_seconds=60.0)
     registry._record(_proxied(200, "approved"))

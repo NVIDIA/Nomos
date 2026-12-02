@@ -205,6 +205,7 @@ function wireCouncilControl() {
     for (const key of ["throughput", "p50", "p95"]) history[key] = [];
     history.stageLatency = {};
     history.actorLatency = {};
+    els.ledgerChainFilter.value = "all";
     ledgerVerification = null;
     ledgerLoaded = false;
     loadHistory();
@@ -1211,6 +1212,16 @@ async function loadHistory() {
       history.p95.push({ ts, value: point.p95_ms || 0 });
       pushLatencyHistory(history.stageLatency, point.stages || {}, "stage", ts);
       pushLatencyHistory(history.actorLatency, point.actors || {}, "actor", ts);
+    }
+    // A metrics poll may have added a newer point before history arrived.
+    for (const points of [
+      history.throughput,
+      history.p50,
+      history.p95,
+      ...Object.values(history.stageLatency),
+      ...Object.values(history.actorLatency),
+    ]) {
+      points.sort((a, b) => a.ts - b.ts);
     }
   } catch (err) {
     console.error("history load failed:", err);

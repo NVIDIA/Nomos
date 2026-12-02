@@ -14,10 +14,11 @@ import pytest
 
 from nomos.auth.authenticator import AgentIdentity
 from nomos.auth.permissions import PermissionScope
+from nomos.auth.writ_factory import WritFactory
 from nomos.config.settings import ChairmanConfig, CouncilSettings, OPAConfig
 from nomos.level_0.types import CouncilMember, Intent
 from nomos.llm.council_agent import ChairmanDecision, IntentEvaluation
-from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
+from nomos.nat.functions import AuthorizeInput, AuthorizeOutput, CouncilService, ProposeIntentInput
 
 _NO_SIGNER_KEY_PATH = "/nonexistent/nomos-decision-telemetry-tests/keys"
 
@@ -84,7 +85,7 @@ def _proposal(**overrides: Any) -> ProposeIntentInput:
 
 
 def _authorization(**overrides: Any) -> AuthorizeInput:
-    return AuthorizeInput(**{**_proposal().model_dump(), **overrides})
+    return AuthorizeInput(**{**_proposal().model_dump(exclude_unset=True), **overrides})
 
 
 @pytest.mark.asyncio
@@ -204,6 +205,37 @@ async def test_missing_permissions_are_published_by_name(monkeypatch):
     assert result.missing_permissions
     assert records[0]["error_class"] == "permission"
     assert records[0]["decision"]["missing_permissions"] == result.missing_permissions
+
+
+@pytest.mark.asyncio
+async def test_a_writ_withheld_after_the_review_is_reported_as_an_error(monkeypatch):
+    service = _service()
+    records = _records(service)
+
+    async def authorize(*_args):
+        service._publish_latency(
+            tool="council_authorize",
+            intent_id="intent-1",
+            outcome="approved",
+            stages={"total": 50.0},
+            actors=[],
+        )
+        return AuthorizeOutput(
+            status="approved", writ="minted-writ", writ_id="writ-1", decision_id="intent-1"
+        )
+
+    monkeypatch.setattr(service, "_authorize", authorize)
+    monkeypatch.setattr(WritFactory, "writ_expired", lambda _: True)
+
+    result = await service.authorize(_authorization())
+
+    assert result.status == "error"
+    assert result.writ is None
+    assert len(records) == 1
+    assert (records[0]["outcome"], records[0]["error_class"]) == ("error", "upstream")
+    assert records[0]["intent_id"] == "intent-1"
+    assert records[0]["decision"]["writ_id"] == ""
+    assert records[0]["stages"] == {"total": 50.0}
 
 
 @pytest.mark.asyncio
