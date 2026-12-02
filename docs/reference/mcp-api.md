@@ -61,6 +61,20 @@ operator-provisioned `COUNCIL_LEDGER_READ_TOKEN`. Send it as `ledger_read_token`
 over an authorized ledger reader connection. That credential can read the raw
 ledger of any Council served by the deployment.
 
+Shell authorization accepts optional `target_host`, `target_environment`,
+`target_cluster`, `target_namespace`, `target_container`, and
+`rollback_plan` fields. Target strings can be up to 255 characters and the
+validated rollback plan can serialize to at most 8192 UTF-8 JSON bytes.
+An automatic rollback plan requires at least one step.
+
+Council review receives the target fields and the rollback strategy and steps
+as requester assertions. OPA receives the target fields and a
+`has_rollback_plan` flag. The flag is true whenever the requester supplies a
+plan object, including one with `strategy: none`. Rollback feasibility remains
+unverified. These fields follow normal Intent and audit retention, so keep
+secrets out of the values. Executor routing and signed writs retain their
+existing contracts. Structured tool calls cannot carry these shell fields.
+
 Application-owned tools use a structured request instead of pretending the
 tool call is a shell command. Nomos validates and snapshots `arguments`, derives
 their `nomos-json-v1` SHA-256 digest, and returns a signed v2 writ bound to that
