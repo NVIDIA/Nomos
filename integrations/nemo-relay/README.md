@@ -57,6 +57,38 @@ The Codex profile supports reviewed MCP tools. An execution with no terminal rep
 
 [Worker registration](nemo_relay_nomos/plugin.py) · [Broker authorization and claims](nemo_relay_nomos/native_core.py)
 
+### Native CLI deployment
+
+Relay starts the Nomos worker as a separate gRPC process. The operator starts the broker separately.
+Arrows show which component initiates each connection or invokes a hook.
+
+```mermaid
+flowchart TB
+    accTitle: Native CLI deployment for Claude Code and Codex
+    accDescr: The CLI sends model traffic to Relay and invokes native tool hooks. The Relay gateway calls the model provider and the Nomos worker. The worker and hooks connect to the same broker over a Unix socket. The broker owns an in-memory SQLite database and asks the Council for authorization through the Monitor.
+    subgraph host["Operator's Linux host"]
+        cli["Claude Code or Codex CLI<br/>Dispatches the tool"]
+        gateway["Relay gateway"]
+        worker["Nomos gRPC worker<br/>nomos.council"]
+        hooks["Native pre- and post-tool hooks"]
+        subgraph broker["Nomos broker process"]
+            core["Authorization, claims and observations"]
+            db[("In-memory SQLite")]
+            core --> db
+        end
+        cli -->|Model API| gateway
+        cli -->|Invokes| hooks
+        gateway -->|gRPC request and response hooks| worker
+        worker -->|Capture via Unix socket| core
+        hooks -->|Authorize, claim and report via Unix socket| core
+    end
+    gateway -->|Model API| provider["Model provider"]
+    core -->|MCP over HTTP via the Monitor| council["Nomos Council"]
+```
+
+The Council returns a signed writ or a denial. The broker verifies the writ and records claims and
+observations in its own SQLite database. Stopping the broker discards that state.
+
 ### Harness coverage in Relay 0.11.2
 
 If policy requires Council approval

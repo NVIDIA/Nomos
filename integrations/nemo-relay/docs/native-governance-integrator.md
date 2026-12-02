@@ -29,6 +29,8 @@ shows what each pinned CLI reported when an approved tool failed.
 
 ## Configure the broker and worker
 
+The [native deployment diagram](../README.md#native-cli-deployment) shows the processes and their connections.
+
 Use a short absolute Unix socket path (up to 100 UTF-8 bytes). Its parent must be owned by the
 process UID with mode `0700`, and the socket must have mode `0600`. Protected JSON records and
 credentials must be regular files owned by that UID with mode `0400` or `0600`. Keep them under
