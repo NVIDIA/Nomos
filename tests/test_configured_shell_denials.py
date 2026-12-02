@@ -109,6 +109,8 @@ def test_tool_arguments_cannot_replace_council_owned_prohibitions():
     }
     intent = _intent(arguments=arguments)
     config = OPAConfig(
+        url="https://opa.example",
+        forward_tool_arguments=True,
         policy_id="local-bash",
         shell_tool_arguments={"shell.run": "command"},
         denied_shell_commands=["demo-tool"],

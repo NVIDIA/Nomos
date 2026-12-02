@@ -1,0 +1,140 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Expanded OPA inputs require operator consent and verified transport."""
+
+import os
+
+import pytest
+from pydantic import ValidationError
+
+from nomos.config.settings import OPAConfig
+from nomos.level_0.types import Intent, ToolCallRequest
+from nomos.level_0.types.runtime_context import ToolRuntimeContext
+from nomos.opa import OPAHttpClient, build_intent_filter_input
+from nomos_runtime import TLSConfigurationError
+from scripts.generate_dev_mtls_pki import generate
+
+
+@pytest.fixture(autouse=True)
+def clean_transport_environment(monkeypatch):
+    for name in os.environ:
+        if name.startswith("COUNCIL_OPA_TLS_") or name == "NOMOS_DEPLOY_PROFILE":
+            monkeypatch.delenv(name)
+
+
+def _intent():
+    material = ToolCallRequest(
+        tool_name="shell.run",
+        arguments={
+            "command": "rm old.txt",
+            "root": "/host/project",
+            "forward_tool_arguments": True,
+        },
+        subject="example-user",
+    )
+    intent = Intent.create(
+        agent_id="example-agent",
+        description="Review a tool call",
+        target_resource="project",
+        command_type="api",
+        operation=material.to_operation(),
+    )
+    intent._tool_review_material = material
+    intent._trusted_runtime_context = ToolRuntimeContext.model_validate(
+        {
+            "version": 1,
+            "source": "example.application",
+            "runtime": {
+                "working_directory": "/host/project",
+                "workspace_mappings": [
+                    {"logical_root": "/workspace/mounts/project", "execution_root": "/host/project"}
+                ],
+            },
+        }
+    )
+    return intent
+
+
+def _input(intent, config):
+    return build_intent_filter_input(
+        intent, request_type="authorize", authenticated=True, opa_config=config
+    )
+
+
+def test_default_profile_preserves_metadata_input_despite_private_review_material():
+    intent = _intent()
+    original = intent.model_dump(mode="json")
+    result = _input(intent, OPAConfig())
+    for key in ("tool_arguments", "runtime_context", "workspace", "shell_analysis"):
+        assert key not in result["intent"]
+    assert result["intent"]["operation"] == intent.operation.model_dump(mode="json")
+    assert intent.model_dump(mode="json") == original
+    metadata_only = intent.model_copy(deep=True)
+    metadata_only._tool_review_material = None
+    metadata_only._trusted_runtime_context = None
+    assert result == _input(metadata_only, OPAConfig())
+
+
+@pytest.mark.parametrize("profile", ["strict-shell", "custom-policy", "local-bash"])
+def test_explicit_profile_forwards_arguments_and_context_without_changing_intent(profile):
+    intent = _intent()
+    original = intent.model_dump(mode="json")
+    config = OPAConfig(
+        url="https://opa.example",
+        policy_id=profile,
+        forward_tool_arguments=True,
+        shell_tool_arguments={"shell.run": "command"} if profile == "local-bash" else {},
+        workspace_arguments={"shell.run": "root"},
+    )
+    result = _input(intent, config)["intent"]
+    assert result["tool_arguments"] == intent._tool_review_material.arguments
+    assert result["runtime_context"] == intent._trusted_runtime_context.model_dump(mode="json")
+    assert result["working_directory"] == "/host/project"
+    assert result["workspace"] == "/host/project"
+    assert ("shell_analysis" in result) is (profile == "local-bash")
+    if profile == "local-bash":
+        assert result["shell_analysis"]["commands"][0]["name"] == "rm"
+    assert intent.model_dump(mode="json") == original
+
+
+@pytest.mark.parametrize(
+    "bindings",
+    [
+        {"policy_id": "local-bash", "shell_tool_arguments": {"shell.run": "command"}},
+        {"workspace_arguments": {"shell.run": "root"}},
+        {"shell_tool_arguments": {"shell.run": "command"}},
+    ],
+)
+def test_argument_bindings_require_explicit_forwarding(bindings):
+    with pytest.raises(ValidationError, match="forward_tool_arguments"):
+        OPAConfig(url="https://opa.example", **bindings)
+
+
+def test_forwarding_over_http_is_rejected_in_configuration():
+    with pytest.raises(ValidationError, match="https"):
+        OPAConfig(url="http://opa:8181", forward_tool_arguments=True)
+
+
+def test_transport_rechecks_https_after_config_copy_bypasses_validation():
+    config = OPAConfig(url="https://opa.example", forward_tool_arguments=True)
+    with pytest.raises(TLSConfigurationError, match="https"):
+        OPAHttpClient(config.model_copy(update={"url": "http://opa:8181"}))
+
+
+def test_forwarding_rejects_disabled_hostname_verification(tmp_path, monkeypatch):
+    generate(tmp_path)
+    monkeypatch.setenv("COUNCIL_OPA_TLS_ENABLED", "true")
+    monkeypatch.setenv("COUNCIL_OPA_TLS_CA_FILE", str(tmp_path / "ca.crt"))
+    monkeypatch.setenv("COUNCIL_OPA_TLS_VERIFY_HOSTNAME", "false")
+    with pytest.raises(TLSConfigurationError, match="hostname"):
+        OPAHttpClient(OPAConfig(url="https://opa.example", forward_tool_arguments=True))
+
+
+@pytest.mark.asyncio
+async def test_plaintext_default_profile_and_verified_https_forwarding_remain_available():
+    OPAHttpClient(OPAConfig())
+    client = OPAHttpClient(OPAConfig(url="https://opa.example", forward_tool_arguments=True))
+    try:
+        assert client._http_client()._transport._pool._ssl_context.check_hostname is True
+    finally:
+        await client.aclose()

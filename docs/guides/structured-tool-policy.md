@@ -79,9 +79,10 @@ accesses the contents as `input.intent`, not `input.input.intent`.
 
 ### `executor = "local"`: arguments stay inside the tool call
 
-This example uses `opa.policy_id: local-bash` with an explicit
-`shell.run: command` binding. Nomos supplies the exact tool arguments and derives
-shell facts for that bound command:
+This example uses `opa.policy_id: local-bash`, explicitly enables
+`opa.forward_tool_arguments: true`, and binds `shell.run: command`.
+Forwarding requires verified HTTPS to OPA. Nomos supplies the exact tool arguments
+and derives shell facts for that bound command:
 
 ```yaml
 input:
@@ -177,18 +178,22 @@ containing that root:
 
 ```yaml
 opa:
+  url: https://opa:8181
+  forward_tool_arguments: true
   workspace_arguments:
     shell.run: project_root
     file.write: workspace_dir
 ```
 
-Merge this into the existing `opa` section. The default is `{}`, so no tools are
+Merge this into the existing `opa` section and configure OPA's HTTPS listener
+and trust material as described in the [mTLS guide](../mtls.md). The default
+mapping is `{}`, so no tools are
 mapped automatically. Keys are literal, not glob patterns or dotted lookups.
 For example, `scope.root` selects a top-level property named `scope.root`.
 The mapping applies under every policy profile, independently of
 `shell_tool_arguments`; it does not select a policy or guard additional tools.
 
-**Before mapping**, OPA sees the host's original arguments only:
+**With forwarding enabled, before mapping**, OPA sees the host's original arguments only:
 
 ```yaml
 intent:
@@ -262,8 +267,9 @@ An approved shell writ goes to the trusted Nomos Executor.
 
 **Policy selection is separate from executor selection.** The examples use
 different operator-configured profiles; setting `executor` does not select a
-profile automatically. Structured calls always supply their arguments to OPA,
-but `shell_analysis` is added only for a bound tool under `local-bash`. Selecting
+profile automatically. Structured calls supply their arguments to OPA only when
+`forward_tool_arguments` is enabled. `shell_analysis` is added only for a bound
+tool under `local-bash`. Selecting
 `local-bash` does not make its new command rules analyze legacy `nomos_http`
 requests.
 
@@ -324,24 +330,64 @@ See the [OPA input builder](../../nomos/opa/client.py) and the
 
 ### Argument privacy
 
+The Council deployment's `opa.forward_tool_arguments` setting defaults to
+`false`. In that mode, structured operations retain the existing OPA metadata
+and argument digest; `tool_arguments`, `runtime_context`, `workspace` and
+`shell_analysis` are omitted. Admitted host runtime facts do not override the
+existing OPA working-directory fields in this mode. Council and decision-model
+review still receive their normal arguments and admitted runtime context.
+
+Set `forward_tool_arguments: true` to opt this Council's OPA profile into exact
+arguments and admitted runtime context. This works with custom policy profiles
+as well as `local-bash`; the flag alone does not enable shell analysis. Command
+and workspace argument bindings require forwarding to be enabled, rather than
+silently omitting inputs their policies need. For example:
+
+| Council OPA configuration | Relevant structured-tool input |
+| --- | --- |
+| Default profile, forwarding off | `operation` and its argument digest; no expanded fields |
+| Custom profile, forwarding on over verified HTTPS | `tool_arguments` and admitted `runtime_context`, when available |
+| `local-bash`, forwarding on over verified HTTPS, exact command binding | The same arguments plus derived `shell_analysis` |
+| Forwarding on with HTTP, or a binding with forwarding off | Configuration error; no policy request is sent |
+
+For example, the same structured operation uses metadata by default:
+
+```yaml
+intent:
+  operation:
+    kind: tool_call
+    tool_name: shell.run
+    arguments_sha256: "<SHA-256 of the exact tool arguments>"
+```
+
+With explicit forwarding and the local-bash binding, the operation stays the
+same and OPA also receives `tool_arguments` and `shell_analysis` as shown in the
+[local execution example](#executor--local-arguments-stay-inside-the-tool-call).
+`workspace_arguments` mappings additionally expose `workspace` for exactly mapped tools.
+Unbound tools do not acquire shell analysis or a mapped workspace.
+
 Actual tool arguments remain untrusted request content, not trusted tool
-definitions or policy configuration. They are available to OPA independently
-of any operator tool catalog. Raw arguments are held for the current review
-and are not added to the durable Intent or signed operation.
+definitions or policy configuration. The opt-in does not authenticate their
+contents or require a tool catalog. Raw arguments are held for the current
+review and are not added to the durable Intent or signed operation.
 
 OPA can now see those arguments, so protect its transport, access and decision
 logs. Nomos does not control an independently configured OPA server's logging.
 Keep sensitive values out of custom policy reasons and guidance too: those
 messages can reach clients and the review audit.
 
-**Transport recommendation:** use HTTPS, preferably mutual TLS, between Council
-and OPA for production or any review containing credentials or confidential data.
-The default development URL, `http://opa:8181`, remains supported for compatibility
-and sends the full review input without encryption, including tool arguments.
-Network isolation alone does not encrypt that traffic. Follow the
-[mutual TLS configuration guide](../mtls.md) to protect the connection, and
-restrict access to OPA and its logs. This recommendation does not change the
-development transport defaults.
+**Transport requirement for forwarding:** use HTTPS with certificate and hostname
+verification. Configuration loading rejects forwarding over HTTP; the OPA client
+also checks the effective URL and rejects disabled hostname verification before
+sending anything. Existing strict deployment profiles continue to require mTLS.
+Follow the [mutual TLS configuration guide](../mtls.md) to configure the OPA
+listener, CA and client identity; changing a URL alone does not enable TLS on OPA.
+
+The development URL `http://opa:8181` remains supported with forwarding off.
+Its existing metadata input is still unencrypted and can contain legacy shell
+commands, descriptions or other sensitive metadata, so use protected transport
+for sensitive reviews even without expanded input. Network isolation does not
+encrypt traffic. Restrict access to OPA and its logs in either mode.
 
 ## Opt in to the local Bash profile
 
@@ -351,6 +397,8 @@ and bind each exact tool name to the argument containing its command:
 ```yaml
 opa:
   enabled: true
+  url: https://opa:8181
+  forward_tool_arguments: true
   policy_id: local-bash
   shell_tool_arguments:
     shell.run: command
@@ -358,7 +406,10 @@ opa:
     - restricted-helper
 ```
 
-An empty binding map is rejected for this profile. Unbound tools continue
+Configure the HTTPS listener and CA/client settings using the [mTLS guide](../mtls.md).
+The shipped `COUNCIL_OPA_FORWARD_TOOL_ARGUMENTS` environment setting defaults to
+`false`; enable it only together with the corresponding HTTPS deployment.
+An empty binding map, forwarding off or an HTTP URL is rejected for this profile. Unbound tools continue
 through ordinary policy and Council review; the profile does not infer a tool's
 meaning from its name or description. The application must still enforce its
 own tool allowlist, user consent, folder grants and filesystem confinement.

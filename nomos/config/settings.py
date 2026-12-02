@@ -747,6 +747,13 @@ class OPAConfig(BaseModel):
         default=True,
         description="Deny intents when OPA is enabled but cannot return a decision",
     )
+    forward_tool_arguments: bool = Field(
+        default=False,
+        description=(
+            "Opt in to forwarding exact structured tool arguments and admitted runtime "
+            "context to OPA. Requires verified HTTPS; when off, preserve existing metadata input."
+        ),
+    )
     policy_id: str = Field(
         default="strict-shell",
         description=(
@@ -824,9 +831,15 @@ class OPAConfig(BaseModel):
 
     @model_validator(mode="after")
     def require_local_bash_binding(self) -> "OPAConfig":
-        """Make activation of the shell profile explicit and nonempty."""
+        """Reject incomplete argument policies before a review can omit required inputs."""
         if self.policy_id == "local-bash" and not self.shell_tool_arguments:
             raise ValueError("local-bash requires at least one shell_tool_arguments binding")
+        if (
+            self.shell_tool_arguments or self.workspace_arguments
+        ) and not self.forward_tool_arguments:
+            raise ValueError("OPA argument bindings require forward_tool_arguments: true")
+        if self.forward_tool_arguments and not self.url.startswith("https://"):
+            raise ValueError("OPA forward_tool_arguments requires an https:// URL")
         return self
 
     @field_validator("workspace_arguments")
@@ -844,10 +857,10 @@ class OPAConfig(BaseModel):
             )
         return value
 
-    @field_validator("enabled", "fail_closed", mode="before")
+    @field_validator("enabled", "fail_closed", "forward_tool_arguments", mode="before")
     @classmethod
     def resolve_bool_env_vars(cls, value: Any, info) -> Any:
-        default = True
+        default = info.field_name != "forward_tool_arguments"
         return _resolve_env_reference(value, default)
 
     @field_validator("url", mode="before")

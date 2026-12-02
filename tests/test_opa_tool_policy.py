@@ -100,7 +100,11 @@ def test_profile_binding_is_explicit_and_empty_profile_is_rejected():
     with pytest.raises(ValidationError):
         OPAConfig(policy_id="local-bash")
     with pytest.raises(ValidationError):
-        OPAConfig(shell_tool_arguments={"bash": ""})
+        OPAConfig(
+            url="https://opa.example",
+            forward_tool_arguments=True,
+            shell_tool_arguments={"bash": ""},
+        )
 
 
 def test_actual_arguments_are_live_opa_input_and_do_not_change_durable_binding():
@@ -117,7 +121,12 @@ def test_actual_arguments_are_live_opa_input_and_do_not_change_durable_binding()
         operation=material.to_operation(),
     )
     intent._tool_review_material = material
-    config = OPAConfig(policy_id="local-bash", shell_tool_arguments={"shell.run": "command"})
+    config = OPAConfig(
+        url="https://opa.example",
+        forward_tool_arguments=True,
+        policy_id="local-bash",
+        shell_tool_arguments={"shell.run": "command"},
+    )
     result = build_intent_filter_input(
         intent, request_type="authorize", authenticated=True, opa_config=config
     )
@@ -130,7 +139,7 @@ def test_actual_arguments_are_live_opa_input_and_do_not_change_durable_binding()
     assert "arguments" not in intent.model_dump(mode="json")["operation"]
     assert "tool_arguments" not in intent.model_dump(mode="json")
     ordinary = build_intent_filter_input(intent, request_type="authorize", authenticated=True)
-    assert ordinary["intent"]["tool_arguments"] == material.arguments
+    assert "tool_arguments" not in ordinary["intent"]
     assert "shell_analysis" not in ordinary["intent"]
 
 
@@ -369,7 +378,10 @@ async def test_policy_audit_waits_for_inflight_review(
     monkeypatch.setattr(ledger, "_storage", storage)
     service.council.config.consolidated_review_audit = storage_kind == "file"
     service._settings.opa = OPAConfig(
-        policy_id="local-bash", shell_tool_arguments={"shell.run": "command"}
+        url="https://opa.example",
+        forward_tool_arguments=True,
+        policy_id="local-bash",
+        shell_tool_arguments={"shell.run": "command"},
     )
     append_paused = asyncio.Event()
     review_reached_opa = asyncio.Event()
@@ -480,7 +492,10 @@ async def test_policy_outcomes_record_verdict_without_actual_arguments_in_legacy
     service = _make_service(tmp_path)
     service.council.config.consolidated_review_audit = False
     service._settings.opa = OPAConfig(
-        policy_id="local-bash", shell_tool_arguments={"shell.run": "command"}
+        url="https://opa.example",
+        forward_tool_arguments=True,
+        policy_id="local-bash",
+        shell_tool_arguments={"shell.run": "command"},
     )
     service._opa_client = RecordingOPAClient(
         OPAPolicyDecision(allow=decision == "allow", decision=decision)
@@ -692,6 +707,8 @@ def _evaluate_real_shell_policy(command, denied_commands=(), *, analysis_overrid
     )
     intent._tool_review_material = material
     config = OPAConfig(
+        url="https://opa.example",
+        forward_tool_arguments=True,
         policy_id="local-bash",
         shell_tool_arguments={"shell.run": "command"},
         denied_shell_commands=list(denied_commands),
