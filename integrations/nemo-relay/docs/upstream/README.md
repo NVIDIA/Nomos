@@ -5,8 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # Proposed upstream patches (not applied)
 
-The plugin runs against **unmodified** NeMo Relay 0.11.x (`nemo-relay-plugin` and `nemo-relay` from PyPI,
-`>=0.11.0,<0.12`) and the enclosing Nomos. The patches below were written against Relay 0.10.0 and the test bed's
+The [bundle manifest](../../relay-plugin.toml) accepts unmodified Relay hosts in the range
+`>=0.11.2,<0.12`. The [Python package](../../pyproject.toml) pins the worker SDK to
+`nemo-relay-plugin==0.11.2`. The tests also use the 0.11.2 host bindings and CLI.
+
+The patches below were written against Relay 0.10.0 and the test bed's
 Nomos (`vendor/nomos` @ `54bf5ed`); they record upstream fixes for limitations the plugin worked around then. Each
 one:
 
@@ -44,7 +47,7 @@ patched:   nemo_relay 0.10.0 | codec path, 2 guarded tools: run_shell requires n
 Formatted with `rustfmt` (edition 2024). Not yet run: `cargo clippy` and the Gemini and Responses codecs, which use
 their own tool patchers and are not changed.
 
-Re-verified on 2026-10-12 against the **0.10.0 release tag** (`494018ac`), the version the plugin targets. The patch
+Re-verified on 2026-10-12 against the **0.10.0 release tag** (`494018ac`), the version the archived patch targeted. The patch
 applies cleanly (`git apply --check`), and:
 
 ```text
