@@ -64,7 +64,7 @@ id = "nomos.council"
 kind = "worker"
 
 [compat]
-relay = ">=0.11.0,<0.12"
+relay = ">=0.11.2,<0.12"
 worker_protocol = "grpc-v1"
 
 [defaults]

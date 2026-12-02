@@ -37,7 +37,7 @@ then governed by Nomos, with no application code changes:
    Conversations must never share evidence, the user request sent to the Council, or session state. Where the
    plugin cannot tell which conversation a call belongs to, it refuses rather than guesses.
 
-**Constraints:** Relay worker SDK `nemo-relay-plugin` 0.11 (`>=0.11.0,<0.12`, `grpc-v1`) · Nomos command-v1 and structured-tool-v2
+**Constraints:** Relay worker SDK `nemo-relay-plugin==0.11.2` (`grpc-v1`) · Nomos command-v1 and structured-tool-v2
 wire contracts (writ, `ExecutionResult`, `council_authorize`) · guarded calls sequential within a conversation, concurrent across
 conversations · POSIX only (`O_NOFOLLOW`) · no disk and no external service (SQLite `:memory:` in the worker).
 
@@ -844,7 +844,7 @@ answer's structured parts, never the Council's free text:
 
 | Version | Change | Removed | Added |
 |---|---|---|---|
-| 0.1.0 | **Relay 0.11**: SDK, bindings and CLI `>=0.11.0,<0.12`; the manifest claims the same range | `compat.relay = ">=0.9.0,<1.0"`, the exact `==0.10.0` pins | `[load.max_message_bytes] default_bytes = 67108864` |
+| 0.1.0 | **Relay 0.11.2**: SDK, test bindings and CLI pinned to 0.11.2, manifest `>=0.11.2,<0.12` | `compat.relay = ">=0.9.0,<1.0"`, the exact `==0.10.0` pins | `[load.max_message_bytes] default_bytes = 67108864` |
 | 0.1.0 | **authorization before Relay's caches** | `EXECUTION_PRIORITY = 10_000` | `EXECUTION_PRIORITY = 90` (below the caches' 150 and Guardrails' 100) |
 | 0.1.0 | **exported annotations keep only status fields** | | `sanitize_exported_annotation`, registered as a scope-end sanitize guardrail (`export-annotation`) |
 | 0.1.0 | **explicit v2 and stable refusals for structured calls** | exception text as a refusal `status` | `"api_version": "v2"` in a structured authorization request, `STRUCTURED_REFUSALS`, status `invalid_arguments` |
