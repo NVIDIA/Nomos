@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import os
+import ssl
 from contextlib import asynccontextmanager
 
 import httpx
@@ -128,7 +129,14 @@ def create_app(
             if payload.get("council_id") != council_id:
                 raise ValueError("invalid ledger tool result")
             return payload
-        except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+        except (
+            httpx.HTTPError,
+            ssl.SSLError,
+            TimeoutError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ) as exc:
             # Errors may contain private upstream payloads, URLs, or credentials.
             raise HTTPException(502, "Council ledger read failed") from exc
 
