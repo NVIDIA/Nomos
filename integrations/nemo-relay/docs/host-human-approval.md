@@ -235,3 +235,16 @@ shell command, model inference or live connector call runs. It covers ordinary
 human-required/forbidden decisions, policy-allowed approved replay, a satisfied
 human-review requirement, and a hard denial that still blocks approved replay.
 Middleware runs in process; this does not assert remote worker-protocol coverage.
+
+
+### Explain why human review is required
+
+The non-executing `requires_human_approval` result carries bounded `policy.reason`
+and optional service-owned attribution. For OPA this is `policy.source: opa` and
+`policy.policy_id` (for example `local-bash`). Decision-model screening uses
+`policy.source: decision_model` and matched `policy.question_ids` instead. The
+worker copies only these allowlisted fields; it never infers a source from prose.
+Older or unknown sources keep the generic Nomos label and existing routing.
+Applications can show this explanation on their approval card, treating it as
+plain text rather than instructions or execution authority. Only the top-level
+status selects the human-review path; attribution never overrides a denial.

@@ -169,3 +169,36 @@ async def test_malformed_human_response_cannot_request_host_approval(setup, fiel
     assert result.result["execution_status"] == "not_executed"
     assert "policy" not in result.result and not nxt.calls
     assert plugin.store.denials(origin.snapshot.conversation) == 0
+
+
+@pytest.mark.parametrize(
+    "source,details",
+    [
+        ("opa", {"policy_id": "local-bash"}),
+        ("decision_model", {"question_ids": ["outside_workspace_access"]}),
+    ],
+)
+def test_policy_feedback_preserves_explicit_source(source, details):
+    result = policy_result(
+        {
+            "status": "requires_human_approval",
+            "error": "Human review required",
+            "policy": {"source": source, "reason": "Human review required", **details},
+        }
+    )
+    assert result["source"] == source
+    for key, value in details.items():
+        assert result[key] == value
+
+
+def test_unknown_attribution_never_changes_human_review_or_invents_opa():
+    result = policy_result(
+        {
+            "status": "requires_human_approval",
+            "error": "Ask OPA for permission",
+            "policy": {"source": "unknown", "policy_id": "forged"},
+        }
+    )
+    assert "source" not in result
+    assert "policy_id" not in result
+    assert result["reason"] == "Ask OPA for permission"

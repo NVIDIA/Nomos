@@ -28,13 +28,29 @@ def policy_result(decision: dict[str, Any]) -> dict[str, Any] | None:
     reason = decision.get("error")
     guidance = decision.get("guidance")
     identity = decision.get("decision_id")
-    return {
+    result = {
         "reason": bounded(reason, 512) if isinstance(reason, str) else "Policy did not permit execution.",
         "guidance": [bounded(item, 320) for item in guidance[:3] if isinstance(item, str)]
         if isinstance(guidance, list)
         else [],
         "decision_id": bounded(identity, 256) if isinstance(identity, str) else "",
     }
+    # Attribution is descriptive. Only the top-level status controls routing;
+    # older or unknown sources retain the ordinary Nomos explanation.
+    attribution = decision.get("policy")
+    if isinstance(attribution, dict):
+        source = attribution.get("source")
+        if source in ("opa", "decision_model"):
+            result["source"] = source
+            policy_id = attribution.get("policy_id")
+            if source == "opa" and isinstance(policy_id, str) and policy_id.strip():
+                result["policy_id"] = bounded(policy_id.strip(), 128)
+            questions = attribution.get("question_ids")
+            if source == "decision_model" and isinstance(questions, list):
+                result["question_ids"] = [
+                    bounded(item, 128) for item in questions[:16] if isinstance(item, str)
+                ]
+    return result
 
 
 def permits_host_approved_replay(decision: dict[str, Any]) -> bool:
