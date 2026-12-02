@@ -5,6 +5,15 @@ SPDX-License-Identifier: Apache-2.0
 
 # Nomos local dev deployments
 
+For application-level mutual TLS, certificate requirements, the Compose
+overlay, and Helm Secret wiring, see [Mutual TLS configuration](../docs/mtls.md).
+
+`scripts/deploy_stack.sh` supports the `dev` deployment profile for both Kind
+and Compose. It rejects `alpha`, `prod`, and `production` before startup because
+these local defaults lack the complete mTLS configuration and TLS-enabled
+PostgreSQL and Vault backends required by strict profiles. For those profiles,
+configure deployments directly using [the mTLS guide](../docs/mtls.md).
+
 Two local paths bring up a **service-mode** Nomos stack (PostgreSQL durable store +
 Vault transit signing + redis sentinel + nginx `/mcp` gateway + monitor + executor /
 OpenShell + agent-signup + OPA), at functional parity:
@@ -165,3 +174,9 @@ The demo agent's token is reused once `agent_accounts.py verify-token` confirms 
 store; if it is missing or no longer verifies, the run stops with recovery choices instead of
 re-keying. `AGENT_FORCE_ROTATE=1` deliberately mints a new token (the `demo` service is
 recreated with it, since it reads the token only at startup).
+
+For a role-isolated deployment, run migrations from a separate job using the
+schema-owner DSN. Keep that DSN out of the Council deployment and set
+`storage.run_migrations_on_startup: false` there. If development uses the
+in-process migration option, the effective migration DSN follows the same
+transport requirements as the runtime DSN.

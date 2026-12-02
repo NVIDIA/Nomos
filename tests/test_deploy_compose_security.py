@@ -197,6 +197,51 @@ def test_council_exports_public_key_to_executor_volume() -> None:
     assert "council-public-keys" in compose["volumes"]
 
 
+def test_council_receives_workflow_concurrency_setting() -> None:
+    council = _compose()["services"]["council"]
+
+    assert (
+        "COUNCIL_WORKFLOW_MAX_CONCURRENCY=${COUNCIL_WORKFLOW_MAX_CONCURRENCY:-}"
+        in council["environment"]
+    )
+
+
+def test_council_reads_the_system_one_catalog_from_a_path_the_image_has() -> None:
+    """The profile's default catalog path is the Helm mount, which Compose does not have."""
+    council = _compose()["services"]["council"]
+    environment = dict(item.split("=", 1) for item in council["environment"])
+    profile = yaml.safe_load((ROOT / "configs" / "council.yaml").read_text())
+    default = re.fullmatch(
+        r"\$\{COUNCIL_SYSTEM_ONE_CATALOG_PATH:-(.+)\}", profile["system_one"]["catalog_path"]
+    ).group(1)
+    override = re.fullmatch(
+        r"\$\{COUNCIL_SYSTEM_ONE_CATALOG_PATH:-(.+)\}",
+        environment.get("COUNCIL_SYSTEM_ONE_CATALOG_PATH", ""),
+    )
+    catalog = Path(override.group(1) if override else default)
+
+    # The image copies configs/ to /app/configs; nothing mounts the profile default.
+    assert "COPY configs/ ./configs/" in (ROOT / "deploy" / "Dockerfile").read_text()
+    assert catalog.parent == Path("/app/configs"), catalog
+    assert (ROOT / "configs" / catalog.name).is_file()
+
+
+def test_council_receives_every_system_one_setting_the_profile_reads() -> None:
+    """A variable the profile reads but Compose does not pass keeps its default
+    whatever the operator sets, as the system one timeout did."""
+    council = _compose()["services"]["council"]
+    forwarded = {item.split("=", 1)[0] for item in council["environment"]}
+    profile = (ROOT / "configs" / "council.yaml").read_text()
+    read = set(re.findall(r"\$\{(COUNCIL_SYSTEM_ONE_[A-Z_]+)", profile))
+
+    assert "COUNCIL_SYSTEM_ONE_TIMEOUT_MS" in read
+    assert read <= forwarded, sorted(read - forwarded)
+    # Empty when unset, which leaves the profile's own default in force.
+    assert (
+        "COUNCIL_SYSTEM_ONE_TIMEOUT_MS=${COUNCIL_SYSTEM_ONE_TIMEOUT_MS:-}" in council["environment"]
+    )
+
+
 def test_openshell_profile_builds_runtime_backend() -> None:
     compose = _compose()
     openshell = compose["services"]["openshell"]
@@ -242,8 +287,12 @@ def test_compose_sentinel_override_defines_redis_quorum() -> None:
 
     assert {"redis", "redis-1", "redis-2"}.issubset(services)
     assert {"redis-sentinel-1", "redis-sentinel-2", "redis-sentinel-3"}.issubset(services)
-    assert services["redis-1"]["volumes"] == ["redis-data-1:/data"]
-    assert services["redis-2"]["volumes"] == ["redis-data-2:/data"]
+    sentinel_states = [
+        f"redis-sentinel-{index}-data:/run/nomos/sentinel-state-{index}:ro" for index in (1, 2, 3)
+    ]
+    assert services["redis"]["volumes"] == ["redis-data:/data", *sentinel_states]
+    assert services["redis-1"]["volumes"] == ["redis-data-1:/data", *sentinel_states]
+    assert services["redis-2"]["volumes"] == ["redis-data-2:/data", *sentinel_states]
     assert "redis-data-1" in compose["volumes"]
     assert "redis-data-2" in compose["volumes"]
 
