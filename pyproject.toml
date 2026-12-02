@@ -37,6 +37,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+guardrails = [
+    "httpx>=0.27",
+]
 assurance = [
     "nomos[postgres]",
     "fastapi>=0.141.1",
@@ -143,6 +146,7 @@ addopts = "-v --tb=short"
 markers = [
     "live_mcp: opt-in tests that exercise a deployed MCP council",
     "kind_e2e: opt-in tests that exercise a deployed Kind council and executor",
+    "live_guardrails: opt-in tests that exercise a deployed guardrails screen sidecar",
 ]
 
 [tool.coverage.run]

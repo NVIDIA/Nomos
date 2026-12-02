@@ -25,6 +25,7 @@ from nomos.config.settings import (
     SYSTEM_ONE_FAST_PATH_LEVELS,
     ChairmanConfig,
     CouncilSettings,
+    GuardrailsConfig,
     OPAConfig,
     SystemOneChairmanConfig,
     SystemOneConfig,
@@ -32,6 +33,7 @@ from nomos.config.settings import (
     SystemOneMutationFastPathConfig,
     validate_council_deployment_preflight,
 )
+from nomos.guardrails import GuardrailsScreenDecision
 from nomos.level_0.types import Attestation, AttestationVector, CouncilMember, Intent
 from nomos.level_1.ledger import LedgerEntryType
 from nomos.level_1.policy import DecisionType, PolicyRule
@@ -855,6 +857,34 @@ class TestServiceFastPath:
         assert payload["final"]["decision"] == "approve"
         assert payload["attestation"]["fast_path"]["approved"] is True
         assert payload["attestation"]["model_version"] == "example-model-1.2.0"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("blocked", [False, True])
+    async def test_fast_path_respects_and_records_guardrails(self, tmp_path, monkeypatch, blocked):
+        service, reviewed = _service(tmp_path, monkeypatch, vector=_vector(), fast_path=True)
+        service._settings.guardrails = GuardrailsConfig(enabled=True)
+
+        async def screen(_text):
+            return GuardrailsScreenDecision(
+                allow=not blocked,
+                blocked=blocked,
+                status="blocked" if blocked else "clean",
+                reason_code="blocked" if blocked else "",
+            )
+
+        service._guardrails_client = SimpleNamespace(evaluate=screen)
+        attestation_client = service._system_one_client
+        result = await service.authorize(_request())
+
+        assert result.status == ("denied" if blocked else "approved")
+        assert (result.writ is None) is blocked
+        assert len(attestation_client.calls) == (0 if blocked else 1)
+        assert reviewed == []
+        payload = _review_record(service)
+        assert payload["guardrails"]["allow"] is not blocked
+        assert payload["guardrails"]["blocked"] is blocked
+        if not blocked:
+            assert payload["attestation"]["fast_path"]["approved"] is True
 
     @pytest.mark.asyncio
     async def test_disabled_fast_path_goes_to_council_and_records_shadow(

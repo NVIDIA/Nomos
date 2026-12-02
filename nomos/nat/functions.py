@@ -54,6 +54,12 @@ from nomos.crypto.signer_provider import (
     SignerProvider,
     VaultTransitSigner,
 )
+from nomos.guardrails import (
+    GuardrailsEvaluationError,
+    GuardrailsHttpClient,
+    GuardrailsScreenDecision,
+    build_screen_text,
+)
 from nomos.level_0.crypto import ContentHasher, Signer
 from nomos.level_0.types import (
     AgentRole,
@@ -1054,6 +1060,9 @@ class CouncilService:
         self._opa_client: OPAHttpClient | None = (
             OPAHttpClient(settings.opa) if settings.opa.enabled else None
         )
+        self._guardrails_client: GuardrailsHttpClient | None = (
+            GuardrailsHttpClient(settings.guardrails) if settings.guardrails.enabled else None
+        )
         # System one attestation filter runs after OPA, before council deliberation.
         # Construction loads the question catalog from disk; a bad path or missing
         # key must not crash council startup — fail open (filter simply disabled).
@@ -1626,6 +1635,69 @@ class CouncilService:
     def _opa_denial_guidance(decision: OPAPolicyDecision) -> list[str]:
         return decision.guidance or decision.reasons
 
+    async def _evaluate_guardrails(self, intent: Intent) -> GuardrailsScreenDecision | None:
+        """Apply this council's optional screen without changing its intent."""
+        if self._guardrails_client is None:
+            return None
+        cfg = self._settings.guardrails
+        text, channels = build_screen_text(intent, cfg.channels)
+        if not text.strip():
+            return GuardrailsScreenDecision(
+                allow=True,
+                blocked=False,
+                mode=cfg.mode,
+                channels=[],
+                status="skipped",
+                reason_code="no_prose_content",
+            )
+        try:
+            verdict = await self._guardrails_client.evaluate(text)
+        except GuardrailsEvaluationError as exc:
+            # An unavailable/invalid screen is not a positive detection.  The
+            # adapter supplies a fixed local message, never the remote body.
+            allow = cfg.mode == "shadow" or not cfg.fail_closed
+            return GuardrailsScreenDecision(
+                allow=allow,
+                blocked=False,
+                findings=[str(exc)],
+                guidance=[]
+                if allow
+                else [
+                    "Retry after the Guardrails screen is healthy. Only an authorized "
+                    "configuration change may select shadow or fail-open behavior."
+                ],
+                mode=cfg.mode,
+                channels=channels,
+                status="error",
+                reason_code=exc.reason_code,
+            )
+        return GuardrailsScreenDecision(
+            allow=verdict.allow or cfg.mode == "shadow",
+            blocked=verdict.blocked,
+            findings=verdict.findings,
+            guidance=verdict.guidance,
+            mode=cfg.mode,
+            channels=channels,
+            metadata=verdict.metadata,
+            status=verdict.status,
+            reason_code=verdict.reason_code,
+        )
+
+    @staticmethod
+    def _guardrails_denial_error(decision: GuardrailsScreenDecision) -> str:
+        findings = (
+            "; ".join(decision.findings) if decision.findings else "screen blocked the intent"
+        )
+        return f"Denied by guardrails screen: {findings}"
+
+    @staticmethod
+    def _guardrails_denial_guidance(decision: GuardrailsScreenDecision) -> list[str]:
+        return decision.guidance or [
+            "Rewrite the intent's free-text fields without embedded code, markup, or "
+            "padding, and resubmit. The command itself is judged by policy and council, "
+            "not by this screen.",
+        ]
+
     async def _prepare_request_evidence(
         self,
         input_data: RequestEvidenceInputT,
@@ -2015,6 +2087,7 @@ class CouncilService:
         *,
         council_id: str,
         opa_decision: Any | None,
+        guardrails_decision: GuardrailsScreenDecision | None,
         stages: dict[str, float],
         actors: list[dict[str, Any]],
         total_start: float,
@@ -2038,6 +2111,7 @@ class CouncilService:
             final_state=WorkflowState.DENIED.value,
             decision="deny",
             opa_decision=opa_decision,
+            guardrails_decision=guardrails_decision,
             chairman=chairman_info,
             denial_reason=reason,
             timing=self._review_timing(stages, actors, [], None),
@@ -2063,6 +2137,7 @@ class CouncilService:
         agent_id: str,
         council_id: str,
         opa_decision: Any | None,
+        guardrails_decision: GuardrailsScreenDecision | None,
         stages: dict[str, float],
         actors: list[dict[str, Any]],
         total_start: float,
@@ -2094,6 +2169,7 @@ class CouncilService:
             final_state=WorkflowState.APPROVED.value,
             decision="approve",
             opa_decision=opa_decision,
+            guardrails_decision=guardrails_decision,
             chairman=chairman_info,
             timing=self._review_timing(stages, actors, [], None),
         )
@@ -2690,6 +2766,7 @@ class CouncilService:
         review_threshold: str | None,
         enable_debate: bool,
         request_type: str,
+        guardrails_decision: GuardrailsScreenDecision | None = None,
     ) -> tuple[Any, MemberReviewRound, IntentWorkflow | None, bool, float, float, bool]:
         """Consume a preflight and atomically record the buffered initial round."""
 
@@ -2762,6 +2839,7 @@ class CouncilService:
                             decision="aborted",
                             workflow=aborted,
                             votes=initial_round.votes,
+                            guardrails_decision=guardrails_decision,
                             denial_reason=reason,
                         )
                     except Exception:
@@ -2920,6 +2998,7 @@ class CouncilService:
         decision: str,
         workflow: IntentWorkflow | None = None,
         opa_decision: Any | None = None,
+        guardrails_decision: GuardrailsScreenDecision | None = None,
         votes: list[MemberVote] | None = None,
         chairman: ChairmanInfo | None = None,
         code_review: Any | None = None,
@@ -2957,6 +3036,7 @@ class CouncilService:
                 decision=decision,
                 workflow=workflow,
                 opa_decision=opa_decision,
+                guardrails_decision=guardrails_decision,
                 votes=votes,
                 chairman=chairman,
                 code_review=code_review,
@@ -3042,6 +3122,7 @@ class CouncilService:
         decision: str,
         workflow: Any | None,
         opa_decision: Any | None,
+        guardrails_decision: GuardrailsScreenDecision | None,
         votes: list[MemberVote] | None,
         chairman: ChairmanInfo | None,
         code_review: Any | None,
@@ -3062,6 +3143,20 @@ class CouncilService:
                 "enabled": True,
                 "allow": bool(getattr(opa_decision, "allow", True)),
                 "reason": "; ".join(getattr(opa_decision, "reasons", []) or []),
+            }
+
+        guardrails_block = None
+        if guardrails_decision is not None:
+            guardrails_block = {
+                "enabled": True,
+                "allow": bool(getattr(guardrails_decision, "allow", True)),
+                "blocked": bool(getattr(guardrails_decision, "blocked", False)),
+                "mode": str(getattr(guardrails_decision, "mode", "")),
+                "reason": "; ".join(getattr(guardrails_decision, "findings", []) or []),
+                "channels": list(getattr(guardrails_decision, "channels", []) or []),
+                "config_id": self._settings.guardrails.config_id,
+                "status": str(getattr(guardrails_decision, "status", "")),
+                "reason_code": str(getattr(guardrails_decision, "reason_code", "")),
             }
 
         policy_evaluation: dict[str, Any] = {}
@@ -3102,6 +3197,7 @@ class CouncilService:
             approved_at=approved_at,
             denied_at=denied_at,
             opa=opa_block,
+            guardrails=guardrails_block,
             policy_evaluation=policy_evaluation,
             chairman=_dump(chairman),
             code_review=_dump(code_review),
@@ -3566,8 +3662,39 @@ class CouncilService:
                 error=self._opa_denial_error(opa_decision),
             )
 
-        # System one (member zero): after OPA, before council. propose_intent mints no
-        # writ, so there is no fast path here; the vector feeds the chairman.
+        stage_start = time.perf_counter()
+        guardrails_decision = await self._evaluate_guardrails(intent)
+        _stage(stages, tool, "guardrails", stage_start, intent_id=intent.intent_id)
+        if guardrails_decision is not None and not guardrails_decision.allow:
+            await self._record_consolidated_review(
+                intent,
+                stages=stages,
+                request_type="propose",
+                final_state=WorkflowState.DENIED.value,
+                decision="deny",
+                opa_decision=opa_decision,
+                guardrails_decision=guardrails_decision,
+                denial_reason=self._guardrails_denial_error(guardrails_decision),
+            )
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome="denied",
+                stages=stages,
+                actors=actors,
+            )
+            return ProposeIntentOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                success=True,
+                intent_id=intent.intent_id,
+                state=WorkflowState.DENIED.value,
+                error=self._guardrails_denial_error(guardrails_decision),
+            )
+
+        # System one follows OPA and Guardrails. Proposals mint no writ,
+        # so the vector feeds the chairman without taking a fast path.
         intent, _attestation_vector = await self._run_pre_council_filter(intent)
 
         stage_start = time.perf_counter()
@@ -3707,6 +3834,7 @@ class CouncilService:
                         review_threshold=None,
                         enable_debate=False,
                         request_type="propose",
+                        guardrails_decision=guardrails_decision,
                     )
                 except BaseException:
                     # Any exit before submit_intent consumes the reservation must
@@ -3801,6 +3929,7 @@ class CouncilService:
                         review_threshold=chairman_decision.threshold,
                         enable_debate=enable_debate,
                         request_type="propose",
+                        guardrails_decision=guardrails_decision,
                     )
                 except BaseException:
                     # Any exit before submit_intent consumes the reservation must
@@ -3875,6 +4004,7 @@ class CouncilService:
                     decision="deny",
                     workflow=result.workflow,
                     opa_decision=opa_decision,
+                    guardrails_decision=guardrails_decision,
                     # A deterministic policy denial owns this outcome.  The
                     # legacy path may already have called the chairman, but its
                     # result did not participate and cannot exist on the
@@ -3973,6 +4103,7 @@ class CouncilService:
                 decision=_REVIEW_DECISIONS[state],
                 workflow=reviewed_workflow,
                 opa_decision=opa_decision,
+                guardrails_decision=guardrails_decision,
                 votes=votes,
                 chairman=chairman_info,
                 code_review=code_review_vote,
@@ -4569,7 +4700,38 @@ class CouncilService:
                 guidance=self._opa_denial_guidance(opa_decision),
             )
 
-        # System one (member zero): after OPA, before council. Its vector feeds the
+        stage_start = time.perf_counter()
+        guardrails_decision = await self._evaluate_guardrails(intent)
+        _stage(stages, tool, "guardrails", stage_start, intent_id=intent.intent_id)
+        if guardrails_decision is not None and not guardrails_decision.allow:
+            await self._record_consolidated_review(
+                intent,
+                stages=stages,
+                request_type="authorize",
+                final_state=WorkflowState.DENIED.value,
+                decision="deny",
+                opa_decision=opa_decision,
+                guardrails_decision=guardrails_decision,
+                denial_reason=self._guardrails_denial_error(guardrails_decision),
+            )
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome="denied",
+                stages=stages,
+                actors=actors,
+            )
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="denied",
+                decision_id=intent.intent_id,
+                error=self._guardrails_denial_error(guardrails_decision),
+                guidance=self._guardrails_denial_guidance(guardrails_decision),
+            )
+
+        # System one (member zero): after OPA and Guardrails, before council. Its vector feeds the
         # chairman and the council prompt, and may fast-path a read-only intent.
         stage_start = time.perf_counter()
         intent, attestation_vector = await self._run_pre_council_filter(intent)
@@ -4586,6 +4748,7 @@ class CouncilService:
                     agent_id=agent_id,
                     council_id=effective_council_id,
                     opa_decision=opa_decision,
+                    guardrails_decision=guardrails_decision,
                     stages=stages,
                     actors=actors,
                     total_start=total_start,
@@ -4603,6 +4766,7 @@ class CouncilService:
                     mutation_path,
                     council_id=effective_council_id,
                     opa_decision=opa_decision,
+                    guardrails_decision=guardrails_decision,
                     stages=stages,
                     actors=actors,
                     total_start=total_start,
@@ -4744,6 +4908,7 @@ class CouncilService:
                         review_threshold=None,
                         enable_debate=False,
                         request_type="authorize",
+                        guardrails_decision=guardrails_decision,
                     )
                 except BaseException:
                     # Any exit before submit_intent consumes the reservation must
@@ -4889,6 +5054,7 @@ class CouncilService:
                         review_threshold=pre_auth.threshold or None,
                         enable_debate=enable_debate,
                         request_type="authorize",
+                        guardrails_decision=guardrails_decision,
                     )
                 except BaseException:
                     # Any exit before submit_intent consumes the reservation must
@@ -5027,6 +5193,7 @@ class CouncilService:
                     decision="deny",
                     workflow=workflow,
                     opa_decision=opa_decision,
+                    guardrails_decision=guardrails_decision,
                     chairman=None,
                     code_review=code_review_vote,
                 )
@@ -5219,6 +5386,7 @@ class CouncilService:
                         decision=_REVIEW_DECISIONS[state],
                         workflow=reviewed_workflow,
                         opa_decision=opa_decision,
+                        guardrails_decision=guardrails_decision,
                         votes=votes,
                         chairman=chairman_info,
                         code_review=code_review_vote,
@@ -5267,6 +5435,7 @@ class CouncilService:
             decision="approve",
             workflow=reviewed_workflow,
             opa_decision=opa_decision,
+            guardrails_decision=guardrails_decision,
             votes=votes,
             chairman=chairman_info,
             code_review=code_review_vote,
