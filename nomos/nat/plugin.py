@@ -15,6 +15,8 @@ import asyncio
 import hmac
 import logging
 import os
+from contextlib import aclosing
+from functools import wraps
 from pathlib import Path
 
 from nat.builder.builder import Builder
@@ -65,10 +67,6 @@ class PendingApprovalsConfig(FunctionBaseConfig, name="council_pending_approvals
         default="configs/council.yaml",
         description="Path to the Nomos council YAML config",
     )
-    management_token_env: str = Field(
-        default="COUNCIL_MANAGEMENT_TOKEN",
-        description="Environment variable holding the council management token",
-    )
 
 
 class PublicKeyConfig(FunctionBaseConfig, name="council_get_public_key"):  # type: ignore[call-arg]
@@ -87,10 +85,6 @@ class LedgerPageConfig(FunctionBaseConfig, name="council_ledger_page"):  # type:
         default="configs/council.yaml",
         description="Path to the Nomos council YAML config",
     )
-    management_token_env: str = Field(
-        default="COUNCIL_MANAGEMENT_TOKEN",
-        description="Environment variable holding the council management token",
-    )
 
 
 class LedgerEntryConfig(FunctionBaseConfig, name="council_ledger_get"):  # type: ignore[call-arg]
@@ -99,10 +93,6 @@ class LedgerEntryConfig(FunctionBaseConfig, name="council_ledger_get"):  # type:
     council_config_file: str = Field(
         default="configs/council.yaml",
         description="Path to the Nomos council YAML config",
-    )
-    management_token_env: str = Field(
-        default="COUNCIL_MANAGEMENT_TOKEN",
-        description="Environment variable holding the council management token",
     )
 
 
@@ -255,6 +245,46 @@ async def _get_registry(config_file: str):
         return await get_registry(config_file)
 
 
+def _registry_lifecycle(factory=None, *, runtime=True):
+    """Own runtime registries and scope every NAT callback's service leases."""
+    if factory is None:
+        return lambda wrapped: _registry_lifecycle(wrapped, runtime=runtime)
+
+    @wraps(factory)
+    async def managed(config, builder):
+        from nomos.nat.registry import request_scope
+
+        # Catalog-management tools do not need a runtime registry. In particular,
+        # validation/repair must remain callable for an invalid catalog.
+        registry = await _get_registry(config.council_config_file) if runtime else None
+        if registry is not None:
+            registry.retain_owner()
+        try:
+            async with aclosing(factory(config, builder)) as functions:
+                async for function in functions:
+
+                    @wraps(function)
+                    async def leased(*args, _function=function, **kwargs):
+                        async with request_scope():
+                            return await _function(*args, **kwargs)
+
+                    yield leased
+        finally:
+            if registry is not None:
+                await registry.release_owner()
+
+    return managed
+
+
+async def _read_in_thread(function, *args):
+    """Keep a request lease until the actual read finishes, even on cancellation."""
+    from nomos.nat.workflow_runtime import drain
+
+    # drain re-raises the caller's own cancellation, so a deadline scope that
+    # issued it still ends as a timeout.
+    return await drain(asyncio.create_task(asyncio.to_thread(function, *args)))
+
+
 def _store_for_config(config_file: str):
     """Build a file-backed dynamic council store for this NAT config."""
     from nomos.config.council_catalog_store import CouncilCatalogStore
@@ -305,24 +335,6 @@ def _management_token_error(
     return ""
 
 
-def _management_token_valid(config: object, provided_token: str) -> bool:
-    """True when a non-empty token matches the configured management token.
-
-    Unlike ``_management_token_error`` this never short-circuits on
-    ``allow_unauthenticated_read`` — it is used to decide whether a *read*
-    may be unscoped, so an absent or mismatched token simply means "scoped".
-    """
-    if not provided_token:
-        return False
-    management_token_env = str(getattr(config, "management_token_env", "COUNCIL_MANAGEMENT_TOKEN"))
-    expected = os.environ.get(management_token_env) or os.environ.get(
-        "NOMOS_COUNCIL_MANAGEMENT_TOKEN"
-    )
-    if not expected:
-        return False
-    return hmac.compare_digest(provided_token, expected)
-
-
 def _management_error(error: str, *, council_id: str = "") -> str:
     from nomos.nat.functions import CouncilManagementOutput
 
@@ -353,6 +365,7 @@ class AuthorizeV2Config(AuthorizeConfig, name="council_v2_authorize"):  # type: 
 
 
 @register_function(config_type=ProposeIntentConfig)
+@_registry_lifecycle
 async def council_propose_intent(config: ProposeIntentConfig, builder: Builder):
     from nomos.nat.functions import ProposeIntentInput
 
@@ -372,6 +385,7 @@ async def council_propose_intent(config: ProposeIntentConfig, builder: Builder):
 
 
 @register_function(config_type=ProposeIntentV1Config)
+@_registry_lifecycle
 async def council_v1_propose_intent(config: ProposeIntentV1Config, builder: Builder):
     from nomos.nat.functions import ProposeIntentInput
 
@@ -391,6 +405,7 @@ async def council_v1_propose_intent(config: ProposeIntentV1Config, builder: Buil
 
 
 @register_function(config_type=ProposeIntentV2Config)
+@_registry_lifecycle
 async def council_v2_propose_intent(config: ProposeIntentV2Config, builder: Builder):
     from nomos.nat.functions import API_VERSION_V2, ProposeIntentInput, ProposeIntentOutput
 
@@ -421,28 +436,30 @@ async def council_v2_propose_intent(config: ProposeIntentV2Config, builder: Buil
 
 
 @register_function(config_type=CheckStatusConfig)
+@_registry_lifecycle
 async def council_check_status(config: CheckStatusConfig, builder: Builder):
     from nomos.nat.functions import IntentStatusInput
 
     registry = await _get_registry(config.council_config_file)
 
     async def _check(input_data: IntentStatusInput) -> str:
-        """Check the current status of a previously submitted intent."""
+        """Check a previously submitted intent owned by the authenticated agent."""
         service = await registry.get(input_data.council_id)
-        result = service.check_intent_status(input_data)
+        result = await service.read_intent_status(input_data)
         return result.model_dump_json()  # type: ignore[no-any-return]
 
     yield _check
 
 
 @register_function(config_type=PendingApprovalsConfig)
+@_registry_lifecycle
 async def council_pending_approvals(config: PendingApprovalsConfig, builder: Builder):
     from nomos.nat.functions import PendingApprovalsInput, PendingApprovalsOutput
 
     registry = await _get_registry(config.council_config_file)
 
     async def _pending(input_data: PendingApprovalsInput) -> str:
-        """List all intents currently awaiting council approval."""
+        """List pending intents owned by the authenticated agent."""
         try:
             service = await registry.get(input_data.council_id)
         except ValueError as exc:
@@ -450,16 +467,14 @@ async def council_pending_approvals(config: PendingApprovalsConfig, builder: Bui
                 council_id=input_data.council_id,
                 error=str(exc),
             ).model_dump_json()
-        result = await service.get_pending_approvals(
-            input_data,
-            unrestricted=_management_token_valid(config, input_data.management_token),
-        )
+        result = await service.read_pending_approvals(input_data)
         return result.model_dump_json()  # type: ignore[no-any-return]
 
     yield _pending
 
 
 @register_function(config_type=PublicKeyConfig)
+@_registry_lifecycle
 async def council_get_public_key(config: PublicKeyConfig, builder: Builder):
     from nomos.nat.functions import PublicKeyInput, PublicKeyOutput
 
@@ -480,14 +495,29 @@ async def council_get_public_key(config: PublicKeyConfig, builder: Builder):
     yield _get_key
 
 
+def _ledger_read_authorized(token: str) -> bool:
+    expected = os.environ.get("COUNCIL_LEDGER_READ_TOKEN", "")
+    if not expected.strip() or not token:
+        return False
+    try:
+        return hmac.compare_digest(token.encode(), expected.encode())
+    except UnicodeEncodeError:
+        return False
+
+
 @register_function(config_type=LedgerPageConfig)
+@_registry_lifecycle
 async def council_ledger_page(config: LedgerPageConfig, builder: Builder):
     from nomos.nat.functions import LedgerPageInput, LedgerPageOutput
 
     registry = await _get_registry(config.council_config_file)
 
     async def _ledger_page(input_data: LedgerPageInput) -> str:
-        """Read a page of signed ledger entries (newest first) for audit/monitoring."""
+        """Read original signed ledger entries with a dedicated reader credential."""
+        if not _ledger_read_authorized(input_data.ledger_read_token.get_secret_value()):
+            return LedgerPageOutput(
+                error="Council ledger read authentication required"
+            ).model_dump_json()
         try:
             service = await registry.get(input_data.council_id)
         except ValueError as exc:
@@ -495,23 +525,27 @@ async def council_ledger_page(config: LedgerPageConfig, builder: Builder):
                 council_id=input_data.council_id,
                 error=str(exc),
             ).model_dump_json()
-        result = await service.get_ledger_page(
-            input_data,
-            unrestricted=_management_token_valid(config, input_data.management_token),
-        )
-        return result.model_dump_json()  # type: ignore[no-any-return]
+        # Ledger reads are synchronous database calls; keep them off the event
+        # loop so a monitor paging the ledger cannot stall reviews in progress.
+        page = await _read_in_thread(service.get_ledger_page, input_data)
+        return page.model_dump_json()  # type: ignore[no-any-return]
 
     yield _ledger_page
 
 
 @register_function(config_type=LedgerEntryConfig)
+@_registry_lifecycle
 async def council_ledger_get(config: LedgerEntryConfig, builder: Builder):
     from nomos.nat.functions import LedgerEntryInput, LedgerEntryOutput
 
     registry = await _get_registry(config.council_config_file)
 
     async def _ledger_get(input_data: LedgerEntryInput) -> str:
-        """Read one signed ledger entry by sequence number."""
+        """Read one original signed ledger entry with a dedicated reader credential."""
+        if not _ledger_read_authorized(input_data.ledger_read_token.get_secret_value()):
+            return LedgerEntryOutput(
+                error="Council ledger read authentication required"
+            ).model_dump_json()
         try:
             service = await registry.get(input_data.council_id)
         except ValueError as exc:
@@ -519,16 +553,14 @@ async def council_ledger_get(config: LedgerEntryConfig, builder: Builder):
                 council_id=input_data.council_id,
                 error=str(exc),
             ).model_dump_json()
-        result = await service.get_ledger_entry(
-            input_data,
-            unrestricted=_management_token_valid(config, input_data.management_token),
-        )
-        return result.model_dump_json()  # type: ignore[no-any-return]
+        found = await _read_in_thread(service.get_ledger_entry, input_data)
+        return found.model_dump_json()  # type: ignore[no-any-return]
 
     yield _ledger_get
 
 
 @register_function(config_type=CouncilListConfig)
+@_registry_lifecycle(runtime=False)
 async def council_list_councils(config: CouncilListConfig, builder: Builder):
     from nomos.config.council_catalog_store import CouncilCatalogStoreError
     from nomos.nat.functions import CouncilListInput, CouncilManagementOutput
@@ -558,6 +590,7 @@ async def council_list_councils(config: CouncilListConfig, builder: Builder):
 
 
 @register_function(config_type=CouncilShowConfig)
+@_registry_lifecycle(runtime=False)
 async def council_show_council(config: CouncilShowConfig, builder: Builder):
     from nomos.config.council_catalog_store import CouncilCatalogStoreError
     from nomos.nat.functions import CouncilManagementOutput, CouncilShowInput
@@ -588,6 +621,7 @@ async def council_show_council(config: CouncilShowConfig, builder: Builder):
 
 
 @register_function(config_type=CouncilCreateConfig)
+@_registry_lifecycle(runtime=False)
 async def council_create_council(config: CouncilCreateConfig, builder: Builder):
     from nomos.config.council_catalog_store import CouncilCatalogStoreError
     from nomos.nat.functions import CouncilCreateInput, CouncilManagementOutput
@@ -624,6 +658,7 @@ async def council_create_council(config: CouncilCreateConfig, builder: Builder):
 
 
 @register_function(config_type=CouncilPutProfileConfig)
+@_registry_lifecycle(runtime=False)
 async def council_put_council_profile(config: CouncilPutProfileConfig, builder: Builder):
     from nomos.config.council_catalog_store import CouncilCatalogStoreError
     from nomos.nat.functions import CouncilManagementOutput, CouncilPutProfileInput
@@ -658,6 +693,7 @@ async def council_put_council_profile(config: CouncilPutProfileConfig, builder: 
 
 
 @register_function(config_type=CouncilSetEnabledConfig)
+@_registry_lifecycle(runtime=False)
 async def council_set_council_enabled(config: CouncilSetEnabledConfig, builder: Builder):
     from nomos.config.council_catalog_store import CouncilCatalogStoreError
     from nomos.nat.functions import CouncilManagementOutput, CouncilSetEnabledInput
@@ -687,6 +723,7 @@ async def council_set_council_enabled(config: CouncilSetEnabledConfig, builder: 
 
 
 @register_function(config_type=CouncilValidateConfig)
+@_registry_lifecycle(runtime=False)
 async def council_validate_catalog(config: CouncilValidateConfig, builder: Builder):
     from nomos.config.council_catalog_store import CouncilCatalogStoreError
     from nomos.nat.functions import CouncilCatalogValidateInput, CouncilManagementOutput
@@ -716,6 +753,7 @@ async def council_validate_catalog(config: CouncilValidateConfig, builder: Build
 
 
 @register_function(config_type=AuthorizeConfig)
+@_registry_lifecycle
 async def council_authorize(config: AuthorizeConfig, builder: Builder):
     from nomos.nat.functions import AuthorizeInput
 
@@ -735,6 +773,7 @@ async def council_authorize(config: AuthorizeConfig, builder: Builder):
 
 
 @register_function(config_type=AuthorizeV1Config)
+@_registry_lifecycle
 async def council_v1_authorize(config: AuthorizeV1Config, builder: Builder):
     from nomos.nat.functions import AuthorizeInput
 
@@ -754,6 +793,7 @@ async def council_v1_authorize(config: AuthorizeV1Config, builder: Builder):
 
 
 @register_function(config_type=AuthorizeV2Config)
+@_registry_lifecycle
 async def council_v2_authorize(config: AuthorizeV2Config, builder: Builder):
     from nomos.nat.functions import API_VERSION_V2, AuthorizeInput, AuthorizeOutput
 
@@ -784,6 +824,7 @@ async def council_v2_authorize(config: AuthorizeV2Config, builder: Builder):
 
 
 @register_function(config_type=WritStatusConfig)
+@_registry_lifecycle
 async def council_check_writ_status(config: WritStatusConfig, builder: Builder):
     from nomos.nat.functions import WritStatusInput
 

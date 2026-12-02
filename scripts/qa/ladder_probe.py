@@ -30,7 +30,13 @@ try:  # mcp >= 1.14 renamed the transport; the old name still works but warns.
 except ImportError:  # pragma: no cover - older mcp
     from mcp.client.streamable_http import streamablehttp_client as _http_client
 
-REQUIRED = ("LADDER_MCP_URL", "LADDER_EXEC_URL", "NOMOS_AGENT_ID", "NOMOS_AUTH_TOKEN")
+REQUIRED = (
+    "LADDER_MCP_URL",
+    "LADDER_EXEC_URL",
+    "NOMOS_AGENT_ID",
+    "NOMOS_AUTH_TOKEN",
+    "COUNCIL_LEDGER_READ_TOKEN",
+)
 # Interpolated into a shell command, so constrain it rather than trusting it.
 WORKSPACE_RE = re.compile(r"^/[A-Za-z0-9._\-/]*$")
 
@@ -50,6 +56,7 @@ def load_config() -> dict[str, str]:
             + "\n  LADDER_MCP_URL   the council or monitor /mcp endpoint"
             + "\n  LADDER_EXEC_URL  the executor base URL"
             + "\n  NOMOS_AGENT_ID / NOMOS_AUTH_TOKEN  from deploy/.env"
+            + "\n  COUNCIL_LEDGER_READ_TOKEN  dedicated operator ledger credential"
             + "\n  optional: LADDER_PROXY_TOKEN, LADDER_WORKSPACE, LADDER_COUNCIL_ID"
         )
     workspace = os.environ.get("LADDER_WORKSPACE", "/workspace")
@@ -63,6 +70,7 @@ def load_config() -> dict[str, str]:
         "exec_url": os.environ["LADDER_EXEC_URL"],
         "agent_id": os.environ["NOMOS_AGENT_ID"],
         "auth_token": os.environ["NOMOS_AUTH_TOKEN"],
+        "ledger_read_token": os.environ["COUNCIL_LEDGER_READ_TOKEN"],
         "proxy_token": os.environ.get("LADDER_PROXY_TOKEN", ""),
         "workspace": workspace,
         "council_id": os.environ.get("LADDER_COUNCIL_ID", "council-prod"),
@@ -206,7 +214,11 @@ async def run_ladder(cfg: dict[str, str]) -> int:
             led = await call(
                 session,
                 "council_ledger_page",
-                {"council_id": cfg["council_id"], "limit": 200},
+                {
+                    "council_id": cfg["council_id"],
+                    "limit": 200,
+                    "ledger_read_token": cfg["ledger_read_token"],
+                },
             )
             entries = led.get("entries", [])
             if not entries:

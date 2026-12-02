@@ -5,6 +5,15 @@ SPDX-License-Identifier: Apache-2.0
 
 # Nomos local dev deployments
 
+For application-level mutual TLS, certificate requirements, the Compose
+overlay, and Helm Secret wiring, see [Mutual TLS configuration](../docs/mtls.md).
+
+`scripts/deploy_stack.sh` supports the `dev` deployment profile for both Kind
+and Compose. It rejects `alpha`, `prod`, and `production` before startup because
+these local defaults lack the complete mTLS configuration and TLS-enabled
+PostgreSQL and Vault backends required by strict profiles. For those profiles,
+configure deployments directly using [the mTLS guide](../docs/mtls.md).
+
 Two local paths bring up a **service-mode** Nomos stack (PostgreSQL durable store +
 Vault transit signing + redis sentinel + nginx `/mcp` gateway + monitor + executor /
 OpenShell + agent-signup + OPA), at functional parity:
@@ -125,11 +134,7 @@ steps for Kind, see
 - **Gateway** — `council-gateway` (nginx, `nginx/council-gateway.conf.template`) is the
   token-gated `/mcp` entrypoint: `Bearer <MONITOR_MCP_PROXY_TOKEN>` → council, anything else →
   `401`. The monitor remains the internal proxy + dashboard and reads the ledger via the council
-  API (`MONITOR_LEDGER_SOURCE=api`). Council ledger reads are scoped per agent, so an API-mode
-  monitor needs **both** `MONITOR_COUNCIL_MANAGEMENT_TOKEN` (the council's
-  `COUNCIL_MANAGEMENT_TOKEN`, for the unscoped operator view) and `MONITOR_DASHBOARD_PASSWORD`
-  (so that view is not served to anonymous visitors); with the password unset the monitor
-  withholds the token and shows only what an unauthenticated reader may see.
+  API (`MONITOR_LEDGER_SOURCE=api`).
 - **agent-signup** runs the service-mode (Postgres) console. If the service is not
   healthy, verification reports it as a non-fatal soft failure.
 
@@ -139,3 +144,20 @@ The demo agent's token is reused once `agent_accounts.py verify-token` confirms 
 store; if it is missing or no longer verifies, the run stops with recovery choices instead of
 re-keying. `AGENT_FORCE_ROTATE=1` deliberately mints a new token (the `demo` service is
 recreated with it, since it reads the token only at startup).
+
+### Council MCP read credentials
+
+Pass the agent's `auth_token` when reading intent status, pending approvals, or
+Writ status. Scope follows the authenticated agent and the Council it belongs
+to. Keep the shared proxy bearer for transport authentication.
+
+Provision a separate `COUNCIL_LEDGER_READ_TOKEN` for raw ledger readers before
+upgrading Council and its readers. For Compose, configure it in the private
+deployment environment. For Helm, set `ledgerAccess.existingSecret` and, if
+needed, `ledgerAccess.secretKey` (default `ledgerReadToken`). The service-mode
+Monitor uses `MONITOR_COUNCIL_LEDGER_READ_TOKEN` against the private Council
+origin. A Monitor using the Assurance bridge uses `MONITOR_LEDGER_API_TOKEN`
+as its bridge bearer. Credentialed Monitor ledger access requires a separate
+dashboard password. An enabled Assurance chart requires the ledger Secret
+reference. The dedicated token allows raw ledger reads across the Councils
+served by that deployment.

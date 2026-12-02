@@ -5,17 +5,16 @@
 
 In PVC-free deployments the monitor holds no database credentials and mounts
 no ledger volume: it reads ledger entries through the council's
-`council_ledger_page` / `council_ledger_get` tools (NAT debug endpoint) and
-renders them through the same view layer as file mode (link checks,
-redaction). Council-served records are projected (evidence text and file
-bytes removed), so the council verifies each stored record and the monitor
-takes its `hash_valid` verdict instead of re-hashing.
+`council_ledger_page` / `council_ledger_get` tools and
+renders them through the same view/verification layer as file mode
+(hash re-verification, link checks, redaction).
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 from typing import Any
 
 import httpx
@@ -31,6 +30,7 @@ from monitor.server.ledger import (
     _entry_from_raw,
     _entry_matches,
 )
+from nomos_runtime.mcp_ledger import ledger_mcp_endpoint, read_ledger_tool
 
 logger = logging.getLogger(__name__)
 
@@ -41,17 +41,27 @@ async def _call_tool(
     tool: str,
     payload: dict[str, Any],
     *,
-    management_token: str = "",
+    council_token: str = "",
+    bridge_token: str | None = None,
 ) -> dict[str, Any]:
-    """Invoke a council tool via the NAT debug endpoint and decode its result.
-
-    Ledger reads are scoped per agent unless the council management token is
-    presented, so the monitor (an operator surface) sends it with every call.
-    """
+    """Read via private Council MCP or the read-only HTTP bridge."""
+    if council_token:
+        return await read_ledger_tool(
+            client,
+            ledger_mcp_endpoint(api_url),
+            tool,
+            payload,
+            ledger_read_token=council_token,
+            client_name="nomos-monitor",
+        )
     url = f"{api_url.rstrip('/')}/debug/tools/call/{tool}"
-    if management_token:
-        payload = {**payload, "management_token": management_token}
-    response = await client.post(url, json=payload, timeout=10.0)
+    # A read-only MCP bridge can provide this HTTP contract when the NAT
+    # frontend exposes tools only over MCP. Never reuse management credentials.
+    token = os.environ.get("MONITOR_LEDGER_API_TOKEN", "") if bridge_token is None else bridge_token
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    response = await client.post(
+        url, json=payload, headers=headers, timeout=10.0, follow_redirects=False
+    )
     response.raise_for_status()
     body = response.json()
     if isinstance(body, str):
@@ -78,12 +88,7 @@ def _views_from_page(raw_entries: list[dict[str, Any]], chain_id: str) -> list[L
             if newer.get("sequence") == (parsed.get("sequence") or 0) + 1:
                 expected_previous = str(newer.get("previous_hash") or "")
         views.append(
-            _entry_from_raw(
-                parsed,
-                chain_id=chain_id,
-                expected_previous=expected_previous,
-                trust_projection=True,
-            )
+            _entry_from_raw(parsed, chain_id=chain_id, expected_previous=expected_previous)
         )
     return views
 
@@ -129,7 +134,8 @@ async def load_ledger_page_from_api(
     query: str = "",
     integrity: str = "",
     validate: bool = False,
-    management_token: str = "",
+    council_token: str = "",
+    bridge_token: str | None = None,
 ) -> dict[str, Any]:
     """Load one ledger page through the council API (same shape as file mode)."""
     limit = max(1, min(limit, MAX_PAGE_LIMIT))
@@ -144,7 +150,8 @@ async def load_ledger_page_from_api(
             api_url,
             "council_ledger_page",
             {"cursor": None, "limit": 1},
-            management_token=management_token,
+            council_token=council_token,
+            bridge_token=bridge_token,
         )
         if head_page.get("error"):
             raise ValueError(str(head_page["error"]))
@@ -156,9 +163,7 @@ async def load_ledger_page_from_api(
             return _empty_page(limit, validate, error="")
 
         head_view = (
-            _entry_from_raw(
-                head_raw, chain_id=council_chain_id, expected_previous=None, trust_projection=True
-            )
+            _entry_from_raw(head_raw, chain_id=council_chain_id, expected_previous=None)
             if head_raw
             else None
         )
@@ -173,7 +178,8 @@ async def load_ledger_page_from_api(
                 api_url,
                 "council_ledger_page",
                 {"cursor": before_seq - 1, "limit": fetch_limit},
-                management_token=management_token,
+                council_token=council_token,
+                bridge_token=bridge_token,
             )
             if page.get("error"):
                 raise ValueError(str(page["error"]))
@@ -214,7 +220,7 @@ async def load_ledger_page_from_api(
             },
         }
     except Exception as exc:
-        logger.warning("council ledger API unavailable: %s", exc)
+        logger.warning("council ledger API unavailable: %s", type(exc).__name__)
         return _empty_page(limit, validate, error="council ledger API unavailable")
 
 
@@ -224,7 +230,8 @@ async def get_ledger_entry_from_api(
     *,
     chain_id: str,
     sequence: int,
-    management_token: str = "",
+    council_token: str = "",
+    bridge_token: str | None = None,
 ) -> dict[str, Any] | None:
     """Fetch one entry (with its successor for link verification) via the API."""
     try:
@@ -233,7 +240,8 @@ async def get_ledger_entry_from_api(
             api_url,
             "council_ledger_page",
             {"cursor": sequence + 1, "limit": 2},
-            management_token=management_token,
+            council_token=council_token,
+            bridge_token=bridge_token,
         )
         if page.get("error"):
             return None
@@ -247,7 +255,7 @@ async def get_ledger_entry_from_api(
                 return view.detail()
         return None
     except Exception as exc:
-        logger.warning("council ledger API unavailable: %s", exc)
+        logger.warning("council ledger API unavailable: %s", type(exc).__name__)
         return None
 
 
