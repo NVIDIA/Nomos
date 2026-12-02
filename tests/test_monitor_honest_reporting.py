@@ -109,7 +109,9 @@ def _write(path: Path, entries: list[dict[str, Any]]) -> None:
     path.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
 
 
-def _council_api(entries: list[dict[str, Any]], calls: list[dict[str, Any]]) -> httpx.AsyncClient:
+def _council_api(
+    entries: list[dict[str, Any]], calls: list[dict[str, Any]], *, council_id: str = ""
+) -> httpx.AsyncClient:
     """A council that serves `entries` through council_ledger_page."""
     by_sequence = {entry["sequence"]: entry for entry in entries}
     head = max(by_sequence)
@@ -124,6 +126,7 @@ def _council_api(entries: list[dict[str, Any]], calls: list[dict[str, Any]]) -> 
             200,
             json={
                 "chain_id": "chain-a",
+                "council_id": council_id,
                 "head_sequence": head,
                 "entries": page,
                 "next_cursor": oldest - 1 if oldest > 0 else None,
@@ -453,7 +456,7 @@ async def test_api_ledger_validation_walks_the_whole_chain(monkeypatch):
     entries = _chain(11)
     entries[5]["payload"]["intent_id"] = "rewritten"
     calls: list[dict[str, Any]] = []
-    async with _council_api(entries, calls) as client:
+    async with _council_api(entries, calls, council_id="council-b") as client:
         fast = await load_ledger_page_from_api(client, "http://council")
         full = await load_ledger_page_from_api(
             client, "http://council", validate=True, council_id="council-b"
@@ -592,6 +595,52 @@ async def test_health_probe_names_the_failure_when_the_council_stays_unreachable
             False,
             {"error": "ReadError"},
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_enabled", [False, True])
+async def test_healthz_only_shows_diagnostics_to_dashboard_operator(monkeypatch, auth_enabled):
+    monkeypatch.setenv("MONITOR_DASHBOARD_USER", "admin")
+    dashboard_password = "board-pass"  # pragma: allowlist secret
+    monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", dashboard_password if auth_enabled else "")
+    stream = _Stream()
+    stream.fail = True
+    reader = RedisStatsReader(stream, stream="monitor-telemetry")  # type: ignore[arg-type]
+    await reader.registry()
+    monkeypatch.setattr("monitor.server.main._build_stats_reader", lambda *_args: reader)
+
+    health_url = "http://upstream/healthz"
+    transport_error = "mock upstream connection closed"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadError(transport_error, request=request)
+
+    app = build_app(
+        upstream_url="http://upstream/mcp",
+        upstream_health_url=health_url,
+        upstream_transport=httpx.MockTransport(handler),
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with (
+        app.state.upstream,
+        httpx.AsyncClient(transport=transport, base_url="http://monitor") as client,
+    ):
+        public = await client.get("/healthz")
+        wrong_password = await client.get("/healthz", auth=("admin", "inválid"))
+        operator = await client.get("/healthz", auth=("admin", dashboard_password))
+
+    public_body = {"monitor": {"ok": True}, "upstream": {"ok": False, "error": "unreachable"}}
+    for response in (public, wrong_password, operator):
+        assert response.status_code == 503
+        assert response.headers["Cache-Control"] == "no-store"
+    assert public.json() == wrong_password.json() == public_body
+    if auth_enabled:
+        assert operator.json() == {
+            "monitor": {"ok": True, "stats_source": reader.status()},
+            "upstream": {"ok": False, "error": transport_error, "url": health_url},
+        }
+    else:
+        assert operator.json() == public_body
 
 
 @pytest.fixture

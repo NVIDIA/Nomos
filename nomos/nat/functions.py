@@ -4052,7 +4052,10 @@ class CouncilService:
             # Policy DENY is a final review outcome → one consolidated record.
             # A submission error (missing justification, max-pending) is not an
             # accepted-and-reviewed intent → no audit entry.
-            if result.workflow is not None and result.workflow.state == WorkflowState.DENIED:
+            policy_denied = (
+                result.workflow is not None and result.workflow.state == WorkflowState.DENIED
+            )
+            if policy_denied:
                 await self._record_consolidated_review(
                     intent,
                     stages=stages,
@@ -4072,7 +4075,7 @@ class CouncilService:
             self._publish_latency(
                 tool=tool,
                 intent_id=intent.intent_id,
-                outcome="error",
+                outcome="denied" if policy_denied else "error",
                 stages=stages,
                 actors=actors,
                 stage_intervals=stage_intervals or None,

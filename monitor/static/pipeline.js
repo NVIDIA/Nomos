@@ -516,6 +516,15 @@
   }
 
   globalThis.nomosPipeline = {
+    reset() {
+      trend.clear();
+      selectedStage = null;
+      const detail = document.getElementById("pipeline-detail");
+      if (detail) {
+        detail.innerHTML = "";
+        detail.classList.add("hidden");
+      }
+    },
     update(metrics) {
       guarded("pipeline", renderPipeline, metrics);
       guarded("api table", renderApiTable, metrics);

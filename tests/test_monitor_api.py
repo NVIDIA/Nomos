@@ -644,3 +644,111 @@ async def test_api_ledger_verification_retains_partial_results(
     assert data["summary"]["signed_entry_count"] is None
     assert data["summary"]["signatures_verified"] is False
     assert data["entries"][0]["sequence"] == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out_call", [2, 3])
+async def test_api_ledger_verification_keeps_broken_head_on_timeout(
+    api_ledger_client, timed_out_call
+):
+    head = _ledger_entry(0, {"chain_id": "ledger-test"}, None)
+    head["payload"]["changed"] = True
+    calls = 0
+
+    async def upstream(request):
+        nonlocal calls
+        calls += 1
+        if calls == timed_out_call:
+            raise httpx.ReadTimeout("ledger read timed out", request=request)
+        return _api_ledger_response([head], json.loads(request.content))
+
+    async with api_ledger_client(upstream) as client:
+        response = await client.get("/api/ledger", params={"validate": "true"})
+
+    data = response.json()
+    assert data["validation_mode"] == "partial"
+    assert data["summary"]["invalid_chain_count"] == 1
+    assert data["summary"]["validated_entry_count"] == 1
+    assert data["chains"][0]["broken_at"] == 0
+    assert data["chains"][0]["fully_validated"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "validated"),
+    [
+        ("head-hash", 1),
+        ("display-chain", 1),
+        ("later-chain", 2),
+        ("later-council", 2),
+        ("later-unknown-council", 2),
+        ("append", 5),
+    ],
+)
+async def test_api_ledger_verification_stays_on_the_initial_snapshot(
+    api_ledger_client, monkeypatch, change, validated
+):
+    from monitor.server import ledger_api
+
+    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_LIMIT", 2)
+    entries = []
+    for sequence in range(5):
+        previous = entries[-1]["content_hash"] if entries else None
+        entries.append(_ledger_entry(sequence, {"intent_id": f"i-{sequence}"}, previous))
+    appended = _ledger_entry(5, {"intent_id": "new"}, entries[-1]["content_hash"])
+    calls = []
+
+    async def upstream(request):
+        args = json.loads(request.content)
+        calls.append(args)
+        call = len(calls)
+        history = [*entries, appended] if change == "append" and call > 1 else entries
+        if change == "head-hash" and call == 3:
+            replacement = _ledger_entry(4, {"intent_id": "other"}, entries[3]["content_hash"])
+            history = [*entries[:4], replacement]
+        body = _api_ledger_response(history, args).json()
+        body["council_id"] = "council-initial"
+        if (change == "display-chain" and call == 2) or (change == "later-chain" and call == 4):
+            body["chain_id"] = "ledger-other"
+        if (change == "later-council") and call == 4:
+            body["council_id"] = "council-other"
+        if (change == "later-unknown-council") and call == 4:
+            del body["council_id"]
+        return httpx.Response(200, json=body)
+
+    async with api_ledger_client(upstream) as client:
+        response = await client.get("/api/ledger", params={"validate": "true", "limit": 1})
+
+    data = response.json()
+    complete = change == "append"
+    assert data["validation_mode"] == ("full" if complete else "partial")
+    assert data["summary"]["validated_entry_count"] == validated
+    assert data["summary"]["invalid_chain_count"] == 0
+    assert data["chains"][0]["head_hash"] == entries[-1]["content_hash"]
+    assert data["chains"][0]["fully_validated"] is complete
+    assert data["chains"][0]["broken_at"] is None
+    assert calls[0].get("council_id") is None
+    assert all(call.get("council_id") == "council-initial" for call in calls[1:])
+    if change == "display-chain":
+        assert data["entries"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selection", [{"council_id": "named-council"}, {"chain_id": "ledger-other"}]
+)
+async def test_api_ledger_verification_requires_confirmed_scope(api_ledger_client, selection):
+    genesis = _ledger_entry(0, {"chain_id": "ledger-test"}, None)
+
+    async def upstream(request):
+        return _api_ledger_response([genesis], json.loads(request.content))
+
+    async with api_ledger_client(upstream) as client:
+        response = await client.get("/api/ledger", params={"validate": "true", **selection})
+
+    data = response.json()
+    assert data["validation_mode"] == "partial"
+    assert data["summary"]["validated_entry_count"] == 0
+    assert data["summary"]["invalid_chain_count"] == 0
+    assert data["chains"] == []
+    assert data["entries"] == []

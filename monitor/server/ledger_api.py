@@ -107,14 +107,34 @@ def _chain_view(
                 }
             ),
         )
+    head_valid = head_view is None or (head_view.hash_valid and head_view.link_valid)
     return LedgerChainView(
         chain_id=chain_id,
         source="council-api",
         entries=summary_entries,
-        is_valid=head_view.hash_valid if head_view else True,
+        is_valid=head_valid,
         head_hash=head_view.content_hash if head_view else "",
         head_sequence=head_sequence,
-        broken_at=None if (head_view is None or head_view.hash_valid) else head_sequence,
+        broken_at=None if head_valid else head_sequence,
+    )
+
+
+def _matches_snapshot_scope(page: dict[str, Any], council_id: str, chain: LedgerChainView) -> bool:
+    reported_head = page.get("head_sequence")
+    return (
+        page.get("council_id", "") == council_id
+        and page.get("chain_id") == chain.chain_id
+        and type(reported_head) is int
+        and reported_head >= chain.head_sequence
+    )
+
+
+def _starts_at_snapshot_head(entries: list, chain: LedgerChainView) -> bool:
+    return bool(
+        entries
+        and isinstance(entries[0], dict)
+        and entries[0].get("sequence") == chain.head_sequence
+        and entries[0].get("content_hash") == chain.head_hash
     )
 
 
@@ -123,8 +143,7 @@ async def _validate_chain(
     api_url: str,
     *,
     council_id: str,
-    chain_id: str,
-    head_sequence: int,
+    chain: LedgerChainView,
     deadline: float,
 ) -> dict[str, Any]:
     """Walk the chain from its head towards genesis, checking every entry.
@@ -132,11 +151,11 @@ async def _validate_chain(
     Each entry's hash is recomputed, and it must be the hash its successor
     names as `previous_hash`. A sequence the council does not return is a break.
     """
-    expected_sequence = head_sequence
+    expected_sequence = chain.head_sequence
     successor_previous: str | None = None
     validated = 0
     signed = 0
-    broken_at: int | None = None
+    broken_at = chain.broken_at
     type_counts: dict[str, int] = {}
     loop = asyncio.get_running_loop()
     while 0 <= expected_sequence and validated < MAX_VALIDATED_ENTRIES:
@@ -153,9 +172,13 @@ async def _validate_chain(
             )
         except (TimeoutError, httpx.TimeoutException):
             break
+        if not _matches_snapshot_scope(page, council_id, chain):
+            break
         if page.get("error"):
             raise ValueError(str(page["error"]))
         raw_entries = list(page.get("entries") or [])
+        if not validated and not _starts_at_snapshot_head(raw_entries, chain):
+            break
         if not raw_entries:
             broken_at = expected_sequence
             break
@@ -164,7 +187,9 @@ async def _validate_chain(
         for raw in raw_entries:
             if loop.time() >= deadline:
                 break
-            view = _entry_from_raw(raw, chain_id=chain_id, expected_previous=successor_previous)
+            view = _entry_from_raw(
+                raw, chain_id=chain.chain_id, expected_previous=successor_previous
+            )
             if view.sequence != expected_sequence:
                 # Entries between the two are missing.
                 broken_at = expected_sequence
@@ -180,7 +205,7 @@ async def _validate_chain(
             type_counts[view.entry_type] = type_counts.get(view.entry_type, 0) + 1
             successor_previous = view.previous_hash
             expected_sequence -= 1
-    entry_count = max(0, head_sequence + 1)
+    entry_count = chain.head_sequence + 1
     complete = validated == entry_count
     return {
         "is_valid": broken_at is None,
@@ -188,7 +213,7 @@ async def _validate_chain(
         "signed_count": signed if complete else None,
         "type_counts": type_counts,
         "fully_validated": complete,
-        "validated_entries": validated,
+        "validated_entries": max(1, validated),
     }
 
 
@@ -232,7 +257,10 @@ async def load_ledger_page_from_api(
         if head_page.get("error"):
             raise ValueError(str(head_page["error"]))
         council_chain_id = str(head_page.get("chain_id") or "")
-        head_sequence = int(head_page.get("head_sequence", -1))
+        reported_head_sequence = head_page.get("head_sequence", -1)
+        if validate and (type(reported_head_sequence) is not int or reported_head_sequence < -1):
+            return _empty_page(limit, validate, error="ledger snapshot could not be established")
+        head_sequence = int(reported_head_sequence)
         head_raw = (head_page.get("entries") or [None])[0]
 
         if chain_id and council_chain_id != chain_id:
@@ -244,32 +272,75 @@ async def load_ledger_page_from_api(
             else None
         )
         chain = _chain_view(council_chain_id, head_sequence, head_view)
+        snapshot_council_id = council_id
+        can_scan = validate
+        if validate:
+            reported_council_id = head_page.get("council_id", "")
+            # A legacy single-scope endpoint may omit the Council ID. A named
+            # selection requires the upstream to confirm that identity.
+            if (
+                not isinstance(reported_council_id, str)
+                or (council_id and reported_council_id != council_id)
+                or not council_chain_id
+                or (head_sequence == -1 and head_view is not None)
+                or (
+                    head_sequence >= 0
+                    and (head_view is None or head_view.sequence != head_sequence)
+                )
+            ):
+                return _empty_page(
+                    limit, validate, error="ledger snapshot could not be established"
+                )
+            snapshot_council_id = reported_council_id
 
         before_seq = before.get(council_chain_id, head_sequence + 1)
         page_views: list[LedgerEntryView] = []
         next_cursor_seq: int | None = None
         if head_sequence >= 0 and before_seq > 0:
-            page = await _call_tool(
-                client,
-                api_url,
-                "council_ledger_page",
-                _tool_args(council_id, cursor=before_seq - 1, limit=fetch_limit),
-                deadline=deadline,
-            )
-            if page.get("error"):
-                raise ValueError(str(page["error"]))
-            raw_entries = list(page.get("entries") or [])
-            views = _views_from_page(raw_entries, council_chain_id)
-            for view in views:
-                if _entry_matches(view, entry_type=entry_type, query=query, integrity=integrity):
-                    page_views.append(view)
-                    if len(page_views) >= limit:
-                        break
-            raw_next = page.get("next_cursor")
-            if page_views:
-                next_cursor_seq = page_views[-1].sequence
-            elif raw_next is not None:
-                next_cursor_seq = int(raw_next) + 1
+            try:
+                page = await _call_tool(
+                    client,
+                    api_url,
+                    "council_ledger_page",
+                    _tool_args(snapshot_council_id, cursor=before_seq - 1, limit=fetch_limit),
+                    deadline=deadline,
+                )
+            except (TimeoutError, httpx.TimeoutException):
+                if not validate:
+                    raise
+                page = None
+            if (
+                page is not None
+                and validate
+                and not _matches_snapshot_scope(page, snapshot_council_id, chain)
+            ):
+                page = None
+            raw_entries = list(page.get("entries") or []) if page is not None else []
+            if (
+                page is not None
+                and validate
+                and before_seq == head_sequence + 1
+                and not _starts_at_snapshot_head(raw_entries, chain)
+            ):
+                page = None
+            if page is None:
+                can_scan = False
+            else:
+                if page.get("error"):
+                    raise ValueError(str(page["error"]))
+                views = _views_from_page(raw_entries, council_chain_id)
+                for view in views:
+                    if _entry_matches(
+                        view, entry_type=entry_type, query=query, integrity=integrity
+                    ):
+                        page_views.append(view)
+                        if len(page_views) >= limit:
+                            break
+                raw_next = page.get("next_cursor")
+                if page_views:
+                    next_cursor_seq = page_views[-1].sequence
+                elif raw_next is not None:
+                    next_cursor_seq = int(raw_next) + 1
 
         has_more = next_cursor_seq is not None and 0 < next_cursor_seq < before_seq
         next_before = dict(before)
@@ -278,14 +349,13 @@ async def load_ledger_page_from_api(
 
         entry_count = max(0, head_sequence + 1)
         chain_summary = chain.summary()
-        if deadline is not None and head_view is not None:
+        if can_scan and deadline is not None and head_view is not None:
             chain_summary.update(
                 await _validate_chain(
                     client,
                     api_url,
-                    council_id=council_id,
-                    chain_id=council_chain_id,
-                    head_sequence=head_sequence,
+                    council_id=snapshot_council_id,
+                    chain=chain,
                     deadline=deadline,
                 )
             )
@@ -351,10 +421,10 @@ def _empty_page(limit: int, validate: bool, *, error: str) -> dict[str, Any]:
         "page_limit": limit,
         **ledger_validation([], 0, requested=validate),
     }
+    if validate:
+        page["validation_mode"] = "partial"
+        page["summary"]["signed_entry_count"] = None
+        page["summary"]["unsigned_entry_count"] = None
     if error:
         page["error"] = error
-        if validate:
-            page["validation_mode"] = "partial"
-            page["summary"]["signed_entry_count"] = None
-            page["summary"]["unsigned_entry_count"] = None
     return page

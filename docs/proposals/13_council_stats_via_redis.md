@@ -115,3 +115,7 @@ its outcome and timing and shown as "not reported", not as zeros. Records with
 an empty `intent_id` count as requests but are left out of stage and
 end-to-end latency, and the council leaves them out of the response-time
 estimate that load shedding projects from.
+
+A caller claim marked `agent_authenticated: false` stays visible in Recent
+Requests with its unverified label. It counts toward overall request and error
+totals. Per-agent activity and last-seen timestamps exclude these claims.

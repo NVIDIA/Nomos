@@ -151,7 +151,7 @@ function dashboard() {
       elements.set(id, {
         value: 'all',
         options: [{ value: 'all' }],
-        classList: { toggle() {} },
+        classList: { add() {}, remove() {}, toggle() {} },
         listeners: new Map(),
         addEventListener(event, callback) { this.listeners.set(event, callback); },
         click() { this.listeners.get('click')?.(); },
@@ -165,8 +165,16 @@ function dashboard() {
     nomosFormat: F,
     document: {
       getElementById: element,
-      querySelector: (selector) => selector === '[data-tab-target="ledger"]' ? ledgerTab : null,
-      querySelectorAll: (selector) => selector === '[data-tab-target]' ? [ledgerTab] : [],
+      querySelector(selector) {
+        if (selector === '[data-tab-target="ledger"]') return ledgerTab;
+        const stat = /^\[data-stat="([^"]+)"\]$/.exec(selector);
+        return stat ? element('stat-card-' + stat[1]) : null;
+      },
+      querySelectorAll(selector) {
+        if (selector === '[data-tab-target]') return [ledgerTab];
+        if (selector === '.scope-total') return [element('scope-total')];
+        return [];
+      },
     },
     fetch: (path) => new Promise((resolve) => requests.set(path, resolve)),
     URLSearchParams,
@@ -178,10 +186,10 @@ function dashboard() {
   return {
     element,
     run: (source) => runInContext(source, sandbox),
-    reply(path, body) {
+    reply(path, body, status = 200) {
       const request = [...requests.keys()].find(path);
       assert.ok(request, 'the expected request should start');
-      requests.get(request)({ ok: true, json: async () => body });
+      requests.get(request)({ ok: status < 400, status, json: async () => body });
       requests.delete(request);
     },
   };
@@ -208,6 +216,64 @@ test('the ledger starts a new council request and ignores the previous reply', a
   });
   await old;
   assert.match(page.element('ledger-sub').textContent, /^council-b · no ledger found/);
+});
+
+test('changing councils hides prior metrics and requests through failure and recovery', async () => {
+  const page = dashboard();
+  page.element('request-filter').value = '';
+  page.run(`
+    activeTab = 'requests';
+    selectedCouncil = 'council-a';
+    renderRecent([{ state: 'completed', tool: 'old-council-tool', ok: true }]);
+  `);
+  page.element('stat-completed').textContent = '98';
+  page.element('sample-value').title = 'old council record';
+  assert.match(page.element('recent-body').innerHTML, /old-council-tool/);
+  const old = page.run('pollRecent()');
+
+  const selector = page.element('council-filter');
+  selector.value = 'council-b';
+  selector.listeners.get('input')();
+
+  assert.equal(page.element('metrics-panels').hidden, true);
+  assert.equal(page.element('metrics-status').textContent, 'Loading metrics…');
+  assert.equal(page.element('sample-value').title, '');
+  assert.match(page.element('recent-body').innerHTML, /Loading requests/);
+  page.element('request-filter').listeners.get('input')();
+  assert.match(page.element('recent-body').innerHTML, /Loading requests/);
+
+  const destination = (path) => (url) => url.startsWith(path) && url.endsWith('council_id=council-b');
+  page.reply(destination('/api/metrics?'), {}, 503);
+  page.reply(destination('/api/recent?'), {}, 503);
+  page.reply((url) => url.startsWith('/api/recent?') && url.endsWith('council_id=council-a'), {
+    rows: [{ state: 'completed', tool: 'late-council-a-tool', ok: true }],
+  });
+  await old;
+  await new Promise(setImmediate);
+
+  assert.equal(page.element('metrics-panels').hidden, true);
+  assert.equal(page.element('metrics-status').textContent, 'Metrics unavailable');
+  assert.match(page.element('recent-body').innerHTML, /Requests unavailable/);
+  assert.equal(page.run('latestRows'), null);
+
+  const recovered = page.run('tick()');
+  page.reply(destination('/api/metrics?'), {
+    council_id: 'council-b',
+    stats_source: 'inline',
+    completed_in_window: 7,
+  });
+  page.reply(destination('/api/recent?'), {
+    rows: [{ state: 'completed', tool: 'new-council-tool', ok: true }],
+  });
+  await recovered;
+
+  assert.equal(page.element('metrics-panels').hidden, false);
+  assert.equal(page.element('metrics-status').hidden, true);
+  assert.equal(page.element('stat-completed').textContent, 7);
+  assert.match(page.element('recent-body').innerHTML, /new-council-tool/);
+  assert.equal(page.element('scope-total').textContent, 'retained requests');
+  page.run('renderScopeLabels({ stats_source: "inline" })');
+  assert.equal(page.element('scope-total').textContent, 'since monitor start');
 });
 
 test('a request link opens its reported non-default council from All councils', async () => {

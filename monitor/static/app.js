@@ -87,6 +87,8 @@ const els = {
   endpointValue: $("endpoint-value"),
   healthValue: $("health-value"),
   sampleValue: $("sample-value"),
+  metricsPanels: $("metrics-panels"),
+  metricsStatus: $("metrics-status"),
   inflight: $("stat-inflight"),
   inflightSub: $("stat-inflight-sub"),
   inflightCard: document.querySelector('[data-stat="inflight"]'),
@@ -211,6 +213,15 @@ function wireCouncilControl() {
 function setCouncilScope(councilId) {
   selectedCouncil = councilId;
   scopeRevision += 1;
+  setMetricsStatus("Loading metrics…");
+  setRecentStatus("Loading requests…");
+  els.sampleValue.textContent = "—";
+  els.sampleValue.title = "";
+  els.sampleValue.classList.remove("stale");
+  els.lastPollPill.textContent = "last poll: loading";
+  els.lastPollPill.className = "pill pill-meta";
+  lastInflight = null;
+  globalThis.nomosPipeline?.reset();
   for (const key of ["throughput", "p50", "p95"]) history[key] = [];
   history.stageLatency = {};
   history.actorLatency = {};
@@ -348,6 +359,7 @@ async function tick() {
   if (pollingRevision === revision) return;
   pollingRevision = revision;
   const t0 = performance.now();
+  if (activeTab === "requests") pollRecent();
   try {
     const metrics = await fetchJson(scoped("/api/metrics"));
     if (revision !== scopeRevision) return;
@@ -362,6 +374,7 @@ async function tick() {
     safely("freshness", () => renderFreshness(metrics));
     safely("councils", () => renderCouncilOptions(metrics.councils || []));
     safely("history", () => pushHistory(metrics));
+    setMetricsStatus("");
     safely("charts", drawCharts);
     const ms = Math.round(performance.now() - t0);
     els.lastPollPill.textContent = `last poll: ${ms}ms`;
@@ -369,6 +382,7 @@ async function tick() {
     els.lastPollPill.classList.add("pill-meta");
   } catch (err) {
     if (revision !== scopeRevision) return;
+    if (els.metricsPanels.hidden) setMetricsStatus("Metrics unavailable");
     els.lastPollPill.textContent = "last poll: failed";
     els.lastPollPill.classList.remove("pill-meta", "pill-ok");
     els.lastPollPill.classList.add("pill-bad");
@@ -376,8 +390,12 @@ async function tick() {
   } finally {
     if (pollingRevision === revision) pollingRevision = null;
   }
-  // Side channels never gate the metrics render above.
-  if (activeTab === "requests") pollRecent();
+}
+
+function setMetricsStatus(message) {
+  els.metricsPanels.hidden = Boolean(message);
+  els.metricsStatus.hidden = !message;
+  els.metricsStatus.textContent = message;
 }
 
 function safely(name, fn) {
@@ -394,6 +412,8 @@ async function pollRecent() {
     const recent = await fetchJson(scoped("/api/recent", { limit: "50" }));
     if (revision === scopeRevision) renderRecent(recent.rows);
   } catch (err) {
+    if (revision !== scopeRevision) return;
+    if (latestRows === null) setRecentStatus("Requests unavailable");
     console.error("recent poll failed:", err);
   }
 }
@@ -517,10 +537,12 @@ function applyLatencyTone(stat, ms) {
 }
 
 function renderScopeLabels(m) {
-  // "Totals" are process-lifetime counters inline, but a bounded replay in Redis mode.
-  const text = m.stats_source === "redis"
-    ? `last ${m.completed_total ?? 0} council records (Redis stream)`
-    : "since monitor start";
+  let text = "since monitor start";
+  if (m.stats_source === "redis") {
+    text = `last ${m.completed_total ?? 0} council records (Redis stream)`;
+  } else if (m.council_id) {
+    text = "retained requests";
+  }
   for (const el of document.querySelectorAll(".scope-total")) el.textContent = text;
 }
 
@@ -722,7 +744,14 @@ function renderRecentRow(row) {
     </tr>`;
 }
 
+function setRecentStatus(message) {
+  latestRows = null;
+  els.recentSub.textContent = message;
+  els.recentBody.innerHTML = `<tr class="empty"><td colspan="11">${escapeHtml(message)}</td></tr>`;
+}
+
 function renderRecent(rows) {
+  if (rows === null) return;
   latestRows = Array.isArray(rows) ? rows : [];
   const viewRows = filterAndSortRows(latestRows);
   if (latestRows.length === 0) {

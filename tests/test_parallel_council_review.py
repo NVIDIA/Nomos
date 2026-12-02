@@ -1174,6 +1174,8 @@ async def test_policy_deny_short_circuits_parallel_calls_and_keeps_audit_stable(
 
     for parallel in (False, True):
         service = _service(parallel=parallel)
+        records: list[dict[str, Any]] = []
+        service._telemetry.publish_later = records.append
 
         async def chairman(_intent: Intent, *, parallel: bool = parallel) -> ChairmanDecision:
             calls[parallel].append("chairman")
@@ -1203,6 +1205,9 @@ async def test_policy_deny_short_circuits_parallel_calls_and_keeps_audit_stable(
         result = await service.propose_intent(_proposal(f"policy deny {parallel}"))
         assert not result.success
         assert result.state == "denied"
+        assert len(records) == 1
+        assert records[0]["outcome"] == "denied"
+        assert records[0]["error_class"] != "upstream"
         assert service.council._submission_preflights == {}
         review_entries = [
             entry

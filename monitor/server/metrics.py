@@ -1004,7 +1004,7 @@ def _count_decision(
 
 def _completion_agent_id(completion: Completion) -> str:
     request = completion.request or (completion.decision.request if completion.decision else None)
-    if request is None:
+    if request is None or request.agent_authenticated is False:
         return ""
     return _clean_label(request.agent_id)
 

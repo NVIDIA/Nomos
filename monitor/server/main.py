@@ -174,10 +174,9 @@ def _has_valid_basic_auth(
     user, sep, password = decoded.partition(":")
     if not sep:
         return False
-    return hmac.compare_digest(user, expected_user) and hmac.compare_digest(
-        password,
-        expected_password,
-    )
+    return hmac.compare_digest(
+        user.encode("utf-8"), expected_user.encode("utf-8")
+    ) and hmac.compare_digest(password.encode("utf-8"), expected_password.encode("utf-8"))
 
 
 def _basic_auth_challenge() -> Response:
@@ -473,24 +472,35 @@ def build_app(
         return JSONResponse({"ok": True})
 
     @app.get("/healthz")
-    async def healthz() -> JSONResponse:
+    async def healthz(request: Request) -> JSONResponse:
+        password = app.state.dashboard_password
+        show_diagnostics = bool(password) and _has_valid_basic_auth(
+            request.headers.get("authorization", ""),
+            expected_user=app.state.dashboard_user,
+            expected_password=password,
+        )
         upstream_ok, upstream_detail = await _probe_upstream(
             app.state.upstream, app.state.upstream_health_url
         )
-        monitor_detail: dict[str, Any] = {"ok": True, "stats_source": source_status()}
+        monitor_detail: dict[str, Any] = {"ok": True}
+        if show_diagnostics or app.state.stats_reader is None:
+            monitor_detail["stats_source"] = source_status()
         if app.state.stats_reader is None:
             # Only the proxy sees requests in flight; the telemetry stream does not.
             monitor_detail["inflight"] = (await app.state.metrics.snapshot()).inflight
-        body = {
-            "monitor": monitor_detail,
-            "upstream": {
-                "ok": upstream_ok,
-                **upstream_detail,
-                "url": app.state.upstream_health_url,
-            },
-        }
-        status = 200 if upstream_ok else 503
-        return JSONResponse(body, status_code=status)
+
+        upstream: dict[str, Any] = {"ok": upstream_ok}
+        if show_diagnostics:
+            upstream.update(upstream_detail, url=app.state.upstream_health_url)
+        elif "status_code" in upstream_detail:
+            upstream["status_code"] = upstream_detail["status_code"]
+        elif not upstream_ok:
+            upstream["error"] = "unreachable"
+        return JSONResponse(
+            {"monitor": monitor_detail, "upstream": upstream},
+            status_code=200 if upstream_ok else 503,
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/livez")
     async def livez() -> JSONResponse:
