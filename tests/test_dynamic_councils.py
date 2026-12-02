@@ -107,6 +107,47 @@ def test_catalog_store_updates_council_from_profile_mapping(tmp_path, monkeypatc
     assert catalog.get("customer-git").enabled is False
 
 
+def test_catalog_store_toggles_only_the_selected_inherited_council(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    shared = tmp_path / "template.yaml"
+    profile = _minimal_profile("council-a")
+    profile["members"] = [{"id": "reviewer", "backend": "test"}]
+    profile["llm_backends"] = {"test": {"provider": "openai", "model": "test", "api_key": ""}}
+    shared.write_text(yaml.safe_dump(profile))
+    before = shared.read_bytes()
+    raw = store.load_raw_catalog()
+    raw["councils"]["council-b"] = {
+        "council_id": "council-b",
+        "config_file": "template.yaml",
+        "member_overrides": [{"id": "reviewer", "priorities": ["derived"]}],
+    }
+    store.catalog_path.write_text(yaml.safe_dump(raw))
+
+    settings = store.set_enabled("council-b", False)
+
+    assert settings.council_id == "council-b"
+    assert settings.enabled is False
+    assert settings.members[0].priorities == ["derived"]
+    assert not store.load_catalog().get("council-b").enabled
+    assert store.load_catalog().get("council-a").enabled
+    assert shared.read_bytes() == before
+    assert store.set_enabled("council-b", True).enabled
+    assert store.load_catalog().get("council-b").enabled
+
+
+@pytest.mark.parametrize("key", ["member_overrides", "councils"])
+def test_catalog_store_rejects_a_profile_the_catalog_cannot_load(tmp_path, monkeypatch, key):
+    store = _write_store(tmp_path, monkeypatch)
+    profile = {**_minimal_profile("customer-git"), key: {"x": 1} if key == "councils" else []}
+    before = store.catalog_path.read_bytes()
+    with pytest.raises(CouncilCatalogStoreError, match="config_file"):
+        store.update_council_profile("customer-git", profile)
+    # Nothing was written, so the shared catalog still loads.
+    assert store.catalog_path.read_bytes() == before
+    assert not store.profile_path("customer-git").exists()
+    assert set(load_council_catalog(str(store.catalog_path)).councils) == {"council-a"}
+
+
 async def _call_registered_tool(registration, config, input_data):
     async with registration(config, None) as tool:
         return json.loads(await tool(input_data))
