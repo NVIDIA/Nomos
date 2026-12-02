@@ -14,6 +14,7 @@ import yaml
 from nomos.config.settings import CouncilSettings, GuardrailsConfig, OPAConfig
 from nomos.guardrails import GuardrailsEvaluationError, GuardrailsScreenDecision
 from nomos.level_0.types import Intent
+from nomos.level_1.ledger import LedgerEntryType
 from nomos.level_4.council.workflow import WorkflowState
 from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
 from nomos.nat.review_audit import build_intent_review_ledger_payload
@@ -81,8 +82,9 @@ async def test_enforce_denies_before_downstream_review(tmp_path, route, outcome)
     svc._guardrails_client = screen
 
     async def forbidden(_intent):
-        pytest.fail("downstream code reviewer reached after enforced screen denial")
+        pytest.fail("downstream review reached after enforced screen denial")
 
+    svc._run_pre_council_filter = forbidden
     svc._run_code_review = forbidden
     result = await invoke(svc, route, tmp_path)
     if route == "authorize":
@@ -94,6 +96,10 @@ async def test_enforce_denies_before_downstream_review(tmp_path, route, outcome)
         assert result.state == WorkflowState.DENIED.value
         identifier = result.intent_id
     assert svc.council.get_workflow(identifier) is None
+    review = svc.council.ledger.get_review_by_intent(identifier)
+    assert review.entry_type == LedgerEntryType.INTENT_REVIEW_RECORDED
+    assert review.payload["guardrails"]["status"] == outcome
+    assert review.payload["guardrails"]["allow"] is False
     assert len(screen.texts) == 1
     assert "/bin/echo status" not in screen.texts[0]
     assert "REMOTE_PRIVATE_MARKER" not in (result.error or "")

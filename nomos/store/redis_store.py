@@ -25,13 +25,16 @@ import asyncio
 import hmac
 import json
 import logging
+import os
 import time
 from typing import Any, cast
 
+import anyio
 import redis.asyncio as aioredis
 
 from nomos.auth.account_integrity import ACCOUNT_INTEGRITY_FIELD, sign_account_record
 from nomos.config.settings import RedisConfig
+from nomos_runtime import ClientTLSConfig, require_strict_client, strict_transport_profile
 from nomos_runtime.redis_client import RedisConnectionConfig, create_redis_client
 
 logger = logging.getLogger(__name__)
@@ -50,12 +53,25 @@ class RedisStore:
 
     def __init__(self, config: RedisConfig):
         self._config = config
+        require_strict_client(
+            ClientTLSConfig(
+                enabled=config.tls,
+                ca_file=config.tls_ca_file,
+                cert_file=config.tls_cert_file,
+                key_file=config.tls_key_file,
+                verify_hostname=config.tls_verify_hostname,
+            ),
+            label="Redis",
+            strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
+        )
         self._prefix = config.key_prefix
         self._account_integrity_key = config.account_integrity_key
         self._client: aioredis.Redis | None = None
 
     async def connect(self) -> None:
         """Establish connection to Redis."""
+        if self._client is not None:
+            return
         self._client = create_redis_client(
             RedisConnectionConfig(
                 mode=self._config.mode,
@@ -64,6 +80,11 @@ class RedisStore:
                 db=self._config.db,
                 password=self._config.password,
                 tls=self._config.tls,
+                tls_ca_file=self._config.tls_ca_file,
+                tls_cert_file=self._config.tls_cert_file,
+                tls_key_file=self._config.tls_key_file,
+                tls_verify_hostname=self._config.tls_verify_hostname,
+                tls_minimum_version=self._config.tls_minimum_version,
                 sentinel_service_name=self._config.sentinel_service_name,
                 sentinel_nodes=tuple(self._config.sentinel_nodes),
                 sentinel_password=self._config.sentinel_password,
@@ -86,37 +107,74 @@ class RedisStore:
         )
 
     async def connect_with_retry(self) -> bool:
-        """
-        Connect with exponential backoff.
-
-        Returns
-        -------
-        bool
-            True if connected successfully, False if failed after retries.
-        """
+        """Retry availability without losing failed clients or their pools."""
         for attempt in range(MAX_RETRY_ATTEMPTS):
             try:
                 await self.connect()
                 if await self.health_check():
                     return True
-            except Exception as e:
-                delay = RETRY_BACKOFF_SECONDS[min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)]
+            except asyncio.CancelledError:
+                try:
+                    await self.close()
+                except Exception as exc:
+                    # The client is dropped either way; the start stays cancelled.
+                    logger.warning("Redis client close failed: %s", type(exc).__name__)
+                raise
+            except Exception as exc:
                 logger.warning(
-                    "Redis connection attempt %d/%d failed: %s — retrying in %ds",
+                    "Redis connection attempt %d/%d failed: %s",
                     attempt + 1,
                     MAX_RETRY_ATTEMPTS,
-                    e,
-                    delay,
+                    type(exc).__name__,
                 )
-                await asyncio.sleep(delay)
+            try:
+                await self.close()
+            except Exception as exc:
+                # The failed client is dropped either way; keep retrying.
+                logger.warning("Redis client close failed: %s", type(exc).__name__)
+            if attempt < MAX_RETRY_ATTEMPTS - 1:
+                await asyncio.sleep(RETRY_BACKOFF_SECONDS[attempt])
         logger.error("Redis connection failed after %d attempts — fail-closed", MAX_RETRY_ATTEMPTS)
         return False
 
     async def close(self) -> None:
-        """Close Redis connection."""
-        if self._client:
-            await self._client.aclose()  # type: ignore[union-attr, attr-defined]
-            self._client = None
+        """Close the actual Redis client even under repeated cancellation."""
+        client = self._client
+        if client is None:
+            return
+        # redis>=5 exposes aclose; types-redis still models the older client API.
+        closing = asyncio.create_task(cast(Any, client).aclose())
+        cancellation: asyncio.CancelledError | None = None
+        try:
+            while True:
+                try:
+                    # Shielded once cancelled: an anyio scope would otherwise
+                    # raise at every await and spin this loop until the close ends.
+                    with anyio.CancelScope(shield=cancellation is not None):
+                        await asyncio.shield(closing)
+                    break
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+                    if closing.done():
+                        # Consume errors, but cancellation remains the caller's outcome.
+                        if not closing.cancelled():
+                            closing.exception()
+                        break
+                except Exception:
+                    if cancellation is None:
+                        raise
+                    # The close failed after the caller was cancelled. The failure
+                    # has been retrieved; cancellation remains the caller's outcome.
+                    break
+        finally:
+            # Also when the close failed: the next connect must build a new
+            # client, not hand this one out again.
+            if self._client is client:
+                self._client = None
+        if cancellation is not None:
+            # The caller's own cancellation, so the scope that issued it
+            # still recognises it.
+            raise cancellation
 
     async def health_check(self) -> bool:
         """
