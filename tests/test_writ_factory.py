@@ -8,10 +8,11 @@ Tests minting, signing, serialization, and risk-level TTL mapping.
 """
 
 import base64
+from unittest.mock import AsyncMock
 
 import pytest
 
-from nomos.auth.writ_factory import WritFactory, _compute_intent_hash
+from nomos.auth.writ_factory import WritFactory, WritPersistenceError, _compute_intent_hash
 from nomos.level_0.crypto.signing import KeyPair
 from nomos.level_0.types import Intent, PackagedFile
 from nomos.level_0.types.writ import VoteSummary
@@ -46,6 +47,43 @@ def _make_factory(key_pair: KeyPair = None) -> tuple:
 
 
 class TestMintWrit:
+    @pytest.mark.asyncio
+    async def test_writ_is_withheld_when_configured_storage_fails(self):
+        store = AsyncMock()
+        store.store_writ.side_effect = OSError("internal storage detail")
+        key = KeyPair.generate(key_id="council-test")
+        factory = WritFactory(council_key_pair=key, council_id="council-test", store=store)
+
+        with pytest.raises(WritPersistenceError, match="No writ issued") as exc:
+            await factory.mint_writ(
+                intent=_make_intent(),
+                target_agent_id="agent-dev",
+                threshold_used="quorum",
+                member_votes=[],
+                chairman_risk_level="low",
+            )
+
+        assert "internal storage detail" not in str(exc.value)
+        store.store_writ.assert_awaited_once()
+        store.store_intent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_writ_survives_secondary_index_failure_after_persistence(self):
+        store = AsyncMock()
+        store.store_intent.side_effect = OSError("intent index unavailable")
+        key = KeyPair.generate(key_id="council-test")
+        factory = WritFactory(council_key_pair=key, council_id="council-test", store=store)
+        writ = await factory.mint_writ(
+            intent=_make_intent(),
+            target_agent_id="agent-dev",
+            threshold_used="quorum",
+            member_votes=[],
+            chairman_risk_level="low",
+        )
+
+        store.store_writ.assert_awaited_once_with(writ.writ_id, writ.model_dump(mode="json"))
+        assert writ.verify(key.public_key)
+
     @pytest.mark.asyncio
     async def test_minted_writ_verifies(self):
         """Minted writ signature verifies against council public key."""

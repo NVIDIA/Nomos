@@ -59,8 +59,10 @@ connection, and the agent token identifies the agent inside each request.
 5. **Attach evidence.** Keep the whole returned `ExecutionResult`. When a later
    action relies on that output, send it in `certified_evidence`. The council
    verifies the executor signature against a registered executor key, the output
-   hashes, and the agent and council IDs, and shows it to reviewers as certified
-   rather than as the agent's claim.
+   hashes, the agent and council IDs, and that the result belongs to a Writ this
+   council issued, and shows it to reviewers as certified rather than as the
+   agent's claim. A signed refusal (for example `tool_whitelist`) is citable too:
+   it certifies that the executor did not run the command.
 
 ## A minimal Python adapter
 
@@ -154,6 +156,13 @@ reference implementation in [`executors/docker/`](../executors/docker/), and the
 browser guide [Agent integration and custom executors](guides/03-agent-integration.html).
 For the council to accept its receipts as certified evidence, the operator
 registers its public key (`scripts/agent_accounts.py trusted-executor`).
+
+Preserve the Council’s Writ store when upgrading. A receipt is citable only if
+the Council can match it to the issued Writ record. For a missing record,
+restore the original record from a trusted backup. If it was never stored,
+collect fresh evidence through a newly authorized action when it is safe to
+repeat the work. The Council returns a retryable error and withholds the Writ
+if its configured store fails to save a new issuance.
 
 **Several councils.** Pass `council_id` to choose one; the
 [multi-council explorer](interactive/multi-council.html) shows routing and

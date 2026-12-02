@@ -44,6 +44,10 @@ class WritSigningExpiredError(RuntimeError):
     writ could be returned; none was issued."""
 
 
+class WritPersistenceError(RuntimeError):
+    """A configured store could not retain the Writ. None was issued."""
+
+
 # TTL mapping by risk level (seconds)
 _TTL_BY_RISK = {
     "low": 300,  # 5 minutes
@@ -239,7 +243,7 @@ class WritFactory:
             )
         signed_writ = writ.with_signature(signature.signature_bytes.hex())
 
-        # Persist to Redis if available
+        # A configured durable store must record the exact Writ before release.
         if self._store is not None:
             try:
                 stored_writ = (
@@ -251,7 +255,12 @@ class WritFactory:
                     else signed_writ.model_dump(mode="json")
                 )
                 await self._store.store_writ(signed_writ.writ_id, stored_writ)
-                # Also record the intent decision
+            except Exception as exc:
+                logger.warning("Failed to store writ in durable storage: %s", type(exc).__name__)
+                raise WritPersistenceError("Writ could not be stored. No writ issued.") from exc
+
+            try:
+                # The secondary intent index is separate from the stored Writ.
                 await self._store.store_intent(
                     intent.intent_id,
                     {
@@ -269,7 +278,7 @@ class WritFactory:
                     "Writ %s minted and stored for intent %s", signed_writ.writ_id, intent.intent_id
                 )
             except Exception as e:
-                logger.warning("Failed to store writ in durable storage: %s", type(e).__name__)
+                logger.warning("Failed to index the approved intent: %s", type(e).__name__)
 
         if time.time() >= now + ttl:
             # Storing can outlast what was left of the window. The stored
