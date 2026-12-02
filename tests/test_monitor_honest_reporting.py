@@ -16,7 +16,7 @@ import httpx
 import pytest
 
 from monitor.server import ledger_api
-from monitor.server.ledger import _hash_entry, _redact, load_ledger_page
+from monitor.server.ledger import _entry_from_raw, _hash_entry, load_ledger_page
 from monitor.server.ledger_api import load_ledger_page_from_api
 from monitor.server.main import _latency_targets, _probe_upstream, build_app
 from monitor.server.metrics import Completion, DecisionSummary, MetricsRegistry, RequestSummary
@@ -511,32 +511,84 @@ async def test_api_ledger_validation_treats_a_missing_entry_as_a_break():
     assert full["validation_mode"] == "partial"
 
 
-def test_redaction_keeps_identifiers_and_still_hides_credentials():
-    redacted = _redact(
-        {
-            "token_id": "writ-1",
+def test_ledger_detail_redacts_credential_names_outside_their_event_schema():
+    entry = _chain(1)[0]
+    entry.update(
+        entry_type="token_minted",
+        payload={
             "bearer_agent_id": "agent-1",
+            "token_id": "cap-example",
             "token_minted_at": "2026-11-01T00:00:00Z",
-            "input_tokens": 3100,
-            "author": "council",
-            "auth_token": "s3cret",
-            "capability_token": "eyJ...",
-            "environment": {"GITHUB_TOKEN": "ghp_x", "PATH": "/usr/bin"},
-            "token_secret_id": "unlisted, so it fails closed",
-        }
+            "author": "example",
+            "auth_token": "placeholder",
+            "environment": {"GITHUB_TOKEN": "placeholder", "PATH": "/usr/bin"},
+            "details": {"bearer_agent_id": "nested-agent"},
+        },
+        metadata={"bearer_agent_id": "metadata-agent"},
     )
+    entry["content_hash"] = _hash_entry(entry)
 
-    assert redacted == {
-        "token_id": "writ-1",
+    detail = _entry_from_raw(entry, chain_id="chain-a", expected_previous=None).detail()
+
+    assert detail["hash_valid"] is True
+    assert detail["payload"] == {
         "bearer_agent_id": "agent-1",
-        "token_minted_at": "2026-11-01T00:00:00Z",
-        "input_tokens": 3100,
-        "author": "council",
+        "token_id": "[redacted]",
+        "token_minted_at": "[redacted]",
+        "author": "[redacted]",
         "auth_token": "[redacted]",
-        "capability_token": "[redacted]",
         "environment": {"GITHUB_TOKEN": "[redacted]", "PATH": "/usr/bin"},
-        "token_secret_id": "[redacted]",
+        "details": {"bearer_agent_id": "[redacted]"},
     }
+    assert detail["metadata"] == {"bearer_agent_id": "[redacted]"}
+
+
+def test_ledger_detail_preserves_only_scalar_actor_token_counts():
+    entry = _chain(1)[0]
+    entry.update(
+        entry_type="intent_review_recorded",
+        payload={
+            "schema_version": 1,
+            "input_tokens": 123,
+            "intent": {"metadata": {"output_tokens": 3}},
+            "timing": {
+                "actors": [
+                    {"input_tokens": 3100, "output_tokens": 42.0},
+                    {"input_tokens": "placeholder", "output_tokens": True},
+                    {"input_tokens": {"value": 12}, "output_tokens": [3]},
+                    {"input_tokens": -2, "output_tokens": 0},
+                ],
+            },
+        },
+        metadata={"timing": {"actors": [{"output_tokens": 4}]}},
+    )
+    entry["content_hash"] = _hash_entry(entry)
+
+    detail = _entry_from_raw(entry, chain_id="chain-a", expected_previous=None).detail()
+
+    assert detail["hash_valid"] is True
+    assert detail["payload"]["timing"]["actors"] == [
+        {"input_tokens": 3100, "output_tokens": 42.0},
+        {"input_tokens": "[redacted]", "output_tokens": "[redacted]"},
+        {"input_tokens": "[redacted]", "output_tokens": "[redacted]"},
+        {"input_tokens": "[redacted]", "output_tokens": 0},
+    ]
+    assert detail["payload"]["input_tokens"] == "[redacted]"
+    assert detail["payload"]["intent"]["metadata"]["output_tokens"] == "[redacted]"
+    assert detail["metadata"]["timing"]["actors"][0]["output_tokens"] == "[redacted]"
+
+
+@pytest.mark.parametrize(
+    ("entry_type", "holder"),
+    [("intent_submitted", "agent-1"), ("token_minted", {"id": "agent-1"})],
+)
+def test_ledger_detail_redacts_holder_outside_its_scalar_event_field(entry_type, holder):
+    entry = _chain(1)[0]
+    entry.update(entry_type=entry_type, payload={"bearer_agent_id": holder})
+
+    detail = _entry_from_raw(entry, chain_id="chain-a", expected_previous=None).detail()
+
+    assert detail["payload"]["bearer_agent_id"] == "[redacted]"
 
 
 # ── classification, configuration, health ────────────────────────────────────

@@ -2231,6 +2231,46 @@ async def test_parallel_total_includes_delayed_final_audit(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_authorize_publishes_telemetry_when_approval_expires_during_audit(
+    tmp_path, monkeypatch
+):
+    service = _service(council_key_path=str(tmp_path / "keys"))
+    records: list[dict[str, Any]] = []
+    service._telemetry.publish_later = records.append
+
+    async def chairman(_intent: Intent) -> ChairmanDecision:
+        return ChairmanDecision(threshold="unanimous")
+
+    async def member(_intent: Intent) -> IntentEvaluation:
+        return _approval()
+
+    _add_member(service, "member", member)
+    service._chairman = FakeChairman(chairman)  # type: ignore[assignment]
+    original_record = service._record_consolidated_review
+
+    async def expire_after_audit(intent: Intent, **kwargs: Any) -> None:
+        await original_record(intent, **kwargs)
+        workflow = service.council.get_workflow(intent.intent_id)
+        assert workflow is not None and workflow.state.value == "approved"
+        workflow.metadata["decision_expires_at"] = "2020-01-01T00:00:00+00:00"
+
+    monkeypatch.setattr(service, "_record_consolidated_review", expire_after_audit)
+    result = await service.authorize(
+        AuthorizeInput(
+            **_proposal("approval expires during audit").model_dump(exclude_defaults=True)
+        )
+    )
+
+    assert result.status == "error"
+    assert result.error == "Workflow approval expired before writ mint"
+    assert result.writ is None
+    assert len(records) == 1
+    assert records[0]["intent_id"] == result.decision_id
+    assert records[0]["outcome"] == "error"
+    assert "total" in records[0]["stages"]
+
+
+@pytest.mark.asyncio
 async def test_parallel_review_collect_excludes_submit_and_tally_time(monkeypatch):
     service = _service()
     records: list[dict[str, Any]] = []

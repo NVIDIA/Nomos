@@ -5564,6 +5564,16 @@ class CouncilService:
 
         workflow = self._council.get_workflow(intent.intent_id)
         if workflow is None or workflow.state != WorkflowState.APPROVED:
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                stage_intervals=stage_intervals or None,
+                timing_model=timing_model,
+            )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,

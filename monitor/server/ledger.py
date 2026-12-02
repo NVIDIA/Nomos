@@ -29,19 +29,6 @@ SECRET_FIELD_PARTS = (
     "bearer",
     "credential",
 )
-# Ledger fields whose names contain one of the parts above but which hold no
-# secret: the writ's id and holder, a timestamp, token counts, a file's author.
-# Anything not listed stays redacted, so an unknown key fails closed.
-BENIGN_FIELDS = frozenset(
-    {
-        "token_id",
-        "bearer_agent_id",
-        "token_minted_at",
-        "input_tokens",
-        "output_tokens",
-        "author",
-    }
-)
 MAX_STRING = 4096
 DEFAULT_PAGE_LIMIT = 100
 MAX_PAGE_LIMIT = 500
@@ -314,11 +301,12 @@ def _load_chain(path: Path) -> LedgerChainView:
         signer_ids = tuple(
             _str(sig.get("signer_id")) for sig in signatures if isinstance(sig, dict)
         )
+        entry_type = _str(parsed.get("entry_type"))
         entry = LedgerEntryView(
             chain_id=chain_id,
             source=str(path),
             sequence=_int(parsed.get("sequence"), len(entries)),
-            entry_type=_str(parsed.get("entry_type")),
+            entry_type=entry_type,
             timestamp=_str(parsed.get("timestamp")),
             previous_hash=previous,
             content_hash=content_hash,
@@ -327,7 +315,7 @@ def _load_chain(path: Path) -> LedgerChainView:
             link_valid=link_valid,
             signature_count=len(signatures),
             signer_ids=signer_ids,
-            payload=_redact(parsed.get("payload")),
+            payload=_redact(parsed.get("payload"), entry_type=entry_type),
             metadata=_redact(parsed.get("metadata")),
         )
         entries.append(entry)
@@ -449,11 +437,12 @@ def _entry_from_raw(
     if not isinstance(signatures, list):
         signatures = []
     signer_ids = tuple(_str(sig.get("signer_id")) for sig in signatures if isinstance(sig, dict))
+    entry_type = _str(parsed.get("entry_type"))
     return LedgerEntryView(
         chain_id=chain_id,
         source="",
         sequence=sequence,
-        entry_type=_str(parsed.get("entry_type")),
+        entry_type=entry_type,
         timestamp=_str(parsed.get("timestamp")),
         previous_hash=previous,
         content_hash=content_hash,
@@ -462,7 +451,7 @@ def _entry_from_raw(
         link_valid=link_valid,
         signature_count=len(signatures),
         signer_ids=signer_ids,
-        payload=_redact(parsed.get("payload")),
+        payload=_redact(parsed.get("payload"), entry_type=entry_type),
         metadata=_redact(parsed.get("metadata")),
         link_checked=sequence == 0 or expected_previous is not None,
     )
@@ -586,19 +575,34 @@ def _hash_entry(entry: dict[str, Any]) -> str:
     return f"sha256:{digest}"
 
 
-def _redact(value: Any) -> Any:
+def _is_operational_field(
+    entry_type: str, path: tuple[str | None, ...], key: str, value: Any
+) -> bool:
+    if entry_type == "token_minted" and not path and key == "bearer_agent_id":
+        return isinstance(value, str)
+    # Council writes these counters into timing.actors[], outside caller intent and metadata.
+    return (
+        entry_type == "intent_review_recorded"
+        and path == ("timing", "actors", None)
+        and key in {"input_tokens", "output_tokens"}
+        and type(value) in {int, float}
+        and 0 <= value < float("inf")
+    )
+
+
+def _redact(value: Any, *, entry_type: str = "", path: tuple[str | None, ...] = ()) -> Any:
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key, child in value.items():
             key_str = str(key)
-            lowered = key_str.lower()
-            if lowered not in BENIGN_FIELDS and any(part in lowered for part in SECRET_FIELD_PARTS):
+            sensitive = any(part in key_str.lower() for part in SECRET_FIELD_PARTS)
+            if sensitive and not _is_operational_field(entry_type, path, key_str, child):
                 out[key_str] = "[redacted]"
             else:
-                out[key_str] = _redact(child)
+                out[key_str] = _redact(child, entry_type=entry_type, path=(*path, key_str))
         return out
     if isinstance(value, list):
-        return [_redact(child) for child in value]
+        return [_redact(child, entry_type=entry_type, path=(*path, None)) for child in value]
     if isinstance(value, str):
         return value if len(value) <= MAX_STRING else value[:MAX_STRING] + "...[truncated]"
     return value
