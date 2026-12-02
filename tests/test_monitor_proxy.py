@@ -489,6 +489,50 @@ def test_extract_decision_summary_parses_mcp_tool_payload():
     assert summary.writ_id == "writ-123"
 
 
+@pytest.mark.parametrize(
+    ("tool", "success", "state", "error", "expected_outcome", "expected_error_class"),
+    [
+        (
+            "council_propose_intent",
+            False,
+            "denied",
+            "Intent denied: private denial detail",
+            "denied",
+            "council",
+        ),
+        (
+            "council_v1_propose_intent",
+            True,
+            "denied",
+            "Denied by OPA policy: private denial detail",
+            "denied",
+            "opa",
+        ),
+        (
+            "council_v2_propose_intent",
+            False,
+            "failed",
+            "Council review unavailable: private denial detail",
+            "error",
+            "upstream",
+        ),
+    ],
+)
+def test_extract_decision_summary_classifies_proposal_denials_and_errors(
+    tool, success, state, error, expected_outcome, expected_error_class
+):
+    response = json.dumps(
+        _mcp_tool_response({"success": success, "state": state, "error": error})
+    ).encode()
+
+    summary = extract_decision_summary(tool=tool, request_summary=None, response_body=response)
+
+    assert summary is not None
+    assert summary.outcome == expected_outcome
+    assert summary.error_class == expected_error_class
+    assert "private denial detail" not in json.dumps(summary.to_dict())
+
+
 def test_extract_decision_summary_counts_versioned_propose_alias():
     response = json.dumps(
         _mcp_tool_response(

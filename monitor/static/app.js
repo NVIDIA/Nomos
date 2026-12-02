@@ -160,7 +160,7 @@ const els = {
   wireCouncilControl();
   els.recentBody.addEventListener("click", (event) => {
     const link = event.target.closest("[data-intent]");
-    if (link) openLedgerFor(link.dataset.intent);
+    if (link) openLedgerFor(link.dataset.intent, link.dataset.councilId);
   });
   await loadConfig();
   await loadHistory();
@@ -200,19 +200,25 @@ function wireTabs() {
 
 function wireCouncilControl() {
   els.councilFilter.addEventListener("input", () => {
-    selectedCouncil = els.councilFilter.value === "all" ? "" : els.councilFilter.value;
-    scopeRevision += 1;
-    for (const key of ["throughput", "p50", "p95"]) history[key] = [];
-    history.stageLatency = {};
-    history.actorLatency = {};
-    els.ledgerChainFilter.value = "all";
-    ledgerVerification = null;
-    ledgerLoaded = false;
-    loadHistory();
-    tick();
+    const councilId = els.councilFilter.value === "all" ? "" : els.councilFilter.value;
+    if (councilId === selectedCouncil) return;
+    setCouncilScope(councilId);
     if (activeTab === "ledger") resetAndLoadLedger();
     else invalidateLedgerRequests();
   });
+}
+
+function setCouncilScope(councilId) {
+  selectedCouncil = councilId;
+  scopeRevision += 1;
+  for (const key of ["throughput", "p50", "p95"]) history[key] = [];
+  history.stageLatency = {};
+  history.actorLatency = {};
+  els.ledgerChainFilter.value = "all";
+  ledgerVerification = null;
+  ledgerLoaded = false;
+  loadHistory();
+  tick();
 }
 
 // `path` with the selected council (and any other parameters) as its query.
@@ -224,10 +230,16 @@ function scoped(path, params = {}) {
 }
 
 // Jump from a request row to the ledger entries of the same intent.
-function openLedgerFor(intentId) {
+function openLedgerFor(intentId, councilId) {
+  if (ledgerSource === "api" && councilId && councilId !== selectedCouncil) {
+    setCouncilScope(councilId);
+    renderCouncilOptions([...els.councilFilter.options].slice(1).map((option) => option.value));
+  }
   els.ledgerFilter.value = intentId;
+  // Start the scoped load before opening the tab so its first-open handler
+  // does not also request a page.
+  resetAndLoadLedger();
   document.querySelector('[data-tab-target="ledger"]').click();
-  if (!ledgerLoading) resetAndLoadLedger();
 }
 
 function wireLedgerControls() {
@@ -422,11 +434,15 @@ function renderFreshness(m) {
 }
 
 function renderCouncilOptions(councils) {
+  if (selectedCouncil && !councils.includes(selectedCouncil)) {
+    councils = [...councils, selectedCouncil].sort();
+  }
   // One council (or none reported) leaves nothing to choose between.
   els.councilControl.hidden = councils.length < 2 && !selectedCouncil;
   const current = [...els.councilFilter.options].slice(1).map((option) => option.value);
-  if (current.join("\n") === councils.join("\n")) return;
-  updateSelectOptions(els.councilFilter, councils, "All councils");
+  if (current.join("\n") !== councils.join("\n")) {
+    updateSelectOptions(els.councilFilter, councils, "All councils");
+  }
   els.councilFilter.value = selectedCouncil || "all";
 }
 
@@ -667,10 +683,11 @@ function recentAgentHtml(request) {
     : `<span class="agent-chip" title="${escapeHtml(agent)}">${escapeHtml(agent)}</span>`;
 }
 
-function recentIntentHtml(decision) {
-  const intent = (decision || {}).decision_id || "";
+function recentIntentHtml(decision, request) {
+  const intent = decision?.decision_id || "";
+  const councilId = decision?.council_id || request.council_id || "";
   if (!intent) return '<span class="muted">—</span>';
-  return `<button class="link-button" type="button" data-intent="${escapeHtml(intent)}" title="${escapeHtml(intent)} · show ledger entries">${escapeHtml(intent.length > 12 ? `…${intent.slice(-10)}` : intent)}</button>`;
+  return `<button class="link-button" type="button" data-intent="${escapeHtml(intent)}" data-council-id="${escapeHtml(councilId)}" title="${escapeHtml(intent)} · show ledger entries">${escapeHtml(intent.length > 12 ? `…${intent.slice(-10)}` : intent)}</button>`;
 }
 
 function renderRecentRow(row) {
@@ -695,7 +712,7 @@ function renderRecentRow(row) {
       <td>${tool}</td>
       <td><span class="source-chip ${sourceClass}">${escapeHtml(row.source || "direct")}</span></td>
       <td>${recentAgentHtml(request)}</td>
-      <td>${recentIntentHtml(decision)}</td>
+      <td>${recentIntentHtml(decision, request)}</td>
       <td>${formatOutcome(outcome, detailTitle)}</td>
       <td>${formatRisk(risk)}</td>
       <td class="num" title="approve / deny / abstain">${voteText}</td>

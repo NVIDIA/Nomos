@@ -3593,6 +3593,14 @@ class CouncilService:
         except DependencyUnavailableError as exc:
             _stage(stages, tool, "auth", stage_start)
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="upstream",
+            )
             return ProposeIntentOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -4615,6 +4623,14 @@ class CouncilService:
         except DependencyUnavailableError as exc:
             _stage(stages, tool, "auth", stage_start)
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="upstream",
+            )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,

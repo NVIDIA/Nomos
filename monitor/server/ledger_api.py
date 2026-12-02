@@ -12,6 +12,7 @@ renders them through the same view/verification layer as file mode
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ COUNCIL_PAGE_LIMIT = 200  # council_ledger_page's own cap
 # A full check walks the chain one council page at a time. Past this many
 # entries it stops and reports how far it got instead of holding the request.
 MAX_VALIDATED_ENTRIES = 20_000
+MAX_VALIDATION_SECONDS = 15.0
 
 
 async def _call_tool(
@@ -45,6 +47,8 @@ async def _call_tool(
     api_url: str,
     tool: str,
     payload: dict[str, Any],
+    *,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Invoke a council tool via the NAT debug endpoint and decode its result."""
     url = f"{api_url.rstrip('/')}/debug/tools/call/{tool}"
@@ -52,7 +56,8 @@ async def _call_tool(
     # frontend exposes tools only over MCP. Never reuse management credentials.
     token = os.environ.get("MONITOR_LEDGER_API_TOKEN", "")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    response = await client.post(url, json=payload, headers=headers, timeout=10.0)
+    async with asyncio.timeout_at(deadline):
+        response = await client.post(url, json=payload, headers=headers, timeout=10.0)
     response.raise_for_status()
     body = response.json()
     if isinstance(body, str):
@@ -120,6 +125,7 @@ async def _validate_chain(
     council_id: str,
     chain_id: str,
     head_sequence: int,
+    deadline: float,
 ) -> dict[str, Any]:
     """Walk the chain from its head towards genesis, checking every entry.
 
@@ -132,20 +138,32 @@ async def _validate_chain(
     signed = 0
     broken_at: int | None = None
     type_counts: dict[str, int] = {}
+    loop = asyncio.get_running_loop()
     while 0 <= expected_sequence and validated < MAX_VALIDATED_ENTRIES:
-        page = await _call_tool(
-            client,
-            api_url,
-            "council_ledger_page",
-            _tool_args(council_id, cursor=expected_sequence, limit=COUNCIL_PAGE_LIMIT),
-        )
+        if loop.time() >= deadline:
+            break
+        page_limit = min(COUNCIL_PAGE_LIMIT, MAX_VALIDATED_ENTRIES - validated)
+        try:
+            page = await _call_tool(
+                client,
+                api_url,
+                "council_ledger_page",
+                _tool_args(council_id, cursor=expected_sequence, limit=page_limit),
+                deadline=deadline,
+            )
+        except (TimeoutError, httpx.TimeoutException):
+            break
         if page.get("error"):
             raise ValueError(str(page["error"]))
         raw_entries = list(page.get("entries") or [])
         if not raw_entries:
             broken_at = expected_sequence
             break
+        if len(raw_entries) > page_limit:
+            raise ValueError("ledger validation page exceeds the requested limit")
         for raw in raw_entries:
+            if loop.time() >= deadline:
+                break
             view = _entry_from_raw(raw, chain_id=chain_id, expected_previous=successor_previous)
             if view.sequence != expected_sequence:
                 # Entries between the two are missing.
@@ -199,6 +217,7 @@ async def load_ledger_page_from_api(
     limit = max(1, min(limit, MAX_PAGE_LIMIT))
     fetch_limit = FILTER_SCAN_LIMIT if any((entry_type, query, integrity)) else limit
     fetch_limit = min(fetch_limit, COUNCIL_PAGE_LIMIT)
+    deadline = asyncio.get_running_loop().time() + MAX_VALIDATION_SECONDS if validate else None
 
     try:
         before = _decode_cursor(cursor)
@@ -208,6 +227,7 @@ async def load_ledger_page_from_api(
             api_url,
             "council_ledger_page",
             _tool_args(council_id, cursor=None, limit=1),
+            deadline=deadline,
         )
         if head_page.get("error"):
             raise ValueError(str(head_page["error"]))
@@ -234,6 +254,7 @@ async def load_ledger_page_from_api(
                 api_url,
                 "council_ledger_page",
                 _tool_args(council_id, cursor=before_seq - 1, limit=fetch_limit),
+                deadline=deadline,
             )
             if page.get("error"):
                 raise ValueError(str(page["error"]))
@@ -257,7 +278,7 @@ async def load_ledger_page_from_api(
 
         entry_count = max(0, head_sequence + 1)
         chain_summary = chain.summary()
-        if validate and head_view is not None:
+        if deadline is not None and head_view is not None:
             chain_summary.update(
                 await _validate_chain(
                     client,
@@ -265,6 +286,7 @@ async def load_ledger_page_from_api(
                     council_id=council_id,
                     chain_id=council_chain_id,
                     head_sequence=head_sequence,
+                    deadline=deadline,
                 )
             )
         chains = [chain_summary]
@@ -276,6 +298,13 @@ async def load_ledger_page_from_api(
             "page_limit": limit,
             **ledger_validation(chains, entry_count, requested=validate),
         }
+    except TimeoutError:
+        error = (
+            "ledger verification deadline exceeded"
+            if validate
+            else "council ledger API unavailable"
+        )
+        return _empty_page(limit, validate, error=error)
     except Exception as exc:
         logger.warning("council ledger API unavailable: %s", exc)
         return _empty_page(limit, validate, error="council ledger API unavailable")
@@ -324,4 +353,8 @@ def _empty_page(limit: int, validate: bool, *, error: str) -> dict[str, Any]:
     }
     if error:
         page["error"] = error
+        if validate:
+            page["validation_mode"] = "partial"
+            page["summary"]["signed_entry_count"] = None
+            page["summary"]["unsigned_entry_count"] = None
     return page

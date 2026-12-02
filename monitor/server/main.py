@@ -15,17 +15,19 @@ scrape hop and complicate deployment without buying anything.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import csv
 import hmac
 import io
 import logging
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -285,6 +287,7 @@ def build_app(
     app = FastAPI(title="Council Monitor", docs_url=None, redoc_url=None)
     app.add_middleware(NoStoreStaticMiddleware)
     app.add_middleware(DashboardBasicAuthMiddleware)
+    ledger_validation_lock = asyncio.Lock()
 
     registry = MetricsRegistry(
         window_seconds=window_seconds,
@@ -404,18 +407,25 @@ def build_app(
         council_id: str = "",
     ) -> dict[str, Any]:
         if app.state.ledger_source == "api":
-            return await load_ledger_page_from_api(
-                app.state.upstream,
-                app.state.ledger_api_url,
-                limit=limit,
-                cursor=cursor,
-                chain_id=chain_id,
-                entry_type=entry_type,
-                query=query,
-                integrity=integrity,
-                validate=validate,
-                council_id=council_id,
-            )
+            if validate and ledger_validation_lock.locked():
+                raise HTTPException(
+                    status_code=503,
+                    detail="Ledger verification is already in progress. Retry shortly.",
+                    headers={"Retry-After": "1"},
+                )
+            async with ledger_validation_lock if validate else nullcontext():
+                return await load_ledger_page_from_api(
+                    app.state.upstream,
+                    app.state.ledger_api_url,
+                    limit=limit,
+                    cursor=cursor,
+                    chain_id=chain_id,
+                    entry_type=entry_type,
+                    query=query,
+                    integrity=integrity,
+                    validate=validate,
+                    council_id=council_id,
+                )
         return load_ledger_page(
             patterns=app.state.ledger_patterns,
             limit=limit,

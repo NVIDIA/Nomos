@@ -150,15 +150,24 @@ function dashboard() {
     if (!elements.has(id)) {
       elements.set(id, {
         value: 'all',
+        options: [{ value: 'all' }],
+        classList: { toggle() {} },
         listeners: new Map(),
         addEventListener(event, callback) { this.listeners.set(event, callback); },
+        click() { this.listeners.get('click')?.(); },
       });
     }
     return elements.get(id);
   };
+  const ledgerTab = element('ledger-tab-button');
+  ledgerTab.dataset = { tabTarget: 'ledger' };
   const sandbox = {
     nomosFormat: F,
-    document: { getElementById: element, querySelector: () => null, querySelectorAll: () => [] },
+    document: {
+      getElementById: element,
+      querySelector: (selector) => selector === '[data-tab-target="ledger"]' ? ledgerTab : null,
+      querySelectorAll: (selector) => selector === '[data-tab-target]' ? [ledgerTab] : [],
+    },
     fetch: (path) => new Promise((resolve) => requests.set(path, resolve)),
     URLSearchParams,
     AbortSignal,
@@ -198,6 +207,50 @@ test('the ledger starts a new council request and ignores the previous reply', a
     error: 'old response',
   });
   await old;
+  assert.match(page.element('ledger-sub').textContent, /^council-b · no ledger found/);
+});
+
+test('a request link opens its reported non-default council from All councils', async () => {
+  const page = dashboard();
+  page.run('activeTab = "requests"; ledgerSource = "api"; drawCharts = () => {}');
+  const link = page.run(`
+    renderRecentRow({
+      state: 'completed',
+      request: { council_id: 'council-claimed' },
+      decision: { decision_id: 'intent-1', council_id: 'council-b' },
+    })
+  `);
+  const [, intent, councilId] = link.match(/data-intent="([^"]+)" data-council-id="([^"]+)"/);
+  page.element('recent-body').listeners.get('click')({
+    target: { closest: () => ({ dataset: { intent, councilId } }) },
+  });
+
+  assert.equal(page.run('activeTab'), 'ledger');
+  assert.equal(page.element('council-filter').value, 'council-b');
+  page.reply((url) => {
+    const { pathname, searchParams } = new URL(url, 'https://monitor.test');
+    return pathname === '/api/ledger' && searchParams.get('council_id') === 'council-b'
+      && searchParams.get('query') === 'intent-1';
+  }, {});
+  await new Promise(setImmediate);
+  assert.match(page.element('ledger-sub').textContent, /^council-b · no ledger found/);
+});
+
+test('a request link supersedes a pending ledger load in the same council', async () => {
+  const page = dashboard();
+  page.run('activeTab = "requests"; ledgerSource = "api"; selectedCouncil = "council-b"; drawCharts = () => {}');
+  page.element('ledger-filter').value = 'intent-old';
+  const old = page.run('resetAndLoadLedger()');
+
+  page.run('openLedgerFor("intent-new", "council-b")');
+  page.reply((url) => url.startsWith('/api/ledger?') && url.includes('query=intent-new'), {});
+  await new Promise(setImmediate);
+  page.reply((url) => url.startsWith('/api/ledger?') && url.includes('query=intent-old'), {
+    error: 'old response',
+  });
+  await old;
+
+  assert.equal(page.element('ledger-filter').value, 'intent-new');
   assert.match(page.element('ledger-sub').textContent, /^council-b · no ledger found/);
 });
 

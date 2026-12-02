@@ -440,7 +440,7 @@ _ERROR_CLASS_PATTERNS = tuple(
 
 
 def _propose_outcome(*, success: Any, state: str, error: str) -> str:
-    if success is True and state == "denied":
+    if state == "denied":
         return state
     if error:
         return "error"

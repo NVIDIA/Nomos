@@ -9,6 +9,7 @@ into the metrics registry correctly.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import csv
 import hashlib
@@ -538,3 +539,108 @@ async def test_ledger_api_lists_chains_and_entries(upstream_app, monkeypatch, tm
     assert payload["entries"][0]["sequence"] == 1
     assert detail.status_code == 200
     assert detail.json()["payload"]["auth_token"] == "[redacted]"
+
+
+@pytest.fixture
+def api_ledger_client(monkeypatch):
+    from monitor.server.main import build_app
+
+    monkeypatch.setenv("MONITOR_LEDGER_SOURCE", "api")
+    monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
+
+    def build(handler):
+        app = build_app(
+            upstream_url="http://upstream/mcp",
+            upstream_transport=httpx.MockTransport(handler),
+        )
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://monitor")
+
+    return build
+
+
+def _api_ledger_response(entries, args):
+    head = len(entries) - 1
+    cursor = args["cursor"] if args["cursor"] is not None else head
+    start = min(cursor, head)
+    page = entries[max(0, start - args["limit"] + 1) : start + 1][::-1]
+    return httpx.Response(
+        200, json={"chain_id": "ledger-test", "head_sequence": head, "entries": page}
+    )
+
+
+@pytest.mark.asyncio
+async def test_api_ledger_verification_refuses_overlap_without_blocking_reads(api_ledger_client):
+    genesis = _ledger_entry(0, {"chain_id": "ledger-test"}, None)
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    calls = []
+
+    async def upstream(request):
+        args = json.loads(request.content)
+        calls.append(args)
+        if len(calls) == 1:
+            started.set()
+            await resume.wait()
+        return _api_ledger_response([genesis], args)
+
+    async with api_ledger_client(upstream) as client:
+        first = asyncio.create_task(client.get("/api/ledger", params={"validate": "true"}))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            busy = await client.get("/api/ledger", params={"validate": "true"})
+            assert busy.status_code == 503
+            assert busy.headers["Retry-After"] == "1"
+            assert "already in progress" in busy.json()["detail"]
+            assert len(calls) == 1
+            listing = await client.get("/api/ledger")
+            assert listing.status_code == 200
+            assert listing.json()["validation_mode"] == "fast"
+            detail = await client.get("/api/ledger/ledger-test/0")
+            assert detail.status_code == 200
+        finally:
+            resume.set()
+            finished = await first
+        assert finished.json()["validation_mode"] == "full"
+        next_verification = await client.get("/api/ledger", params={"validate": "true"})
+        assert next_verification.json()["validation_mode"] == "full"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["deadline", "entry-cap"])
+async def test_api_ledger_verification_retains_partial_results(
+    api_ledger_client, monkeypatch, stop
+):
+    from monitor.server import ledger_api
+
+    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_LIMIT", 2)
+    if stop == "deadline":
+        monkeypatch.setattr(ledger_api, "MAX_VALIDATION_SECONDS", 0.2)
+    else:
+        monkeypatch.setattr(ledger_api, "MAX_VALIDATED_ENTRIES", 3)
+    entries = []
+    for sequence in range(5):
+        previous = entries[-1]["content_hash"] if entries else None
+        entries.append(_ledger_entry(sequence, {"chain_id": "ledger-test"}, previous))
+    calls = []
+
+    async def upstream(request):
+        args = json.loads(request.content)
+        calls.append(args)
+        if stop == "deadline" and args["cursor"] == 2:
+            await asyncio.Event().wait()
+        return _api_ledger_response(entries, args)
+
+    async with api_ledger_client(upstream) as client:
+        response = await asyncio.wait_for(
+            client.get("/api/ledger", params={"validate": "true", "limit": 1}), timeout=2
+        )
+
+    assert response.status_code == 200
+    assert calls[-1] == {"cursor": 2, "limit": 2 if stop == "deadline" else 1}
+    data = response.json()
+    assert data["validation_mode"] == "partial"
+    assert data["chains"][0]["fully_validated"] is False
+    assert data["summary"]["validated_entry_count"] == (2 if stop == "deadline" else 3)
+    assert data["summary"]["signed_entry_count"] is None
+    assert data["summary"]["signatures_verified"] is False
+    assert data["entries"][0]["sequence"] == 4

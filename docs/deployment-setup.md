@@ -527,7 +527,10 @@ Compose service: `monitor`
   must send it, or the request is refused with `401` before the council is
   reached. `/debug/tools/list` is deliberately unauthenticated, so it does not
   exercise this token.
-- Reads `MONITOR_DASHBOARD_USER` and `MONITOR_DASHBOARD_PASSWORD`.
+- Reads `MONITOR_DASHBOARD_USER` and `MONITOR_DASHBOARD_PASSWORD`. The dashboard
+  is an operator view. Its shared login covers every Council the Monitor can
+  reach. Set a dashboard password before making a development Monitor available
+  outside your local environment.
 - Reads `MONITOR_INTERNAL_TOKEN` for internal telemetry.
 - Reads `MONITOR_LEDGER_PATHS` for dashboard ledger visibility.
 

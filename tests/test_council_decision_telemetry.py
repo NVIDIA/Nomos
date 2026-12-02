@@ -18,6 +18,7 @@ from nomos.auth.writ_factory import WritFactory
 from nomos.config.settings import ChairmanConfig, CouncilSettings, OPAConfig
 from nomos.level_0.types import CouncilMember, Intent
 from nomos.llm.council_agent import ChairmanDecision, IntentEvaluation
+from nomos.nat.dependency_errors import DependencyUnavailableError
 from nomos.nat.functions import AuthorizeInput, AuthorizeOutput, CouncilService, ProposeIntentInput
 
 _NO_SIGNER_KEY_PATH = "/nonexistent/nomos-decision-telemetry-tests/keys"
@@ -156,6 +157,36 @@ async def test_a_request_refused_at_authentication_is_still_published(tool):
     assert (record["agent_id"], record["agent_authenticated"]) == ("agent-1", False)
     assert set(record["stages"]) == {"auth", "total"}
     assert record["decision"]["approval_votes"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["authorize", "propose_intent"])
+async def test_an_auth_dependency_outage_is_published_as_a_retryable_error(tool, monkeypatch):
+    service = _service(require_auth=True)
+    records = _records(service)
+    service._intent_latency_ewma_s = 12.0
+    request = _authorization() if tool == "authorize" else _proposal()
+
+    async def unavailable(*_args):
+        raise DependencyUnavailableError("Authentication")
+
+    monkeypatch.setattr(service, "_resolve_pre_intent_agent", unavailable)
+
+    result = await getattr(service, tool)(request)
+
+    assert result.error_code == "dependency_unavailable"
+    assert result.retryable is True
+    assert len(records) == 1
+    record = records[0]
+    assert record["tool"] == f"council_{tool}"
+    assert (record["intent_id"], record["outcome"], record["error_class"]) == (
+        "",
+        "error",
+        "upstream",
+    )
+    assert not record["agent_authenticated"]
+    assert set(record["stages"]) == {"auth", "total"}
+    assert service._intent_latency_ewma_s == 12.0
 
 
 @pytest.mark.asyncio
