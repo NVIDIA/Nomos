@@ -3,7 +3,8 @@
 """Authenticated, read-only bridge to Nomos's internal stateless MCP council.
 
 NAT exposes tool discovery under /debug, but tool calls use /mcp. The bridge
-terminates its own reader credential; it needs neither an agent token nor
+terminates its own reader credential and uses a dedicated Council ledger
+read credential upstream. It needs neither an agent token nor
 database access. Ledger signature and chain verification remain in the observer.
 """
 
@@ -11,11 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import json
 import os
 import ssl
 from contextlib import asynccontextmanager
-from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -23,11 +22,13 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from nomos_runtime import ClientTLSConfig, require_secure_url, strict_transport_profile
+from nomos_runtime.mcp_ledger import (
+    READ_TIMEOUT_SECONDS,
+    ledger_mcp_endpoint,
+    read_ledger_tool,
+)
 
-READ_TIMEOUT_SECONDS = 15
-MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_REQUEST_BYTES = 4096
-PROTOCOL_VERSION = "2025-03-26"
 
 
 class PageRequest(BaseModel):
@@ -43,52 +44,24 @@ class EntryRequest(BaseModel):
     sequence: int = Field(ge=0)
 
 
-def _rpc_result(data: bytes, content_type: str, request_id: int) -> dict:
-    """Read one bounded JSON-RPC response, including the council's SSE framing."""
-    if content_type.split(";", 1)[0] == "text/event-stream":
-        messages = []
-        event_data = []
-        for line in [*data.decode("utf-8").splitlines(), ""]:
-            if line.startswith("data:"):
-                event_data.append(line[5:].removeprefix(" "))
-            elif not line and event_data:
-                messages.append(json.loads("\n".join(event_data)))
-                event_data = []
-    else:
-        messages = [json.loads(data)]
-    for message in messages:
-        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-            raise ValueError("invalid MCP response")
-        if type(message.get("id")) is int and message["id"] == request_id:
-            if "error" in message or not isinstance(message.get("result"), dict):
-                raise ValueError("unsuccessful MCP response")
-            return message["result"]
-    raise ValueError("missing MCP response")
-
-
 def create_app(
     *,
     upstream_url: str | None = None,
     council_id: str | None = None,
     token: str | None = None,
+    ledger_read_token: str | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     upstream_url = os.environ["COUNCIL_SOURCE_URL"] if upstream_url is None else upstream_url
     council_id = os.environ["COUNCIL_ID"] if council_id is None else council_id
     token = os.environ["SOURCE_TOKEN"] if token is None else token
-    parsed = urlsplit(upstream_url)
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.path not in {"", "/"}
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError("COUNCIL_SOURCE_URL must be an HTTP(S) origin without credentials")
+    endpoint = ledger_mcp_endpoint(upstream_url)
     if not token or not council_id or len(council_id) > 200:
         raise ValueError("SOURCE_TOKEN and COUNCIL_ID are required")
+    if ledger_read_token is None:
+        ledger_read_token = os.environ.get("COUNCIL_LEDGER_READ_TOKEN", "")
+    if not ledger_read_token or ledger_read_token == token:
+        raise ValueError("A separate COUNCIL_LEDGER_READ_TOKEN is required")
     tls = ClientTLSConfig.from_env("COUNCIL_SOURCE")
     require_secure_url(
         upstream_url,
@@ -97,7 +70,6 @@ def create_app(
         strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
     )
     tls_kwargs = tls.httpx_kwargs()
-    endpoint = upstream_url.rstrip("/") + "/mcp"
 
     @asynccontextmanager
     async def lifespan(app):
@@ -143,67 +115,18 @@ def create_app(
             raise HTTPException(404, "Unknown council")
         return {**value.model_dump(), "council_id": council_id}
 
-    async def rpc(body: dict) -> dict:
-        async with app.state.client.stream(
-            "POST",
-            endpoint,
-            json={"jsonrpc": "2.0", **body},
-            headers={
-                "Accept": "application/json, text/event-stream",
-                "MCP-Protocol-Version": PROTOCOL_VERSION,
-            },
-            auth=None,
-            follow_redirects=False,
-            timeout=READ_TIMEOUT_SECONDS,
-        ) as response:
-            response.raise_for_status()
-            # Nomos's StatelessMCPWorker is required for requests to reach any replica.
-            if response.headers.get("mcp-session-id"):
-                raise ValueError("stateful MCP council is unsupported")
-            data = bytearray()
-            async for chunk in response.aiter_bytes():
-                data.extend(chunk)
-                if len(data) > MAX_RESPONSE_BYTES:
-                    raise ValueError("council response exceeds 8 MiB limit")
-            if "id" not in body:
-                return {}
-            return _rpc_result(data, response.headers.get("content-type", ""), body["id"])
-
     async def read(tool: str, fields: dict) -> dict:
         try:
-            async with asyncio.timeout(READ_TIMEOUT_SECONDS):
-                initialized = await rpc(
-                    {
-                        "id": 1,
-                        "method": "initialize",
-                        "params": {
-                            "protocolVersion": PROTOCOL_VERSION,
-                            "capabilities": {},
-                            "clientInfo": {"name": "nomos-assurance-reader", "version": "1"},
-                        },
-                    }
-                )
-                if initialized.get("protocolVersion") != PROTOCOL_VERSION:
-                    raise ValueError("unsupported MCP protocol")
-                await rpc({"method": "notifications/initialized"})
-                result = await rpc(
-                    {
-                        "id": 2,
-                        "method": "tools/call",
-                        "params": {"name": tool, "arguments": fields},
-                    }
-                )
-            content = result.get("content")
-            if result.get("isError") or not isinstance(content, list) or len(content) != 1:
-                raise ValueError("unsuccessful ledger tool response")
-            if not isinstance(content[0], dict) or content[0].get("type") != "text":
-                raise ValueError("missing ledger tool text")
-            payload = json.loads(content[0]["text"])
-            if (
-                not isinstance(payload, dict)
-                or payload.get("error")
-                or payload.get("council_id") != council_id
-            ):
+            payload = await read_ledger_tool(
+                app.state.client,
+                endpoint,
+                tool,
+                fields,
+                ledger_read_token=ledger_read_token,
+                client_name="nomos-assurance-reader",
+                timeout_seconds=READ_TIMEOUT_SECONDS,
+            )
+            if payload.get("council_id") != council_id:
                 raise ValueError("invalid ledger tool result")
             return payload
         except (

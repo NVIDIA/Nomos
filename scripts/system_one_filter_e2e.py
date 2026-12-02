@@ -107,7 +107,13 @@ async def main() -> int:
 
             print("reading ledger via council_ledger_page ...")
             page = await session.call_tool(
-                "council_ledger_page", _auth({"cursor": None, "limit": 25})
+                "council_ledger_page",
+                {
+                    "council_id": COUNCIL_ID,
+                    "cursor": None,
+                    "limit": 25,
+                    "ledger_read_token": os.environ.get("COUNCIL_LEDGER_READ_TOKEN", ""),
+                },
             )
             parsed = _parse(page)
             entries = parsed.get("entries") or []

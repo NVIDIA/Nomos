@@ -43,6 +43,7 @@ from nomos_runtime import (
     strict_transport_profile,
     validate_deployment_preflight,
 )
+from nomos_runtime.mcp_ledger import ledger_mcp_endpoint
 
 # nomos_runtime.redis_client (and `redis`) are imported lazily in
 # _build_stats_reader — the lean monitor image only ships `redis` for the
@@ -127,6 +128,8 @@ class NoStoreStaticMiddleware(BaseHTTPMiddleware):
             response.headers["Cache-Control"] = "no-store, must-revalidate"
             response.headers["Pragma"] = "no-cache"
             response.headers["Expires"] = "0"
+        elif path == "/api/ledger" or path.startswith("/api/ledger/"):
+            response.headers["Cache-Control"] = "no-store"
         return response
 
 
@@ -257,6 +260,20 @@ def build_app(
     dashboard_user = os.environ.get("MONITOR_DASHBOARD_USER", DEFAULT_DASHBOARD_USER)
     dashboard_password = os.environ.get("MONITOR_DASHBOARD_PASSWORD", "")
     mcp_proxy_token = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "")
+    council_ledger_token = os.environ.get("MONITOR_COUNCIL_LEDGER_READ_TOKEN", "")
+    ledger_bridge_token = os.environ.get("MONITOR_LEDGER_API_TOKEN", "")
+    if ledger_source == "api":
+        if council_ledger_token and ledger_bridge_token:
+            raise ValueError("Configure only one Monitor ledger credential")
+        ledger_token = council_ledger_token or ledger_bridge_token
+        if ledger_token and (
+            not dashboard_password or ledger_token in {mcp_proxy_token, dashboard_password}
+        ):
+            raise ValueError(
+                "Monitor ledger access needs a dashboard password and a separate reader credential"
+            )
+        if council_ledger_token:
+            ledger_mcp_endpoint(ledger_api_url)
     _validate_monitor_deployment_preflight(
         internal_token=internal_token,
         dashboard_password=dashboard_password,
@@ -308,11 +325,18 @@ def build_app(
     # MONITOR_STATS_SOURCE=redis; falls back to the in-memory registry otherwise.
     app.state.stats_reader = _build_stats_reader(window_seconds, history_limit)
     app.state.upstream = httpx.AsyncClient(**client_kwargs)
+    app.state.ledger_api_client = (
+        httpx.AsyncClient(**client_kwargs, trust_env=False)
+        if ledger_source == "api" and (council_ledger_token or ledger_bridge_token)
+        else app.state.upstream
+    )
     app.state.upstream_url = upstream_url
     app.state.upstream_health_url = upstream_health_url
     app.state.ledger_patterns = ledger_patterns
     app.state.ledger_source = ledger_source
     app.state.ledger_api_url = ledger_api_url
+    app.state.council_ledger_token = council_ledger_token
+    app.state.ledger_bridge_token = ledger_bridge_token
     app.state.internal_token = internal_token
     app.state.dashboard_user = dashboard_user
     app.state.dashboard_password = dashboard_password
@@ -385,8 +409,10 @@ def build_app(
     ) -> dict[str, Any]:
         if app.state.ledger_source == "api":
             return await load_ledger_page_from_api(
-                app.state.upstream,
+                app.state.ledger_api_client,
                 app.state.ledger_api_url,
+                council_token=app.state.council_ledger_token,
+                bridge_token=app.state.ledger_bridge_token,
                 limit=limit,
                 cursor=cursor,
                 chain_id=chain_id,
@@ -410,8 +436,10 @@ def build_app(
     async def ledger_entry(chain_id: str, sequence: int) -> JSONResponse:
         if app.state.ledger_source == "api":
             entry = await get_ledger_entry_from_api(
-                app.state.upstream,
+                app.state.ledger_api_client,
                 app.state.ledger_api_url,
+                council_token=app.state.council_ledger_token,
+                bridge_token=app.state.ledger_bridge_token,
                 chain_id=chain_id,
                 sequence=sequence,
             )

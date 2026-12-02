@@ -39,6 +39,7 @@ def fixture():
         agent_id="test-agent",
         auth_token="test-agent-token",
         proxy_token="test-proxy-token",
+        ledger_read_token="test-ledger-credential",
         council_id="council-test",
         working_directory="/workspace",
         council_key_hex=council.public_key_hex(),
@@ -139,6 +140,7 @@ async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_r
             params = data["params"]
             dispatches.append(params["name"])
             if params["name"] == "council_ledger_page":
+                assert params["arguments"]["ledger_read_token"] == config.ledger_read_token
                 body = {
                     "chain_id": chain.chain_id,
                     "head_sequence": 0,
@@ -279,6 +281,7 @@ async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_read
             params = data["params"]
             args = params["arguments"]
             if params["name"] == "council_ledger_page":
+                assert params["arguments"]["ledger_read_token"] == config.ledger_read_token
                 body = {
                     "chain_id": chain.chain_id,
                     "head_sequence": chain.length() - 1,
@@ -286,6 +289,7 @@ async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_read
                 }
             else:
                 assert args["auth_token"] == config.auth_token
+                assert "ledger_read_token" not in args
                 assert args["command"] in {"true", "/usr/bin/true", "/usr/bin/false"}
                 reviews += 1
                 intent_id = f"intent-{reviews}"

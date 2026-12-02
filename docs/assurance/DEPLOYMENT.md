@@ -43,7 +43,10 @@ to fail; a missing bind directory is rejected instead of silently created.
 
 Copy `deploy/assurance/compose.env.example` to a private, untracked environment
 file and fill the blanks. Set `ASSURANCE_CONFIG_DIR` to an absolute directory
-containing `trusted-keys.json`. Restrict access to the environment file:
+containing `trusted-keys.json`. Set `COUNCIL_LEDGER_READ_TOKEN` to a new secret
+distinct from `ASSURANCE_SOURCE_TOKEN`, the MCP proxy bearer, and the dashboard
+credentials. Compose passes it to Council and the Assurance reader. Restrict
+access to the environment file:
 
 ```sh
 chmod 600 /absolute/path/assurance.env
@@ -52,7 +55,7 @@ docker compose --env-file deploy/.env --env-file /absolute/path/assurance.env \
   --profile assurance config --quiet
 docker compose --env-file deploy/.env --env-file /absolute/path/assurance.env \
   -f deploy/docker-compose.yml -f deploy/docker-compose.assurance.yml \
-  --profile assurance up -d assurance-reader assurance
+  --profile assurance up -d council assurance-reader assurance
 ```
 
 If your deployment uses Redis Sentinel or service mode, retain its existing
@@ -102,6 +105,10 @@ private file containing these keys:
 
 The chart references this existing Secret; it never generates assurance
 credentials. Secret key names are configurable under `assurance.secretKeys`.
+Create a separate raw ledger Secret and set `ledgerAccess.existingSecret`
+before upgrading an enabled Assurance deployment. The reader uses this new
+credential when calling Council and the observer continues using `sourceToken`
+when calling the bridge. Roll Council and the reader with the same value.
 Store trusted keys in a versioned ConfigMap with key `trusted-keys.json`.
 For ETHOS, use another versioned ConfigMap containing `ethos.json` and the
 referenced Markdown files. ConfigMaps must fit Kubernetes size limits; do not
@@ -110,6 +117,8 @@ put confidential material into an ETHOS document.
 ```sh
 kubectl -n nomos create secret generic nomos-assurance-credentials \
   --from-env-file=/absolute/path/assurance-secret-keys.env
+kubectl -n nomos create secret generic nomos-ledger-reader \
+  --from-file=ledgerReadToken=/absolute/path/council-ledger-token
 kubectl -n nomos create configmap nomos-assurance-trust-v1 \
   --from-file=trusted-keys.json=/absolute/path/trusted-keys.json
 helm lint deploy/kubernetes/nomos -f deploy/assurance/helm-values.yaml

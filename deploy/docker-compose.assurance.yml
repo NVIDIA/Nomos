@@ -14,6 +14,7 @@ services:
     environment:
       COUNCIL_SOURCE_URL: http://council:9901
       SOURCE_TOKEN: ${ASSURANCE_SOURCE_TOKEN:-}
+      COUNCIL_LEDGER_READ_TOKEN: ${COUNCIL_LEDGER_READ_TOKEN:-}
       COUNCIL_ID: ${ASSURANCE_COUNCIL_ID:-}
       PYTHONDONTWRITEBYTECODE: "1"
     networks: [nomos-net, assurance-net]

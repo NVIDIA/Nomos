@@ -972,7 +972,12 @@ def test_helm_assurance_mtls_wires_reader_identity_and_destination_port() -> Non
     )
     pod = reader["spec"]["template"]["spec"]
     assert pod["serviceAccountName"] == "nomos-assurance-reader"
-    env = {item["name"]: item.get("value") for item in pod["containers"][0]["env"]}
+    reader_env = {item["name"]: item for item in pod["containers"][0]["env"]}
+    assert reader_env["COUNCIL_LEDGER_READ_TOKEN"]["valueFrom"]["secretKeyRef"] == {
+        "name": "nomos-ledger-reader",
+        "key": "ledgerReadToken",
+    }
+    env = {name: item.get("value") for name, item in reader_env.items()}
     assert env["COUNCIL_SOURCE_URL"] == "https://nomos-council:10901"
     assert env["COUNCIL_SOURCE_TLS_ENABLED"] == "true"
     assert env["COUNCIL_SOURCE_TLS_CERT_FILE"] == "/run/nomos/tls/tls.crt"
@@ -1123,6 +1128,7 @@ def test_assurance_reader_ledger_read_over_mutual_tls(
             upstream_url=f"https://localhost:{server.server_port}",
             council_id="test",
             token="reader",
+            ledger_read_token="test-upstream-ledger-reader",
         )
         with TestClient(app) as client:
             response = client.post(

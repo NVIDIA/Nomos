@@ -91,6 +91,22 @@ def test_list_by_state_filters(pool):
     assert store.list_workflows_by_state([]) == []
 
 
+def test_owner_filter_is_applied_before_pending_limit(pool):
+    store = _store(pool)
+    foreign = {"intent": {"agent_id": "agent-b"}, "state": "awaiting_approval"}
+    owned = {"intent": {"agent_id": "agent-a"}, "state": "awaiting_approval"}
+    for intent_id, row in (("foreign-first", foreign), ("owned-second", owned)):
+        store.upsert_workflow(
+            intent_id, row, state="awaiting_approval", is_terminal=False, expires_at=None
+        )
+
+    states = ["awaiting_approval"]
+    assert store.list_workflows_by_state(states, limit=1) == [foreign]
+    assert store.list_workflows_by_state(states, agent_id="agent-a", limit=1) == [owned]
+    assert store.get_workflow("owned-second", agent_id="agent-a") == owned
+    assert store.get_workflow("foreign-first", agent_id="agent-a") is None
+
+
 def test_council_id_namespaces_rows(pool):
     a = _store(pool, "council-A")
     b = _store(pool, "council-B")

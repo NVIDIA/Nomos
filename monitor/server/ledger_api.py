@@ -5,7 +5,7 @@
 
 In PVC-free deployments the monitor holds no database credentials and mounts
 no ledger volume: it reads ledger entries through the council's
-`council_ledger_page` / `council_ledger_get` tools (NAT debug endpoint) and
+`council_ledger_page` / `council_ledger_get` tools and
 renders them through the same view/verification layer as file mode
 (hash re-verification, link checks, redaction).
 """
@@ -30,6 +30,7 @@ from monitor.server.ledger import (
     _entry_from_raw,
     _entry_matches,
 )
+from nomos_runtime.mcp_ledger import ledger_mcp_endpoint, read_ledger_tool
 
 logger = logging.getLogger(__name__)
 
@@ -39,14 +40,28 @@ async def _call_tool(
     api_url: str,
     tool: str,
     payload: dict[str, Any],
+    *,
+    council_token: str = "",
+    bridge_token: str | None = None,
 ) -> dict[str, Any]:
-    """Invoke a council tool via the NAT debug endpoint and decode its result."""
+    """Read via private Council MCP or the read-only HTTP bridge."""
+    if council_token:
+        return await read_ledger_tool(
+            client,
+            ledger_mcp_endpoint(api_url),
+            tool,
+            payload,
+            ledger_read_token=council_token,
+            client_name="nomos-monitor",
+        )
     url = f"{api_url.rstrip('/')}/debug/tools/call/{tool}"
     # A read-only MCP bridge can provide this HTTP contract when the NAT
     # frontend exposes tools only over MCP. Never reuse management credentials.
-    token = os.environ.get("MONITOR_LEDGER_API_TOKEN", "")
+    token = os.environ.get("MONITOR_LEDGER_API_TOKEN", "") if bridge_token is None else bridge_token
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    response = await client.post(url, json=payload, headers=headers, timeout=10.0)
+    response = await client.post(
+        url, json=payload, headers=headers, timeout=10.0, follow_redirects=False
+    )
     response.raise_for_status()
     body = response.json()
     if isinstance(body, str):
@@ -119,6 +134,8 @@ async def load_ledger_page_from_api(
     query: str = "",
     integrity: str = "",
     validate: bool = False,
+    council_token: str = "",
+    bridge_token: str | None = None,
 ) -> dict[str, Any]:
     """Load one ledger page through the council API (same shape as file mode)."""
     limit = max(1, min(limit, MAX_PAGE_LIMIT))
@@ -129,7 +146,12 @@ async def load_ledger_page_from_api(
         before = _decode_cursor(cursor)
         # Resolve the chain head first so cursors stay consistent.
         head_page = await _call_tool(
-            client, api_url, "council_ledger_page", {"cursor": None, "limit": 1}
+            client,
+            api_url,
+            "council_ledger_page",
+            {"cursor": None, "limit": 1},
+            council_token=council_token,
+            bridge_token=bridge_token,
         )
         if head_page.get("error"):
             raise ValueError(str(head_page["error"]))
@@ -156,6 +178,8 @@ async def load_ledger_page_from_api(
                 api_url,
                 "council_ledger_page",
                 {"cursor": before_seq - 1, "limit": fetch_limit},
+                council_token=council_token,
+                bridge_token=bridge_token,
             )
             if page.get("error"):
                 raise ValueError(str(page["error"]))
@@ -196,7 +220,7 @@ async def load_ledger_page_from_api(
             },
         }
     except Exception as exc:
-        logger.warning("council ledger API unavailable: %s", exc)
+        logger.warning("council ledger API unavailable: %s", type(exc).__name__)
         return _empty_page(limit, validate, error="council ledger API unavailable")
 
 
@@ -206,6 +230,8 @@ async def get_ledger_entry_from_api(
     *,
     chain_id: str,
     sequence: int,
+    council_token: str = "",
+    bridge_token: str | None = None,
 ) -> dict[str, Any] | None:
     """Fetch one entry (with its successor for link verification) via the API."""
     try:
@@ -214,6 +240,8 @@ async def get_ledger_entry_from_api(
             api_url,
             "council_ledger_page",
             {"cursor": sequence + 1, "limit": 2},
+            council_token=council_token,
+            bridge_token=bridge_token,
         )
         if page.get("error"):
             return None
@@ -227,7 +255,7 @@ async def get_ledger_entry_from_api(
                 return view.detail()
         return None
     except Exception as exc:
-        logger.warning("council ledger API unavailable: %s", exc)
+        logger.warning("council ledger API unavailable: %s", type(exc).__name__)
         return None
 
 

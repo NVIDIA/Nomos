@@ -178,10 +178,13 @@ async def test_multiple_tool_owners_drain_callback_before_shutdown(registry):
 
 
 @pytest.mark.asyncio
-async def test_cancelled_registered_read_keeps_lease_until_thread_returns(registry):
+async def test_cancelled_registered_read_keeps_lease_until_thread_returns(registry, monkeypatch):
+    monkeypatch.setenv("COUNCIL_LEDGER_READ_TOKEN", "reader-test")
     context = plugin.council_ledger_page(plugin.LedgerPageConfig(), None)
     callback = await context.__aenter__()
-    request = asyncio.create_task(callback(LedgerPageInput(council_id="council-a")))
+    request = asyncio.create_task(
+        callback(LedgerPageInput(council_id="council-a", ledger_read_token="reader-test"))
+    )
     while not FakeService.instances:
         await asyncio.sleep(0)
     service = FakeService.instances[0]
@@ -270,14 +273,14 @@ def test_every_registered_tool_preserves_generator_wrapping():
             "council_check_status",
             "CheckStatusConfig",
             "IntentStatusInput",
-            "check_intent_status_async",
+            "read_intent_status",
             True,
         ),
         (
             "council_pending_approvals",
             "PendingApprovalsConfig",
             "PendingApprovalsInput",
-            "get_pending_approvals_async",
+            "read_pending_approvals",
             True,
         ),
         ("council_get_public_key", "PublicKeyConfig", "PublicKeyInput", "get_public_key", False),
@@ -307,8 +310,15 @@ async def test_registered_read_status_paths_hold_request_lease(
     monkeypatch.setattr(
         FakeService, method, async_result if asynchronous else result, raising=False
     )
-    request = getattr(functions, input_name).model_construct(
-        council_id="council-a", intent_id="intent-test", writ_id="writ-test", sequence=0
+    monkeypatch.setenv("COUNCIL_LEDGER_READ_TOKEN", "reader-test")
+    request = getattr(functions, input_name).model_validate(
+        {
+            "council_id": "council-a",
+            "intent_id": "intent-test",
+            "writ_id": "writ-test",
+            "sequence": 0,
+            "ledger_read_token": "reader-test",
+        }
     )
     factory = getattr(plugin, name)
     async with factory(getattr(plugin, config_name)(), None) as callback:

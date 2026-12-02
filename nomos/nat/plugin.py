@@ -443,9 +443,9 @@ async def council_check_status(config: CheckStatusConfig, builder: Builder):
     registry = await _get_registry(config.council_config_file)
 
     async def _check(input_data: IntentStatusInput) -> str:
-        """Check the current status of a previously submitted intent."""
+        """Check a previously submitted intent owned by the authenticated agent."""
         service = await registry.get(input_data.council_id)
-        result = await service.check_intent_status_async(input_data)
+        result = await service.read_intent_status(input_data)
         return result.model_dump_json()  # type: ignore[no-any-return]
 
     yield _check
@@ -459,7 +459,7 @@ async def council_pending_approvals(config: PendingApprovalsConfig, builder: Bui
     registry = await _get_registry(config.council_config_file)
 
     async def _pending(input_data: PendingApprovalsInput) -> str:
-        """List all intents currently awaiting council approval."""
+        """List pending intents owned by the authenticated agent."""
         try:
             service = await registry.get(input_data.council_id)
         except ValueError as exc:
@@ -467,7 +467,7 @@ async def council_pending_approvals(config: PendingApprovalsConfig, builder: Bui
                 council_id=input_data.council_id,
                 error=str(exc),
             ).model_dump_json()
-        result = await service.get_pending_approvals_async()
+        result = await service.read_pending_approvals(input_data)
         return result.model_dump_json()  # type: ignore[no-any-return]
 
     yield _pending
@@ -495,6 +495,16 @@ async def council_get_public_key(config: PublicKeyConfig, builder: Builder):
     yield _get_key
 
 
+def _ledger_read_authorized(token: str) -> bool:
+    expected = os.environ.get("COUNCIL_LEDGER_READ_TOKEN", "")
+    if not expected.strip() or not token:
+        return False
+    try:
+        return hmac.compare_digest(token.encode(), expected.encode())
+    except UnicodeEncodeError:
+        return False
+
+
 @register_function(config_type=LedgerPageConfig)
 @_registry_lifecycle
 async def council_ledger_page(config: LedgerPageConfig, builder: Builder):
@@ -503,7 +513,11 @@ async def council_ledger_page(config: LedgerPageConfig, builder: Builder):
     registry = await _get_registry(config.council_config_file)
 
     async def _ledger_page(input_data: LedgerPageInput) -> str:
-        """Read a page of signed ledger entries (newest first) for audit/monitoring."""
+        """Read original signed ledger entries with a dedicated reader credential."""
+        if not _ledger_read_authorized(input_data.ledger_read_token.get_secret_value()):
+            return LedgerPageOutput(
+                error="Council ledger read authentication required"
+            ).model_dump_json()
         try:
             service = await registry.get(input_data.council_id)
         except ValueError as exc:
@@ -527,7 +541,11 @@ async def council_ledger_get(config: LedgerEntryConfig, builder: Builder):
     registry = await _get_registry(config.council_config_file)
 
     async def _ledger_get(input_data: LedgerEntryInput) -> str:
-        """Read one signed ledger entry by sequence number."""
+        """Read one original signed ledger entry with a dedicated reader credential."""
+        if not _ledger_read_authorized(input_data.ledger_read_token.get_secret_value()):
+            return LedgerEntryOutput(
+                error="Council ledger read authentication required"
+            ).model_dump_json()
         try:
             service = await registry.get(input_data.council_id)
         except ValueError as exc:

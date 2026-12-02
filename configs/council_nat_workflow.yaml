@@ -14,12 +14,12 @@
 #   - council_v1_propose_intent:  Explicit v1 alias for council_propose_intent
 #   - council_v2_authorize:       v2 authorize; requires council_id
 #   - council_v2_propose_intent:  v2 propose; requires council_id
-#   - council_check_status:       Check intent status
-#   - council_pending_approvals:  List pending intents
+#   - council_check_status:       Check an authenticated agent’s intent status
+#   - council_pending_approvals:  List an authenticated agent’s pending intents
 #   - council_get_public_key:     Retrieve the council's Ed25519 public key
 #   - council_check_writ_status:  Check writ status (valid/expired/used)
-#   - council_ledger_page:        Read signed ledger entries (newest first)
-#   - council_ledger_get:         Read one ledger entry by sequence
+#   - council_ledger_page:        Read signed ledger entries with the dedicated reader credential
+#   - council_ledger_get:         Read one signed entry with the dedicated reader credential
 #   - council_list_councils:      List dynamic council profiles
 #   - council_show_council:       Describe one dynamic council profile
 #   - council_create_council:     Create a profile from a server-side template

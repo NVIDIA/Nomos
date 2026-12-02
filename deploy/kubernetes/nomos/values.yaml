@@ -121,6 +121,12 @@ images:
     digest: ""
     pullPolicy: IfNotPresent
 
+# Private, operator-provisioned credential for the raw Council ledger tools.
+# Only Council, the service-mode Monitor, and the Assurance reader consume it.
+ledgerAccess:
+  existingSecret: ""
+  secretKey: ledgerReadToken  # pragma: allowlist secret
+
 secrets:
   # For Kind, keep this true or create the secret yourself with kubectl and set
   # create=false + existingSecret=nomos-secrets.

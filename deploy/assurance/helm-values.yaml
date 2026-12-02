@@ -15,3 +15,7 @@ assurance:
     enabled: false
 networkPolicy:
   enabled: true
+
+# Provision this Secret separately with an independent reader credential.
+ledgerAccess:
+  existingSecret: nomos-ledger-reader  # pragma: allowlist secret

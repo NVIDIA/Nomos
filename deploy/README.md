@@ -144,3 +144,20 @@ The demo agent's token is reused once `agent_accounts.py verify-token` confirms 
 store; if it is missing or no longer verifies, the run stops with recovery choices instead of
 re-keying. `AGENT_FORCE_ROTATE=1` deliberately mints a new token (the `demo` service is
 recreated with it, since it reads the token only at startup).
+
+### Council MCP read credentials
+
+Pass the agent's `auth_token` when reading intent status, pending approvals, or
+Writ status. Scope follows the authenticated agent and the Council it belongs
+to. Keep the shared proxy bearer for transport authentication.
+
+Provision a separate `COUNCIL_LEDGER_READ_TOKEN` for raw ledger readers before
+upgrading Council and its readers. For Compose, configure it in the private
+deployment environment. For Helm, set `ledgerAccess.existingSecret` and, if
+needed, `ledgerAccess.secretKey` (default `ledgerReadToken`). The service-mode
+Monitor uses `MONITOR_COUNCIL_LEDGER_READ_TOKEN` against the private Council
+origin. A Monitor using the Assurance bridge uses `MONITOR_LEDGER_API_TOKEN`
+as its bridge bearer. Credentialed Monitor ledger access requires a separate
+dashboard password. An enabled Assurance chart requires the ledger Secret
+reference. The dedicated token allows raw ledger reads across the Councils
+served by that deployment.

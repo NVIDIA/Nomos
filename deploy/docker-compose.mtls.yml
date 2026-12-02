@@ -115,6 +115,7 @@ services:
     environment:
       - MONITOR_UPSTREAM=https://council:9443/mcp
       - MONITOR_UPSTREAM_HEALTH=https://council:9443/debug/tools/list
+      - MONITOR_LEDGER_API_URL=https://council:9443
       - MONITOR_UPSTREAM_TLS_ENABLED=true
       - MONITOR_UPSTREAM_TLS_CA_FILE=/run/nomos/tls/ca.crt
       - MONITOR_UPSTREAM_TLS_CERT_FILE=/run/nomos/tls/tls.crt

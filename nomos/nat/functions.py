@@ -29,6 +29,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SecretStr,
     SerializerFunctionWrapHandler,
     field_validator,
     model_serializer,
@@ -565,6 +566,7 @@ class IntentStatusInput(BaseModel):
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council that owns the intent")
     intent_id: str = Field(..., description="ID of the intent to check")
+    auth_token: SecretStr = Field(default=SecretStr(""), description="Agent authentication token")
 
 
 class IntentStatusOutput(BaseModel):
@@ -592,6 +594,7 @@ class PendingApprovalsInput(BaseModel):
 
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council whose pending queue to inspect")
+    auth_token: SecretStr = Field(default=SecretStr(""), description="Agent authentication token")
 
 
 class LedgerPageInput(BaseModel):
@@ -604,6 +607,9 @@ class LedgerPageInput(BaseModel):
         description="Highest sequence to include (None = chain head); page descends from here",
     )
     limit: int = Field(default=50, ge=1, le=200, description="Maximum entries per page")
+    ledger_read_token: SecretStr = Field(
+        default=SecretStr(""), description="Dedicated Council ledger reader credential"
+    )
 
 
 class LedgerPageOutput(BaseModel):
@@ -628,6 +634,9 @@ class LedgerEntryInput(BaseModel):
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council whose ledger to read")
     sequence: int = Field(..., ge=0, description="Entry sequence number")
+    ledger_read_token: SecretStr = Field(
+        default=SecretStr(""), description="Dedicated Council ledger reader credential"
+    )
 
 
 class LedgerEntryOutput(BaseModel):
@@ -865,7 +874,7 @@ class WritStatusInput(BaseModel):
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council that issued the writ")
     writ_id: str = Field(..., description="Writ ID to check")
-    auth_token: str = Field(default="", description="Agent authentication token")
+    auth_token: SecretStr = Field(default=SecretStr(""), description="Agent authentication token")
 
 
 class WritStatusOutput(BaseModel):
@@ -1502,10 +1511,7 @@ class CouncilService:
             return None
         identity = await self._authenticator.authenticate(auth_token)
         if identity is None:
-            logger.warning(
-                "Authentication failed for token %s...",
-                auth_token[:8] if len(auth_token) > 8 else "***",
-            )
+            logger.warning("Agent token authentication failed")
         return identity
 
     async def _resolve_request_agent(
@@ -4234,12 +4240,60 @@ class CouncilService:
 
         return MemberReviewRound(new_votes, len(new_votes) == len(evaluations))
 
-    async def check_intent_status_async(self, input_data: IntentStatusInput) -> IntentStatusOutput:
+    async def _resolve_intent_reader(self, token: str) -> AgentIdentity | None:
+        """Require an authenticated Council member on every external intent read."""
+        if not token:
+            return None
+        identity, _ = await self._resolve_pre_intent_agent("", token)
+        if (
+            identity is None
+            or not identity.agent_id
+            or not AgentAuthenticator.can_petition_council(identity, self.council_id)
+        ):
+            return None
+        return identity
+
+    async def read_intent_status(self, input_data: IntentStatusInput) -> IntentStatusOutput:
+        try:
+            reader = await self._resolve_intent_reader(input_data.auth_token.get_secret_value())
+        except DependencyUnavailableError:
+            return IntentStatusOutput(
+                found=False,
+                intent_id=input_data.intent_id,
+                error="Council authentication unavailable",
+            )
+        if reader is None:
+            return IntentStatusOutput(
+                found=False,
+                intent_id=input_data.intent_id,
+                error="Council intent read authentication required",
+            )
+        return await self.check_intent_status_async(input_data, agent_id=reader.agent_id)
+
+    async def read_pending_approvals(
+        self, input_data: PendingApprovalsInput
+    ) -> PendingApprovalsOutput:
+        try:
+            reader = await self._resolve_intent_reader(input_data.auth_token.get_secret_value())
+        except DependencyUnavailableError:
+            return PendingApprovalsOutput(error="Council authentication unavailable")
+        if reader is None:
+            return PendingApprovalsOutput(error="Council intent read authentication required")
+        return await self.get_pending_approvals_async(agent_id=reader.agent_id)
+
+    async def check_intent_status_async(
+        self, input_data: IntentStatusInput, *, agent_id: str | None = None
+    ) -> IntentStatusOutput:
+        """Read owned status, or unscoped status from the local operator CLI."""
         read_error = ""
         workflow = self._council.get_workflow(input_data.intent_id)
-        if workflow is None and self._workflow_store is not None:
+        owned = workflow is not None and (agent_id is None or workflow.intent.agent_id == agent_id)
+        if not owned and self._workflow_store is not None:
             try:
-                data = await self._workflow_runtime.read("get_workflow", input_data.intent_id)
+                scope = {} if agent_id is None else {"agent_id": agent_id}
+                data = await self._workflow_runtime.read(
+                    "get_workflow", input_data.intent_id, **scope
+                )
             except Exception:
                 data = None
                 read_error = "Workflow status temporarily unavailable"
@@ -4255,7 +4309,7 @@ class CouncilService:
                     and self._council._clock.now() >= expiry
                 ):
                     workflow.transition_to(WorkflowState.EXPIRED)
-        if workflow is None:
+        if workflow is None or (agent_id is not None and workflow.intent.agent_id != agent_id):
             return IntentStatusOutput(
                 found=False, intent_id=input_data.intent_id, error=read_error or "Intent not found"
             )
@@ -4270,17 +4324,22 @@ class CouncilService:
             ),
         )
 
-    async def get_pending_approvals_async(self) -> PendingApprovalsOutput:
+    async def get_pending_approvals_async(
+        self, *, agent_id: str | None = None
+    ) -> PendingApprovalsOutput:
+        """List owned pending approvals, or all approvals for the local operator CLI."""
         loaded: list[dict[str, Any]] = []
         read_error = ""
         limit = min(self._settings.max_pending_intents, 10000)
         if self._workflow_store is not None:
             try:
+                scope = {} if agent_id is None else {"agent_id": agent_id}
                 loaded = (
                     await self._workflow_runtime.read(
                         "list_workflows_by_state",
                         [WorkflowState.AWAITING_APPROVAL.value],
                         limit=limit + 1,
+                        **scope,
                     )
                     or []
                 )
@@ -4298,6 +4357,8 @@ class CouncilService:
         now = self._council._clock.now()
         intents = []
         for wf in by_id.values():
+            if agent_id is not None and wf.intent.agent_id != agent_id:
+                continue
             expiry = self._council._workflow_expiry(wf)
             if wf.state != WorkflowState.AWAITING_APPROVAL or (expiry and now >= expiry):
                 continue
@@ -5421,19 +5482,20 @@ class CouncilService:
         )
 
     async def check_writ_status(self, input_data: WritStatusInput) -> WritStatusOutput:
-        """Check the current status of a writ."""
-        agent_identity, auth_error = await self._resolve_request_agent("", input_data.auth_token)
-        if auth_error:
+        """Check a Writ owned by the authenticated Council member."""
+        try:
+            reader = await self._resolve_intent_reader(input_data.auth_token.get_secret_value())
+        except DependencyUnavailableError:
             return WritStatusOutput(
                 writ_id=input_data.writ_id,
                 status="error",
-                error=auth_error,
+                error="Council authentication unavailable",
             )
-        if self.auth_available and agent_identity is None:
+        if reader is None:
             return WritStatusOutput(
                 writ_id=input_data.writ_id,
                 status="error",
-                error="Authentication failed or missing token",
+                error="Council intent read authentication required",
             )
 
         durable = self._durable()
@@ -5445,11 +5507,12 @@ class CouncilService:
             )
 
         writ_data = await durable.get_writ(input_data.writ_id)
-        if writ_data is None:
-            return WritStatusOutput(
-                writ_id=input_data.writ_id,
-                status="not_found",
-            )
+        if (
+            writ_data is None
+            or writ_data.get("target_agent_id") != reader.agent_id
+            or writ_data.get("council_id") != self.council_id
+        ):
+            return WritStatusOutput(writ_id=input_data.writ_id, status="not_found")
 
         import time as _time
 
@@ -5457,18 +5520,6 @@ class CouncilService:
         issued_at = writ_data.get("issued_at", 0)
         command = writ_data.get("command", "")
         nonce = writ_data.get("nonce", "")
-        target_agent_id = writ_data.get("target_agent_id", "")
-
-        if (
-            agent_identity is not None
-            and target_agent_id
-            and agent_identity.agent_id != target_agent_id
-        ):
-            return WritStatusOutput(
-                writ_id=input_data.writ_id,
-                status="error",
-                error="Not authorized to inspect this writ",
-            )
 
         # Check if nonce has been claimed (writ used)
         nonce_used = False
