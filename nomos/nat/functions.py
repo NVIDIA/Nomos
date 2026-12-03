@@ -707,6 +707,14 @@ class AuthorizeInput(DuplicateSafeJsonModel):
             "Council to petition. Optional on v1 compatibility tools; required on v2 tools."
         ),
     )
+    policy_only: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Evaluate authenticated policy only, without model review or a writ. "
+            "A policy_allowed result is not execution authorization."
+        ),
+    )
     command: str = Field(default="", description="Exact shell command to authorize")
     working_directory: str = Field(
         default="", description="Directory where a shell command will run"
@@ -838,8 +846,14 @@ class AuthorizeOutput(_LoadSheddingOutput):
 
     api_version: str = API_VERSION_V1
     council_id: str = ""
-    status: Literal["approved", "denied", "error"] = Field(
-        default="denied", description="'approved', 'denied', or 'error'"
+    status: Literal["approved", "denied", "requires_human_approval", "policy_allowed", "error"] = (
+        Field(
+            default="denied",
+            description=(
+                "'approved', 'denied', 'requires_human_approval', 'error', "
+                "or inspection-only 'policy_allowed'"
+            ),
+        )
     )
     writ: str | None = Field(
         default=None, description="Base64-encoded writ blob (only if approved)"
@@ -853,7 +867,9 @@ class AuthorizeOutput(_LoadSheddingOutput):
         default_factory=list,
         description="Council or policy guidance when authorization does not approve",
     )
-    error: str = Field(default="", description="Reason for a denial or error")
+    error: str = Field(
+        default="", description="Reason for a denial, human-approval requirement, or error"
+    )
     council_members: list[MemberVote] = Field(default_factory=list, description="Member votes")
     chairman: ChairmanInfo | None = Field(default=None, description="Chairman decision")
     code_review: MemberVote | None = Field(
@@ -2981,9 +2997,13 @@ class CouncilService:
     ) -> None:
         """Append a final review record through the dedicated ledger thread.
 
-        Ordinary reviews remain no-ops in legacy audit mode. The opt-in
-        local-bash profile also records pre-review policy denials without
-        changing ordinary legacy-profile audit behavior.
+        Policy inspections are always recorded.
+
+        Ordinary reviews remain no-ops in legacy audit mode. Policy inspection
+        creates no workflow/intermediate events, so it needs this record in both
+        audit modes and labels it explicitly rather than implying authorization.
+        The opt-in local-bash profile also records pre-review policy outcomes
+        without changing ordinary legacy-profile audit behavior.
 
         Writes one entry per accepted intent that reaches a final outcome. The
         intermediate review entries were suppressed in the council/quorum (gated by
@@ -2999,7 +3019,11 @@ class CouncilService:
         append to finish and is then cancelled, so no review ends half-recorded.
         A failed append for a managed aborted review keeps its payload for retry.
         """
-        if not self._council.config.consolidated_review_audit and not force_record:
+        if (
+            not self._council.config.consolidated_review_audit
+            and request_type != "policy_only"
+            and not force_record
+        ):
             return
         key = intent.intent_id
         pending = self._undecided_reviews.get(key)
@@ -3208,12 +3232,18 @@ class CouncilService:
         actors: list[dict[str, Any]],
         stage_intervals: list[dict[str, Any]] | None = None,
         timing_model: str | None = None,
+        include_in_model_latency: bool = True,
     ) -> None:
-        """Publish sanitized timing telemetry to the monitor side channel."""
+        """Publish timing telemetry, optionally sampling model-overload latency.
+
+        Policy-only inspections set ``include_in_model_latency=False``: their
+        timings remain visible, but do not dilute model-review latency or seed
+        its cold-start average. Ordinary review requests retain existing sampling.
+        """
         if not intent_id:
             return
         total_ms = stages.get("total")
-        if total_ms is not None:
+        if total_ms is not None and include_in_model_latency:
             self._update_intent_latency_ewma(total_ms / 1000.0)
         payload: dict[str, Any] = {
             "tool": tool,
@@ -4509,7 +4539,9 @@ class CouncilService:
                 error_code="untrusted_runtime_context",
             )
 
-        overload = self._overload_rejection()
+        # Policy-only inspections do no model work; model saturation must not
+        # prevent their independent OPA check.
+        overload = None if input_data.policy_only else self._overload_rejection()
         if overload is not None:
             error, guidance = overload
             _stage(stages, tool, "total", total_start)
@@ -4593,6 +4625,7 @@ class CouncilService:
                     outcome="denied",
                     stages=stages,
                     actors=actors,
+                    include_in_model_latency=not input_data.policy_only,
                 )
                 return AuthorizeOutput(
                     api_version=input_data.api_version,
@@ -4606,20 +4639,53 @@ class CouncilService:
         stage_start = time.perf_counter()
         opa_decision = await self._evaluate_opa_filter(
             intent,
-            request_type="authorize",
+            request_type="policy_only" if input_data.policy_only else "authorize",
             authenticated=agent_identity is not None,
             agent_permissions=agent_permissions,
             agent_councils=agent_councils,
             required_permissions={p.value for p in required_perms},
         )
         _stage(stages, tool, "opa", stage_start, intent_id=intent.intent_id)
-        if opa_decision is not None and not opa_decision.allow:
-            policy_message = self._opa_denial_error(opa_decision)
+        if input_data.policy_only and (
+            opa_decision is None
+            or opa_decision.metadata.get("evaluation_error")
+            or opa_decision.metadata.get("undefined")
+        ):
             await self._record_consolidated_review(
                 intent,
                 stages=stages,
-                request_type="authorize",
-                final_state=WorkflowState.DENIED.value,
+                request_type="policy_only",
+                final_state="policy_error",
+                decision="error",
+                opa_decision=opa_decision,
+                denial_reason="Policy inspection requires an enabled, healthy OPA decision.",
+            )
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                decision_id=intent.intent_id,
+                error="Policy inspection requires an enabled, healthy OPA decision.",
+            )
+        if opa_decision is not None and not opa_decision.allow:
+            # Only an explicit policy request can enter the host approval flow.
+            # Outages, undefined decisions and ordinary denials never do.
+            outcome: Literal["requires_human_approval", "denied"] = (
+                "requires_human_approval"
+                if opa_decision.decision == "requires_human_approval"
+                and not opa_decision.metadata.get("evaluation_error")
+                and not opa_decision.metadata.get("undefined")
+                else "denied"
+            )
+            policy_message = self._opa_denial_error(opa_decision)
+            if outcome == "requires_human_approval":
+                reasons = "; ".join(opa_decision.reasons) or "policy requires human approval"
+                policy_message = f"Human approval required by OPA policy: {reasons}"
+            await self._record_consolidated_review(
+                intent,
+                stages=stages,
+                request_type="policy_only" if input_data.policy_only else "authorize",
+                final_state=outcome,
                 decision=opa_decision.decision or "deny",
                 opa_decision=opa_decision,
                 force_record=self._settings.opa.policy_id == "local-bash",
@@ -4629,20 +4695,39 @@ class CouncilService:
             self._publish_latency(
                 tool=tool,
                 intent_id=intent.intent_id,
-                outcome="denied",
+                outcome=outcome,
                 stages=stages,
                 actors=actors,
+                include_in_model_latency=not input_data.policy_only,
             )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
-                status="denied",
+                status=outcome,
                 decision_id=intent.intent_id,
                 error=policy_message,
                 policy=PolicyFeedback(
                     source="opa", policy_id=self._settings.opa.policy_id, reason=policy_message
                 ),
                 guidance=self._opa_denial_guidance(opa_decision),
+            )
+
+        if input_data.policy_only:
+            # No writ, model review, or execution authority: the application must
+            # separately validate its saved human approval and final operation.
+            await self._record_consolidated_review(
+                intent,
+                stages=stages,
+                request_type="policy_only",
+                final_state="policy_evaluated",
+                decision="policy_allowed",
+                opa_decision=opa_decision,
+            )
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="policy_allowed",
+                decision_id=intent.intent_id,
             )
 
         # System one (member zero): after OPA, before council. Its vector feeds the

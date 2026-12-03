@@ -9,6 +9,9 @@ Nomos can evaluate the actual arguments of an application tool before model
 review. Explicit OPA rules can block prohibited actions; an OPA allow continues
 normal Council review and does not authorize execution by itself.
 
+For explicit human-approval requirements and policy rechecks after approval, see
+[OPA human approval and policy inspection](opa-human-approval.md).
+
 For the opt-in `local-bash` profile, see the [default command-policy
 table](#default-local-bash-command-rules) for its hard-denial rules. The shipped
 Council configuration does not enable this profile by default.
@@ -138,8 +141,9 @@ commands:
 reason: ""
 ```
 
-OPA can inspect `rm` even after `ls`; each command retains its own arguments.
-For example, `echo ready; sudo id` is denied by the existing `sudo` rule. Both sides of a conditional list are inspected without predicting
+OPA can inspect `rm` even after `ls`; the explicit deletion rule requires
+human approval for that whole proposed call. Each command retains its own
+arguments. `echo ready; sudo id` is denied by the existing `sudo` rule. Both sides of a conditional list are inspected without predicting
 exit codes. Quoted or escaped separators stay inside argument data: printing
 `"ready; sudo id"` does not describe an invocation of `sudo`.
 
@@ -157,14 +161,16 @@ reason: "Variable-expansion syntax ($NAME or ${NAME}) cannot be fully analyzed."
 
 The reason describes the analysis limitation without repeating argument values.
 It does not decide policy. For `cat "$TARGET"`, OPA continues to normal Council
-review of the full proposed command. For `rm -rf "$TARGET"`, the known prefix
-is forbidden. A parsing limitation
+review of the full proposed command. For `rm "$TARGET"`, the explicit deletion
+rule requires a human regardless of the unresolved target. For
+`rm -rf "$TARGET"`, the known prefix is forbidden. A parsing limitation
 never excuses a known prohibition. Malformed quotes, size limits, unsupported
 composition and other syntax limits retain diagnostic explanations.
 
 `fully_parsed` replaces the draft field `supported` as a diagnostic. Neither
-`false` nor a missing completeness flag automatically blocks a call; explicit
-policy rules decide between denial and further Council review. Analysis stops at the first unsupported construct rather than inferring
+`false` nor a missing completeness flag automatically blocks a call or requests
+a human; explicit policy rules decide between denial, mandatory human review
+and further Council review. Analysis stops at the first unsupported construct rather than inferring
 commands from inside scripts, substitutions or function bodies. Previously proven
 prefix facts remain available. Applications must use the authorization
 response `status`, not explanation text or parse completeness, for routing.
@@ -488,6 +494,7 @@ after the profile is explicitly enabled and the tool is bound.
 | `sudo` | Forbidden |
 | Login `su`, including `-`, `-l`, combined `-lc`, and `--login` | Forbidden |
 | `chmod` setting numeric mode `777` or `0777` | Forbidden |
+| Other identified `rm` or `su` | Human approval required; hard denial wins |
 | Dispatch wrappers such as `env`, `exec`, `command` or `eval`, and shell inline code such as `bash -lc 'id'` | Continue to Council review unless an explicit rule matches known facts |
 | Unsupported or dynamic shell syntax, including variable expansion and bare `time` | Continue to Council review unless an explicit rule matches known facts |
 | Other literal invocations, including `git status`, `python3 script.py` and `./build/test --list` | Continue to Council review |
@@ -508,7 +515,7 @@ For example, `echo "$TARGET"; sudo id` remains incomplete: the later `sudo`
 is not extracted after that dynamic tail. Quoted script arguments and script
 files are not recursively analyzed. These are analysis limits, not automatic
 human-approval rules. The full proposed command still goes to Council review
-when no explicit denial applies. The character and word
+when no explicit denial or human-review rule applies. The character and word
 limits apply to the whole list, not separately to each command.
 
 The supplied Rego rules make the command-policy decisions. They match the
@@ -529,7 +536,7 @@ Wrappers and shell inline-code invocations do not automatically require HITL.
 For example, `env sudo id` has outer executable `env`, while
 `bash -lc 'rm -rf output'` has outer executable `bash`. The analyzer does not
 recursively analyze the nested operation, so it cannot claim that the inner
-command was matched against the deny rules. Council reviews
+command was matched against the deny or human-review rules. Council reviews
 the full proposed command. This profile does not establish that arbitrary
 scripts or program effects are safe, and allowing further review does not
 authorize execution.
@@ -555,6 +562,7 @@ OPA returns a `decision` describing policy. The authorization API returns a
 | --- | --- | --- |
 | `allow` | Continue Council review; `approved` with a writ only if authorized. | Execute only after validating the writ. |
 | `deny` | `status: denied`, no writ. | Block; human approval cannot override policy. |
+| `requires_human_approval` | `status: requires_human_approval`, no writ. | Obtain application-owned human approval; see the [human-approval guide](opa-human-approval.md). |
 
 The built-in OPA document also exposes the legacy `allow` boolean (`true` only
 for `decision: allow`). Custom policies can return `decision` alone, a boolean,
@@ -564,7 +572,9 @@ errors. The obsolete `policy_decision` field is rejected rather than interpreted
 as execution authority.
 
 At the public authorization boundary, `status` is the outcome field:
-`approved`, `denied`, or `error`. Applications must not infer permission from
+`approved`, `denied`, `requires_human_approval`, `policy_allowed`, or `error`.
+Only the explicit human-required status requests approval; `policy_allowed` is
+inspection-only and grants no execution authority. Applications must not infer permission from
 prose or diagnostic fields. Infrastructure failures and ordinary denials do not
 become requests for a human override.
 

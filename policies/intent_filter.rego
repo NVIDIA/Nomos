@@ -7,7 +7,10 @@ import rego.v1
 
 default allow := false
 
-allow if count(deny) == 0
+allow if {
+	count(deny) == 0
+	count(human_review) == 0
+}
 
 decision := {
 	"allow": allow,
@@ -21,7 +24,7 @@ decision := {
 	},
 }
 
-reasons := [reason | deny[reason]]
+reasons := array.concat([reason | deny[reason]], [reason | human_review[reason]])
 
 guidance := [item | remediation[item]]
 
@@ -239,8 +242,11 @@ remediation contains "Use a public interface for keys/secrets or narrow the targ
 	sensitive_path_match(ref, path)
 }
 
-# Explicit outcomes retain the legacy allow boolean for existing consumers.
+# Hard denial wins over any request for human review. Human approval does not
+# override a forbidden operation; policy inspection on replay evaluates again.
 policy_outcome := "deny" if count(deny) > 0
+
+else := "requires_human_approval" if count(human_review) > 0
 
 else := "allow"
 
@@ -313,6 +319,20 @@ deny contains "World-writable executable permissions are forbidden." if {
 remediation contains "This operation is forbidden. Do not retry it or seek human approval to override this denial." if {
 	policy_id == "local-bash"
 	policy_outcome == "deny"
+}
+
+remediation contains "This operation requires human approval. Do not execute before approval." if {
+	policy_outcome == "requires_human_approval"
+}
+
+human_review contains "Deletion requires human approval." if {
+	some command in local_shell_analysis.commands
+	command.name == "rm"
+}
+
+human_review contains "User switching requires human approval." if {
+	some command in local_shell_analysis.commands
+	command.name == "su"
 }
 
 # Option parsing stops at --. Preserve option order and do not interpret a
