@@ -79,6 +79,13 @@ class OPAHttpClient:
             strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
         )
         target = urlparse(self._url)
+        if config.forward_tool_arguments and (
+            target.scheme.lower() != "https" or not self._tls.verify_hostname
+        ):
+            raise TLSConfigurationError(
+                "OPA forward_tool_arguments requires https:// with certificate "
+                "and hostname verification"
+            )
         if target.scheme.lower() != "https" and (target.username or target.password):
             # The HTTP client sends credentials found in the URL as Basic
             # authentication with every request.
@@ -408,11 +415,16 @@ def build_intent_filter_input(
     agent_councils: Iterable[str] = (),
     required_permissions: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """Build the structured input document sent to OPA for intent filtering."""
+    """Build metadata input, expanding private review material only on operator opt-in.
+
+    This projection does not change the held material used by Council or System
+    One. Argument bindings and the local-bash profile require forwarding rather
+    than silently losing inputs their policies need.
+    """
     if opa_config is None:
         opa_config = OPAConfig()
     material = getattr(intent, "_tool_review_material", None)
-    runtime_context = intent._trusted_runtime_context
+    runtime_context = intent._trusted_runtime_context if opa_config.forward_tool_arguments else None
     working_directory = (
         runtime_context.runtime.working_directory
         if runtime_context is not None and runtime_context.runtime.working_directory is not None
@@ -421,7 +433,7 @@ def build_intent_filter_input(
     tool_input: dict[str, Any] = {}
     if runtime_context is not None:
         tool_input["runtime_context"] = runtime_context.model_dump(mode="json")
-    if material is not None and intent.operation is not None:
+    if opa_config.forward_tool_arguments and material is not None and intent.operation is not None:
         # Use the held, validated request, never a model description or digest lookup.
         # Keep this live input out of Intent serialization and the signed operation.
         tool_input["tool_arguments"] = json.loads(material.canonical_arguments())
@@ -431,7 +443,7 @@ def build_intent_filter_input(
                 tool_input["tool_arguments"].get(workspace_key)
             )
         command_key = opa_config.shell_tool_arguments.get(material.tool_name)
-        if opa_config.policy_id == "local-bash" and command_key:
+        if command_key is not None:
             tool_input["shell_analysis"] = analyze_shell_command(
                 tool_input["tool_arguments"].get(command_key)
             )

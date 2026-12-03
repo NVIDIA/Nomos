@@ -3,17 +3,18 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Structured tool policy and human approval
+# Structured tool policy
 
 Nomos can evaluate the actual arguments of an application tool before model
-review. This lets an operator distinguish a forbidden action from an action
-that needs a person's approval. A human approval never overrides a forbidden
-policy decision.
+review. Explicit OPA rules can block prohibited actions; an OPA allow continues
+normal Council review and does not authorize execution by itself.
+
+For explicit human-approval requirements and policy rechecks after approval, see
+[OPA human approval and policy inspection](opa-human-approval.md).
 
 For the opt-in `local-bash` profile, see the [default command-policy
-table](#default-local-bash-command-rules) for commands that are blocked or require
-human approval. The shipped Council configuration does not enable this profile
-by default.
+table](#default-local-bash-command-rules) for its hard-denial rules. The shipped
+Council configuration does not enable this profile by default.
 
 <a id="structured-tools-versus-legacy-shell-authorization"></a>
 
@@ -79,9 +80,10 @@ accesses the contents as `input.intent`, not `input.input.intent`.
 
 ### `executor = "local"`: arguments stay inside the tool call
 
-This example uses `opa.policy_id: local-bash` with an explicit
-`shell.run: command` binding. Nomos supplies the exact tool arguments and derives
-shell facts for that bound command:
+This example uses `opa.policy_id: local-bash`, explicitly enables
+`opa.forward_tool_arguments: true`, and binds `shell.run: command`.
+Forwarding requires verified HTTPS to OPA. Nomos supplies the exact tool arguments
+and derives shell facts for that bound command:
 
 ```yaml
 input:
@@ -124,6 +126,27 @@ the exact `executable` spelling, its basename as `name`, and its arguments as
 `argv`. For example, `./build/test --list` produces `executable: ./build/test`,
 `name: test` and `argv: [--list]`; it does not require a recognized-command list.
 
+Literal command lists separated by `&&`, `||`, `;` or LF newlines retain each
+command's own arguments. For example, `ls -l sample.txt && rm sample.txt` produces:
+
+```yaml
+fully_parsed: true
+commands:
+  - executable: ls
+    name: ls
+    argv: [-l, sample.txt]
+  - executable: rm
+    name: rm
+    argv: [sample.txt]
+reason: ""
+```
+
+OPA can inspect `rm` even after `ls`; the explicit deletion rule requires
+human approval for that whole proposed call. Each command retains its own
+arguments. `echo ready; sudo id` is denied by the existing `sudo` rule. Both sides of a conditional list are inspected without predicting
+exit codes. Quoted or escaped separators stay inside argument data: printing
+`"ready; sudo id"` does not describe an invocation of `sudo`.
+
 An incomplete analysis can still retain literal command facts. For example,
 `rm -rf "$TARGET"` produces:
 
@@ -137,19 +160,19 @@ reason: "Variable-expansion syntax ($NAME or ${NAME}) cannot be fully analyzed."
 ```
 
 The reason describes the analysis limitation without repeating argument values.
-It does not determine whether a human is required. For `cat "$TARGET"`, OPA
-continues to normal Council review of the full proposed command. For
-`rm "$TARGET"`, the explicit deletion rule requires human approval regardless
-of the variable; replacing it with a literal does not waive that requirement.
-For `rm -rf "$TARGET"`, the known prefix is forbidden. A parsing limitation
-never excuses a known prohibition. Malformed quotes, size limits, composition
-and other syntax limits retain distinct diagnostic explanations.
+It does not decide policy. For `cat "$TARGET"`, OPA continues to normal Council
+review of the full proposed command. For `rm "$TARGET"`, the explicit deletion
+rule requires a human regardless of the unresolved target. For
+`rm -rf "$TARGET"`, the known prefix is forbidden. A parsing limitation
+never excuses a known prohibition. Malformed quotes, size limits, unsupported
+composition and other syntax limits retain diagnostic explanations.
 
 `fully_parsed` replaces the draft field `supported` as a diagnostic. Neither
-`false` nor a missing completeness flag automatically requests HITL; explicit
-policy rules decide between denial, mandatory human review and further Council
-review. Conservative analysis may flag quoted literal metacharacters because
-it does not retain quote provenance. Applications must use the authorization
+`false` nor a missing completeness flag automatically blocks a call or requests
+a human; explicit policy rules decide between denial, mandatory human review
+and further Council review. Analysis stops at the first unsupported construct rather than inferring
+commands from inside scripts, substitutions or function bodies. Previously proven
+prefix facts remain available. Applications must use the authorization
 response `status`, not explanation text or parse completeness, for routing.
 
 **Why is `tool_arguments` beside `operation`, rather than inside it?**
@@ -177,18 +200,22 @@ containing that root:
 
 ```yaml
 opa:
+  url: https://opa:8181
+  forward_tool_arguments: true
   workspace_arguments:
     shell.run: project_root
     file.write: workspace_dir
 ```
 
-Merge this into the existing `opa` section. The default is `{}`, so no tools are
+Merge this into the existing `opa` section and configure OPA's HTTPS listener
+and trust material as described in the [mTLS guide](../mtls.md). The default
+mapping is `{}`, so no tools are
 mapped automatically. Keys are literal, not glob patterns or dotted lookups.
 For example, `scope.root` selects a top-level property named `scope.root`.
 The mapping applies under every policy profile, independently of
 `shell_tool_arguments`; it does not select a policy or guard additional tools.
 
-**Before mapping**, OPA sees the host's original arguments only:
+**With forwarding enabled, before mapping**, OPA sees the host's original arguments only:
 
 ```yaml
 intent:
@@ -262,8 +289,10 @@ An approved shell writ goes to the trusted Nomos Executor.
 
 **Policy selection is separate from executor selection.** The examples use
 different operator-configured profiles; setting `executor` does not select a
-profile automatically. Structured calls always supply their arguments to OPA,
-but `shell_analysis` is added only for a bound tool under `local-bash`. Selecting
+profile automatically. Structured calls supply their arguments to OPA only when
+`forward_tool_arguments` is enabled. `shell_analysis` is added for an exactly
+bound structured tool under any OPA profile; the profile decides which rules
+consume it. Selecting
 `local-bash` does not make its new command rules analyze legacy `nomos_http`
 requests.
 
@@ -305,8 +334,9 @@ fields. Each Rego rule reads the fields it names:
 - Existing shell rules, such as absolute-executable-path and
   remote-fetch-to-interpreter checks, use the top-level shell fields. They do
   not automatically inspect the command inside `tool_arguments`.
-- The new `local-bash` command rules use `shell_analysis`, which is supplied
-  only for an exactly bound structured tool under that profile.
+- The new `local-bash` command rules use `shell_analysis`. With forwarding
+  enabled, an exact command binding supplies this field under any profile;
+  selecting `local-bash` activates the bundled command rules that consume it.
 - Existing sensitive-path checks use `normalized_path_refs`, derived from the
   top-level command, working directory and target resource. Paths nested inside
   tool arguments are not automatically included.
@@ -324,24 +354,84 @@ See the [OPA input builder](../../nomos/opa/client.py) and the
 
 ### Argument privacy
 
+The Council deployment's `opa.forward_tool_arguments` setting defaults to
+`false`. In that mode, structured operations retain the existing OPA metadata
+and argument digest; `tool_arguments`, `runtime_context`, `workspace` and
+`shell_analysis` are omitted. Admitted host runtime facts do not override the
+existing OPA working-directory fields in this mode. Council and decision-model
+review still receive their normal arguments and admitted runtime context.
+
+Set `forward_tool_arguments: true` to opt this Council's OPA profile into exact
+arguments and admitted runtime context. This works with custom policy profiles
+as well as `local-bash`; an exact command binding enables shell analysis
+independently of the policy ID. The flag alone does not infer that binding. Command
+and workspace argument bindings require forwarding to be enabled, rather than
+silently omitting inputs their policies need. For example:
+
+| Council OPA configuration | Relevant structured-tool input |
+| --- | --- |
+| Default profile, forwarding off | `operation` and its argument digest; no expanded fields |
+| Custom profile, forwarding on over verified HTTPS | `tool_arguments` and admitted `runtime_context`, when available |
+| Any profile, forwarding on over verified HTTPS, exact command binding | The same arguments plus derived `shell_analysis` |
+| Forwarding on, exact `workspace_arguments` binding | Also adds `workspace`: the valid root argument, or `null` if missing/invalid |
+| Forwarding on, admitted runtime working directory available | Uses it for `intent.working_directory` and the base for `normalized_path_refs` |
+| Forwarding on with HTTP, or a binding with forwarding off | Configuration error; no policy request is sent |
+
+These rows describe additive effects, not mutually exclusive modes. The flag
+alone does not select `local-bash`, configure either argument binding, or admit
+untrusted runtime context. If an admitted runtime working directory is absent,
+OPA's working-directory projection falls back to the existing Intent value.
+With forwarding off, the legacy command/cwd fields remain available as before;
+the flag does not remove them or change Council/decision-model inputs.
+
+For example, the same structured operation uses metadata by default:
+
+```yaml
+intent:
+  operation:
+    kind: tool_call
+    tool_name: shell.run
+    arguments_sha256: "<SHA-256 of the exact tool arguments>"
+```
+
+With explicit forwarding and an exact command binding, the operation stays the
+same and OPA also receives `tool_arguments` and `shell_analysis` as shown in the
+[local execution example](#executor--local-arguments-stay-inside-the-tool-call).
+`workspace_arguments` mappings additionally expose `workspace` for exactly mapped tools.
+Unbound tools do not acquire shell analysis or a mapped workspace.
+
+**When is `runtime_context` present?** The caller must supply it on the
+structured tool request, and Nomos must validate and admit it for the
+operator-configured authenticated agent/source/tool combination. Only that
+admitted snapshot is forwarded as `intent.runtime_context`, and only while
+forwarding is enabled. Missing context is omitted; enabling the flag or mapping
+a workspace does not synthesize runtime facts. Untrusted or invalid supplied
+context is rejected before OPA review rather than silently accepted. This
+admission is independent of the selected OPA profile. See the
+[trusted runtime-context guide](tool-runtime-context.md).
+
 Actual tool arguments remain untrusted request content, not trusted tool
-definitions or policy configuration. They are available to OPA independently
-of any operator tool catalog. Raw arguments are held for the current review
-and are not added to the durable Intent or signed operation.
+definitions or policy configuration. The opt-in does not authenticate their
+contents or require a tool catalog. Raw arguments are held for the current
+review and are not added to the durable Intent or signed operation.
 
 OPA can now see those arguments, so protect its transport, access and decision
 logs. Nomos does not control an independently configured OPA server's logging.
 Keep sensitive values out of custom policy reasons and guidance too: those
 messages can reach clients and the review audit.
 
-**Transport recommendation:** use HTTPS, preferably mutual TLS, between Council
-and OPA for production or any review containing credentials or confidential data.
-The default development URL, `http://opa:8181`, remains supported for compatibility
-and sends the full review input without encryption, including tool arguments.
-Network isolation alone does not encrypt that traffic. Follow the
-[mutual TLS configuration guide](../mtls.md) to protect the connection, and
-restrict access to OPA and its logs. This recommendation does not change the
-development transport defaults.
+**Transport requirement for forwarding:** use HTTPS with certificate and hostname
+verification. Configuration loading rejects forwarding over HTTP; the OPA client
+also checks the effective URL and rejects disabled hostname verification before
+sending anything. Existing strict deployment profiles continue to require mTLS.
+Follow the [mutual TLS configuration guide](../mtls.md) to configure the OPA
+listener, CA and client identity; changing a URL alone does not enable TLS on OPA.
+
+The development URL `http://opa:8181` remains supported with forwarding off.
+Its existing metadata input is still unencrypted and can contain legacy shell
+commands, descriptions or other sensitive metadata, so use protected transport
+for sensitive reviews even without expanded input. Network isolation does not
+encrypt traffic. Restrict access to OPA and its logs in either mode.
 
 ## Opt in to the local Bash profile
 
@@ -351,6 +441,8 @@ and bind each exact tool name to the argument containing its command:
 ```yaml
 opa:
   enabled: true
+  url: https://opa:8181
+  forward_tool_arguments: true
   policy_id: local-bash
   shell_tool_arguments:
     shell.run: command
@@ -358,7 +450,10 @@ opa:
     - restricted-helper
 ```
 
-An empty binding map is rejected for this profile. Unbound tools continue
+Configure the HTTPS listener and CA/client settings using the [mTLS guide](../mtls.md).
+The shipped `COUNCIL_OPA_FORWARD_TOOL_ARGUMENTS` environment setting defaults to
+`false`; enable it only together with the corresponding HTTPS deployment.
+An empty binding map, forwarding off or an HTTP URL is rejected for this profile. Unbound tools continue
 through ordinary policy and Council review; the profile does not infer a tool's
 meaning from its name or description. The application must still enforce its
 own tool allowlist, user consent, folder grants and filesystem confinement.
@@ -377,8 +472,8 @@ all match the configured name; `restricted-helper-extra` does not.
 The Council sends this configuration to OPA as
 `input.council.opa_denied_shell_commands`, separately from tool arguments.
 A model-supplied argument cannot replace the configured list. A matching
-prohibition is a hard denial, even if another rule requests human review;
-human approval cannot override it on replay.
+prohibition stops normal authorization before model review. Human approval
+cannot override that denial.
 
 Operators should supply their own reviewed command baseline through deployment
 configuration. The bundled rules and synthetic example are a starting profile,
@@ -399,23 +494,29 @@ after the profile is explicitly enabled and the tool is bound.
 | `sudo` | Forbidden |
 | Login `su`, including `-`, `-l`, combined `-lc`, and `--login` | Forbidden |
 | `chmod` setting numeric mode `777` or `0777` | Forbidden |
-| Other `rm` or `su` | Human approval required |
+| Other identified `rm` or `su` | Human approval required; hard denial wins |
 | Dispatch wrappers such as `env`, `exec`, `command` or `eval`, and shell inline code such as `bash -lc 'id'` | Continue to Council review unless an explicit rule matches known facts |
 | Unsupported or dynamic shell syntax, including variable expansion and bare `time` | Continue to Council review unless an explicit rule matches known facts |
 | Other literal invocations, including `git status`, `python3 script.py` and `./build/test --list` | Continue to Council review |
 
 This is a conservative **static grammar**, not a Bash interpreter or a sandbox.
-It describes one simple command with a literal executable and arguments. It
+It describes simple commands and literal lists joined by `&&`, `||`, `;` or LF
+newlines, preserving quoted/escaped argument boundaries. It
 does not restrict executable names or directories: bare names (`git`), absolute
 paths (`/workspace/project/build/test`) and relative paths (`./build/test`) can
 all be analyzed. An absolute path is not required. Relative paths are resolved
 by the host against the actual working directory; bare names use the host's
 command lookup. The analyzer does not resolve those paths or inspect executable
-contents. Expansion, globbing, composition, redirection and malformed syntax
-can produce `fully_parsed: false`. This describes analysis coverage; it does
-not impose human approval. Some harmless quoted metacharacters also produce
-incomplete analysis. The full proposed command still goes to Council review
-when no explicit denial or human-review rule applies.
+contents. Expansion, globbing, pipelines, background execution, redirection,
+comments, control constructs, line continuations and malformed syntax can
+produce `fully_parsed: false`. At the first unsupported construct, analysis
+stops collecting later commands and retains only established prefix facts.
+For example, `echo "$TARGET"; sudo id` remains incomplete: the later `sudo`
+is not extracted after that dynamic tail. Quoted script arguments and script
+files are not recursively analyzed. These are analysis limits, not automatic
+human-approval rules. The full proposed command still goes to Council review
+when no explicit denial or human-review rule applies. The character and word
+limits apply to the whole list, not separately to each command.
 
 The supplied Rego rules make the command-policy decisions. They match the
 parsed basename, so `/workspace/project/build/rm -rf output` is subject to the
@@ -424,10 +525,9 @@ conservative name-based policy, not proof that two executables have identical
 behavior. A custom program, wrapper or renamed binary can perform effects its
 name does not reveal; a full path alone does not establish executable trust.
 
-Hard-deny rules take precedence over human-review rules. A proven literal
-executable/option prefix remains evidence for explicit policy rules:
-`rm -rf *` and `rm -rf "$TARGET"` are forbidden even though their targets need
-expansion, while `rm "$TARGET"` requires human approval.
+A proven literal executable/option prefix remains evidence for explicit policy
+rules: `rm -rf *` and `rm -rf "$TARGET"` are forbidden even though their targets
+need expansion. An unresolved target does not waive a known prohibition.
 Completed words survive a later parse error or analysis limit; unfinished words
 are not treated as executable names or options. A retained prefix is never
 sufficient to authorize execution.
@@ -441,10 +541,9 @@ the full proposed command. This profile does not establish that arbitrary
 scripts or program effects are safe, and allowing further review does not
 authorize execution.
 
-The bundled mandatory-human rules cover identified `rm` and non-login `su`
-invocations; hard denials take precedence. There is currently no `git push`
-human-review rule in this profile. The table describes the implemented rules,
-not complete coverage of every deployment's required ask/deny list.
+There is currently no `git push`-specific rule in this profile. The table
+describes the implemented rules, not complete coverage of every deployment's
+command restrictions.
 
 Executable spelling is separate from the working directory and filesystem
 grants. The host still validates the actual working directory, permitted paths
@@ -457,49 +556,31 @@ separate controls.
 ## Policy decisions and authorization status
 
 OPA returns a `decision` describing policy. The authorization API returns a
-`status` describing what the application should do next. These are separate
-boundaries: an OPA allow continues normal Council review; it does not authorize
-execution by itself.
+`status` describing the authorization result:
 
 | OPA `decision` | Normal `council_authorize` response | Application action |
 | --- | --- | --- |
 | `allow` | Continue Council review; `approved` with a writ only if authorized. | Execute only after validating the writ. |
 | `deny` | `status: denied`, no writ. | Block; human approval cannot override policy. |
-| `requires_human_approval` | `status: requires_human_approval`, no writ. | Obtain application-owned human approval before proceeding. |
+| `requires_human_approval` | `status: requires_human_approval`, no writ. | Obtain application-owned human approval; see the [human-approval guide](opa-human-approval.md). |
 
 The built-in OPA document also exposes the legacy `allow` boolean (`true` only
 for `decision: allow`). Custom policies can return `decision` alone, a boolean,
 or a legacy boolean-only `allow`/`allowed` object. If both decision and boolean
 are supplied, they must agree. Invalid or contradictory responses are evaluation
-errors. The obsolete `policy_decision` field is rejected rather than translated
-into a human-approval request.
+errors. The obsolete `policy_decision` field is rejected rather than interpreted
+as execution authority.
 
-At the public authorization boundary, **`status` is the sole outcome field**:
+At the public authorization boundary, `status` is the outcome field:
 `approved`, `denied`, `requires_human_approval`, `policy_allowed`, or `error`.
-Applications must never infer approval requirements from prose, errors or other
-fields. Only `requires_human_approval` requests a human. Infrastructure failures
-and ordinary Council denials never become approval cards.
+Only the explicit human-required status requests approval; `policy_allowed` is
+inspection-only and grants no execution authority. Applications must not infer permission from
+prose or diagnostic fields. Infrastructure failures and ordinary denials do not
+become requests for a human override.
 
-For example, `rm "$TARGET"` requires a human because of the explicit deletion
-rule, not because the variable is unresolved. Selected response fields are shown
-below with illustrative IDs:
-
-```json
-{
-  "status": "requires_human_approval",
-  "decision_id": "example-human-review",
-  "writ": null,
-  "guidance": [
-    "This operation requires human approval. Do not execute before approval."
-  ],
-  "error": "Human approval required by OPA policy: Deletion requires human approval."
-}
-```
-
-`rm -rf "$TARGET"` is different: the literal `rm -rf` prefix already proves
-this profile's prohibition, even though the target variable is unresolved.
-Hard denial wins over the incomplete analysis. Its response instead looks like
-this (selected fields, illustrative ID and guidance ordering):
+For example, `rm -rf "$TARGET"` is denied because the known prefix proves this
+profile's prohibition, even though the target variable is unresolved. A selected
+response is shown below; IDs are illustrative and guidance ordering can vary:
 
 ```json
 {
@@ -510,66 +591,13 @@ this (selected fields, illustrative ID and guidance ordering):
     "Safer revisions within the user's authorized goal require fresh authorization. Do not invent permissions or justification, or repeat unchanged policy-denied requests. If no compliant alternative exists, stop and ask for clarification.",
     "This operation is forbidden. Do not retry it or seek human approval to override this denial."
   ],
-  "error": "Denied by OPA policy: Recursive forced deletion is forbidden.; Deletion requires human approval."
+  "error": "Denied by OPA policy: Recursive forced deletion is forbidden."
 }
 ```
 
-Denial responses prepend general guidance about fresh authorization for safer
-revisions; a human-required response does not prepend that denial advice.
-Neither response permits execution. These statuses belong to
-`council_authorize`; the separate proposal/workflow API retains its existing
-workflow states and does not provide this host approval protocol.
-
-**Migration:** update consumers to recognize the explicit human-required status
-before enabling this flow. Older clients must continue to execute only explicit
-`approved` responses with valid writs. Do not translate an old service's
-`status: denied` plus a former `policy_decision` field into human approval:
-`denied` remains denied. Update the OPA document and its parser together;
-obsolete discriminator payloads are rejected, while legacy boolean policies
-remain supported.
-
-## Recheck policy after approval
-
-An application with its own approval interface can recheck current policy
-without repeating model review. Here `council.authorize` represents an
-application-owned client wrapper that calls the `council_authorize` MCP tool;
-it is not a new Nomos Python SDK method:
-
-```python
-result = await council.authorize(
-    api_version="v2",
-    council_id="operations",
-    agent_id="example-application",
-    auth_token=agent_token,
-    tool_call=exact_tool_call,
-    policy_only=True,
-)
-```
-
-This is an inspection request, not proof that a person approved anything. It
-authenticates and checks permissions as usual, evaluates OPA and stops before
-Council review or writ minting. A successful inspection returns
-`status: policy_allowed` and no writ. A human-required inspection returns
-`status: requires_human_approval`; a forbidden inspection returns
-`status: denied`. Disabled, undefined or unhealthy OPA returns `status: error`.
-Inspection never returns `approved`. A caller must reject an unexpected
-`approved` response, including one from an older service that ignored
-`policy_only`, rather than treating it as a successful policy recheck.
-
-An integrating worker may continue only after independently verifying an
-application-owned approval bound to the exact final operation, and only when
-current policy allows it or requires that human approval. It must still block
-forbidden actions, missing or invalid approvals, and unavailable policy.
-An inspection response by itself must never authorize a tool effect.
-
-Policy-only requests require enabled, healthy OPA even when ordinary
-authorization is configured to fail open. They never mint a writ and are
-recorded as policy inspection in the existing consolidated review ledger,
-including installations using the legacy review-audit mode. The opt-in
-`local-bash` profile likewise records its pre-review denials and human-review
-requirements in both audit modes, with `request_type: authorize` for ordinary
-authorization requests. These records contain the privacy-minimized operation,
-policy outcome and reason, not fabricated Council votes or authorization.
+A denial does not permit execution. A safer revision requires fresh
+authorization; a person cannot override a hard policy prohibition through an
+ordinary approval card.
 
 ## Validation
 
@@ -585,3 +613,26 @@ opa test policies/intent_filter.rego policies/intent_filter_test.rego
 Without `NOMOS_TEST_OPA_BINARY`, Python tests requiring the external Rego engine
 are explicitly skipped. The bundled policy and its Kubernetes chart copy must
 remain identical.
+
+
+### Explain a policy outcome to the caller
+
+OPA denials include service-owned attribution:
+
+```json
+{
+  "status": "denied",
+  "policy": {
+    "source": "opa",
+    "policy_id": "local-bash",
+    "reason": "Denied by OPA policy: Recursive forced deletion is forbidden.",
+    "question_ids": []
+  }
+}
+```
+
+The reason comes from the matched Rego rules. `policy_id` identifies the
+configured policy, not an individual rule. This metadata explains the outcome;
+it does not grant permission or replace the top-level `status`. Clients should
+use a generic Nomos label for older responses without attribution, rather than
+infer a source from prose.

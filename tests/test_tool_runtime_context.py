@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from nomos.auth.authenticator import AgentIdentity
-from nomos.config.settings import CouncilSettings
+from nomos.config.settings import CouncilSettings, OPAConfig
 from nomos.level_0.types import CouncilMember, Intent
 from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_0.types.tool_call import ToolCallRequest
@@ -233,7 +233,15 @@ def test_only_admitted_live_context_reaches_review_and_opa(tmp_path):
     assert '"execution_root":"/host/projects/demo"' in prompt
     assert "not proof of confinement" in prompt
     assert "/host/projects/demo" not in str(intent.model_dump())
-    opa = build_intent_filter_input(intent, request_type="authorize", authenticated=True)
+    metadata = build_intent_filter_input(intent, request_type="authorize", authenticated=True)
+    assert "runtime_context" not in metadata["intent"]
+    assert "tool_arguments" not in metadata["intent"]
+    opa = build_intent_filter_input(
+        intent,
+        request_type="authorize",
+        authenticated=True,
+        opa_config=OPAConfig(url="https://opa.example", forward_tool_arguments=True),
+    )
     assert opa["intent"]["working_directory"] == "/host/projects/demo"
     assert opa["intent"]["runtime_context"]["source"] == "example.application"
 
