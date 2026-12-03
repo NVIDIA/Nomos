@@ -35,6 +35,8 @@ from tests.test_opa_nat_integration import RecordingOPAClient, _make_service
     "command",
     [
         "echo hello",
+        "echo hello; sudo id",
+        "echo hello\nid",
         "/bin/rm -rf directory",
         "sudo id",
         "su -lp root",
@@ -59,12 +61,10 @@ def test_literal_command_analysis(command):
         "echo 'unterminated",
         "echo $(id)",
         "echo `id`",
-        "echo hi; sudo id",
         "cat file | head",
         "rm *",
         "X=1 echo hi",
         "echo hi > out",
-        "echo hi\nid",
         "echo hi &",
         "echo hi\x00",
         "a" * 16385,
@@ -76,10 +76,13 @@ def test_opaque_or_unsupported_syntax_is_not_fully_parsed(command):
 
 @pytest.mark.parametrize("separator", ["\n", "\r", "\r\n"])
 @pytest.mark.parametrize("leading", ["", " \n\t"])
-def test_newline_stops_literal_arguments_at_first_command(separator, leading):
+def test_newline_preserves_literal_argument_boundaries(separator, leading):
     analysis = analyze_shell_command(f"{leading}rm old.txt{separator}echo -rf")
-    assert analysis["fully_parsed"] is False
-    assert analysis["commands"] == [{"executable": "rm", "name": "rm", "argv": ["old.txt"]}]
+    expected = [{"executable": "rm", "name": "rm", "argv": ["old.txt"]}]
+    if separator == "\n":
+        expected.append({"executable": "echo", "name": "echo", "argv": ["-rf"]})
+    assert analysis["fully_parsed"] is (separator == "\n")
+    assert analysis["commands"] == expected
     destructive = analyze_shell_command(f"{leading}rm -rf old.txt{separator}echo ok")
     assert destructive["commands"][0]["argv"] == ["-rf", "old.txt"]
 
@@ -609,7 +612,24 @@ async def test_normal_fail_closed_error_does_not_claim_a_policy_prohibition(tmp_
         ("! sudo id", "allow"),
         ("time sudo id", "allow"),
         ("rm *", "requires_human_approval"),
-        ("echo hi; sudo id", "allow"),
+        ("echo hi; sudo id", "deny"),
+        ("ls -l sample.txt && rm sample.txt", "requires_human_approval"),
+        ("ls -l sample.txt; rm -rf directory", "deny"),
+        ("false || sudo id", "deny"),
+        ("true || sudo id", "deny"),
+        ("echo hi && chmod 777 file", "deny"),
+        ("ls sample; rm note; sudo id", "deny"),
+        ("echo hi; rm -- -rf", "requires_human_approval"),
+        ("echo hi; rm --rec --for output", "deny"),
+        ("echo hi; su user", "requires_human_approval"),
+        ("echo hi; su --login root", "deny"),
+        ('echo hi; rm "$TARGET"', "requires_human_approval"),
+        ('echo hi; rm -rf "$TARGET"', "deny"),
+        ("echo 'hello; sudo id'", "allow"),
+        ('echo "hello && rm -rf file"', "allow"),
+        (r"echo hello\; sudo\ id", "allow"),
+        ("echo ok; bash -c 'sudo id; rm file'", "allow"),
+        ("echo ok; sudo() { echo no; }; sudo", "allow"),
         ("echo $(id)", "allow"),
     ],
 )
@@ -633,6 +653,9 @@ def test_real_opa_consumes_actual_command_analysis(command, expected):
         ("restricted-helper $TARGET", ["restricted-helper"], "deny"),
         ("restricted-helper 'unterminated", ["restricted-helper"], "deny"),
         ("git status", ["restricted-helper"], "allow"),
+        ("echo ready; restricted-helper task", ["restricted-helper"], "deny"),
+        ("echo ready && /custom/build/restricted-helper task", ["restricted-helper"], "deny"),
+        ("echo 'ready; restricted-helper task'", ["restricted-helper"], "allow"),
     ],
 )
 def test_real_opa_configured_prohibitions_precede_review(command, denied, expected):

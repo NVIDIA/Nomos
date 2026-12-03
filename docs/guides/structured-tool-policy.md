@@ -125,6 +125,27 @@ the exact `executable` spelling, its basename as `name`, and its arguments as
 `argv`. For example, `./build/test --list` produces `executable: ./build/test`,
 `name: test` and `argv: [--list]`; it does not require a recognized-command list.
 
+Literal command lists separated by `&&`, `||`, `;` or LF newlines retain each
+command's own arguments. For example, `ls -l sample.txt && rm sample.txt` produces:
+
+```yaml
+fully_parsed: true
+commands:
+  - executable: ls
+    name: ls
+    argv: [-l, sample.txt]
+  - executable: rm
+    name: rm
+    argv: [sample.txt]
+reason: ""
+```
+
+The existing deletion rule now sees `rm` even after `ls`, so the entire proposed
+call requires human approval. `echo ready; sudo id` is denied by the existing
+`sudo` rule. Both sides of a conditional list are inspected without predicting
+exit codes. Quoted or escaped separators stay inside argument data: printing
+`"ready; sudo id"` does not describe an invocation of `sudo`.
+
 An incomplete analysis can still retain literal command facts. For example,
 `rm -rf "$TARGET"` produces:
 
@@ -143,14 +164,15 @@ continues to normal Council review of the full proposed command. For
 `rm "$TARGET"`, the explicit deletion rule requires human approval regardless
 of the variable; replacing it with a literal does not waive that requirement.
 For `rm -rf "$TARGET"`, the known prefix is forbidden. A parsing limitation
-never excuses a known prohibition. Malformed quotes, size limits, composition
-and other syntax limits retain distinct diagnostic explanations.
+never excuses a known prohibition. Malformed quotes, size limits, unsupported
+composition and other syntax limits retain diagnostic explanations.
 
 `fully_parsed` replaces the draft field `supported` as a diagnostic. Neither
 `false` nor a missing completeness flag automatically requests HITL; explicit
 policy rules decide between denial, mandatory human review and further Council
-review. Conservative analysis may flag quoted literal metacharacters because
-it does not retain quote provenance. Applications must use the authorization
+review. Analysis stops at the first unsupported construct rather than inferring
+commands from inside scripts, substitutions or function bodies. Previously proven
+prefix facts remain available. Applications must use the authorization
 response `status`, not explanation text or parse completeness, for routing.
 
 **Why is `tool_arguments` beside `operation`, rather than inside it?**
@@ -348,7 +370,16 @@ silently omitting inputs their policies need. For example:
 | Default profile, forwarding off | `operation` and its argument digest; no expanded fields |
 | Custom profile, forwarding on over verified HTTPS | `tool_arguments` and admitted `runtime_context`, when available |
 | `local-bash`, forwarding on over verified HTTPS, exact command binding | The same arguments plus derived `shell_analysis` |
+| Forwarding on, exact `workspace_arguments` binding | Also adds `workspace`: the valid root argument, or `null` if missing/invalid |
+| Forwarding on, admitted runtime working directory available | Uses it for `intent.working_directory` and the base for `normalized_path_refs` |
 | Forwarding on with HTTP, or a binding with forwarding off | Configuration error; no policy request is sent |
+
+These rows describe additive effects, not mutually exclusive modes. The flag
+alone does not select `local-bash`, configure either argument binding, or admit
+untrusted runtime context. If an admitted runtime working directory is absent,
+OPA's working-directory projection falls back to the existing Intent value.
+With forwarding off, the legacy command/cwd fields remain available as before;
+the flag does not remove them or change Council/decision-model inputs.
 
 For example, the same structured operation uses metadata by default:
 
@@ -456,17 +487,23 @@ after the profile is explicitly enabled and the tool is bound.
 | Other literal invocations, including `git status`, `python3 script.py` and `./build/test --list` | Continue to Council review |
 
 This is a conservative **static grammar**, not a Bash interpreter or a sandbox.
-It describes one simple command with a literal executable and arguments. It
+It describes simple commands and literal lists joined by `&&`, `||`, `;` or LF
+newlines, preserving quoted/escaped argument boundaries. It
 does not restrict executable names or directories: bare names (`git`), absolute
 paths (`/workspace/project/build/test`) and relative paths (`./build/test`) can
 all be analyzed. An absolute path is not required. Relative paths are resolved
 by the host against the actual working directory; bare names use the host's
 command lookup. The analyzer does not resolve those paths or inspect executable
-contents. Expansion, globbing, composition, redirection and malformed syntax
-can produce `fully_parsed: false`. This describes analysis coverage; it does
-not impose human approval. Some harmless quoted metacharacters also produce
-incomplete analysis. The full proposed command still goes to Council review
-when no explicit denial or human-review rule applies.
+contents. Expansion, globbing, pipelines, background execution, redirection,
+comments, control constructs, line continuations and malformed syntax can
+produce `fully_parsed: false`. At the first unsupported construct, analysis
+stops collecting later commands and retains only established prefix facts.
+For example, `echo "$TARGET"; sudo id` remains incomplete: the later `sudo`
+is not extracted after that dynamic tail. Quoted script arguments and script
+files are not recursively analyzed. These are analysis limits, not automatic
+human-approval rules. The full proposed command still goes to Council review
+when no explicit denial or human-review rule applies. The character and word
+limits apply to the whole list, not separately to each command.
 
 The supplied Rego rules make the command-policy decisions. They match the
 parsed basename, so `/workspace/project/build/rm -rf output` is subject to the

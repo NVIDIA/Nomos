@@ -89,13 +89,10 @@ def test_any_literal_executable_is_analysis_input(command, executable, name, arg
         "for item in output",
         "case item in",
         "function cleanup",
-        "echo hello; sudo id",
-        "echo hello && sudo id",
         "cat input | head",
         "echo hello > output",
         "echo $(id)",
         "echo `id`",
-        "echo hello\nsudo id",
         '"${TOOL}" argument',
         '"$(choose_tool)" argument',
         "`choose_tool` argument",
@@ -189,14 +186,16 @@ def test_character_limit_cannot_invent_a_denylisted_executable_from_partial_word
         ('cat "${TARGET}"', "Variable-expansion"),
         ("echo $((1 + 2))", "Arithmetic-expansion"),
         ("echo $(id)", "Command-substitution"),
+        ('echo "$(id)"', "Command-substitution"),
+        ('echo "$((1 + 2))"', "Arithmetic-expansion"),
         ("echo `id`", "Command-substitution"),
-        ("echo hi; echo there", "composition"),
+        ("echo hi | echo there", "composition"),
         ("echo hi > out", "redirection"),
         ("cat *.txt", "Globbing"),
         ("cat ~/file", "Home-directory"),
         ("(echo hi)", "grouping"),
         ("echo hi # comment", "comment"),
-        ("echo hi\nid", "Multiple lines"),
+        ("echo hi\rid", "Multiple lines"),
         ("echo hi\x00", "NUL bytes"),
         ("echo 'unterminated", "Unterminated quoting"),
         ("echo incomplete\\", "incomplete escape"),
@@ -222,3 +221,119 @@ def test_analysis_reason_does_not_echo_private_command_material():
     assert "Variable-expansion" in result["reason"]
     assert marker not in result["reason"]
     assert "$TARGET" not in result["reason"]
+
+
+@pytest.mark.parametrize("separator", [";", "&&", "||", "\n"])
+def test_literal_lists_describe_every_command_without_moving_arguments(separator):
+    result = analyze_shell_command(f"ls -l sample.txt {separator} rm -- sample.txt")
+    assert result == {
+        "fully_parsed": True,
+        "commands": [
+            {"executable": "ls", "name": "ls", "argv": ["-l", "sample.txt"]},
+            {"executable": "rm", "name": "rm", "argv": ["--", "sample.txt"]},
+        ],
+        "reason": "",
+    }
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("echo 'hello; sudo id'", ["hello; sudo id"]),
+        ('echo "hello && rm -rf sample"', ["hello && rm -rf sample"]),
+        (r"echo hello\; sudo\ id", ["hello;", "sudo id"]),
+        ("echo 'a\nb'", ["a\nb"]),
+        ("echo '$TARGET'", ["$TARGET"]),
+        (r"echo \$TARGET", ["$TARGET"]),
+        ("echo '#' a#b", ["#", "a#b"]),
+        ("echo 'a'\"b\"", ["ab"]),
+    ],
+)
+def test_quoted_or_escaped_syntax_remains_literal_argument_data(command, expected):
+    result = analyze_shell_command(command)
+    assert result["fully_parsed"] is True
+    assert result["commands"] == [{"executable": "echo", "name": "echo", "argv": expected}]
+
+
+@pytest.mark.parametrize("operator", ["&&", "||"])
+def test_literal_lists_accept_blank_lines_after_conditional_operators(operator):
+    result = analyze_shell_command(f"\n echo ok {operator}\n\n rm file;\n")
+    assert result["fully_parsed"] is True
+    assert [item["name"] for item in result["commands"]] == ["echo", "rm"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo ok &&",
+        "echo ok ||",
+        "echo ok && ; sudo id",
+        "echo ok || || sudo id",
+        "echo ok; ; sudo id",
+        "echo ok;; sudo id",
+        "echo ok;& sudo id",
+        "echo ok &&& sudo id",
+        "echo ok ||| sudo id",
+        "; sudo id",
+        "&& sudo id",
+    ],
+)
+def test_malformed_lists_do_not_claim_completion_or_invent_later_commands(command):
+    result = analyze_shell_command(command)
+    assert result["fully_parsed"] is False
+    assert result["reason"]
+    assert all(item["name"] == "echo" for item in result["commands"])
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_names"),
+    [
+        ("echo ok; echo 'unterminated; sudo id", ["echo", "echo"]),
+        ("echo ok; cat <<'END'\nsudo id\nEND", ["echo", "cat"]),
+        ("echo ok; bash -c 'sudo id; rm file'", ["echo", "bash"]),
+        ("echo ok; f() { sudo id; }; f", ["echo"]),
+        ("echo ok; sudo() { echo no; }; sudo", ["echo"]),
+        ("echo ok; if true; then sudo id; fi", ["echo"]),
+        ("echo ok; cat $(echo '; sudo id'); rm file", ["echo", "cat"]),
+        ("echo ok; cat < file; sudo id", ["echo", "cat"]),
+        ("echo ok; cat file | sudo id", ["echo", "cat"]),
+        ("echo ok; cat file & sudo id", ["echo", "cat"]),
+        ("echo ok; cat # comment; sudo id", ["echo", "cat"]),
+        ("echo ok; cat *.txt; sudo id", ["echo", "cat"]),
+    ],
+)
+def test_unsupported_tail_stops_facts_before_nested_or_unproven_commands(command, expected_names):
+    result = analyze_shell_command(command)
+    # Quoted inline code is literal shell argument data, not recursively parsed.
+    assert result["fully_parsed"] is command.startswith("echo ok; bash -c")
+    assert [item["name"] for item in result["commands"]] == expected_names
+
+
+def test_list_word_limit_is_shared_across_commands():
+    command = "echo ok; runner " + "a " * (MAX_COMMAND_WORDS - 3)
+    result = analyze_shell_command(command)
+    assert result["fully_parsed"] is True
+    assert sum(1 + len(item["argv"]) for item in result["commands"]) == MAX_COMMAND_WORDS
+    beyond = analyze_shell_command(command + "extra")
+    assert beyond["fully_parsed"] is False
+    assert "word limit" in beyond["reason"]
+    assert sum(1 + len(item["argv"]) for item in beyond["commands"]) <= MAX_COMMAND_WORDS
+
+
+def test_list_character_limit_does_not_invent_a_later_executable():
+    prefix = "echo ok; "
+    command = prefix + " " * (MAX_COMMAND_CHARS - len(prefix) - 4) + "sudo-not-the-command"
+    result = analyze_shell_command(command)
+    assert result["fully_parsed"] is False
+    assert "character limit" in result["reason"]
+    assert result["commands"] == [{"executable": "echo", "name": "echo", "argv": ["ok"]}]
+
+
+def test_command_count_is_also_bounded_by_the_shared_word_limit():
+    result = analyze_shell_command("x;" * MAX_COMMAND_WORDS)
+    assert result["fully_parsed"] is True
+    assert len(result["commands"]) == MAX_COMMAND_WORDS
+    beyond = analyze_shell_command("x;" * MAX_COMMAND_WORDS + "sudo id")
+    assert beyond["fully_parsed"] is False
+    assert len(beyond["commands"]) == MAX_COMMAND_WORDS
+    assert "word limit" in beyond["reason"]
