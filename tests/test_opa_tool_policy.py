@@ -639,6 +639,14 @@ def test_real_opa_consumes_actual_command_analysis(command, expected):
     assert response["allow"] == (expected == "allow")
 
 
+@pytest.mark.parametrize("profile", ["strict-shell", "read-only-relaxed"])
+def test_analysis_forwarding_does_not_select_local_bash_rules(profile):
+    # Expanded facts are available, but these bundled profiles do not select
+    # local-bash's sudo rule. OPA allow here still means continue to Council.
+    response = _evaluate_real_shell_policy("sudo id", profile=profile)
+    assert response["decision"] == "allow"
+
+
 @pytest.mark.parametrize(
     ("command", "denied", "expected"),
     [
@@ -719,7 +727,9 @@ def test_fully_parsed_command_can_still_need_human_approval():
     ]
 
 
-def _evaluate_real_shell_policy(command, denied_commands=(), *, analysis_override=None):
+def _evaluate_real_shell_policy(
+    command, denied_commands=(), *, analysis_override=None, profile="local-bash"
+):
     binary = os.environ.get("NOMOS_TEST_OPA_BINARY")
     if not binary:
         pytest.skip("Set NOMOS_TEST_OPA_BINARY to run the actual Rego engine")
@@ -737,7 +747,7 @@ def _evaluate_real_shell_policy(command, denied_commands=(), *, analysis_overrid
     config = OPAConfig(
         url="https://opa.example",
         forward_tool_arguments=True,
-        policy_id="local-bash",
+        policy_id=profile,
         shell_tool_arguments={"shell.run": "command"},
         denied_shell_commands=list(denied_commands),
     )

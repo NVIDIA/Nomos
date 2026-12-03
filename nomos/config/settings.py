@@ -750,8 +750,9 @@ class OPAConfig(BaseModel):
     forward_tool_arguments: bool = Field(
         default=False,
         description=(
-            "Opt in to forwarding exact structured tool arguments and admitted runtime "
-            "context to OPA. Requires verified HTTPS; when off, preserve existing metadata input."
+            "Opt in to forwarding exact structured tool arguments, admitted runtime context "
+            "and explicitly bound shell/workspace facts to OPA under any policy profile. "
+            "Requires verified HTTPS; when off, preserve existing metadata input."
         ),
     )
     policy_id: str = Field(
@@ -782,7 +783,8 @@ class OPAConfig(BaseModel):
         default_factory=dict,
         description=(
             "Exact structured tool names mapped to their command argument key. "
-            "Used only by the opt-in local-bash policy; empty preserves existing behavior."
+            "Derives intent.shell_analysis under any policy profile when argument forwarding "
+            "is enabled. Empty adds no shell analysis; command keys are never inferred."
         ),
     )
 

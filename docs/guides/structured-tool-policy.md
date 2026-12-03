@@ -290,8 +290,9 @@ An approved shell writ goes to the trusted Nomos Executor.
 **Policy selection is separate from executor selection.** The examples use
 different operator-configured profiles; setting `executor` does not select a
 profile automatically. Structured calls supply their arguments to OPA only when
-`forward_tool_arguments` is enabled. `shell_analysis` is added only for a bound
-tool under `local-bash`. Selecting
+`forward_tool_arguments` is enabled. `shell_analysis` is added for an exactly
+bound structured tool under any OPA profile; the profile decides which rules
+consume it. Selecting
 `local-bash` does not make its new command rules analyze legacy `nomos_http`
 requests.
 
@@ -333,8 +334,9 @@ fields. Each Rego rule reads the fields it names:
 - Existing shell rules, such as absolute-executable-path and
   remote-fetch-to-interpreter checks, use the top-level shell fields. They do
   not automatically inspect the command inside `tool_arguments`.
-- The new `local-bash` command rules use `shell_analysis`, which is supplied
-  only for an exactly bound structured tool under that profile.
+- The new `local-bash` command rules use `shell_analysis`. With forwarding
+  enabled, an exact command binding supplies this field under any profile;
+  selecting `local-bash` activates the bundled command rules that consume it.
 - Existing sensitive-path checks use `normalized_path_refs`, derived from the
   top-level command, working directory and target resource. Paths nested inside
   tool arguments are not automatically included.
@@ -361,7 +363,8 @@ review still receive their normal arguments and admitted runtime context.
 
 Set `forward_tool_arguments: true` to opt this Council's OPA profile into exact
 arguments and admitted runtime context. This works with custom policy profiles
-as well as `local-bash`; the flag alone does not enable shell analysis. Command
+as well as `local-bash`; an exact command binding enables shell analysis
+independently of the policy ID. The flag alone does not infer that binding. Command
 and workspace argument bindings require forwarding to be enabled, rather than
 silently omitting inputs their policies need. For example:
 
@@ -369,7 +372,7 @@ silently omitting inputs their policies need. For example:
 | --- | --- |
 | Default profile, forwarding off | `operation` and its argument digest; no expanded fields |
 | Custom profile, forwarding on over verified HTTPS | `tool_arguments` and admitted `runtime_context`, when available |
-| `local-bash`, forwarding on over verified HTTPS, exact command binding | The same arguments plus derived `shell_analysis` |
+| Any profile, forwarding on over verified HTTPS, exact command binding | The same arguments plus derived `shell_analysis` |
 | Forwarding on, exact `workspace_arguments` binding | Also adds `workspace`: the valid root argument, or `null` if missing/invalid |
 | Forwarding on, admitted runtime working directory available | Uses it for `intent.working_directory` and the base for `normalized_path_refs` |
 | Forwarding on with HTTP, or a binding with forwarding off | Configuration error; no policy request is sent |
@@ -391,11 +394,21 @@ intent:
     arguments_sha256: "<SHA-256 of the exact tool arguments>"
 ```
 
-With explicit forwarding and the local-bash binding, the operation stays the
+With explicit forwarding and an exact command binding, the operation stays the
 same and OPA also receives `tool_arguments` and `shell_analysis` as shown in the
 [local execution example](#executor--local-arguments-stay-inside-the-tool-call).
 `workspace_arguments` mappings additionally expose `workspace` for exactly mapped tools.
 Unbound tools do not acquire shell analysis or a mapped workspace.
+
+**When is `runtime_context` present?** The caller must supply it on the
+structured tool request, and Nomos must validate and admit it for the
+operator-configured authenticated agent/source/tool combination. Only that
+admitted snapshot is forwarded as `intent.runtime_context`, and only while
+forwarding is enabled. Missing context is omitted; enabling the flag or mapping
+a workspace does not synthesize runtime facts. Untrusted or invalid supplied
+context is rejected before OPA review rather than silently accepted. This
+admission is independent of the selected OPA profile. See the
+[trusted runtime-context guide](tool-runtime-context.md).
 
 Actual tool arguments remain untrusted request content, not trusted tool
 definitions or policy configuration. The opt-in does not authenticate their

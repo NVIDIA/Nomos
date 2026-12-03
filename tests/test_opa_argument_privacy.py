@@ -29,6 +29,8 @@ def _intent():
             "command": "rm old.txt",
             "root": "/host/project",
             "forward_tool_arguments": True,
+            # Business data cannot impersonate the separately admitted host context.
+            "runtime_context": {"source": "untrusted.tool.argument"},
         },
         subject="example-user",
     )
@@ -83,18 +85,54 @@ def test_explicit_profile_forwards_arguments_and_context_without_changing_intent
         url="https://opa.example",
         policy_id=profile,
         forward_tool_arguments=True,
-        shell_tool_arguments={"shell.run": "command"} if profile == "local-bash" else {},
+        shell_tool_arguments={"shell.run": "command"},
         workspace_arguments={"shell.run": "root"},
     )
     result = _input(intent, config)["intent"]
     assert result["tool_arguments"] == intent._tool_review_material.arguments
     assert result["runtime_context"] == intent._trusted_runtime_context.model_dump(mode="json")
+    assert result["runtime_context"]["source"] == "example.application"
     assert result["working_directory"] == "/host/project"
     assert result["workspace"] == "/host/project"
-    assert ("shell_analysis" in result) is (profile == "local-bash")
-    if profile == "local-bash":
-        assert result["shell_analysis"]["commands"][0]["name"] == "rm"
+    assert result["shell_analysis"]["commands"][0]["name"] == "rm"
     assert intent.model_dump(mode="json") == original
+
+
+@pytest.mark.parametrize("bindings", [{}, {"another.tool": "command"}])
+def test_forwarding_does_not_infer_command_or_workspace_bindings(bindings):
+    result = _input(
+        _intent(),
+        OPAConfig(
+            url="https://opa.example",
+            policy_id="custom-policy",
+            forward_tool_arguments=True,
+            shell_tool_arguments=bindings,
+        ),
+    )["intent"]
+    assert result["tool_arguments"]["command"] == "rm old.txt"
+    assert "runtime_context" in result
+    assert "shell_analysis" not in result
+    assert "workspace" not in result
+
+
+def test_forwarding_does_not_create_runtime_context_from_tool_arguments_or_workspace():
+    intent = _intent()
+    intent._trusted_runtime_context = None
+    result = _input(
+        intent,
+        OPAConfig(
+            url="https://opa.example",
+            policy_id="custom-policy",
+            forward_tool_arguments=True,
+            shell_tool_arguments={"shell.run": "command"},
+            workspace_arguments={"shell.run": "root"},
+        ),
+    )["intent"]
+    assert result["workspace"] == "/host/project"
+    assert result["shell_analysis"]["commands"][0]["name"] == "rm"
+    assert "runtime_context" not in result
+    assert result["tool_arguments"]["runtime_context"] == {"source": "untrusted.tool.argument"}
+    assert result["working_directory"] == ""
 
 
 @pytest.mark.parametrize(
