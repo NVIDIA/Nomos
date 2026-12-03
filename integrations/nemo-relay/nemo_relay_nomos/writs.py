@@ -46,6 +46,7 @@ class WritCall:
     next_: ToolCall | None = None  # runs the application's tool (local executor)
     requested_at: float | None = None  # when the Council was asked; an older writ is a replayed approval
     structured: StructuredToolCall | None = None  # exact held v2 operation and canonical argument bytes
+    runtime_context: dict | None = None  # admitted host snapshot the signed v2 payload must bind
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,7 @@ class DefaultWritHandler:
                     agent_id=conn.agent_id,
                     council_id=conn.council_id,
                     operation=call.structured.operation,
+                    runtime_context=call.runtime_context,
                     writ_id=call.decision_writ_id,
                     dispatch=True,
                     issued_after=call.requested_at,

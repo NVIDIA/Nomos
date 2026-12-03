@@ -45,6 +45,68 @@ def _root_keys(value: str) -> set[tuple[str, str]]:
     return keys
 
 
+def normalize_runtime_context(context: Any) -> dict:
+    """Validate and snapshot core runtime facts with the core's explicit defaults.
+
+    This is lexical validation, not host authentication or filesystem inspection.
+    Reuse it for admitted host facts and authenticated writ fields so optional
+    empty mappings or an absent cwd cannot produce inconsistent comparisons.
+    """
+    if (
+        not isinstance(context, dict)
+        or set(context) != {"version", "source", "runtime"}
+        or type(context["version"]) is not int
+        or context["version"] != 1
+        or not isinstance(context["source"], str)
+        or not 1 <= len(context["source"]) <= 128
+        or re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]*", context["source"]) is None
+    ):
+        raise RuntimeContextError("runtime_context_invalid")
+    runtime = context["runtime"]
+    if not isinstance(runtime, dict) or set(runtime) - {"working_directory", "workspace_mappings"}:
+        raise RuntimeContextError("runtime_context_invalid")
+    cwd = runtime.get("working_directory")
+    mappings = runtime.get("workspace_mappings", [])
+    if cwd is not None and not _path(cwd):
+        raise RuntimeContextError("runtime_context_invalid")
+    if not isinstance(mappings, list) or len(mappings) > 16 or (cwd is None and not mappings):
+        raise RuntimeContextError("runtime_context_invalid")
+    roots: set[tuple[str, str]] = set()
+    for item in mappings:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"logical_root", "execution_root"}
+            or not _path(item["logical_root"])
+            or not _path(item["execution_root"])
+        ):
+            raise RuntimeContextError("runtime_context_invalid")
+        keys = _root_keys(item["logical_root"])
+        if any(
+            style == other_style
+            and (
+                root == other
+                or root.startswith(other.rstrip("/") + "/")
+                or other.startswith(root.rstrip("/") + "/")
+            )
+            for style, root in keys
+            for other_style, other in roots
+        ):
+            raise RuntimeContextError("runtime_context_invalid")
+        roots.update(keys)
+    normalized = {
+        "version": 1,
+        "source": context["source"],
+        "runtime": {"working_directory": cwd, "workspace_mappings": mappings},
+    }
+    try:
+        encoded = json.dumps(normalized, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > 16_384:
+            raise ValueError()
+        return json.loads(encoded)
+    except (ValueError, TypeError, RecursionError, UnicodeError) as exc:
+        raise RuntimeContextError("runtime_context_invalid") from exc
+
+
 def runtime_context(ctx: Any, arguments: dict, settings: Settings) -> dict | None:
     """Validate the host envelope and strip its duplicate argument/ID binding.
 
@@ -94,35 +156,4 @@ def runtime_context(ctx: Any, arguments: dict, settings: Settings) -> dict | Non
         or not exact_arguments
     ):
         raise RuntimeContextError("runtime_context_operation_mismatch")
-    runtime = raw["runtime"]
-    if not isinstance(runtime, dict) or set(runtime) - {"working_directory", "workspace_mappings"}:
-        raise RuntimeContextError("runtime_context_invalid")
-    cwd = runtime.get("working_directory")
-    mappings = runtime.get("workspace_mappings", [])
-    if cwd is not None and not _path(cwd):
-        raise RuntimeContextError("runtime_context_invalid")
-    if not isinstance(mappings, list) or len(mappings) > 16 or (cwd is None and not mappings):
-        raise RuntimeContextError("runtime_context_invalid")
-    roots: set[tuple[str, str]] = set()
-    for item in mappings:
-        if (
-            not isinstance(item, dict)
-            or set(item) != {"logical_root", "execution_root"}
-            or not _path(item["logical_root"])
-            or not _path(item["execution_root"])
-        ):
-            raise RuntimeContextError("runtime_context_invalid")
-        keys = _root_keys(item["logical_root"])
-        if any(
-            style == other_style
-            and (
-                root == other
-                or root.startswith(other.rstrip("/") + "/")
-                or other.startswith(root.rstrip("/") + "/")
-            )
-            for style, root in keys
-            for other_style, other in roots
-        ):
-            raise RuntimeContextError("runtime_context_invalid")
-        roots.update(keys)
-    return json.loads(json.dumps({"version": 1, "source": raw["source"], "runtime": runtime}))
+    return normalize_runtime_context({"version": 1, "source": raw["source"], "runtime": raw["runtime"]})

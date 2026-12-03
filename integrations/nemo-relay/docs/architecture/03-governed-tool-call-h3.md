@@ -416,7 +416,7 @@ The approval (the writ is the Council's base64 blob, shortened):
 
 Pinned by `test_writ_for_another_command_is_refused_and_never_dispatched`.
 
-[`nemo_relay_nomos/verify.py` · `verify_writ` · lines 221–252](../../nemo_relay_nomos/verify.py#L221-L252)
+[`nemo_relay_nomos/verify.py` · `verify_writ` · lines 225–256](../../nemo_relay_nomos/verify.py#L225-L256)
 
 ```python
 def verify_writ(
@@ -465,7 +465,7 @@ from here a lost response is **unknown** and blocks the conversation rather than
 
 The handler: validate, claim, `dispatching`, dispatch.
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 69–121](../../nemo_relay_nomos/writs.py#L69-L121)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 70–123](../../nemo_relay_nomos/writs.py#L70-L123)
 
 ```python
 async def handle(self, call: WritCall, encoded_writ: str, writ: dict) -> HandlerResult:
@@ -480,6 +480,7 @@ async def handle(self, call: WritCall, encoded_writ: str, writ: dict) -> Handler
                 agent_id=conn.agent_id,
                 council_id=conn.council_id,
                 operation=call.structured.operation,
+                runtime_context=call.runtime_context,
                 writ_id=call.decision_writ_id,
                 dispatch=True,
                 issued_after=call.requested_at,
@@ -580,7 +581,7 @@ whitelist refusal is signed too):
 }
 ```
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._nomos_http` · lines 125–153](../../nemo_relay_nomos/writs.py#L125-L153)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._nomos_http` · lines 127–155](../../nemo_relay_nomos/writs.py#L127-L155)
 
 ```python
     result = await self.executor.execute(encoded_writ, self.s.connection.agent_id)
@@ -630,7 +631,7 @@ except EvidenceError as exc:
 | stdout / stderr | their signed SHA-256 **and** byte counts |
 | `signed_at` | within the writ's lifetime, not in the future |
 
-[`nemo_relay_nomos/verify.py` · `verify_executor_evidence` · lines 346–389](../../nemo_relay_nomos/verify.py#L346-L389)
+[`nemo_relay_nomos/verify.py` · `verify_executor_evidence` · lines 363–406](../../nemo_relay_nomos/verify.py#L363-L406)
 
 ```python
 def verify_executor_evidence(
@@ -814,7 +815,7 @@ the conversation id:
 
 The annotation is split off the result here, so it reaches Relay but never the model:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 980–990](../../nemo_relay_nomos/plugin.py#L980-L990)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 981–991](../../nemo_relay_nomos/plugin.py#L981-L991)
 
 ```python
 @staticmethod

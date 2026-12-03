@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from nemo_relay_plugin import ScopeStackEntry, ScopeStackSnapshot, ScopeType
 
+from nemo_relay_nomos.runtime_context import normalize_runtime_context
 from nemo_relay_nomos.tool_call import (
     TOOL_CALL_CANONICALIZATION,
     TOOL_CALL_KIND,
@@ -135,6 +136,8 @@ def make_tool_call_writ(fields):
         "chairman_risk_level": "low",
         "ledger_entry_hash": "",
     }
+    if request.get("runtime_context") is not None:
+        payload["runtime_context"] = normalize_runtime_context(request["runtime_context"])
     payload_bytes = canonical(payload)
     return {
         "writ_version": 2,

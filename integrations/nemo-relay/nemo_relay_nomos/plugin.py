@@ -733,6 +733,7 @@ class NomosPlugin(WorkerPlugin):
             _continuation(next_),
             requested_at,
             structured,
+            runtime_context=runtime,
         )
         t0 = time.monotonic()
         result = await self.handler.handle(call, decision["writ"], writ)

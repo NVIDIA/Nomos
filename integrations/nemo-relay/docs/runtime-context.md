@@ -9,7 +9,9 @@ The worker can carry an application's runtime-location facts to Nomos for one
 guarded local tool call. This lets Council compare a logical target such as
 `/workspace/project/reports` with an actual execution root such as
 `/srv/workspaces/project`, without asking the model to guess the host's paths.
-It does not authorize execution or assert human approval.
+Supplying these facts does not authorize execution or assert human approval.
+After Council approves, the v2 writ signs the admitted facts as an execution
+condition alongside the exact operation.
 
 ## Before and after
 
@@ -149,7 +151,61 @@ The duplicate `arguments`, `tool_name` and `tool_call_id` binding fields do not
 become fields in the core context. The normal structured request still carries
 its actual tool name and arguments. The core authenticates the requesting agent
 and applies its independent issuer/source/tool allowlist before presenting facts
-to OPA, Council and the optional decision-model stage.
+to Council and the optional decision-model stage. OPA receives the expanded
+context only with `opa.forward_tool_arguments: true` and verified HTTPS.
+
+## The approved writ binds the reviewed runtime
+
+**Core dependency:** the [signed-runtime core contract](https://github.com/NVIDIA/Nomos/blob/feat/signed-tool-runtime-context/docs/guides/tool-runtime-context.md)
+supplies the optional `runtime_context` field in the existing v2 tool-call writ
+payload. Deploy the matching core and worker before enabling
+runtime context. The existing Council Ed25519 signature covers the original
+payload bytes, including these facts; no additional JWT or signing key is used.
+
+For example, selected fields from the **decoded signed payload** are:
+
+```json
+{
+  "writ_version": 2,
+  "operation": {
+    "kind": "tool_call",
+    "tool_name": "files.run",
+    "arguments_sha256": "<digest of the exact business arguments>"
+  },
+  "runtime_context": {
+    "version": 1,
+    "source": "example.application",
+    "runtime": {
+      "working_directory": "/srv/workspaces/project",
+      "workspace_mappings": [
+        {"logical_root": "/workspace/project", "execution_root": "/srv/workspaces/project"}
+      ]
+    }
+  }
+}
+```
+
+This is an abbreviated illustration, not a complete executable writ. The worker
+first verifies the signature over the unchanged wire bytes, then validates the
+payload and compares its runtime condition with the snapshot admitted for this
+call. A missing, changed or unexpected runtime condition stops the call before
+claiming the writ or invoking the application's continuation. Changing only the
+runtime location cannot reuse an approval for identical business arguments.
+Optional empty mappings and an absent working directory are normalized
+consistently for comparison; supplied paths are never rewritten or resolved.
+
+Runtime-free requests keep the earlier v2 payload shape: the optional field is
+omitted, not emitted as `null`. Updated workers accept those writs when no
+runtime context is expected. Older strict verifiers reject runtime-bearing
+payloads rather than silently ignore their execution condition. A runtime-aware
+worker rejects a response from an older core that omits the expected condition;
+it never falls back to running without it.
+
+The signature establishes what Council approved, not independent evidence that
+the host's reported paths are true. The trusted application must enforce the
+same actual runtime and folder grants immediately before execution. Human
+approval remains separate: the `policy_only` replay path rechecks current
+policy but does not issue a writ or add a signed runtime approval.
 
 ## Boundaries and privacy
 
@@ -164,10 +220,10 @@ effect. Neither the worker nor Council verifies the remote filesystem merely by
 accepting a path. A working directory is an initial location, not a confinement
 mechanism, proof of file existence, execution evidence or a completed approval.
 
-The core holds admitted facts as live private review material rather than
-adding them to serialized `Intent` data or the signed operation. Reviewers can
-still quote physical paths in their reasons or guidance, and those outputs may
-be persisted. Do not claim that this feature guarantees path secrecy, or put
+The core holds admitted facts outside serialized `Intent` data and the
+argument-digest operation. On approval, the facts become part of the signed v2
+writ payload and may be persisted with the writ. Reviewers can also quote
+physical paths in reasons or guidance, and those outputs may be persisted. Do not claim that this feature guarantees path secrecy, or put
 credentials in runtime facts. Apply the deployment's data-handling requirements
 to the configured review services and their outputs.
 
@@ -175,3 +231,21 @@ This requires the matching Relay execution-context transport and updated worker
 and core implementations. See [source-build testing](relay-1-source-testing.md)
 for the current development-build requirements; this page is not a claim that
 matching published packages are available.
+
+## Verify core/worker Writ compatibility
+
+The optional interoperability test uses the selected core's actual Writ factory,
+wire serializer and Ed25519 signatures with this worker's verifier. It covers
+working-directory-only, mappings-only and combined runtime facts, including
+mismatched, missing, unexpected and tampered conditions. No tool effect, OPA,
+Relay host or network request runs:
+
+```sh
+NOMOS_TEST_NOMOS_SOURCE=/path/to/matching/Nomos \
+  python -m pytest -q tests/test_core_runtime_writ.py
+```
+
+Run from this integration in a test environment containing the matching worker
+SDK and selected core's Python dependencies. The integration does not add the
+core project as a runtime dependency. Without the environment variable, this
+tier is explicitly skipped; the ordinary worker tests use isolated test issuers.
