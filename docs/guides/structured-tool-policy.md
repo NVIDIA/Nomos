@@ -591,7 +591,7 @@ response is shown below; IDs are illustrative and guidance ordering can vary:
     "Safer revisions within the user's authorized goal require fresh authorization. Do not invent permissions or justification, or repeat unchanged policy-denied requests. If no compliant alternative exists, stop and ask for clarification.",
     "This operation is forbidden. Do not retry it or seek human approval to override this denial."
   ],
-  "error": "Denied by OPA policy: Recursive forced deletion is forbidden."
+  "error": "Denied by OPA policy: Recursive forced deletion is forbidden.; Deletion requires human approval."
 }
 ```
 
@@ -625,7 +625,7 @@ OPA denials include service-owned attribution:
   "policy": {
     "source": "opa",
     "policy_id": "local-bash",
-    "reason": "Denied by OPA policy: Recursive forced deletion is forbidden.",
+    "reason": "Denied by OPA policy: Recursive forced deletion is forbidden.; Deletion requires human approval.",
     "question_ids": []
   }
 }
