@@ -3,12 +3,13 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Host-reported runtime context for tool review
+# Runtime context: review facts and signed execution conditions
 
 An application may show the model a logical workspace while executing a tool
 against a different filesystem root. Nomos can accept an explicit, operator-trusted
 mapping so reviewers can compare the model's declared target with the actual
-operation. The feature is disabled by default.
+operation. When a structured Writ is issued, it also binds the admitted runtime
+context as an execution condition. The feature is disabled by default.
 
 ## Why a mapping matters
 
@@ -132,6 +133,8 @@ Accepted facts are held separately from model-authored intent text. Council
 members see an **Operator-Trusted Host Runtime Resolution** section that explains
 their provenance and limits. OPA receives the facts at `input.intent.runtime_context`;
 the reported working directory also supplies `input.intent.working_directory`.
+These expanded OPA inputs require `opa.forward_tool_arguments: true` and verified
+HTTPS; with forwarding off, OPA retains its existing metadata-only projection.
 If the decision-model stage is enabled, it receives the admitted runtime context
 and working directory too, within its normal redaction and request-size checks.
 
@@ -145,14 +148,107 @@ that a file exists, that execution occurred, that a person approved anything,
 or that a command is confined to its initial working directory. They do not
 override a denial or mandatory human approval.
 
+## Bind the reviewed runtime to the execution grant
+
+Reviewing a reported directory is insufficient if a Writ can later authorize
+execution elsewhere. The structured v2 Writ now includes an optional
+`runtime_context` inside its signed payload. The existing Council Ed25519
+signature covers that field together with the exact operation, recipient,
+Council, expiry and nonce. No host JWT or separate signature format is added.
+
+**Before — operation binding only (selected decoded payload fields):**
+
+```json
+{
+  "writ_version": 2,
+  "operation": {
+    "tool_name": "files.run",
+    "arguments_sha256": "<existing argument digest>"
+  }
+}
+```
+
+**After — the same operation plus signed runtime conditions (selected fields):**
+
+```json
+{
+  "writ_version": 2,
+  "operation": {
+    "tool_name": "files.run",
+    "arguments_sha256": "<same argument digest>"
+  },
+  "runtime_context": {
+    "version": 1,
+    "source": "example.application",
+    "runtime": {
+      "working_directory": "/srv/workspaces/project",
+      "workspace_mappings": [
+        {
+          "logical_root": "/workspace/project",
+          "execution_root": "/srv/workspaces/project"
+        }
+      ]
+    }
+  }
+}
+```
+
+The outer envelope still carries `payload_base64` and the Council's `signature`.
+Base64 is encoding, not encryption. These abbreviated examples illustrate the
+new binding; all other required authorization fields remain present on the wire.
+The factory uses a fresh validated copy of the admitted context, never a
+`runtime_context` value hidden inside model-authored tool arguments.
+
+### Verification before continuation
+
+An updated local worker must:
+
+1. Verify the Council signature over the original payload bytes.
+2. Check the existing exact tool-argument, recipient, Council, expiry and nonce bindings.
+3. Require the signed runtime context to match the fresh host-admitted context
+   for the held call, including its source, directory and workspace mappings.
+4. Reject a missing binding when runtime-bound approval was requested, a changed
+   binding, or an unexpected binding for a call without runtime context.
+5. Only then claim the Writ and call the continuation.
+
+For example, a Writ approved for `/srv/workspaces/project` cannot authorize a
+held call resolved to `/srv/workspaces/other-project`. Omitting optional runtime
+fields uses the same defined defaults in the core and worker; it does not waive
+the comparison.
+
+The host execution boundary must still enforce the directory and mappings it
+actually uses immediately before the effect. The worker compares the signed
+conditions with host-admitted facts; it does not independently observe a remote
+filesystem or prove command confinement. Signing an assertion establishes the
+Council-approved conditions, not independent certification of the host's report.
+
+### Optional context and compatibility
+
+| Call | Writ behavior |
+| --- | --- |
+| Structured call without admitted runtime context | Omit the field entirely, retaining the previous v2 payload bytes. |
+| Structured call with admitted runtime context | Include the full context in the signed v2 payload; require an updated verifier. |
+| Runtime-bound request receives an older Writ without the binding | Updated worker refuses before continuation. |
+| Older strict v2 verifier receives a runtime-bearing Writ | Rejects the unknown field instead of ignoring its conditions. |
+| Legacy command-v1 call | Existing command/cwd signing is unchanged. |
+
+Upgrade the Council and local worker together before enabling runtime-bearing
+calls. Do not strip the context or retry with a weaker Writ to accommodate an
+older component. Worker transport and dispatch enforcement are implemented in
+[the separate Relay worker integration, PR #159](https://github.com/NVIDIA/Nomos/pull/159).
+
+This change applies when a Writ is minted. It does not make an inspection status
+an execution grant or add a Writ to the separate host-approved policy-inspection
+flow. Signed authority for human-approved replay remains a separate contract.
+
 ## Privacy and integration limits
 
-The live runtime facts are private review material: the core does not add them
-to serialized `Intent` data or the signed operation. This is not an assurance
-that paths never enter durable records. Reviewers can quote them in reasons or
-guidance, which may be persisted in the review ledger. Treat runtime paths as
-information disclosed to the configured reviewers and policy services, and
-apply the deployment's logging and data-handling requirements.
+Runtime facts remain outside ordinary serialized `Intent` data and the tool's
+`operation`/argument digest. They are now deliberately included in a signed
+structured Writ when supplied and admitted. Any component storing, transmitting
+or logging that Writ can therefore receive the full paths and mappings.
+Reviewers may also quote them in durable reasons or guidance. Protect Writs and
+review records according to the deployment's data-handling requirements.
 
 Relay transport and worker support are separate integration requirements. Its
 complete per-call `execution_context.data` envelope, including the duplicate

@@ -162,8 +162,9 @@ class Intent(BaseModel):
     # Exact business arguments are needed only while the Council reviews this
     # request. The durable Intent and signed writ carry the derived operation.
     _tool_review_material: ToolCallRequest | None = PrivateAttr(default=None)
-    # Set only after authenticated issuer/source/tool trust checks. Never persist
-    # full host paths as ordinary intent metadata or include them in a writ.
+    # Set only after authenticated issuer/source/tool trust checks. Keep full host
+    # paths out of ordinary Intent metadata; structured Writs bind this context
+    # explicitly as an execution condition when it is present.
     _trusted_runtime_context: ToolRuntimeContext | None = PrivateAttr(default=None)
     # Set only by the council service from its own system one call. The chairman and the
     # read-only fast path read it here, never from agent-reachable fields.

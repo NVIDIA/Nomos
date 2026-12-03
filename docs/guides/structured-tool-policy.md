@@ -413,7 +413,10 @@ admission is independent of the selected OPA profile. See the
 Actual tool arguments remain untrusted request content, not trusted tool
 definitions or policy configuration. The opt-in does not authenticate their
 contents or require a tool catalog. Raw arguments are held for the current
-review and are not added to the durable Intent or signed operation.
+review and are not added to the durable Intent or tool-operation digest. An
+admitted runtime context is separately included in the signed structured Writ as
+an execution condition; protect the Writ's paths and mappings accordingly. See
+[runtime binding and compatibility](tool-runtime-context.md#bind-the-reviewed-runtime-to-the-execution-grant).
 
 OPA can now see those arguments, so protect its transport, access and decision
 logs. Nomos does not control an independently configured OPA server's logging.

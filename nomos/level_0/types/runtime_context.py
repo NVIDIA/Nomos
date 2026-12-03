@@ -89,7 +89,11 @@ class RuntimeLocation(DuplicateSafeJsonModel):
 
 
 class ToolRuntimeContext(DuplicateSafeJsonModel):
-    """Live review context; an operator-trusted assertion, never execution approval."""
+    """Host-reported review facts, also bound as conditions in a structured Writ.
+
+    Admission trusts a configured source; it is not independent certification or
+    execution approval. A verified Writ and host execution checks remain required.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     version: Literal[1]
