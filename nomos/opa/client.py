@@ -337,7 +337,8 @@ def parse_opa_decision(payload: Mapping[str, Any]) -> OPAPolicyDecision:
     if not isinstance(result, Mapping):
         raise OPAEvaluationError("OPA result must be a boolean or object")
 
-    # The explicit outcome is authoritative. Legacy boolean-only policies remain
+    # The explicit outcome takes precedence when interpreting the OPA response.
+    # Legacy boolean-only policies remain
     # usable, but obsolete or contradictory discriminators must fail closed.
     if "policy_decision" in result:
         raise OPAEvaluationError("OPA policy_decision is obsolete; use decision")

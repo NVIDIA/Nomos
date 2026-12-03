@@ -246,7 +246,8 @@ def _labelled_evidence(intent: Intent) -> list[dict[str, str]]:
     return certified + asserted
 
 
-# What the council reviews and a writ covers: System one judges these as written or not at all.
+# Review material must remain unchanged. A structured Writ binds the operation
+# (including its argument digest) and any admitted runtime context separately.
 _REVIEWED_FIELDS = ("command", "operation", "tool_arguments", "runtime_context")
 
 
