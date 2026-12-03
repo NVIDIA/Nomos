@@ -43,10 +43,9 @@ class OPAEvaluationError(RuntimeError):
 
 @dataclass(frozen=True)
 class OPAPolicyDecision:
-    """Normalized OPA policy decision, distinct from authorization API status.
+    """Normalized OPA allow/deny decision, distinct from authorization API status.
 
-    Only an explicit ``decision="requires_human_approval"`` requests a human.
-    Legacy boolean-only policies leave ``decision`` unset and cannot request one.
+    Legacy boolean-only policies leave the explicit ``decision`` unset.
     """
 
     allow: bool
@@ -54,7 +53,7 @@ class OPAPolicyDecision:
     guidance: list[str] = field(default_factory=list)
     decision_id: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
-    decision: Literal["allow", "deny", "requires_human_approval"] | None = None
+    decision: Literal["allow", "deny"] | None = None
 
 
 class OPAHttpClient:
@@ -342,7 +341,7 @@ def parse_opa_decision(payload: Mapping[str, Any]) -> OPAPolicyDecision:
     if "policy_decision" in result:
         raise OPAEvaluationError("OPA policy_decision is obsolete; use decision")
     decision = result.get("decision")
-    if "decision" in result and decision not in ("allow", "deny", "requires_human_approval"):
+    if "decision" in result and decision not in ("allow", "deny"):
         raise OPAEvaluationError("OPA decision is invalid")
     has_allow = "allow" in result or "allowed" in result
     for key in ("allow", "allowed"):
@@ -364,11 +363,7 @@ def parse_opa_decision(payload: Mapping[str, Any]) -> OPAPolicyDecision:
     if isinstance(reason, str) and reason.strip():
         reasons.append(reason.strip())
     if not allow and not reasons:
-        reasons.append(
-            "OPA policy requires human approval"
-            if decision == "requires_human_approval"
-            else "OPA policy denied the intent"
-        )
+        reasons.append("OPA policy denied the intent")
 
     guidance = _string_list(result.get("guidance"))
     metadata = result.get("metadata", {})

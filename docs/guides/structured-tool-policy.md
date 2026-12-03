@@ -3,17 +3,15 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Structured tool policy and human approval
+# Structured tool policy
 
 Nomos can evaluate the actual arguments of an application tool before model
-review. This lets an operator distinguish a forbidden action from an action
-that needs a person's approval. A human approval never overrides a forbidden
-policy decision.
+review. Explicit OPA rules can block prohibited actions; an OPA allow continues
+normal Council review and does not authorize execution by itself.
 
 For the opt-in `local-bash` profile, see the [default command-policy
-table](#default-local-bash-command-rules) for commands that are blocked or require
-human approval. The shipped Council configuration does not enable this profile
-by default.
+table](#default-local-bash-command-rules) for its hard-denial rules. The shipped
+Council configuration does not enable this profile by default.
 
 <a id="structured-tools-versus-legacy-shell-authorization"></a>
 
@@ -140,9 +138,8 @@ commands:
 reason: ""
 ```
 
-The existing deletion rule now sees `rm` even after `ls`, so the entire proposed
-call requires human approval. `echo ready; sudo id` is denied by the existing
-`sudo` rule. Both sides of a conditional list are inspected without predicting
+OPA can inspect `rm` even after `ls`; each command retains its own arguments.
+For example, `echo ready; sudo id` is denied by the existing `sudo` rule. Both sides of a conditional list are inspected without predicting
 exit codes. Quoted or escaped separators stay inside argument data: printing
 `"ready; sudo id"` does not describe an invocation of `sudo`.
 
@@ -159,18 +156,15 @@ reason: "Variable-expansion syntax ($NAME or ${NAME}) cannot be fully analyzed."
 ```
 
 The reason describes the analysis limitation without repeating argument values.
-It does not determine whether a human is required. For `cat "$TARGET"`, OPA
-continues to normal Council review of the full proposed command. For
-`rm "$TARGET"`, the explicit deletion rule requires human approval regardless
-of the variable; replacing it with a literal does not waive that requirement.
-For `rm -rf "$TARGET"`, the known prefix is forbidden. A parsing limitation
+It does not decide policy. For `cat "$TARGET"`, OPA continues to normal Council
+review of the full proposed command. For `rm -rf "$TARGET"`, the known prefix
+is forbidden. A parsing limitation
 never excuses a known prohibition. Malformed quotes, size limits, unsupported
 composition and other syntax limits retain diagnostic explanations.
 
 `fully_parsed` replaces the draft field `supported` as a diagnostic. Neither
-`false` nor a missing completeness flag automatically requests HITL; explicit
-policy rules decide between denial, mandatory human review and further Council
-review. Analysis stops at the first unsupported construct rather than inferring
+`false` nor a missing completeness flag automatically blocks a call; explicit
+policy rules decide between denial and further Council review. Analysis stops at the first unsupported construct rather than inferring
 commands from inside scripts, substitutions or function bodies. Previously proven
 prefix facts remain available. Applications must use the authorization
 response `status`, not explanation text or parse completeness, for routing.
@@ -472,8 +466,8 @@ all match the configured name; `restricted-helper-extra` does not.
 The Council sends this configuration to OPA as
 `input.council.opa_denied_shell_commands`, separately from tool arguments.
 A model-supplied argument cannot replace the configured list. A matching
-prohibition is a hard denial, even if another rule requests human review;
-human approval cannot override it on replay.
+prohibition stops normal authorization before model review. Human approval
+cannot override that denial.
 
 Operators should supply their own reviewed command baseline through deployment
 configuration. The bundled rules and synthetic example are a starting profile,
@@ -494,7 +488,6 @@ after the profile is explicitly enabled and the tool is bound.
 | `sudo` | Forbidden |
 | Login `su`, including `-`, `-l`, combined `-lc`, and `--login` | Forbidden |
 | `chmod` setting numeric mode `777` or `0777` | Forbidden |
-| Other `rm` or `su` | Human approval required |
 | Dispatch wrappers such as `env`, `exec`, `command` or `eval`, and shell inline code such as `bash -lc 'id'` | Continue to Council review unless an explicit rule matches known facts |
 | Unsupported or dynamic shell syntax, including variable expansion and bare `time` | Continue to Council review unless an explicit rule matches known facts |
 | Other literal invocations, including `git status`, `python3 script.py` and `./build/test --list` | Continue to Council review |
@@ -515,7 +508,7 @@ For example, `echo "$TARGET"; sudo id` remains incomplete: the later `sudo`
 is not extracted after that dynamic tail. Quoted script arguments and script
 files are not recursively analyzed. These are analysis limits, not automatic
 human-approval rules. The full proposed command still goes to Council review
-when no explicit denial or human-review rule applies. The character and word
+when no explicit denial applies. The character and word
 limits apply to the whole list, not separately to each command.
 
 The supplied Rego rules make the command-policy decisions. They match the
@@ -525,10 +518,9 @@ conservative name-based policy, not proof that two executables have identical
 behavior. A custom program, wrapper or renamed binary can perform effects its
 name does not reveal; a full path alone does not establish executable trust.
 
-Hard-deny rules take precedence over human-review rules. A proven literal
-executable/option prefix remains evidence for explicit policy rules:
-`rm -rf *` and `rm -rf "$TARGET"` are forbidden even though their targets need
-expansion, while `rm "$TARGET"` requires human approval.
+A proven literal executable/option prefix remains evidence for explicit policy
+rules: `rm -rf *` and `rm -rf "$TARGET"` are forbidden even though their targets
+need expansion. An unresolved target does not waive a known prohibition.
 Completed words survive a later parse error or analysis limit; unfinished words
 are not treated as executable names or options. A retained prefix is never
 sufficient to authorize execution.
@@ -537,15 +529,14 @@ Wrappers and shell inline-code invocations do not automatically require HITL.
 For example, `env sudo id` has outer executable `env`, while
 `bash -lc 'rm -rf output'` has outer executable `bash`. The analyzer does not
 recursively analyze the nested operation, so it cannot claim that the inner
-command was matched against the deny or human-review rules. Council reviews
+command was matched against the deny rules. Council reviews
 the full proposed command. This profile does not establish that arbitrary
 scripts or program effects are safe, and allowing further review does not
 authorize execution.
 
-The bundled mandatory-human rules cover identified `rm` and non-login `su`
-invocations; hard denials take precedence. There is currently no `git push`
-human-review rule in this profile. The table describes the implemented rules,
-not complete coverage of every deployment's required ask/deny list.
+There is currently no `git push`-specific rule in this profile. The table
+describes the implemented rules, not complete coverage of every deployment's
+command restrictions.
 
 Executable spelling is separate from the working directory and filesystem
 grants. The host still validates the actual working directory, permitted paths
@@ -558,49 +549,28 @@ separate controls.
 ## Policy decisions and authorization status
 
 OPA returns a `decision` describing policy. The authorization API returns a
-`status` describing what the application should do next. These are separate
-boundaries: an OPA allow continues normal Council review; it does not authorize
-execution by itself.
+`status` describing the authorization result:
 
 | OPA `decision` | Normal `council_authorize` response | Application action |
 | --- | --- | --- |
 | `allow` | Continue Council review; `approved` with a writ only if authorized. | Execute only after validating the writ. |
 | `deny` | `status: denied`, no writ. | Block; human approval cannot override policy. |
-| `requires_human_approval` | `status: requires_human_approval`, no writ. | Obtain application-owned human approval before proceeding. |
 
 The built-in OPA document also exposes the legacy `allow` boolean (`true` only
 for `decision: allow`). Custom policies can return `decision` alone, a boolean,
 or a legacy boolean-only `allow`/`allowed` object. If both decision and boolean
 are supplied, they must agree. Invalid or contradictory responses are evaluation
-errors. The obsolete `policy_decision` field is rejected rather than translated
-into a human-approval request.
+errors. The obsolete `policy_decision` field is rejected rather than interpreted
+as execution authority.
 
-At the public authorization boundary, **`status` is the sole outcome field**:
-`approved`, `denied`, `requires_human_approval`, `policy_allowed`, or `error`.
-Applications must never infer approval requirements from prose, errors or other
-fields. Only `requires_human_approval` requests a human. Infrastructure failures
-and ordinary Council denials never become approval cards.
+At the public authorization boundary, `status` is the outcome field:
+`approved`, `denied`, or `error`. Applications must not infer permission from
+prose or diagnostic fields. Infrastructure failures and ordinary denials do not
+become requests for a human override.
 
-For example, `rm "$TARGET"` requires a human because of the explicit deletion
-rule, not because the variable is unresolved. Selected response fields are shown
-below with illustrative IDs:
-
-```json
-{
-  "status": "requires_human_approval",
-  "decision_id": "example-human-review",
-  "writ": null,
-  "guidance": [
-    "This operation requires human approval. Do not execute before approval."
-  ],
-  "error": "Human approval required by OPA policy: Deletion requires human approval."
-}
-```
-
-`rm -rf "$TARGET"` is different: the literal `rm -rf` prefix already proves
-this profile's prohibition, even though the target variable is unresolved.
-Hard denial wins over the incomplete analysis. Its response instead looks like
-this (selected fields, illustrative ID and guidance ordering):
+For example, `rm -rf "$TARGET"` is denied because the known prefix proves this
+profile's prohibition, even though the target variable is unresolved. A selected
+response is shown below; IDs are illustrative and guidance ordering can vary:
 
 ```json
 {
@@ -611,66 +581,13 @@ this (selected fields, illustrative ID and guidance ordering):
     "Safer revisions within the user's authorized goal require fresh authorization. Do not invent permissions or justification, or repeat unchanged policy-denied requests. If no compliant alternative exists, stop and ask for clarification.",
     "This operation is forbidden. Do not retry it or seek human approval to override this denial."
   ],
-  "error": "Denied by OPA policy: Recursive forced deletion is forbidden.; Deletion requires human approval."
+  "error": "Denied by OPA policy: Recursive forced deletion is forbidden."
 }
 ```
 
-Denial responses prepend general guidance about fresh authorization for safer
-revisions; a human-required response does not prepend that denial advice.
-Neither response permits execution. These statuses belong to
-`council_authorize`; the separate proposal/workflow API retains its existing
-workflow states and does not provide this host approval protocol.
-
-**Migration:** update consumers to recognize the explicit human-required status
-before enabling this flow. Older clients must continue to execute only explicit
-`approved` responses with valid writs. Do not translate an old service's
-`status: denied` plus a former `policy_decision` field into human approval:
-`denied` remains denied. Update the OPA document and its parser together;
-obsolete discriminator payloads are rejected, while legacy boolean policies
-remain supported.
-
-## Recheck policy after approval
-
-An application with its own approval interface can recheck current policy
-without repeating model review. Here `council.authorize` represents an
-application-owned client wrapper that calls the `council_authorize` MCP tool;
-it is not a new Nomos Python SDK method:
-
-```python
-result = await council.authorize(
-    api_version="v2",
-    council_id="operations",
-    agent_id="example-application",
-    auth_token=agent_token,
-    tool_call=exact_tool_call,
-    policy_only=True,
-)
-```
-
-This is an inspection request, not proof that a person approved anything. It
-authenticates and checks permissions as usual, evaluates OPA and stops before
-Council review or writ minting. A successful inspection returns
-`status: policy_allowed` and no writ. A human-required inspection returns
-`status: requires_human_approval`; a forbidden inspection returns
-`status: denied`. Disabled, undefined or unhealthy OPA returns `status: error`.
-Inspection never returns `approved`. A caller must reject an unexpected
-`approved` response, including one from an older service that ignored
-`policy_only`, rather than treating it as a successful policy recheck.
-
-An integrating worker may continue only after independently verifying an
-application-owned approval bound to the exact final operation, and only when
-current policy allows it or requires that human approval. It must still block
-forbidden actions, missing or invalid approvals, and unavailable policy.
-An inspection response by itself must never authorize a tool effect.
-
-Policy-only requests require enabled, healthy OPA even when ordinary
-authorization is configured to fail open. They never mint a writ and are
-recorded as policy inspection in the existing consolidated review ledger,
-including installations using the legacy review-audit mode. The opt-in
-`local-bash` profile likewise records its pre-review denials and human-review
-requirements in both audit modes, with `request_type: authorize` for ordinary
-authorization requests. These records contain the privacy-minimized operation,
-policy outcome and reason, not fabricated Council votes or authorization.
+A denial does not permit execution. A safer revision requires fresh
+authorization; a person cannot override a hard policy prohibition through an
+ordinary approval card.
 
 ## Validation
 
@@ -690,15 +607,15 @@ remain identical.
 
 ### Explain a policy outcome to the caller
 
-OPA denials and human-approval requirements include service-owned attribution:
+OPA denials include service-owned attribution:
 
 ```json
 {
-  "status": "requires_human_approval",
+  "status": "denied",
   "policy": {
     "source": "opa",
     "policy_id": "local-bash",
-    "reason": "Human approval required by OPA policy: Deletion requires human approval.",
+    "reason": "Denied by OPA policy: Recursive forced deletion is forbidden.",
     "question_ids": []
   }
 }
@@ -708,5 +625,4 @@ The reason comes from the matched Rego rules. `policy_id` identifies the
 configured policy, not an individual rule. This metadata explains the outcome;
 it does not grant permission or replace the top-level `status`. Clients should
 use a generic Nomos label for older responses without attribution, rather than
-infer a source from prose. Decision-model screening uses `source: decision_model`
-and matched question IDs instead of an OPA policy identifier.
+infer a source from prose.

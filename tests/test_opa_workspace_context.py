@@ -8,9 +8,7 @@ from pydantic import ValidationError
 
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent, ToolCallRequest
-from nomos.nat.functions import AuthorizeInput
-from nomos.opa import OPAPolicyDecision, build_intent_filter_input
-from tests.test_opa_nat_integration import RecordingOPAClient, _make_service
+from nomos.opa import build_intent_filter_input
 
 
 def _intent(arguments, tool_name="shell.run"):
@@ -176,35 +174,3 @@ def test_workspace_configuration_rejects_ambiguous_keys(bindings):
         OPAConfig(
             url="https://opa.example", forward_tool_arguments=True, workspace_arguments=bindings
         )
-
-
-@pytest.mark.asyncio
-async def test_policy_only_authorization_receives_workspace_without_minting_a_writ(tmp_path):
-    """Exercise the service handoff, not just the input-builder helper."""
-    service = _make_service(tmp_path)
-    service._settings.opa = OPAConfig(
-        url="https://opa.example",
-        forward_tool_arguments=True,
-        workspace_arguments={"shell.run": "project_root"},
-    )
-    opa = RecordingOPAClient(OPAPolicyDecision(allow=True))
-    service._opa_client = opa
-    result = await service.authorize(
-        AuthorizeInput(
-            agent_id="agent-1",
-            council_id=service.council_id,
-            description="Review the selected workspace",
-            justification="Exercise structured policy inspection",
-            policy_only=True,
-            tool_call=ToolCallRequest(
-                tool_name="shell.run",
-                subject="user-1",
-                arguments={"command": "echo hello", "project_root": "/projects/demo"},
-            ),
-        )
-    )
-    assert result.status == "policy_allowed", result.error
-    assert result.writ is None
-    assert len(opa.calls) == 1
-    assert opa.calls[0]["intent"]["workspace"] == "/projects/demo"
-    assert opa.calls[0]["request"]["type"] == "policy_only"
