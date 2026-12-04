@@ -23,6 +23,16 @@ All keys are prefixed with a configurable namespace (default: `nomos:`).
 |-----|------|-------|-----|-------------|
 | `nomos:nonces:{nonce_hex}` | String | `writ_id` | `expires_at - now + 86400` | Atomic single-use claim (SET NX EX) |
 
+## Host approval consumption
+
+| Key | Type | Value | TTL | Description |
+| --- | --- | --- | --- | --- |
+| `nomos:host_approvals:{approval_key}` | String | Authorization intent ID | None | Atomic `SET NX` claim; the key hashes the authenticated account, source and approval ID. Preserve across restarts/replicas. |
+
+Claims must not expire with the assertion or Writ; otherwise refreshed assertions
+could reuse the same approval. PostgreSQL uses `host_approval_claims` from
+migration `0009_host_approval_claims.sql`, with a unique primary key.
+
 ## Writs
 
 | Key | Type | Value | Description |
@@ -59,4 +69,5 @@ file:delete      — Delete files
 infra:deploy     — Deploy infrastructure
 infra:destroy    — Destroy infrastructure
 tool:write       — Invoke an external application tool
+host_approval:attest — Vouch for verified host human approval; separate from tool permission
 ```

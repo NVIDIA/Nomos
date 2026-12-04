@@ -27,6 +27,7 @@ from nomos.crypto.signer_provider import InMemorySigner, SignerProvider
 from nomos.level_0.crypto.hashing import ContentHasher
 from nomos.level_0.crypto.signing import KeyPair, Signature
 from nomos.level_0.types import Intent
+from nomos.level_0.types.host_approval import HostApprovalAuthorization
 from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_0.types.writ import (
     AuthorizationWrit,
@@ -142,6 +143,7 @@ class WritFactory:
         ledger_entry_hash: str = "",
         working_directory: str = "",
         still_approved: Callable[[], bool] | None = None,
+        authorization_basis: HostApprovalAuthorization | None = None,
     ) -> AuthorizationWrit:
         """
         Mint a new signed writ for an approved intent.
@@ -167,6 +169,10 @@ class WritFactory:
             stored, and again once the writ has been stored. False means the
             approval lapsed while the writ was being signed or stored, and no
             writ is issued.
+        authorization_basis : HostApprovalAuthorization, optional
+            Validated host-approval provenance to bind into the signed structured
+            payload. Its expiry also caps the Writ lifetime. Ordinary Council
+            approvals omit this field and retain their existing serialization.
 
         Returns
         -------
@@ -175,9 +181,18 @@ class WritFactory:
         """
         now = time.time()
         risk = chairman_risk_level.lower()
-        ttl = _TTL_BY_RISK.get(risk, _TTL_BY_RISK["medium"])
+        ttl = float(_TTL_BY_RISK.get(risk, _TTL_BY_RISK["medium"]))
 
+        if authorization_basis is not None:
+            authorization_basis = HostApprovalAuthorization.model_validate(
+                authorization_basis.model_dump(mode="json")
+            )
+            ttl = min(ttl, authorization_basis.expires_at - now)
+            if ttl <= 0:
+                raise WritSigningExpiredError("Host approval assertion expired before signing")
         operation = intent.operation
+        if authorization_basis is not None and operation is None:
+            raise ValueError("host approval authorization requires a structured operation")
         if operation is not None and intent.packaged_files:
             raise ValueError("tool-call writs do not support packaged files")
 
@@ -210,6 +225,8 @@ class WritFactory:
                 runtime_fields["runtime_context"] = ToolRuntimeContext.model_validate(
                     intent._trusted_runtime_context.model_dump(mode="json")
                 )
+            if authorization_basis is not None:
+                runtime_fields["authorization_basis"] = authorization_basis
             payload = ToolCallWritPayload(
                 writ_id=_generate_writ_id(),
                 intent_hash=_compute_intent_hash(intent),
@@ -280,6 +297,10 @@ class WritFactory:
                 )
             except Exception as e:
                 logger.warning("Failed to store writ in durable storage: %s", type(e).__name__)
+                if authorization_basis is not None:
+                    # Delegated grants require a durable authorization record.
+                    # Keep consumption claimed; a partial write is not retried.
+                    raise
 
         if time.time() >= now + ttl:
             # Storing can outlast what was left of the window. The stored

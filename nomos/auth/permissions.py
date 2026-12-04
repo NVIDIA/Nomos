@@ -28,6 +28,7 @@ class PermissionScope(StrEnum):
     INFRA_DEPLOY = "infra:deploy"  # Deploy infrastructure
     INFRA_DESTROY = "infra:destroy"  # Destroy infrastructure
     TOOL_WRITE = "tool:write"  # Invoke an external application tool
+    HOST_APPROVAL_ATTEST = "host_approval:attest"  # Vouch for verified host human approval
 
 
 ALL_PERMISSIONS: tuple[str, ...] = tuple(scope.value for scope in PermissionScope)
