@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$comment": "SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0",
   "title": "NomosHostApproval",
-  "description": "Nomos-owned assertion contract at execution_context.data.host_approval. Valid shape is not proof of human approval; configured source, exact operation, trust, replay and current policy checks remain required.",
+  "description": "Nomos-owned assertion contract at execution_context.data.host_approval. Valid shape is not proof of human approval; configured source, exact operation, trust, replay and a matching signed Council authorization remain required.",
   "type": "object",
   "required": [
     "version",
@@ -27,7 +27,7 @@
       "minLength": 1,
       "maxLength": 256,
       "pattern": "\\S",
-      "description": "Nonblank opaque human-approval identifier consumed by the activation-scoped Nomos replay journal."
+      "description": "Nonblank opaque human-approval identifier bound to both the activation-scoped journal and Council durable consumption."
     },
     "tool_name": {
       "type": "string",

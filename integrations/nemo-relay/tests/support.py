@@ -138,6 +138,16 @@ def make_tool_call_writ(fields):
     }
     if request.get("runtime_context") is not None:
         payload["runtime_context"] = normalize_runtime_context(request["runtime_context"])
+    if fields.get("host_approval") is not None:
+        payload["authorization_basis"] = {
+            **fields["host_approval"],
+            "kind": "host_human_approval",
+            "authenticated_agent_id": fields["agent_id"],
+            "policy_check_id": "inspection-1",
+            "policy_decision": "requires_human_approval",
+        }
+        payload["threshold_used"] = "host_human_approval"
+        payload["expires_at"] = min(now + 30, fields["host_approval"]["expires_at"])
     payload_bytes = canonical(payload)
     return {
         "writ_version": 2,
@@ -202,6 +212,8 @@ class Council:
     def __init__(self, status="approved"):
         self.status, self.calls, self.last_writ = status, [], None
         self.policy_calls = []
+        self.host_approval_calls = []
+        self.host_approval_reply = "approved"
         self.policy_reply = {"status": "policy_allowed"}
         # council_get_public_key: what it answers ("raise" to fail), and each council_id it was asked for.
         self.key_reply, self.key_calls = council_key_reply(), []
@@ -218,7 +230,14 @@ class Council:
             if self.policy_reply == "raise":
                 raise ConnectionError("policy service down")
             return deepcopy(self.policy_reply)
-        self.calls.append(fields)
+        if fields.get("host_approval") is not None:
+            self.host_approval_calls.append(fields)
+            if self.host_approval_reply == "raise":
+                raise ConnectionError("authorization service down")
+            if self.host_approval_reply != "approved":
+                return deepcopy(self.host_approval_reply)
+        else:
+            self.calls.append(fields)
         if self.status == "raise":
             raise ConnectionError("council down")
         if self.status == "denied":

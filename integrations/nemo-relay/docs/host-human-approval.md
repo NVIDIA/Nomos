@@ -12,13 +12,10 @@ when `host_approval` is omitted.
 
 ## Compatibility and release status
 
-This is an opt-in prototype, not a released installation path. The required
-transport is proposed in [NeMo Relay PR #1749](https://github.com/NVIDIA/NeMo-Relay/pull/1749),
-which is not yet a published SDK release. The package and lock now pin the
-matching Relay 1.0 SDK/runtime source revision, and the manifest declares
-`nvidia.nemo.relay.worker.v1` with Relay `>=1.0.0,<1.1`. There is no separate
-worker capability advertisement. The CLI must come from the same revision;
-version strings alone cannot identify stale development builds.
+This opt-in path requires matching core host-approved Writ support. The transport
+was introduced by [NeMo Relay #1826](https://github.com/NVIDIA/NeMo-Relay/pull/1826).
+The package retains its matching Relay 1.0 SDK/runtime source pins and manifest
+protocol `nvidia.nemo.relay.worker.v1`; no new Relay capability is introduced here.
 
 See [Relay 1.0 source-build testing](relay-1-source-testing.md) for prerequisites,
 fresh worker installation and the release gate. Source builds do not establish
@@ -100,26 +97,38 @@ avoids imposing a second, incompatible cross-language hashing format.
 
 For a valid trusted assertion, the plugin skips model-intent and native
 request-origin correlation, then asks the authenticated Council service to
-inspect **current OPA policy** for the exact structured tool and arguments using
-`policy_only = true`. This inspection does not call Council members or mint a
-writ. It requires the new core policy-outcome API and enabled, healthy OPA;
-an older service, disabled policy, malformed response or unavailable service
-blocks execution. Ordinary authorization's fail-open setting cannot authorize
-this replay.
+The worker constructs a short-lived, exact-operation attestation and calls
+`council_authorize(host_approval=...)`. It does **not** set `policy_only`:
+inspection remains separate and never grants execution authority. Council must
+find `host_approval:attest` on the authenticated account in addition to its
+ordinary operation permissions and Council membership. There is no additional
+core tool allowlist or trusted-worker registry.
 
-An explicit `policy_allowed` or `requires_human_approval` response status can proceed,
-because the worker has already verified the host's exact human-approval claim.
-A `denied` status still blocks the call: human approval cannot
-override central policy. Operator trust is checked again after inspection in
-case it expired while waiting. The host must still revalidate its own saved
-approval immediately before execution.
+Council reuses current-policy inspection, admits any runtime context, checks
+applicable deterministic restrictions and consumes the approval ID in shared
+durable storage. Configured decision-model hard-denial screening applies when
+installed. Human approval cannot waive prohibitions, multi-party requirements,
+escalation or additional policy conditions. No Council member votes are invented.
 
-After these checks, the plugin calls the local continuation with the exact held
-business payload. It returns the ordinary `nomos-plugin/v1`
-envelope and preserves the tool's annotation, with
-`authorization_source = "host_human_approval"`. It does not invent a Council
-decision or writ. Results on this path are not added to the Council-certified
-evidence catalog.
+Only an `approved` response with a valid signed structured Writ can proceed. The
+worker compares its signed `authorization_basis` with the exact assertion it
+sent, including account, approval ID, operation and runtime digest, and uses the
+normal recipient/Council, runtime, expiry, signature and nonce checks. A bare
+`policy_allowed`, `requires_human_approval`, missing Writ or ordinary Writ without
+the matching basis stops execution. Older services cannot silently downgrade
+this path.
+
+After verification the ordinary Writ handler calls the remaining chain with the
+held business payload. Results preserve the tool annotation and
+`authorization_source = "host_human_approval"`, and now include the verified
+`writ_id`. When plugin result signing is configured, the existing local-result
+evidence path can certify this result under the verified Writ; it does not
+certify that the worker observed a human click. The model does not receive the
+raw host assertion or a new host-issued JWT.
+
+See the [core request, signed basis, durable consumption and no-JWT rationale](https://github.com/NVIDIA/Nomos/blob/feat/host-approved-writ/docs/guides/host-approved-writ.md).
+The host must still revalidate the saved approval and exact final operation
+immediately before executing the business callback.
 
 An absent context, absent `data`, or valid `data` without `host_approval` leaves
 the ordinary Council path unchanged. A present null or malformed claim, malformed
@@ -128,14 +137,16 @@ envelope, or legacy flat `execution_context.host_approval` fails closed with
 assertions also fail closed.
 Putting an assertion in model tool arguments grants nothing.
 
-A separate journal is scoped to the configured source and subject and keyed by
+Council consumption prevents duplicate Writ issuance across replicas and worker
+restarts. Claims do not expire with the assertion; retain the shared durable
+records. A separate local journal is scoped to the configured source and subject and keyed by
 approval ID. A repeated identical approval returns `host_approval_replayed` with
 `execution_status = "not_executed"`; it does not invoke the tool again or pretend
 that this invocation executed a cached result. Reusing an ID with a changed held
 payload is a conflict. A cancellation or uncertain callback outcome prevents
 automatic retry and requires reconciliation.
 
-A policy failure also closes that journal attempt without dispatch. Retrying
+An authorization failure also closes that journal attempt without dispatch. Retrying
 requires a fresh host approval ID; the worker does not retry automatically or
 turn a service outage into a request for human approval.
 

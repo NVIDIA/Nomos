@@ -42,7 +42,7 @@ from .llm_request import (
 )
 from .native_context import ChatStreamCalls, NativeContextError, agent_identity, tool_calls
 from .nomos_client import Council, Executor, HttpExecutor, McpCouncil
-from .policy import permits_host_approved_replay, policy_result
+from .policy import policy_result
 from .records import catalog_entry, citation, integrity_ok, plugin_record, response
 from .repository import EvidenceStore, StoreError, Turn
 from .runtime_context import RuntimeContextError, runtime_context
@@ -445,20 +445,18 @@ class NomosPlugin(WorkerPlugin):
     async def _host_approved(
         self, ctx: Any, next_: Any, trace: dict, arguments: dict, context: dict, runtime: dict | None = None
     ) -> tuple[dict, Any]:
-        """Validate operator-trusted host approval, journal it, then call the continuation.
+        """Attest locally validated host approval; execute only a matching signed Writ.
 
-        The host authenticates the approver and enforces expiry and mandatory
-        policy. This path verifies the configured assertion and exact held
-        arguments, then rechecks central OPA policy without asking Council
-        members or manufacturing a writ. Human approval cannot override a
-        current hard denial; policy/service failures remain closed.
-        The journal prevents reuse within its configured activation/retention
-        scope, not across worker restarts or replicated workers.
+        The host authenticates the person and checks its saved record. Council
+        separately authorizes this worker account to attest that contract. A
+        policy-inspection response can no longer dispatch a tool by itself.
+        Normal Writ verification, runtime checks and nonce claims are reused.
         """
         s, store = self.settings, self.store
         try:
             identity = approval_id(context, ctx.tool_name, arguments, s)
             check_trust(s.trust.as_dict())
+            structured = StructuredToolCall.build(ctx.tool_name, arguments, s.tool_call.subject)
         except HostApprovalError as exc:
             return response(
                 str(exc), message="The host approval is unavailable or does not match this operation."
@@ -472,7 +470,17 @@ class NomosPlugin(WorkerPlugin):
         trace["authorization_source"] = "host_human_approval"
         try:
             previous = store.begin(
-                conversation, identity, sha256_hex(canonical({"tool": ctx.tool_name, "args": arguments}))
+                conversation,
+                identity,
+                sha256_hex(
+                    canonical(
+                        {
+                            "tool": ctx.tool_name,
+                            "args": structured.arguments,
+                            "runtime": runtime,
+                        }
+                    )
+                ),
             )
             if previous is not None:
                 return response(
@@ -481,93 +489,76 @@ class NomosPlugin(WorkerPlugin):
                     prior_execution_status=previous["execution_status"],
                     message="This host approval was already consumed; no new call was dispatched.",
                 ), None
-            refusal, policy_inspection = await self._host_approval_policy(ctx, arguments, runtime)
-            trace["policy"] = policy_inspection
-            if refusal is not None:
-                store.finish(conversation, identity, refusal)
-                return refusal, None
+            requested_at = time.time()
+            assertion = {
+                "version": 1,
+                "source": s.host_approval.source,
+                "approval_id": identity,
+                "operation": structured.operation,
+                "runtime_context_sha256": sha256_hex(canonical(runtime)) if runtime is not None else None,
+                "attested_at": requested_at,
+                "expires_at": min(requested_at + 60, s.trust.valid_until),
+            }
             try:
-                # Remote policy inspection may have outlasted the operator's
-                # trust window. The host's own approval check is independent.
-                check_trust(s.trust.as_dict())
-            except EvidenceError as exc:
-                out = response(str(exc), message=TRUST_MESSAGES[str(exc)])
-                store.finish(conversation, identity, out)
-                return out, None
-            store.dispatch(conversation, identity)
-            try:
-                inner = await next_.call(arguments)
-                output = inner.result
-                if len(canonical(output)) > s.limits.max_result_bytes:
-                    raise ValueError("host-approved result exceeds the configured bound")
-            except asyncio.CancelledError:
-                # Leave dispatching in the journal: its outcome cannot be established.
-                raise
+                decision = await self._council.authorize(
+                    api_version="v2",
+                    agent_id=s.connection.agent_id,
+                    auth_token=s.connection.auth_token,
+                    council_id=s.connection.council_id,
+                    tool_call=structured.authorization(runtime),
+                    host_approval=assertion,
+                    description="Authorize the exact host-approved tool operation",
+                    justification="The trusted host verified saved human approval for this operation",
+                    target_resource=ctx.tool_name,
+                )
+                if not isinstance(decision, dict):
+                    raise ValueError("authorization response is not an object")
+                if decision.get("status") == "denied":
+                    out = response(
+                        "denied", council=_kept_council_response(decision), message=_render_denial(decision)
+                    )
+                    store.finish(conversation, identity, out)
+                    return out, None
+                if decision.get("status") != "approved":
+                    raise ValueError("authorization did not return a signed grant")
+                writ = decode_tool_call_writ(decision.get("writ"))
             except Exception:
                 out = response(
-                    "execution_unknown",
-                    execution="unknown",
-                    authorization_source="host_human_approval",
-                    message="The host-approved call's outcome is unknown. Do not retry; reconcile it first.",
+                    "policy_unavailable",
+                    message="A signed host-approved authorization could not be obtained. Nothing ran.",
                 )
                 store.finish(conversation, identity, out)
                 return out, None
-            out = response(
-                "executed",
-                execution="executed",
-                authorization_source="host_human_approval",
-                policy=policy_inspection,
-                output=output,
+            call = WritCall(
+                tool_name=ctx.tool_name,
+                tool_call_id=ctx.tool_call_id or identity,
+                arguments=structured.arguments,
+                command=None,
+                policy=s.policy(ctx.tool_name),
+                decision_writ_id=decision.get("writ_id"),
+                conversation=conversation,
+                next_=_continuation(next_),
+                requested_at=requested_at,
+                structured=structured,
+                runtime_context=runtime,
+                host_approval=assertion,
+                journal_id=identity,
             )
-            store.finish(conversation, identity, out)
-            return out, inner.annotation
+            result = await self.handler.handle(call, decision["writ"], writ)
+            out = {**result.response, "authorization_source": "host_human_approval"}
+            if result.authorization_basis is not None:
+                basis = result.authorization_basis
+                out["policy"] = {
+                    "status": "policy_allowed"
+                    if basis["policy_decision"] == "allow"
+                    else "requires_human_approval",
+                    "decision_id": basis["policy_check_id"],
+                }
+                trace["policy"] = out["policy"]
+            store.finish(conversation, identity, out, result.record)
+            return out, result.annotation
         finally:
             self._busy.discard(conversation)
-
-    async def _host_approval_policy(
-        self, ctx: Any, arguments: dict, runtime: dict | None = None
-    ) -> tuple[dict | None, dict]:
-        """Inspect current policy for the exact replay, without a model snapshot.
-
-        Reuse the authenticated authorization API in its explicit policy-only
-        mode. That mode never mints a writ or calls Council members. Requiring
-        the new response discriminator makes an older/disabled policy service
-        fail closed rather than accidentally accepting a legacy approval.
-        """
-        s = self.settings
-        try:
-            structured = StructuredToolCall.build(ctx.tool_name, arguments, s.tool_call.subject)
-            decision = await self._council.authorize(
-                api_version="v2",
-                agent_id=s.connection.agent_id,
-                auth_token=s.connection.auth_token,
-                council_id=s.connection.council_id,
-                tool_call=structured.authorization(runtime),
-                policy_only=True,
-                description="Inspect policy for an exact host-approved tool operation",
-                target_resource=ctx.tool_name,
-            )
-            if not isinstance(decision, dict):
-                raise ValueError("policy response is not an object")
-        except Exception:  # noqa: BLE001 — inspection failures cannot authorize execution
-            decision = {"status": "error"}
-        identity = decision.get("decision_id")
-        inspection = {
-            "status": decision.get("status")
-            if decision.get("status") in ("policy_allowed", "denied", "requires_human_approval", "error")
-            else "error",
-            "decision_id": bounded(identity, 256) if isinstance(identity, str) else "",
-        }
-        if permits_host_approved_replay(decision):
-            return None, inspection
-        if decision.get("status") == "denied":
-            return response(
-                "denied", council=_kept_council_response(decision), message=_render_denial(decision)
-            ), inspection
-        return response(
-            "policy_unavailable",
-            message="Current central policy could not be verified. Nothing ran; human approval cannot bypass this check.",
-        ), inspection
 
     async def _in_conversation(
         self, ctx: Any, next_: Any, trace: dict, turn: Turn, arguments: dict, runtime: dict | None = None
