@@ -77,7 +77,7 @@ system_one:
     # default_action: deny # This is the default even when omitted.
     rules:
       package_installation:
-        threshold: 0.90
+        threshold: 0.80
         action: requires_human_approval
       outside_workspace_access:
         threshold: 0.70
@@ -98,8 +98,9 @@ chairman:
   # Retain the deployment’s existing chairman backend and voting settings.
 ```
 
-**The example’s thresholds (0.70 for workspace access, 0.85 for sensitive-path
-access, and 0.90 for the other rules) are illustrative, not calibrated defaults.** Each
+**The example’s thresholds (0.80 for installation, 0.70 for workspace access,
+0.85 for sensitive-path access, and 0.90 for credential disclosure) are
+illustrative, not calibrated defaults.** Each
 configured rule requires an explicit threshold in `[0, 1]`. Evaluate false
 positives, missed violations, ambiguous inputs, latency, and model outages before
 choosing deployment thresholds. Changing a model or question wording requires
@@ -108,7 +109,10 @@ for endpoint, model-version, and private API-key settings.
 
 The installation question asks about the result of executing the proposed
 command, including nested commands. Printing installation instructions is not
-itself an installation. Its screening threshold remains `0.90` in this example.
+itself an installation. Its screening threshold is `0.80` in this example.
+This does not guarantee mandatory approval for every installation: a score of
+`0.50` would still continue to Council, whose general safety review is not
+automatically an installation-specific human-approval requirement.
 
 The workspace question uses the actual `tool_arguments.command`, resolves
 relative paths against the trusted runtime working directory, and compares
@@ -118,11 +122,16 @@ A screening score of `0.70` or higher requests human approval in this example;
 a lower score still proceeds to Council because both fast paths are disabled.
 The score is a model assessment, not proof of filesystem confinement.
 
-The [frozen 20-case model diagnostic](../../experiments/decision-model-screening/2026-12-01/README.md)
-records all scores and exact inputs for these selected questions and thresholds.
+The [frozen model diagnostic](../../experiments/decision-model-screening/2026-12-01/README.md)
+retains its original `0.90` installation threshold and exact inputs and scores.
 Nemotron matched 16/16 expected screening routes; Jev matched 15/16, missing the
-installation threshold on `npm ci`. This exploratory set informed the selected
-wording and thresholds; it is not independent calibration or rollout validation.
+installation threshold on `npm ci`. A separate
+[offline threshold comparison](../../experiments/decision-model-screening/2026-12-01/REPRODUCE.md#compare-new-thresholds-with-frozen-scores)
+applies the new `0.80` example to those saved scores: Jev's `0.82` npm case now
+requires human approval, and no other selected case changes route. Nemotron's
+printed-installation control remains below threshold at `0.7549`. This is
+retrospective threshold selection on the same cases, not a new model run,
+independent calibration or rollout validation. The original evidence is unchanged.
 
 ## One catalog, shared answers
 
