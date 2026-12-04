@@ -120,6 +120,15 @@ older rules that inspect only `intent.command` do not inspect the nested command
 The argument digest binds the reviewed arguments to a signed writ; it does not
 tell policy what the command means.
 
+**Asserted input:** The caller supplied the command and `cwd`. Nomos validates
+the arguments and derives `shell_analysis` from the command text. These facts
+describe the proposal; they do not prove that `/bin/echo` is a trusted executable,
+that execution will actually use `/workspace/project`, or that the process is
+confined there. A projected `workspace` is also a caller assertion, not proof
+of an enforced filesystem boundary. The execution integration must enforce the
+applicable authorization and runtime limits. These are not **Certified**
+observations of what ran or what happened.
+
 `fully_parsed` means the analyzer can describe the entire command's **syntax**
 within its grammar and resource limits, not that
 the executable is trusted or the operation is approved. Each command fact keeps
@@ -362,6 +371,10 @@ producer. Upgrade and roll back Council and its bundled OPA policy together;
 mixed-version operation is unsupported. An older policy may ignore newer
 compatibility metadata. Keep expanded forwarding disabled for profiles that do
 not need it.
+
+`policy_id` names the selected configuration; it does not attest which policy
+OPA has loaded. The same identifier can remain present across policy revisions,
+so it is not enough to verify a rollout.
 
 See the [OPA input builder](../../nomos/opa/client.py) and the
 [bundled Rego rules](../../policies/intent_filter.rego) for the implementation.
@@ -746,8 +759,25 @@ OPA denials include service-owned attribution:
 }
 ```
 
-The reason comes from the matched Rego rules. `policy_id` identifies the
-configured policy, not an individual rule. This metadata explains the outcome;
-it does not grant permission or replace the top-level `status`. Clients should
-use a generic Nomos label for older responses without attribution, rather than
-infer a source from prose.
+**Asserted response:** Nomos reports that OPA denied the proposal and supplies
+the matched policy's explanation. `policy_id: local-bash` identifies the
+configured policy selection, not an individual rule or a verified fingerprint
+of the Rego policy actually loaded by OPA. `status`, `policy`, `opa_evaluation`
+and guidance are unsigned service assertions for routing and explanation;
+they are not execution permits. Callers must honor `status: denied`. Verified
+HTTPS authenticates the peer on that connection; it does not separately sign
+these response fields.
+
+**Signed authorization:** When Nomos approves an operation, a verified Council
+Writ authorizes only the operation and limits covered by its signature. It does
+not prove execution occurred. The execution integration must verify the Writ
+and its match to the operation before dispatch.
+
+**Certified executor evidence:** A separately verified executor record
+establishes what the registered executor attested about the bound operation and
+result. An ordinary API response or an agent's description of what happened is
+not Certified executor evidence. Signing an audit record authenticates what was
+recorded; it does not turn embedded assertions into Certified observations.
+
+Clients should use a generic Nomos label for older responses without
+attribution, rather than infer a source from prose.
