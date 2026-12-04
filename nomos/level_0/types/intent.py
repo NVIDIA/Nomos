@@ -166,6 +166,10 @@ class Intent(BaseModel):
     # request for response/audit consistency, including cancellation cleanup;
     # never serialize them as agent-supplied Intent or signed authority fields.
     _opa_evaluation: OPAEvaluationSummary | None = PrivateAttr(default=None)
+    # Council derives this from the exact shell analysis sent to OPA. None
+    # means no analysis was available; False means it was incomplete. This is
+    # a routing condition, never an agent assertion or an execution grant.
+    _opa_shell_analysis_complete: bool | None = PrivateAttr(default=None)
     # Set only by the council service from its own system one call. The chairman and the
     # read-only fast path read it here, never from agent-reachable fields.
     _attestation: AttestationVector | None = PrivateAttr(default=None)
