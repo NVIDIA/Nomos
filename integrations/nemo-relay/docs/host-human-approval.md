@@ -194,6 +194,17 @@ then update the worker and consuming application before enabling this draft
 feature; a mixed-version deployment may refuse operations rather than silently
 selecting a different review route.
 
+With result signing enabled, successful host-approved calls also retain certified
+result evidence in the same bounded store as ordinary governed calls. Retained
+results count toward `limits.max_records`, `limits.max_storage_bytes` and
+`limits.conversation_share_percent` until `limits.retention_seconds` expires.
+A backlog can therefore refuse later approvals in the same host source/subject
+scope or other governed calls on that worker with `storage_quota_exceeded`.
+Capacity is reserved before requesting authorization, so accepted calls retain
+room for their outcome. Without result signing, no certified result records are created; journal and
+native-binding accounting still applies. This feature does not bypass those
+limits or silently discard evidence to admit another call.
+
 The journal is bounded by the existing retention and quota settings and lives
 only for the worker activation. It is not durable or distributed exactly-once
 execution. The application's durable approval consumption and effect ledger

@@ -28,12 +28,15 @@ class DurableClaims:
 
     def __init__(self):
         self.keys = set()
+        self.attempts = []
         self.writs = {}
 
     async def claim_host_approval(self, key, intent_id):
         if key in self.keys:
+            self.attempts.append((key, False))
             return False
         self.keys.add(key)
+        self.attempts.append((key, True))
         return True
 
     async def close(self):
@@ -125,7 +128,12 @@ async def test_actual_signed_grant_is_required_for_continuation(
             # rejects the same approval ID through the shared durable claim.
             fresh, _, _, _ = setup(config=cfg, council=CouncilClient())
             replay = Next()
-            await fresh.h3(host_context(call_id="another-provider-call"), replay)
+            replay_result = await fresh.h3(host_context(), replay)
             assert not replay.calls
+            assert replay_result.result["status"] == "policy_unavailable"
+            claims = service._durable_store.attempts
+            assert len(claims) == 2
+            assert claims == [(claims[0][0], True), (claims[0][0], False)]
+            assert len(service._durable_store.writs) == 1
     finally:
         await service.aclose()

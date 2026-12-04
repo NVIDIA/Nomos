@@ -4,6 +4,8 @@
 """Host assertions are accepted only under explicit operator trust."""
 
 import asyncio
+import base64
+import json
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -408,6 +410,11 @@ async def test_uncertain_host_dispatch_blocks_replay_and_further_approvals(setup
     result = await plugin.h3(context(), FailingContinuation())
     assert result.result["status"] == "execution_unknown"
     assert result.result["execution_status"] == "unknown"
+    assert (
+        result.result["writ_id"]
+        == json.loads(base64.b64decode(council.last_writ["payload_base64"]))["writ_id"]
+    )
+    assert result.result["evidence_status"] == "unavailable"
     assert "private callback detail" not in str(result.result)
     later = Next()
     repeated = await plugin.h3(context(), later)
@@ -547,3 +554,43 @@ async def test_invalid_host_approved_grant_never_dispatches(setup, change):
     outcome = await plugin.h3(context(), nxt)
     assert outcome.result["execution_status"] == "not_executed"
     assert not nxt.calls
+
+
+async def test_host_approval_rejects_oversized_integer_before_journaling_or_authorization(setup):
+    plugin, council, _, _ = setup(config=config())
+    arguments = {**ARGS, "count": 10**640}
+    nxt = Next()
+    result = await plugin.h3(context(arguments, proof(arguments)), nxt)
+    assert result.result["status"] == "tool_integer_too_large"
+    assert result.result["execution_status"] == "not_executed"
+    assert not nxt.calls and not council.host_approval_calls
+    # Rejection must not consume the approval or poison the host scope.
+    accepted = await plugin.h3(context(), nxt)
+    assert accepted.result["status"] == "executed" and nxt.calls == [ARGS]
+
+
+@pytest.mark.parametrize("fetch_fails", [False, True])
+async def test_first_host_approval_loads_council_key_before_consuming_approval(setup, fetch_fails):
+    from support import council_key_reply
+
+    cfg = config()
+    cfg["trust"].pop("council_public_key_hex")
+    cfg["trust"]["council_public_key_source"] = "council"
+    plugin, council, _, _ = setup(config=cfg)
+    if fetch_fails:
+        council.key_reply = "raise"
+    nxt = Next()
+    result = await plugin.h3(context(), nxt)
+    assert council.key_calls == ["council"]
+    if fetch_fails:
+        assert result.result["status"] == "council_key_unavailable"
+        assert result.result["execution_status"] == "not_executed"
+        assert not council.host_approval_calls and not nxt.calls
+        council.key_reply = council_key_reply()
+        result = await plugin.h3(context(), nxt)
+    assert result.result["status"] == "executed" and nxt.calls == [ARGS]
+    assert len(council.host_approval_calls) == 1
+    # Once initialized, subsequent distinct approvals use the pinned activation key.
+    calls = len(council.key_calls)
+    await plugin.h3(context(assertion=proof(approval_id="another-approval")), Next())
+    assert len(council.key_calls) == calls

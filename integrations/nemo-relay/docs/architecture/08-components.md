@@ -253,7 +253,7 @@ async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
 
 Then, within the conversation, from the journal to the writ handler:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 563–738](../../nemo_relay_nomos/plugin.py#L563-L738)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 569–744](../../nemo_relay_nomos/plugin.py#L569-L744)
 
 ```python
 async def _in_conversation(

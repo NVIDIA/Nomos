@@ -457,12 +457,18 @@ class NomosPlugin(WorkerPlugin):
             identity = approval_id(context, ctx.tool_name, arguments, s)
             check_trust(s.trust.as_dict())
             structured = StructuredToolCall.build(ctx.tool_name, arguments, s.tool_call.subject)
+            # Acquire verification material before consuming any local or Council approval claim.
+            await self._council_key()
         except HostApprovalError as exc:
             return response(
                 str(exc), message="The host approval is unavailable or does not match this operation."
             ), None
         except EvidenceError as exc:
             return response(str(exc), message=TRUST_MESSAGES[str(exc)]), None
+        except ValueError as exc:
+            status = str(exc) if str(exc) in STRUCTURED_REFUSALS else "invalid_arguments"
+            return response(status, message=STRUCTURED_REFUSALS[status]), None
+        s = self.settings  # Key discovery replaces the immutable settings and Writ handler.
         conversation = store.host_approval_scope(s.host_approval.source, s.tool_call.subject)
         if conversation in self._busy:
             return response("session_busy", message="Serialize tool calls; this call was not run."), None

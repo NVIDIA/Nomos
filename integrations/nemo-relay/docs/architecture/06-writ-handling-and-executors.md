@@ -124,7 +124,7 @@ async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
         raise
     except Exception as exc:
         if call.host_approval is not None:
-            return self._unknown_host_result()
+            return self._unknown_host_result(writ["writ_id"])
         content = {"status": "failed", "error": bounded(f"{type(exc).__name__}: {exc}", 2048)}
     else:
         output = getattr(result, "result", result)
@@ -133,12 +133,12 @@ async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
             encoded = canonical(output)
         except (TypeError, ValueError):  # not JSON: its repr, bounded the same way
             if call.host_approval is not None:
-                return self._unknown_host_result()
+                return self._unknown_host_result(writ["writ_id"])
             output = repr(output)
             encoded = canonical(output)
         if len(encoded) > self.s.limits.max_result_bytes:
             if call.host_approval is not None:
-                return self._unknown_host_result()
+                return self._unknown_host_result(writ["writ_id"])
             output = bounded(encoded.decode("utf-8", "replace"), self.s.limits.max_output_chars)
         content = {"status": "executed", "output": output}
     executed = content["status"] == "executed"
