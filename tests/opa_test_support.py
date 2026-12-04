@@ -75,6 +75,14 @@ def evaluate_shell_policy(
     )
     if analysis_override is not None:
         document["intent"]["shell_analysis"] = analysis_override
+    return evaluate_policy_input(document)
+
+
+def evaluate_policy_input(document):
+    """Evaluate an actual OPA-client input against the bundled Rego policy."""
+    binary = os.environ.get("NOMOS_TEST_OPA_BINARY")
+    if not binary:
+        pytest.skip("Set NOMOS_TEST_OPA_BINARY to run the actual Rego engine")
     policy = Path(__file__).resolve().parents[1] / "policies" / "intent_filter.rego"
     completed = subprocess.run(
         [

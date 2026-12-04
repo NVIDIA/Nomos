@@ -569,6 +569,32 @@ detect every prohibited effect inside an arbitrary program; runtime isolation
 and host environment integrity, including inherited shell functions, remain
 separate controls.
 
+### Shell analysis and approval fast paths
+
+An OPA allow means the policy allowed the input it received. A retained command
+prefix is not enough to qualify a bound shell tool for either System One approval
+fast path. The Council service retains completeness from the exact input it
+built for OPA, separately from agent metadata and OPA response metadata.
+
+| Structured tool call | Read-only and mutation fast paths |
+| --- | --- |
+| Tool has a configured `opa.shell_tool_arguments` binding; analysis is `fully_parsed: true` | May qualify only if every other fast-path condition passes. |
+| Bound tool; analysis is incomplete, missing or malformed | Neither shortcut can approve. Continue ordinary Council review, even when mutation fast-path refusal is configured. |
+| Tool has no shell binding | Keep the existing fast-path conditions; no shell analysis is expected. |
+
+For example, `cat "$REPORT_PATH"` is incomplete because the variable is not
+resolved. OPA can allow further review when no explicit prohibition matches,
+but even favorable decision-model scores cannot skip Council review. This adds
+no automatic denial or human-approval rule. A known prohibition still stops the
+operation before model review.
+
+This check applies under any policy profile when a structured shell binding is
+configured. Legacy shell requests retain their existing routing. The analysis
+state stays private to the live review and survives internal Intent copies; it
+is not accepted from callers, serialized as intent metadata, or returned as
+signed execution authority. Complete parsing describes syntax, not script
+behavior, executable identity or filesystem confinement.
+
 ## Policy decisions and authorization status
 
 OPA returns a `decision` describing policy. The authorization API returns a
