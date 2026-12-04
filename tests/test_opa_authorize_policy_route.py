@@ -64,7 +64,7 @@ def _service(tmp_path, monkeypatch, mode):
                 url="https://opa.example",
                 policy_id="local-bash",
                 forward_tool_arguments=True,
-                shell_tool_arguments={"shell.run": "command"},
+                shell_command_arguments={"shell.run": "command"},
                 denied_shell_commands=["restricted-helper"],
             ),
             system_one=SystemOneConfig(

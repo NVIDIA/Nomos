@@ -382,8 +382,8 @@ def test_shipped_yaml_preserves_enabled_unanimous_mode_and_all_parsed_values(rel
     canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     digest = hashlib.sha256(canonical.encode()).hexdigest()
     # Public pinned YAML semantic SHA-256, not a credential; retain the full literal.
-    # Re-pinned for the explicit empty OPA shell-command binding map.
-    expected = "e84cddad9e0b09ea0496eec5de8dc6080ff459748afbbfc1bb1a0acd8d241846"  # pragma: allowlist secret  # noqa: E501
+    # Re-pinned for the renamed OPA shell_command_arguments binding map.
+    expected = "874ebe786f48563b6e3b2d4e1562e58c7ee1c575d5daaeaa4a161f3bcc088f2f"  # pragma: allowlist secret  # noqa: E501
     assert digest == expected, (
         f"given={relative_path!r}: all parsed release-template values must match pinned base; "
         f"expected semantic SHA-256 {expected}, got {digest}"

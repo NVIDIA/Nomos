@@ -217,7 +217,7 @@ mapping is `{}`, so no tools are
 mapped automatically. Keys are literal, not glob patterns or dotted lookups.
 For example, `scope.root` selects a top-level property named `scope.root`.
 The mapping applies under every policy profile, independently of
-`shell_tool_arguments`; it does not select a policy or guard additional tools.
+`shell_command_arguments`; it does not select a policy or guard additional tools.
 
 **With forwarding enabled, before mapping**, OPA sees the host's original arguments only:
 
@@ -504,13 +504,16 @@ opa:
   url: https://opa:8181
   forward_tool_arguments: true
   policy_id: local-bash
-  shell_tool_arguments:
+  shell_command_arguments:
     shell.run: command
   denied_shell_commands:
     - restricted-helper
 ```
 
 Configure the HTTPS listener and CA/client settings using the [mTLS guide](../mtls.md).
+Earlier draft configurations used `shell_tool_arguments`; rename that key to
+`shell_command_arguments`. The old name is rejected at startup rather than
+silently leaving a tool without shell analysis.
 The shipped `COUNCIL_OPA_FORWARD_TOOL_ARGUMENTS` environment setting defaults to
 `false`; enable it only together with the corresponding HTTPS deployment.
 An empty binding map, forwarding off or an HTTP URL is rejected for this profile. Unbound tools continue
@@ -637,7 +640,7 @@ built for OPA, separately from agent metadata and OPA response metadata.
 
 | Structured tool call | Read-only and mutation fast paths |
 | --- | --- |
-| Tool has a configured `opa.shell_tool_arguments` binding; analysis is `fully_parsed: true` | May qualify only if every other fast-path condition passes. |
+| Tool has a configured `opa.shell_command_arguments` binding; analysis is `fully_parsed: true` | May qualify only if every other fast-path condition passes. |
 | Bound tool; analysis is incomplete, missing or malformed | Neither shortcut can approve. Continue ordinary Council review, even when mutation fast-path refusal is configured. |
 | Tool has no shell binding | Keep the existing fast-path conditions; no shell analysis is expected. |
 

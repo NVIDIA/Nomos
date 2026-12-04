@@ -2075,7 +2075,7 @@ class CouncilService:
             # legacy shell requests keep their existing fast-path conditions.
             "shell_analysis_ready": (
                 intent.operation is None
-                or intent.operation.tool_name not in self._settings.opa.shell_tool_arguments
+                or intent.operation.tool_name not in self._settings.opa.shell_command_arguments
                 or intent._opa_shell_analysis_complete is True
             ),
             "policy_allows": policy_allows,

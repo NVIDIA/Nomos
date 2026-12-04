@@ -67,7 +67,7 @@ def evaluate_shell_policy(
         url="https://opa.example",
         forward_tool_arguments=True,
         policy_id=profile,
-        shell_tool_arguments={"shell.run": "command"},
+        shell_command_arguments={"shell.run": "command"},
         denied_shell_commands=list(denied_commands),
     )
     document = build_intent_filter_input(
