@@ -24,7 +24,7 @@ def test_shipped_opa_arguments_and_prohibitions_are_opt_in(relative_path):
     document = yaml.safe_load((root / relative_path).read_text(encoding="utf-8"))
     opa = document["opa"]
     assert opa["denied_shell_commands"] == []
-    assert opa["shell_tool_arguments"] == {}
+    assert opa["shell_command_arguments"] == {}
     assert opa["workspace_arguments"] == {}
     assert opa["forward_tool_arguments"] == "${COUNCIL_OPA_FORWARD_TOOL_ARGUMENTS:-false}"
 
@@ -104,7 +104,7 @@ def test_both_input_shapes_copy_operator_prohibitions(structured):
         url="https://opa.example",
         policy_id="local-bash",
         forward_tool_arguments=True,
-        shell_tool_arguments={"shell.run": "command"},
+        shell_command_arguments={"shell.run": "command"},
         denied_shell_commands=["zeta-tool", "demo-tool"],
     )
     intent = _intent(arguments={"command": "echo hello"} if structured else None)
@@ -129,7 +129,7 @@ def test_local_bash_input_includes_empty_operator_prohibitions():
         url="https://opa.example",
         policy_id="local-bash",
         forward_tool_arguments=True,
-        shell_tool_arguments={"shell.run": "command"},
+        shell_command_arguments={"shell.run": "command"},
     )
     intent = _intent(arguments={"command": "echo hello"})
     document = build_intent_filter_input(
@@ -157,7 +157,7 @@ def test_tool_arguments_cannot_replace_council_owned_prohibitions():
         url="https://opa.example",
         forward_tool_arguments=True,
         policy_id="local-bash",
-        shell_tool_arguments={"shell.run": "command"},
+        shell_command_arguments={"shell.run": "command"},
         denied_shell_commands=["demo-tool"],
     )
     document = build_intent_filter_input(

@@ -225,7 +225,7 @@ async def test_policy_audit_waits_for_inflight_review(
         url="https://opa.example",
         forward_tool_arguments=True,
         policy_id="local-bash",
-        shell_tool_arguments={"shell.run": "command"},
+        shell_command_arguments={"shell.run": "command"},
     )
     append_paused = asyncio.Event()
     review_reached_opa = asyncio.Event()
@@ -339,7 +339,7 @@ async def test_policy_outcomes_record_verdict_without_actual_arguments_in_legacy
         url="https://opa.example",
         forward_tool_arguments=True,
         policy_id="local-bash",
-        shell_tool_arguments={"shell.run": "command"},
+        shell_command_arguments={"shell.run": "command"},
     )
     service._opa_client = RecordingOPAClient(
         OPAPolicyDecision(allow=decision == "allow", decision=decision)

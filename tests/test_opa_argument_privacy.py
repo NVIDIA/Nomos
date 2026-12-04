@@ -112,7 +112,7 @@ def test_explicit_profile_forwards_arguments_and_context_without_changing_intent
         url="https://opa.example",
         policy_id=profile,
         forward_tool_arguments=True,
-        shell_tool_arguments={"shell.run": "command"},
+        shell_command_arguments={"shell.run": "command"},
         workspace_arguments={"shell.run": "root"},
     )
     result = _input(intent, config)["intent"]
@@ -133,7 +133,7 @@ def test_forwarding_does_not_infer_command_or_workspace_bindings(bindings):
             url="https://opa.example",
             policy_id="custom-policy",
             forward_tool_arguments=True,
-            shell_tool_arguments=bindings,
+            shell_command_arguments=bindings,
         ),
     )["intent"]
     assert result["tool_arguments"]["command"] == "rm old.txt"
@@ -151,7 +151,7 @@ def test_forwarding_keeps_business_workspace_inside_tool_arguments():
             url="https://opa.example",
             policy_id="custom-policy",
             forward_tool_arguments=True,
-            shell_tool_arguments={"shell.run": "command"},
+            shell_command_arguments={"shell.run": "command"},
             workspace_arguments={"shell.run": "root"},
         ),
     )["intent"]
@@ -169,7 +169,7 @@ def test_forwarding_does_not_create_runtime_context_from_tool_arguments_or_works
             url="https://opa.example",
             policy_id="custom-policy",
             forward_tool_arguments=True,
-            shell_tool_arguments={"shell.run": "command"},
+            shell_command_arguments={"shell.run": "command"},
             workspace_arguments={"shell.run": "root"},
         ),
     )["intent"]
@@ -183,9 +183,9 @@ def test_forwarding_does_not_create_runtime_context_from_tool_arguments_or_works
 @pytest.mark.parametrize(
     "bindings",
     [
-        {"policy_id": "local-bash", "shell_tool_arguments": {"shell.run": "command"}},
+        {"policy_id": "local-bash", "shell_command_arguments": {"shell.run": "command"}},
         {"workspace_arguments": {"shell.run": "root"}},
-        {"shell_tool_arguments": {"shell.run": "command"}},
+        {"shell_command_arguments": {"shell.run": "command"}},
     ],
 )
 def test_argument_bindings_require_explicit_forwarding(bindings):
