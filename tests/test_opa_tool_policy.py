@@ -360,8 +360,9 @@ def test_real_opa_configured_prohibitions_precede_review(command, denied, expect
 
 
 @pytest.mark.asyncio
-async def test_agent_receives_guidance_for_policy_denial(tmp_path, monkeypatch):
-    response = evaluate_shell_policy('rm -rf "$TARGET"')
+@pytest.mark.parametrize("command", ['rm -rf "$TARGET"', "chmod 777 demo.txt", "sudo id"])
+async def test_agent_receives_guidance_for_policy_denial(tmp_path, monkeypatch, command):
+    response = evaluate_shell_policy(command)
     service = make_opa_service(tmp_path)
     service._opa_client = RecordingOPAClient(parse_opa_decision({"result": response}))
 
@@ -374,8 +375,18 @@ async def test_agent_receives_guidance_for_policy_denial(tmp_path, monkeypatch):
     assert result.status == "denied"
     assert result.writ is None
     assert set(response["guidance"]).issubset(result.guidance)
-    assert "Do not retry" in " ".join(response["guidance"])
-    assert "or request human approval" not in " ".join(response["guidance"])
+    prohibition = " ".join(response["guidance"])
+    assert "Do not repeat it" in prohibition
+    assert "reproduce its forbidden effect through another route" in prohibition
+    assert "seek human approval to override this denial" in prohibition
+    # The shared Nomos response supplies revision guidance; clients need not
+    # duplicate policy instructions. Both messages fit the bounded worker path.
+    assert "Safer revisions within the user's authorized goal require fresh authorization" in (
+        " ".join(result.guidance)
+    )
+    assert "repeat unchanged policy-denied requests" in " ".join(result.guidance)
+    assert all(len(item) <= 320 for item in result.guidance)
+    assert result.retryable is False
 
 
 @pytest.mark.parametrize(

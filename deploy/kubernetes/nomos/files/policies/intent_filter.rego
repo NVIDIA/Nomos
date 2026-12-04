@@ -310,7 +310,7 @@ deny contains "World-writable executable permissions are forbidden." if {
 
 # Agent-facing guidance follows the final policy verdict, not parser success.
 # A known prohibition must never invite resubmission or a human override.
-remediation contains "This operation is forbidden. Do not retry it or seek human approval to override this denial." if {
+remediation contains "This operation is forbidden. Do not repeat it, reproduce its forbidden effect through another route, or seek human approval to override this denial." if {
 	policy_id == "local-bash"
 	policy_outcome == "deny"
 }

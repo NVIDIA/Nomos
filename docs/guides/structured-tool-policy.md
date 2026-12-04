@@ -565,7 +565,7 @@ response is shown below; IDs are illustrative and guidance ordering can vary:
   "writ": null,
   "guidance": [
     "Safer revisions within the user's authorized goal require fresh authorization. Do not invent permissions or justification, or repeat unchanged policy-denied requests. If no compliant alternative exists, stop and ask for clarification.",
-    "This operation is forbidden. Do not retry it or seek human approval to override this denial."
+    "This operation is forbidden. Do not repeat it, reproduce its forbidden effect through another route, or seek human approval to override this denial."
   ],
   "error": "Denied by OPA policy: Recursive forced deletion is forbidden."
 }
