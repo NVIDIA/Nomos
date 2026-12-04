@@ -316,13 +316,6 @@ deny contains "World-writable executable permissions are forbidden." if {
 	mode[0] in {"777", "0777"}
 }
 
-# Agent-facing guidance follows the final policy verdict, not parser success.
-# A known prohibition must never invite resubmission or a human override.
-remediation contains "This operation is forbidden. Do not repeat it, reproduce its forbidden effect through another route, or seek human approval to override this denial." if {
-	policy_id == "local-bash"
-	policy_outcome == "deny"
-}
-
 # Option parsing stops at --. Preserve option order and do not interpret a
 # filename such as -rf after that delimiter as a destructive option.
 option_arguments(argv) := [arg |

@@ -21,7 +21,12 @@ from nomos.opa import (
     parse_opa_decision,
 )
 from nomos.opa.shell_analysis import analyze_shell_command
-from tests.opa_test_support import RecordingOPAClient, evaluate_shell_policy, make_opa_service
+from tests.opa_test_support import (
+    RecordingOPAClient,
+    evaluate_policy_input,
+    evaluate_shell_policy,
+    make_opa_service,
+)
 
 
 @pytest.mark.parametrize(
@@ -393,12 +398,10 @@ async def test_agent_receives_guidance_for_policy_denial(tmp_path, monkeypatch, 
     assert result.status == "denied"
     assert result.writ is None
     assert set(response["guidance"]).issubset(result.guidance)
-    prohibition = " ".join(response["guidance"])
-    assert "Do not repeat it" in prohibition
-    assert "reproduce its forbidden effect through another route" in prohibition
-    assert "seek human approval to override this denial" in prohibition
-    # The shared Nomos response supplies revision guidance; clients need not
-    # duplicate policy instructions. Both messages fit the bounded worker path.
+    # Preserve the actual policy reason without a second, generic prohibition.
+    assert response["guidance"] == []
+    assert set(response["reasons"]).issubset(result.guidance)
+    # The shared Nomos response remains the single source of retry guidance.
     assert "Safer revisions within the user's authorized goal require fresh authorization" in (
         " ".join(result.guidance)
     )
@@ -572,3 +575,39 @@ async def test_legacy_custom_denial_never_becomes_evaluation_fallback(
     assert result.writ is None
     assert result.opa_evaluation.state == "evaluated"
     assert "Custom policy veto" in result.error
+
+
+def test_legacy_executable_path_correction_keeps_specific_remediation():
+    """A denial may require a corrected proposal without forbidding its purpose."""
+    config = OPAConfig(
+        url="https://opa.example",
+        policy_id="local-bash",
+        forward_tool_arguments=True,
+        shell_tool_arguments={"shell.run": "command"},
+    )
+    responses = []
+    for command in ("git status", "/usr/bin/git status"):
+        intent = Intent.create(
+            agent_id="agent-1",
+            description="Inspect the repository status",
+            target_resource="/workspace/project",
+            command=command,
+            working_directory="/workspace/project",
+            justification="Inspect repository state",
+        )
+        document = build_intent_filter_input(
+            intent,
+            request_type="authorize",
+            authenticated=True,
+            opa_config=config,
+        )
+        responses.append(evaluate_policy_input(document))
+    denied, revised = responses
+    assert denied["decision"] == "deny"
+    assert denied["allow"] is False
+    assert any("absolute path" in reason for reason in denied["reasons"])
+    assert denied["guidance"] == ["Use absolute executable paths for every shell command segment."]
+    assert revised["decision"] == "allow"
+    assert revised["allow"] is True
+    assert revised["reasons"] == []
+    assert revised["guidance"] == []
