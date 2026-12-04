@@ -364,12 +364,12 @@ def parse_opa_decision(payload: Mapping[str, Any]) -> OPAPolicyDecision:
         raise OPAEvaluationError("OPA result must be a boolean or object")
 
     # The explicit outcome takes precedence when interpreting the OPA response.
-    # Legacy boolean-only policies remain
-    # usable, but obsolete or contradictory discriminators must fail closed.
+    # A null optional discriminator retains the legacy boolean verdict.
+    # Non-null explicit outcomes and contradictions are validated strictly.
     if "policy_decision" in result:
         raise OPAEvaluationError("OPA policy_decision is obsolete; use decision")
     decision = result.get("decision")
-    if "decision" in result and decision not in ("allow", "deny"):
+    if decision is not None and decision not in ("allow", "deny"):
         raise OPAEvaluationError("OPA decision is invalid")
     has_allow = "allow" in result or "allowed" in result
     for key in ("allow", "allowed"):
@@ -470,6 +470,9 @@ def build_intent_filter_input(
         "council": {
             "id": intent.council_id,
             "opa_policy_id": opa_config.policy_id,
+            # Compatibility metadata, not authentication: older producers cannot
+            # silently omit bound-command checks during a mixed-version rollout.
+            **({"opa_tool_input_version": 1} if opa_config.policy_id == "local-bash" else {}),
             # Only operator configuration supplies prohibitions. A tool's JSON
             # arguments cannot replace this separate council-owned namespace.
             "opa_denied_shell_commands": sorted(set(opa_config.denied_shell_commands)),

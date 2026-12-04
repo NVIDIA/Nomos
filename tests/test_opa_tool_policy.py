@@ -160,7 +160,7 @@ def test_obsolete_opa_discriminator_is_rejected(decision):
         parse_opa_decision({"result": {"allow": False, "policy_decision": decision}})
 
 
-@pytest.mark.parametrize("decision", [None, "forbidden", 1, [], {}])
+@pytest.mark.parametrize("decision", ["forbidden", 1, [], {}])
 def test_invalid_explicit_opa_decision_is_rejected(decision):
     with pytest.raises(OPAEvaluationError):
         parse_opa_decision({"result": {"allow": False, "decision": decision}})
@@ -436,3 +436,33 @@ async def test_local_bash_denial_audit_omits_actual_arguments_in_legacy_mode(tmp
     assert reviews[0].payload["chairman"] == {}
     assert reviews[0].payload["quorum"] == {}
     assert "private-argument-marker" not in json.dumps(reviews[0].payload)
+
+
+@pytest.mark.parametrize("key", ["allow", "allowed"])
+@pytest.mark.parametrize("allow", [True, False])
+def test_legacy_boolean_result_accepts_null_optional_decision(key, allow):
+    result = parse_opa_decision({"result": {key: allow, "decision": None}})
+    assert result.allow is allow
+    assert result == parse_opa_decision({"result": {key: allow}})
+
+
+def test_null_decision_without_a_legacy_boolean_is_not_a_verdict():
+    with pytest.raises(OPAEvaluationError):
+        parse_opa_decision({"result": {"decision": None}})
+
+
+def test_local_bash_marks_its_input_contract_without_expanding_other_profiles():
+    intent = Intent.create(agent_id="agent", description="Read status", target_resource="status")
+    config = OPAConfig(
+        url="https://opa.example",
+        policy_id="local-bash",
+        forward_tool_arguments=True,
+        shell_tool_arguments={"shell.run": "command"},
+    )
+    document = build_intent_filter_input(
+        intent, request_type="authorize", authenticated=True, opa_config=config
+    )
+    assert document["council"]["opa_tool_input_version"] == 1
+    assert "shell_analysis" not in document["intent"]
+    ordinary = build_intent_filter_input(intent, request_type="authorize", authenticated=True)
+    assert "opa_tool_input_version" not in ordinary["council"]

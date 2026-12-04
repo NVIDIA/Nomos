@@ -244,6 +244,13 @@ policy_outcome := "deny" if count(deny) > 0
 
 else := "allow"
 
+# The local-bash profile must distinguish old producers from compatible
+# producers intentionally reviewing a tool with no command binding.
+deny contains "The local-bash policy requires a compatible structured-tool input producer." if {
+	policy_id == "local-bash"
+	object.get(input.council, "opa_tool_input_version", null) != 1
+}
+
 local_shell_analysis := input.intent.shell_analysis if policy_id == "local-bash"
 
 # Deployment-owned prohibitions are evaluated before automated or human review.

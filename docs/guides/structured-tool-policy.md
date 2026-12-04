@@ -86,6 +86,7 @@ and derives shell facts for that bound command:
 input:
   council:
     opa_policy_id: local-bash
+    opa_tool_input_version: 1
   intent:
     command_type: api
     command: ""
@@ -341,6 +342,21 @@ shown in the YAML excerpts); legacy shell requests may also supply packaged-file
 metadata, whereas structured authorization rejects packaged-file execution
 fields.
 
+### Upgrade and rollback compatibility
+
+For `local-bash`, Council adds `council.opa_tool_input_version: 1`. The bundled
+policy rejects inputs without this supported version rather than silently
+skipping bound-command checks from an older Council. This is Council-owned
+compatibility metadata, not an authentication assertion. A compatible producer
+can still omit `shell_analysis` for a genuinely unbound tool; that call continues
+ordinary Council review. Default and custom profiles receive no new version key.
+
+The new policy fails closed with an older or otherwise incompatible input
+producer. Upgrade and roll back Council and its bundled OPA policy together;
+mixed-version operation is unsupported. An older policy may ignore newer
+compatibility metadata. Keep expanded forwarding disabled for profiles that do
+not need it.
+
 See the [OPA input builder](../../nomos/opa/client.py) and the
 [bundled Rego rules](../../policies/intent_filter.rego) for the implementation.
 
@@ -544,8 +560,10 @@ OPA returns a `decision` describing policy. The authorization API returns a
 
 The built-in OPA document also exposes the legacy `allow` boolean (`true` only
 for `decision: allow`). Custom policies can return `decision` alone, a boolean,
-or a legacy boolean-only `allow`/`allowed` object. If both decision and boolean
-are supplied, they must agree. Invalid or contradictory responses are evaluation
+or a legacy boolean-only `allow`/`allowed` object. A null optional `decision`
+is treated as absent and preserves that boolean verdict. A null decision without
+a boolean is not a verdict. If a non-null decision and boolean are supplied,
+they must agree. Invalid or contradictory responses are evaluation
 errors. The obsolete `policy_decision` field is rejected rather than interpreted
 as execution authority.
 
