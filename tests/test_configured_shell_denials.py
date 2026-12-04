@@ -3,12 +3,29 @@
 
 """Operator-owned exact executable prohibitions cannot come from tool arguments."""
 
+from pathlib import Path
+
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent, ToolCallRequest
 from nomos.opa import build_intent_filter_input
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    ["configs/council.yaml", "deploy/kubernetes/nomos/files/council/council.yaml"],
+)
+def test_shipped_opa_arguments_and_prohibitions_are_opt_in(relative_path):
+    """Both profiles keep forwarding off, with empty workspace bindings and deny lists."""
+    root = Path(__file__).resolve().parents[1]
+    document = yaml.safe_load((root / relative_path).read_text(encoding="utf-8"))
+    opa = document["opa"]
+    assert opa["denied_shell_commands"] == []
+    assert opa["workspace_arguments"] == {}
+    assert opa["forward_tool_arguments"] == "${COUNCIL_OPA_FORWARD_TOOL_ARGUMENTS:-false}"
 
 
 def test_command_prohibitions_default_to_separate_empty_lists():
