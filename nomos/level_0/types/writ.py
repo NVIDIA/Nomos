@@ -216,7 +216,10 @@ class ToolCallWritPayload(BaseModel):
         default=None,
         description="Admitted host runtime facts covered by the signature; omitted when absent",
     )
-    authorization_basis: HostApprovalAuthorization | None = None
+    authorization_basis: HostApprovalAuthorization | None = Field(
+        default=None,
+        description="Signed host-approval provenance; omitted for ordinary Council grants",
+    )
     target_agent_id: str
     issued_at: float
     expires_at: float

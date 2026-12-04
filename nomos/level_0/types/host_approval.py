@@ -16,7 +16,9 @@ from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_0.types.tool_call import ToolCallOperation, ToolCallRequest
 from nomos.strict_json import DuplicateSafeJsonModel
 
+#: Maximum lifetime of a worker assertion, not the saved human approval.
 MAX_ATTESTATION_WINDOW_SECONDS = 120
+#: Tolerated future timestamp skew between the attester and Council clocks.
 CLOCK_SKEW_SECONDS = 5
 
 
@@ -56,6 +58,7 @@ class HostApprovalAttestation(DuplicateSafeJsonModel):
     @field_validator("version", mode="before")
     @classmethod
     def strict_version(cls, value: object) -> object:
+        """Reject coercions such as the boolean True for version 1."""
         if type(value) is not int or value != 1:
             raise ValueError("host approval version must be integer 1")
         return value
@@ -63,6 +66,7 @@ class HostApprovalAttestation(DuplicateSafeJsonModel):
     @field_validator("attested_at", "expires_at", mode="before")
     @classmethod
     def finite_time(cls, value: object) -> object:
+        """Accept bounded numeric Unix times without boolean/string coercion."""
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
@@ -74,6 +78,7 @@ class HostApprovalAttestation(DuplicateSafeJsonModel):
 
     @model_validator(mode="after")
     def bounded_window(self) -> HostApprovalAttestation:
+        """Bound the assertion window independently of the requested Writ lifetime."""
         if not 0 < self.expires_at - self.attested_at <= MAX_ATTESTATION_WINDOW_SECONDS:
             raise ValueError(
                 "approval assertion must have a positive window of at most 120 seconds"
