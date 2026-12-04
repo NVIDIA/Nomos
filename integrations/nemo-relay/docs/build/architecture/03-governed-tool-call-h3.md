@@ -59,10 +59,12 @@ What the model sees and what only the host sees (E12):
 The sequence below describes the ordinary Council path. The default-off
 [host-verified human-approval path](../host-human-approval.md) branches before
 model-intent/native-origin checks: it validates an exact-operation host assertion,
-journals its approval ID, rechecks current central OPA policy, and continues
-through Relay without Council-member review or a Council writ. Hard policy
-denials remain blocked even after human approval. Explicit policy-required
-human review can use the application's existing approval flow; outages cannot.
+journals its approval ID, and asks Council to recheck policy and issue a signed
+Writ with a host-approval authorization basis. The worker must verify that grant
+before continuing through Relay. Council does not fabricate member votes.
+Hard policy denials remain blocked even after human approval. Explicit
+policy-required human review can use the application's existing approval flow;
+outages and bare inspection responses cannot authorize execution.
 Invalid supplied assertions never fall back to normal review.
 
 ## E1 · The call arrives · C1, C3

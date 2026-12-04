@@ -111,7 +111,7 @@ the plugin's `certified_result` and `certified: true`):
 
 The `local` executor:
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._local` · lines 217–267](../../nemo_relay_nomos/writs.py#L217-L267)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._local` · lines 222–278](../../nemo_relay_nomos/writs.py#L222-L278)
 
 ```python
 async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
@@ -123,6 +123,8 @@ async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        if call.host_approval is not None:
+            return self._unknown_host_result(writ["writ_id"])
         content = {"status": "failed", "error": bounded(f"{type(exc).__name__}: {exc}", 2048)}
     else:
         output = getattr(result, "result", result)
@@ -130,9 +132,13 @@ async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
         try:
             encoded = canonical(output)
         except (TypeError, ValueError):  # not JSON: its repr, bounded the same way
+            if call.host_approval is not None:
+                return self._unknown_host_result(writ["writ_id"])
             output = repr(output)
             encoded = canonical(output)
         if len(encoded) > self.s.limits.max_result_bytes:
+            if call.host_approval is not None:
+                return self._unknown_host_result(writ["writ_id"])
             output = bounded(encoded.decode("utf-8", "replace"), self.s.limits.max_output_chars)
         content = {"status": "executed", "output": output}
     executed = content["status"] == "executed"
@@ -193,7 +199,7 @@ Single use, where the writ is consumed:
 
 Real ledger rows: [the evidence store](07-storage-and-recovery.md#writ_claims-the-plugins-nonce-ledger).
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 70–123](../../nemo_relay_nomos/writs.py#L70-L123)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 73–128](../../nemo_relay_nomos/writs.py#L73-L128)
 
 ```python
 async def handle(self, call: WritCall, encoded_writ: str, writ: dict) -> HandlerResult:
@@ -209,6 +215,7 @@ async def handle(self, call: WritCall, encoded_writ: str, writ: dict) -> Handler
                 council_id=conn.council_id,
                 operation=call.structured.operation,
                 runtime_context=call.runtime_context,
+                host_approval=call.host_approval,
                 writ_id=call.decision_writ_id,
                 dispatch=True,
                 issued_after=call.requested_at,
@@ -246,10 +253,11 @@ async def handle(self, call: WritCall, encoded_writ: str, writ: dict) -> Handler
     # dispatches one writ twice. For nomos_http the Executor also claims it, in its own store.
     if not self.store.claim_writ(effective_writ["writ_id"], effective_writ["nonce"]):
         return self._refusal(call, "writ_replayed", "This writ was already used; nothing ran.")
-    self.store.dispatch(call.conversation, call.tool_call_id)
+    self.store.dispatch(call.conversation, call.journal_id or call.tool_call_id)
     if call.policy.executor == "nomos_http":
         return await self._nomos_http(call, encoded_writ, writ)
-    return await self._local(call, effective_writ)
+    result = await self._local(call, effective_writ)
+    return replace(result, authorization_basis=effective_writ.get("authorization_basis"))
 ```
 
 ## The custom handler seam (stubbed)
@@ -269,7 +277,7 @@ Configuration reserves the fields a custom handler will need:
 
 Today `validate()` reports `custom writ handlers are not implemented yet` and `register()` refuses. The interface:
 
-[`nemo_relay_nomos/writs.py` · `WritCall` · lines 37–49](../../nemo_relay_nomos/writs.py#L37-L49)
+[`nemo_relay_nomos/writs.py` · `WritCall` · lines 37–51](../../nemo_relay_nomos/writs.py#L37-L51)
 
 ```python
 @dataclass(frozen=True)
@@ -285,9 +293,11 @@ class WritCall:
     requested_at: float | None = None  # when the Council was asked; an older writ is a replayed approval
     structured: StructuredToolCall | None = None  # exact held v2 operation and canonical argument bytes
     runtime_context: dict | None = None  # admitted host snapshot the signed v2 payload must bind
+    host_approval: dict | None = None  # exact worker assertion the signed grant must acknowledge
+    journal_id: str | None = None  # approval identity can differ from the provider's call ID
 ```
 
-[`nemo_relay_nomos/writs.py` · `WritHandler` · lines 60–61](../../nemo_relay_nomos/writs.py#L60-L61)
+[`nemo_relay_nomos/writs.py` · `WritHandler` · lines 63–64](../../nemo_relay_nomos/writs.py#L63-L64)
 
 ```python
 class WritHandler(Protocol):

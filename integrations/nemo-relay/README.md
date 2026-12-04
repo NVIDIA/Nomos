@@ -87,24 +87,25 @@ requests finishing out of order keep their own context; request association stay
 
 ### Optional host-verified human approval (prototype)
 
-An application that already verified human approval can pass an exact-operation
-assertion through Relay's separate execution context. With explicit operator
-trust, H3 validates and journals it, rechecks central OPA policy, then calls the
-remaining chain without Council-member review or a Council writ. A hard policy
-denial cannot be overridden by human approval. Invalid supplied claims are refused; calls
-without a claim retain ordinary Council review. The host still owns principal,
-expiry, mandatory-policy and final-argument checks.
+An application that already verified human approval can pass its exact-operation
+assertion through Relay's separate execution context. The worker validates that
+host assertion and asks Council for a **signed host-approved Writ**. Council must
+authenticate the worker account and find the additional `host_approval:attest`
+permission, recheck current policy and consume the approval ID durably. A hard
+denial or unavailable check cannot be overridden by human approval.
 
-The response status distinguishes `denied` operations from those requiring
-human approval. Only `requires_human_approval` requests the application's
-existing approval flow. Errors fail closed and never request human approval.
-Approved replay requires the core policy-only API and
-enabled, healthy OPA; older services cannot silently bypass that check.
+The worker reuses normal Writ signature, exact-operation, runtime, expiry and
+replay checks before calling the remaining chain. A policy inspection alone no
+longer permits execution. The host still owns person authentication, saved
+record validity and final-argument checks immediately before the effect. No
+extra host JWT is required under this explicit delegated-account trust model.
 
-This path is **disabled by default** and requires the unreleased transport in
-[NeMo Relay PR #1749](https://github.com/NVIDIA/NeMo-Relay/pull/1749). The published
-The draft now pins a matching Relay 1.0 source SDK and runtime; released-package installation remains unverified. See the
-[host-approval contract and limitations](docs/host-human-approval.md).
+The feature is **disabled by default**. It requires the matching core
+host-approved authorization support and the execution-context transport from
+[NeMo Relay #1826](https://github.com/NVIDIA/NeMo-Relay/pull/1826). This branch's
+Relay 1.0 SDK/runtime pins remain unchanged; clean released-package installation
+is a separate gate. See the [host-approval contract](docs/host-human-approval.md)
+and [trust and signing rationale](https://github.com/NVIDIA/Nomos/blob/feat/host-approved-writ/docs/guides/host-approved-writ.md).
 
 ### Optional host-reported runtime facts
 

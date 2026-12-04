@@ -14,7 +14,7 @@ import asyncio
 import json
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 from .nomos_client import Executor
@@ -47,6 +47,8 @@ class WritCall:
     requested_at: float | None = None  # when the Council was asked; an older writ is a replayed approval
     structured: StructuredToolCall | None = None  # exact held v2 operation and canonical argument bytes
     runtime_context: dict | None = None  # admitted host snapshot the signed v2 payload must bind
+    host_approval: dict | None = None  # exact worker assertion the signed grant must acknowledge
+    journal_id: str | None = None  # approval identity can differ from the provider's call ID
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,7 @@ class HandlerResult:
     record: dict | None  # stored evidence for this response; None when the plugin has no signing key
     annotation: dict | None = None  # extra host-only annotation (e.g. the local tool's own)
     writ_valid: bool = True  # False when the writ was refused before dispatch
+    authorization_basis: dict | None = None  # verified signed provenance, never response metadata
 
 
 class WritHandler(Protocol):
@@ -80,6 +83,7 @@ class DefaultWritHandler:
                     council_id=conn.council_id,
                     operation=call.structured.operation,
                     runtime_context=call.runtime_context,
+                    host_approval=call.host_approval,
                     writ_id=call.decision_writ_id,
                     dispatch=True,
                     issued_after=call.requested_at,
@@ -117,10 +121,11 @@ class DefaultWritHandler:
         # dispatches one writ twice. For nomos_http the Executor also claims it, in its own store.
         if not self.store.claim_writ(effective_writ["writ_id"], effective_writ["nonce"]):
             return self._refusal(call, "writ_replayed", "This writ was already used; nothing ran.")
-        self.store.dispatch(call.conversation, call.tool_call_id)
+        self.store.dispatch(call.conversation, call.journal_id or call.tool_call_id)
         if call.policy.executor == "nomos_http":
             return await self._nomos_http(call, encoded_writ, writ)
-        return await self._local(call, effective_writ)
+        result = await self._local(call, effective_writ)
+        return replace(result, authorization_basis=effective_writ.get("authorization_basis"))
 
     async def _nomos_http(self, call: WritCall, encoded_writ: str, writ: dict) -> HandlerResult:
         try:
@@ -223,6 +228,8 @@ class DefaultWritHandler:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if call.host_approval is not None:
+                return self._unknown_host_result(writ["writ_id"])
             content = {"status": "failed", "error": bounded(f"{type(exc).__name__}: {exc}", 2048)}
         else:
             output = getattr(result, "result", result)
@@ -230,9 +237,13 @@ class DefaultWritHandler:
             try:
                 encoded = canonical(output)
             except (TypeError, ValueError):  # not JSON: its repr, bounded the same way
+                if call.host_approval is not None:
+                    return self._unknown_host_result(writ["writ_id"])
                 output = repr(output)
                 encoded = canonical(output)
             if len(encoded) > self.s.limits.max_result_bytes:
+                if call.host_approval is not None:
+                    return self._unknown_host_result(writ["writ_id"])
                 output = bounded(encoded.decode("utf-8", "replace"), self.s.limits.max_output_chars)
             content = {"status": "executed", "output": output}
         executed = content["status"] == "executed"
@@ -265,6 +276,19 @@ class DefaultWritHandler:
             **result_fields,
         )
         return HandlerResult(out, record, annotation)
+
+    @staticmethod
+    def _unknown_host_result(writ_id: str) -> HandlerResult:
+        """Preserve conservative host-replay semantics when an effect is uncertain."""
+        return HandlerResult(
+            response(
+                "execution_unknown",
+                execution="unknown",
+                writ_id=writ_id,
+                message="The host-approved call's outcome is unknown. Do not retry; reconcile it first.",
+            ),
+            None,
+        )
 
     def _certify_local(self, call: WritCall, writ: dict, content: dict) -> dict:
         """The local result as an ExecutionResult signed with signing_key, bound to the verified writ ``writ``.
