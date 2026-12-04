@@ -29,6 +29,8 @@ def _intent():
             "command": "rm old.txt",
             "root": "/host/project",
             "forward_tool_arguments": True,
+            # Business workspace data stays separate from the OPA projection.
+            "workspace": "/untrusted/business-value",
             # Business data cannot impersonate the separately admitted host context.
             "runtime_context": {"source": "untrusted.tool.argument"},
         },
@@ -138,6 +140,24 @@ def test_forwarding_does_not_infer_command_or_workspace_bindings(bindings):
     assert "runtime_context" in result
     assert "shell_analysis" not in result
     assert "workspace" not in result
+
+
+def test_forwarding_keeps_business_workspace_inside_tool_arguments():
+    """Business workspace data cannot replace the configured OPA projection."""
+    intent = _intent()
+    result = _input(
+        intent,
+        OPAConfig(
+            url="https://opa.example",
+            policy_id="custom-policy",
+            forward_tool_arguments=True,
+            shell_tool_arguments={"shell.run": "command"},
+            workspace_arguments={"shell.run": "root"},
+        ),
+    )["intent"]
+    assert result["workspace"] == "/host/project"
+    assert result["shell_analysis"]["commands"][0]["name"] == "rm"
+    assert result["tool_arguments"]["workspace"] == "/untrusted/business-value"
 
 
 def test_forwarding_does_not_create_runtime_context_from_tool_arguments_or_workspace():
