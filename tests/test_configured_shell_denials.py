@@ -19,11 +19,12 @@ from nomos.opa import build_intent_filter_input
     ["configs/council.yaml", "deploy/kubernetes/nomos/files/council/council.yaml"],
 )
 def test_shipped_opa_arguments_and_prohibitions_are_opt_in(relative_path):
-    """Both profiles keep forwarding off, with empty workspace bindings and deny lists."""
+    """Both profiles keep forwarding off, with empty shell/workspace bindings and deny lists."""
     root = Path(__file__).resolve().parents[1]
     document = yaml.safe_load((root / relative_path).read_text(encoding="utf-8"))
     opa = document["opa"]
     assert opa["denied_shell_commands"] == []
+    assert opa["shell_tool_arguments"] == {}
     assert opa["workspace_arguments"] == {}
     assert opa["forward_tool_arguments"] == "${COUNCIL_OPA_FORWARD_TOOL_ARGUMENTS:-false}"
 
