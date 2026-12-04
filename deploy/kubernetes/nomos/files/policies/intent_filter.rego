@@ -10,6 +10,7 @@ default allow := false
 allow if count(deny) == 0
 
 decision := {
+	"nomos_result_version": 1,
 	"allow": allow,
 	"decision": policy_outcome,
 	"reasons": reasons,
@@ -244,6 +245,13 @@ policy_outcome := "deny" if count(deny) > 0
 
 else := "allow"
 
+# The local-bash profile must distinguish old producers from compatible
+# producers intentionally reviewing a tool with no command binding.
+deny contains "The local-bash policy requires a compatible structured-tool input producer." if {
+	policy_id == "local-bash"
+	object.get(input.council, "opa_tool_input_version", null) != 1
+}
+
 local_shell_analysis := input.intent.shell_analysis if policy_id == "local-bash"
 
 # Deployment-owned prohibitions are evaluated before automated or human review.
@@ -310,7 +318,7 @@ deny contains "World-writable executable permissions are forbidden." if {
 
 # Agent-facing guidance follows the final policy verdict, not parser success.
 # A known prohibition must never invite resubmission or a human override.
-remediation contains "This operation is forbidden. Do not retry it or seek human approval to override this denial." if {
+remediation contains "This operation is forbidden. Do not repeat it, reproduce its forbidden effect through another route, or seek human approval to override this denial." if {
 	policy_id == "local-bash"
 	policy_outcome == "deny"
 }

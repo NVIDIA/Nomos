@@ -15,6 +15,7 @@ from nomos.level_1.ledger.entry import LedgerEntryType
 from nomos.nat.functions import AuthorizeInput
 from nomos.opa import (
     OPAEvaluationError,
+    OPAHttpClient,
     OPAPolicyDecision,
     build_intent_filter_input,
     parse_opa_decision,
@@ -144,12 +145,14 @@ def test_actual_arguments_are_live_opa_input_and_do_not_change_durable_binding()
 )
 def test_contradictory_decisions_fail_closed(allow, decision):
     with pytest.raises(OPAEvaluationError):
-        parse_opa_decision({"result": {"allow": allow, "decision": decision}})
+        parse_opa_decision(
+            {"result": {"nomos_result_version": 1, "allow": allow, "decision": decision}}
+        )
 
 
 @pytest.mark.parametrize("decision", ["allow", "deny"])
 def test_explicit_opa_decision_needs_no_redundant_boolean(decision):
-    parsed = parse_opa_decision({"result": {"decision": decision}})
+    parsed = parse_opa_decision({"result": {"nomos_result_version": 1, "decision": decision}})
     assert parsed.decision == decision
     assert parsed.allow is (decision == "allow")
 
@@ -157,33 +160,48 @@ def test_explicit_opa_decision_needs_no_redundant_boolean(decision):
 @pytest.mark.parametrize("decision", ["allow", "forbidden"])
 def test_obsolete_opa_discriminator_is_rejected(decision):
     with pytest.raises(OPAEvaluationError, match="obsolete"):
-        parse_opa_decision({"result": {"allow": False, "policy_decision": decision}})
+        parse_opa_decision(
+            {"result": {"nomos_result_version": 1, "allow": False, "policy_decision": decision}}
+        )
 
 
-@pytest.mark.parametrize("decision", [None, "forbidden", 1, [], {}])
+@pytest.mark.parametrize("decision", ["forbidden", 1, [], {}])
 def test_invalid_explicit_opa_decision_is_rejected(decision):
     with pytest.raises(OPAEvaluationError):
-        parse_opa_decision({"result": {"allow": False, "decision": decision}})
+        parse_opa_decision(
+            {"result": {"nomos_result_version": 1, "allow": False, "decision": decision}}
+        )
 
 
 @pytest.mark.parametrize(
     "result",
     [
-        {"allow": True, "allowed": False},
-        {"allow": False, "allowed": True},
-        {"allow": True, "allowed": 1},
-        {"allow": None, "allowed": False},
         {"decision": "allow", "allow": True, "allowed": False},
+        {"decision": "deny", "allow": False, "allowed": True},
+        {"decision": "allow", "allow": True, "allowed": 1},
+        {"decision": "deny", "allow": None, "allowed": False},
     ],
 )
-def test_invalid_or_contradictory_legacy_boolean_aliases_are_rejected(result):
+def test_invalid_or_contradictory_versioned_boolean_aliases_are_rejected(result):
     with pytest.raises(OPAEvaluationError):
-        parse_opa_decision({"result": result})
+        parse_opa_decision({"result": {"nomos_result_version": 1, **result}})
 
 
 @pytest.mark.parametrize("allow", [True, False])
-def test_consistent_legacy_boolean_aliases_are_accepted(allow):
-    assert parse_opa_decision({"result": {"allow": allow, "allowed": allow}}).allow is allow
+def test_consistent_versioned_boolean_aliases_are_accepted(allow):
+    assert (
+        parse_opa_decision(
+            {
+                "result": {
+                    "nomos_result_version": 1,
+                    "decision": "allow" if allow else "deny",
+                    "allow": allow,
+                    "allowed": allow,
+                }
+            }
+        ).allow
+        is allow
+    )
 
 
 def _request(**kwargs):
@@ -360,8 +378,9 @@ def test_real_opa_configured_prohibitions_precede_review(command, denied, expect
 
 
 @pytest.mark.asyncio
-async def test_agent_receives_guidance_for_policy_denial(tmp_path, monkeypatch):
-    response = evaluate_shell_policy('rm -rf "$TARGET"')
+@pytest.mark.parametrize("command", ['rm -rf "$TARGET"', "chmod 777 demo.txt", "sudo id"])
+async def test_agent_receives_guidance_for_policy_denial(tmp_path, monkeypatch, command):
+    response = evaluate_shell_policy(command)
     service = make_opa_service(tmp_path)
     service._opa_client = RecordingOPAClient(parse_opa_decision({"result": response}))
 
@@ -374,8 +393,18 @@ async def test_agent_receives_guidance_for_policy_denial(tmp_path, monkeypatch):
     assert result.status == "denied"
     assert result.writ is None
     assert set(response["guidance"]).issubset(result.guidance)
-    assert "Do not retry" in " ".join(response["guidance"])
-    assert "or request human approval" not in " ".join(response["guidance"])
+    prohibition = " ".join(response["guidance"])
+    assert "Do not repeat it" in prohibition
+    assert "reproduce its forbidden effect through another route" in prohibition
+    assert "seek human approval to override this denial" in prohibition
+    # The shared Nomos response supplies revision guidance; clients need not
+    # duplicate policy instructions. Both messages fit the bounded worker path.
+    assert "Safer revisions within the user's authorized goal require fresh authorization" in (
+        " ".join(result.guidance)
+    )
+    assert "repeat unchanged policy-denied requests" in " ".join(result.guidance)
+    assert all(len(item) <= 320 for item in result.guidance)
+    assert result.retryable is False
 
 
 @pytest.mark.parametrize(
@@ -425,3 +454,121 @@ async def test_local_bash_denial_audit_omits_actual_arguments_in_legacy_mode(tmp
     assert reviews[0].payload["chairman"] == {}
     assert reviews[0].payload["quorum"] == {}
     assert "private-argument-marker" not in json.dumps(reviews[0].payload)
+
+
+@pytest.mark.parametrize("key", ["allow", "allowed"])
+@pytest.mark.parametrize("allow", [True, False])
+def test_legacy_boolean_result_accepts_null_optional_decision(key, allow):
+    result = parse_opa_decision({"result": {key: allow, "decision": None}})
+    assert result.allow is allow
+    assert result == parse_opa_decision({"result": {key: allow}})
+
+
+def test_null_decision_without_a_legacy_boolean_is_not_a_verdict():
+    with pytest.raises(OPAEvaluationError):
+        parse_opa_decision({"result": {"decision": None}})
+
+
+def test_local_bash_marks_its_input_contract_without_expanding_other_profiles():
+    intent = Intent.create(agent_id="agent", description="Read status", target_resource="status")
+    config = OPAConfig(
+        url="https://opa.example",
+        policy_id="local-bash",
+        forward_tool_arguments=True,
+        shell_tool_arguments={"shell.run": "command"},
+    )
+    document = build_intent_filter_input(
+        intent, request_type="authorize", authenticated=True, opa_config=config
+    )
+    assert document["council"]["opa_tool_input_version"] == 1
+    assert "shell_analysis" not in document["intent"]
+    ordinary = build_intent_filter_input(intent, request_type="authorize", authenticated=True)
+    assert "opa_tool_input_version" not in ordinary["council"]
+
+
+@pytest.mark.parametrize("allow", [True, False])
+@pytest.mark.parametrize("key", ["allow", "allowed"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"decision": "blocked-by-custom-policy"},
+        {"decision": "requires_human_approval"},
+        {"decision": ["custom", "data"]},
+        {"policy_decision": "custom"},
+    ],
+)
+def test_unversioned_custom_fields_do_not_change_legacy_verdict(allow, key, extra):
+    parsed = parse_opa_decision({"result": {key: allow, **extra}})
+    assert parsed.allow is allow
+    assert parsed.decision is None
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_unversioned_primary_boolean_takes_precedence_over_custom_alias(allow):
+    for secondary in (not allow, "custom", None):
+        parsed = parse_opa_decision({"result": {"allow": allow, "allowed": secondary}})
+        assert parsed.allow is allow
+
+
+@pytest.mark.parametrize("version", [None, True, False, 0, 2, "1", 1.0, [], {}])
+def test_unknown_or_malformed_result_versions_are_not_legacy(version):
+    with pytest.raises(OPAEvaluationError, match="nomos_result_version"):
+        parse_opa_decision(
+            {
+                "result": {
+                    "nomos_result_version": version,
+                    "decision": "allow",
+                    "allow": True,
+                }
+            }
+        )
+
+
+@pytest.mark.parametrize("decision", [None, "requires_human_approval"])
+def test_v1_requires_a_supported_explicit_decision(decision):
+    with pytest.raises(OPAEvaluationError, match="decision"):
+        parse_opa_decision(
+            {
+                "result": {
+                    "nomos_result_version": 1,
+                    "decision": decision,
+                    "allow": False,
+                }
+            }
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_closed", [True, False])
+@pytest.mark.parametrize("key", ["allow", "allowed"])
+async def test_legacy_custom_denial_never_becomes_evaluation_fallback(
+    tmp_path,
+    monkeypatch,
+    fail_closed,
+    key,
+):
+    service = make_opa_service(tmp_path, fail_closed=fail_closed)
+    client = OPAHttpClient(OPAConfig(url="https://opa.example"))
+
+    async def post(input_doc):
+        return {
+            "result": {
+                key: False,
+                "decision": "blocked-by-custom-policy",
+                "policy_decision": "application-specific",
+                "reasons": ["Custom policy veto"],
+            }
+        }
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("A legacy policy denial must not reach model review")
+
+    monkeypatch.setattr(client, "_post", post)
+    service._opa_client = client
+    monkeypatch.setattr(service, "_run_code_review", unexpected)
+    monkeypatch.setattr(service, "_run_pre_council_filter", unexpected)
+    result = await service.authorize(_request())
+    assert result.status == "denied"
+    assert result.writ is None
+    assert result.opa_evaluation.state == "evaluated"
+    assert "Custom policy veto" in result.error

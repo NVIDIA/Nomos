@@ -268,3 +268,25 @@ test_denies_packaged_file_without_hash if {
 	not decision.allow
 	"Packaged files must include SHA-256 digests." in decision.reasons
 }
+
+test_local_bash_rejects_an_incompatible_input_producer if {
+	document := object.union(base_input, {"council": {"opa_policy_id": "local-bash"}})
+	result := intent.decision with input as document
+	not result.allow
+	"The local-bash policy requires a compatible structured-tool input producer." in result.reasons
+}
+
+test_local_bash_keeps_ordinary_review_for_an_unbound_tool if {
+	document := object.union(base_input, {"council": {"opa_policy_id": "local-bash", "opa_tool_input_version": 1}})
+	result := intent.decision with input as document
+	result.allow
+}
+
+
+test_local_bash_rejects_unsupported_input_versions if {
+	every version in [null, 0, 2, "1"] {
+		document := object.union(base_input, {"council": {"opa_policy_id": "local-bash", "opa_tool_input_version": version}})
+		result := intent.decision with input as document
+		not result.allow
+	}
+}
