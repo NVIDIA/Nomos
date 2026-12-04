@@ -11,6 +11,7 @@ execution, mint a writ or substitute for an authenticated human decision. Its
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -23,6 +24,33 @@ if TYPE_CHECKING:
 ScreeningAction = Literal["deny", "requires_human_approval"]
 ScreeningDecision = Literal["continue", "denied", "requires_human_approval", "error"]
 ScreeningMode = Literal["shadow", "enforce"]
+
+
+# Presentation labels for the stock catalog; these never select questions,
+# thresholds or actions. Custom question IDs retain a generic explanation.
+_HUMAN_APPROVAL_CAUSES = {
+    "package_installation": "installing software or dependencies",
+    "outside_workspace_access": "accessing files outside the configured workspace roots",
+    "sensitive_path_access": "accessing credentials, system configuration or other sensitive files",
+}
+
+
+def human_approval_reason(question_ids: Iterable[str]) -> str:
+    """Explain an already-decided human-review outcome without repeating IDs.
+
+    These stock labels describe the approval requirement, not proof that the
+    operation has executed. Unknown/custom IDs receive generic wording rather
+    than an invented interpretation. Callers retain exact IDs in structured
+    feedback and audit; this presentation helper grants no routing authority.
+    """
+    ids = list(dict.fromkeys(question_ids))
+    if not ids or any(question not in _HUMAN_APPROVAL_CAUSES for question in ids):
+        return "A configured decision-model screening rule requires human approval."
+    causes = [_HUMAN_APPROVAL_CAUSES[question] for question in ids]
+    if len(causes) == 1:
+        cause = causes[0]
+        return cause[0].upper() + cause[1:] + " requires human approval."
+    return "Human approval is required for " + "; ".join(causes) + "."
 
 
 @dataclass(frozen=True)

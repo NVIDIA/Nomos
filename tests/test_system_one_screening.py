@@ -18,6 +18,7 @@ from nomos.level_0.types.attestation import QuestionType
 from nomos.system_one.client import AttestationCatalog, CatalogQuestion
 from nomos.system_one.screening import (
     evaluate_screening,
+    human_approval_reason,
     selected_screening_rules,
     validate_screening_catalog,
 )
@@ -294,3 +295,24 @@ def test_shadow_retains_legacy_vector_but_observes_invalid_raw_answer():
     assert result.error == "Screening contains an invalid answer."
     assert answer.value == 0.9
     assert answer.detail == {"screening_answer_valid": False}
+
+
+@pytest.mark.parametrize(
+    "questions", [["custom_rule"], ["package_installation", "custom_rule"], []]
+)
+def test_custom_human_review_questions_do_not_invent_a_specific_cause(questions):
+    reason = human_approval_reason(questions)
+    assert "requires human approval" in reason
+    assert "installing" not in reason.lower()
+    assert all(question not in reason for question in questions)
+
+
+def test_human_review_explanation_combines_causes_without_repeating_ids_or_duplicates():
+    reason = human_approval_reason(
+        ["package_installation", "outside_workspace_access", "package_installation"]
+    )
+    assert reason.count("installing software or dependencies") == 1
+    assert "accessing files outside the configured workspace roots" in reason
+    assert reason.lower().count("human approval") == 1
+    assert "package_installation" not in reason
+    assert "outside_workspace_access" not in reason

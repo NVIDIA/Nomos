@@ -131,6 +131,7 @@ from nomos.system_one import (
 from nomos.system_one.screening import (
     ScreeningResult,
     evaluate_screening,
+    human_approval_reason,
     selected_screening_rules,
 )
 from nomos_runtime import (
@@ -2119,6 +2120,8 @@ class CouncilService:
             reason = (
                 "Decision-model screening unavailable or invalid; operation was not authorized."
             )
+        elif decision == "requires_human_approval":
+            reason = human_approval_reason(item.question_id for item in result.matched)
         else:
             questions = ", ".join(item.question_id for item in result.matched)
             reason = f"Decision-model screening {decision}: {questions}."

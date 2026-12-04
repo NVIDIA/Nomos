@@ -269,3 +269,12 @@ Enforced screening outcomes include informational `policy` feedback with
 An OPA outcome instead reports `source: opa` and its configured `policy_id`.
 These labels explain the decision; only the existing top-level `status` controls
 routing. Shadow findings remain audit observations and do not request approval.
+
+
+Human-review reasons use readable wording for the stock screening questions.
+For example, `package_installation` returns “Installing software or dependencies
+requires human approval.” The exact ID remains in `policy.question_ids`, so an
+application can show it once in a separate matched-questions row. Multiple stock
+matches share one explanation; custom IDs receive a generic human-review reason
+rather than an inferred meaning. This affects presentation only: thresholds,
+actions, scores, routing and denial/error wording are unchanged.

@@ -81,7 +81,9 @@ class ClosingOPAClient(RecordingOPAClient):
         pass
 
 
-def _service(tmp_path, *, mode="enforce", rules=None, scores=None, error=None, opa=None):
+def _service(
+    tmp_path, *, mode="enforce", rules=None, scores=None, error=None, opa=None, catalog_path=CATALOG
+):
     settings = CouncilSettings(
         council_id="screening-test",
         require_auth=False,
@@ -91,7 +93,7 @@ def _service(tmp_path, *, mode="enforce", rules=None, scores=None, error=None, o
         opa=OPAConfig(enabled=True),
         system_one=SystemOneConfig(
             enabled=True,
-            catalog_path=CATALOG,
+            catalog_path=catalog_path,
             screening={
                 "enabled": True,
                 "mode": mode,
@@ -683,3 +685,42 @@ async def test_screening_outcome_keeps_prior_opa_verdict(tmp_path, api, opa_asks
     if api == "authorize":
         assert result.policy.source == "decision_model"
         assert result.writ is None
+
+
+@pytest.mark.asyncio
+async def test_human_review_reason_is_readable_while_question_ids_and_audit_remain_structured(
+    tmp_path, monkeypatch
+):
+    question = "package_installation"
+    service, _ = _service(
+        tmp_path,
+        rules={question: {"threshold": 0.9, "action": "requires_human_approval"}},
+        scores={question: 0.95},
+        catalog_path=str(Path(__file__).resolve().parents[1] / "configs/screening_questions.yaml"),
+    )
+    _no_council(monkeypatch, service)
+    try:
+        result = await service.authorize(_request())
+        assert result.status == "requires_human_approval"
+        assert result.writ is None
+        assert result.policy.source == "decision_model"
+        assert result.policy.question_ids == [question]
+        assert (
+            result.policy.reason == "Installing software or dependencies requires human approval."
+        )
+        assert result.error == result.policy.reason
+        assert question not in result.error
+        entry = service.council.ledger.get_review_by_intent(result.decision_id)
+        assert entry.payload["final"]["denial_reason"] == result.policy.reason
+        evaluated = entry.payload["attestation"]["screening"]["evaluated"]
+        assert evaluated == [
+            {
+                "question_id": question,
+                "threshold": 0.9,
+                "probability": 0.95,
+                "action": "requires_human_approval",
+                "matched": True,
+            }
+        ]
+    finally:
+        await service.aclose()
