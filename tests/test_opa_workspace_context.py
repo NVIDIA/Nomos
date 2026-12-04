@@ -50,7 +50,7 @@ def test_workspace_uses_exact_binding_without_changing_arguments_or_intent(profi
         url="https://opa.example",
         forward_tool_arguments=True,
         policy_id=profile,
-        shell_tool_arguments={tool: "command"} if profile == "local-bash" else {},
+        shell_command_arguments={tool: "command"} if profile == "local-bash" else {},
         workspace_arguments={tool: key},
     )
     result = _input(intent, config)["intent"]

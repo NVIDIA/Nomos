@@ -5,6 +5,7 @@
 
 import json
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 from pydantic import ValidationError
@@ -97,15 +98,34 @@ def test_helm_policy_matches_source():
 
 
 def test_profile_binding_is_explicit_and_empty_profile_is_rejected():
-    assert OPAConfig().shell_tool_arguments == {}
+    assert OPAConfig().shell_command_arguments == {}
     with pytest.raises(ValidationError):
         OPAConfig(policy_id="local-bash")
     with pytest.raises(ValidationError):
         OPAConfig(
             url="https://opa.example",
             forward_tool_arguments=True,
-            shell_tool_arguments={"bash": ""},
+            shell_command_arguments={"bash": ""},
         )
+
+
+@pytest.mark.parametrize("policy_id", ["strict-shell", "custom-policy", "local-bash"])
+@pytest.mark.parametrize("include_new_name", [False, True])
+@pytest.mark.parametrize("old_binding", [{}, {"shell.run": "command"}])
+@pytest.mark.parametrize("mapping_type", [dict, MappingProxyType])
+def test_obsolete_shell_binding_name_is_rejected(
+    policy_id, include_new_name, old_binding, mapping_type
+):
+    config = {
+        "url": "https://opa.example",
+        "forward_tool_arguments": True,
+        "policy_id": policy_id,
+        "shell_tool_arguments": old_binding,
+    }
+    if include_new_name:
+        config["shell_command_arguments"] = {"shell.run": "command"}
+    with pytest.raises(ValidationError, match=r"renamed to opa\.shell_command_arguments"):
+        OPAConfig.model_validate(mapping_type(config))
 
 
 def test_actual_arguments_are_live_opa_input_and_do_not_change_durable_binding():
@@ -126,7 +146,7 @@ def test_actual_arguments_are_live_opa_input_and_do_not_change_durable_binding()
         url="https://opa.example",
         forward_tool_arguments=True,
         policy_id="local-bash",
-        shell_tool_arguments={"shell.run": "command"},
+        shell_command_arguments={"shell.run": "command"},
     )
     result = build_intent_filter_input(
         intent, request_type="authorize", authenticated=True, opa_config=config
@@ -429,7 +449,7 @@ async def test_local_bash_denial_audit_omits_actual_arguments_in_legacy_mode(tmp
         url="https://opa.example",
         forward_tool_arguments=True,
         policy_id="local-bash",
-        shell_tool_arguments={"shell.run": "command"},
+        shell_command_arguments={"shell.run": "command"},
     )
     service._opa_client = RecordingOPAClient(OPAPolicyDecision(allow=False, decision="deny"))
     result = await service.authorize(
@@ -478,7 +498,7 @@ def test_local_bash_marks_its_input_contract_without_expanding_other_profiles():
         url="https://opa.example",
         policy_id="local-bash",
         forward_tool_arguments=True,
-        shell_tool_arguments={"shell.run": "command"},
+        shell_command_arguments={"shell.run": "command"},
     )
     document = build_intent_filter_input(
         intent, request_type="authorize", authenticated=True, opa_config=config
@@ -583,7 +603,7 @@ def test_legacy_executable_path_correction_keeps_specific_remediation():
         url="https://opa.example",
         policy_id="local-bash",
         forward_tool_arguments=True,
-        shell_tool_arguments={"shell.run": "command"},
+        shell_command_arguments={"shell.run": "command"},
     )
     responses = []
     for command in ("git status", "/usr/bin/git status"):
