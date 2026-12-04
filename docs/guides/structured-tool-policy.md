@@ -525,9 +525,9 @@ after the profile is explicitly enabled and the tool is bound.
 | Login `su`, including `-`, `-l`, combined `-lc`, and `--login` | Forbidden |
 | `chmod` setting numeric mode `777` or `0777` | Forbidden |
 | `chmod --reference=template 777` or `chmod --reference 777 target` | No literal numeric-mode veto: `777` is a filename. Other policy and authorization checks still apply. |
-| Dispatch wrappers such as `env`, `exec`, `command` or `eval`, and shell inline code such as `bash -lc 'id'` | Continue to Council review unless an explicit rule matches known facts |
+| Dispatch wrappers such as `env`, `exec`, `command` or `eval`, and shell inline code such as `bash -lc 'id'` | Continue normal authorization review unless an explicit rule matches known facts |
 | Unsupported or dynamic shell syntax, including variable expansion and bare `time` | Continue to Council review unless an explicit rule matches known facts |
-| Other literal invocations, including `git status`, `python3 script.py` and `./build/test --list` | Continue to Council review |
+| Other literal invocations, including `git status`, `python3 script.py` and `./build/test --list` | Continue normal authorization review |
 
 With `chmod --reference=FILE` or `chmod --reference FILE`, permissions come from
 the reference file rather than an explicit mode. The numeric-mode rule does not
@@ -571,14 +571,16 @@ Completed words survive a later parse error or analysis limit; unfinished words
 are not treated as executable names or options. A retained prefix is never
 sufficient to authorize execution.
 
-Wrappers and shell inline-code invocations do not automatically require HITL.
-For example, `env sudo id` has outer executable `env`, while
-`bash -lc 'rm -rf output'` has outer executable `bash`. The analyzer does not
-recursively analyze the nested operation, so it cannot claim that the inner
-command was matched against the deny rules. Council reviews
-the full proposed command. This profile does not establish that arbitrary
-scripts or program effects are safe, and allowing further review does not
-authorize execution.
+For wrappers and shell inline-code invocations, the analyzer identifies only
+the outer command. For example, `env sudo id` has outer executable `env`, while
+`bash -lc 'rm -rf output'` has outer executable `bash`. It does not recursively
+analyze the nested operation, so recognizing the outer command does not mean
+the inner command passed the deny rules.
+
+A matching hard-denial rule blocks the call. Otherwise, OPA allows normal
+authorization review to continue; it does not authorize execution or establish
+that an arbitrary script is safe. Human-approval outcomes are covered separately
+in [#192's human-approval guide](https://github.com/NVIDIA/Nomos/blob/feat/opa-human-approval/docs/guides/opa-human-approval.md).
 
 There is currently no `git push`-specific rule in this profile. The table
 describes the implemented rules, not complete coverage of every deployment's
