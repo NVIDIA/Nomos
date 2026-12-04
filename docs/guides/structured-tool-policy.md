@@ -466,7 +466,11 @@ not paths or wildcard patterns. In this synthetic example, `restricted-helper`,
 all match the configured name; `restricted-helper-extra` does not.
 
 The Council sends this configuration to OPA as
-`input.council.opa_denied_shell_commands`, separately from tool arguments.
+`input.council.opa_denied_shell_commands` only for `policy_id: local-bash`,
+separately from tool arguments. Default and custom profiles retain their legacy
+`council` fields: this list and `opa_tool_input_version` are absent, even when
+argument forwarding is enabled. The local-bash profile includes an empty list
+when no deployment prohibitions are configured.
 A model-supplied argument cannot replace the configured list. A matching
 prohibition stops normal authorization before model review. Human approval
 cannot override that denial.

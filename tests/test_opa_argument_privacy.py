@@ -63,6 +63,31 @@ def test_default_profile_preserves_metadata_input_despite_private_review_materia
     assert result == _input(metadata_only, OPAConfig())
 
 
+@pytest.mark.parametrize("profile", ["strict-shell", "custom-policy", "git-workflow-local"])
+@pytest.mark.parametrize("forward_arguments", [False, True])
+def test_non_local_profiles_preserve_exact_legacy_council_fields(profile, forward_arguments):
+    """Opt-in tool material must not expand an existing policy's council contract."""
+    intent = _intent()
+    config = OPAConfig(
+        url="https://opa.example",
+        policy_id=profile,
+        forward_tool_arguments=forward_arguments,
+        denied_shell_commands=["restricted-helper"],
+        relaxed_bare_command_words=["git", "gh", "git"],
+        relaxed_working_dir_prefixes=["/workspace/project"],
+    )
+    result = _input(intent, config)
+    assert set(result) == {"request", "council", "agent", "required_permissions", "intent"}
+    # Literal legacy keys catch additions that comparing two new builders cannot.
+    assert result["council"] == {
+        "id": intent.council_id,
+        "opa_policy_id": profile,
+        "opa_relaxed_bare_command_words": ["gh", "git"],
+        "opa_relaxed_working_dir_prefixes": ["/workspace/project"],
+    }
+    assert ("tool_arguments" in result["intent"]) is forward_arguments
+
+
 @pytest.mark.parametrize("profile", ["strict-shell", "custom-policy", "local-bash"])
 def test_explicit_profile_forwards_arguments_without_changing_intent(profile):
     intent = _intent()
