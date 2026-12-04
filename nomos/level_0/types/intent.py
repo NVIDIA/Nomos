@@ -17,6 +17,7 @@ from typing import Any
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from .attestation import AttestationVector
+from .opa_evaluation import OPAEvaluationSummary
 from .packaged_file import PackagedFile
 from .tool_call import ToolCallOperation, ToolCallRequest
 
@@ -161,6 +162,10 @@ class Intent(BaseModel):
     # Exact business arguments are needed only while the Council reviews this
     # request. The durable Intent and signed writ carry the derived operation.
     _tool_review_material: ToolCallRequest | None = PrivateAttr(default=None)
+    # Recorded only after the OPA stage returns. Retain diagnostics with this
+    # request for response/audit consistency, including cancellation cleanup;
+    # never serialize them as agent-supplied Intent or signed authority fields.
+    _opa_evaluation: OPAEvaluationSummary | None = PrivateAttr(default=None)
     # Set only by the council service from its own system one call. The chairman and the
     # read-only fast path read it here, never from agent-reachable fields.
     _attestation: AttestationVector | None = PrivateAttr(default=None)
