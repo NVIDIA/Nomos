@@ -28,8 +28,8 @@ def _intent():
             "command": "rm old.txt",
             "root": "/host/project",
             "forward_tool_arguments": True,
-            # Business data cannot manufacture a separate OPA input field.
-            "runtime_context": {"source": "untrusted.tool.argument"},
+            # Business data cannot replace the separately derived OPA field.
+            "workspace": "/untrusted/business-value",
         },
         subject="example-user",
     )
@@ -54,7 +54,7 @@ def test_default_profile_preserves_metadata_input_despite_private_review_materia
     intent = _intent()
     original = intent.model_dump(mode="json")
     result = _input(intent, OPAConfig())
-    for key in ("tool_arguments", "runtime_context", "workspace", "shell_analysis"):
+    for key in ("tool_arguments", "workspace", "shell_analysis"):
         assert key not in result["intent"]
     assert result["intent"]["operation"] == intent.operation.model_dump(mode="json")
     assert intent.model_dump(mode="json") == original
@@ -101,7 +101,6 @@ def test_explicit_profile_forwards_arguments_without_changing_intent(profile):
     )
     result = _input(intent, config)["intent"]
     assert result["tool_arguments"] == intent._tool_review_material.arguments
-    assert "runtime_context" not in result
     assert result["working_directory"] == ""
     assert result["workspace"] == "/host/project"
     assert result["shell_analysis"]["commands"][0]["name"] == "rm"
@@ -120,12 +119,12 @@ def test_forwarding_does_not_infer_command_or_workspace_bindings(bindings):
         ),
     )["intent"]
     assert result["tool_arguments"]["command"] == "rm old.txt"
-    assert "runtime_context" not in result
     assert "shell_analysis" not in result
     assert "workspace" not in result
 
 
-def test_forwarding_keeps_business_context_inside_tool_arguments():
+def test_forwarding_keeps_business_workspace_inside_tool_arguments():
+    """Business workspace data cannot replace the configured OPA projection."""
     intent = _intent()
     result = _input(
         intent,
@@ -139,9 +138,7 @@ def test_forwarding_keeps_business_context_inside_tool_arguments():
     )["intent"]
     assert result["workspace"] == "/host/project"
     assert result["shell_analysis"]["commands"][0]["name"] == "rm"
-    assert "runtime_context" not in result
-    assert result["tool_arguments"]["runtime_context"] == {"source": "untrusted.tool.argument"}
-    assert result["working_directory"] == ""
+    assert result["tool_arguments"]["workspace"] == "/untrusted/business-value"
 
 
 @pytest.mark.parametrize(
