@@ -457,3 +457,52 @@ async def test_policy_only_authorization_receives_workspace_without_minting_a_wr
     assert len(opa.calls) == 1
     assert opa.calls[0]["intent"]["workspace"] == "/projects/demo"
     assert opa.calls[0]["request"]["type"] == "policy_only"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "state", "effective_allow", "verdict", "status"),
+    [
+        ("allow", "evaluated", True, "allow", "policy_allowed"),
+        ("deny", "evaluated", False, "deny", "denied"),
+        ("human", "evaluated", False, "requires_human_approval", "requires_human_approval"),
+        ("disabled", "disabled", None, None, "error"),
+        ("undefined", "undefined", False, None, "error"),
+        ("fail_closed", "error", False, None, "error"),
+        ("fail_open", "error", True, None, "error"),
+    ],
+)
+async def test_inspection_retains_typed_evaluation_provenance(
+    tmp_path, case, state, effective_allow, verdict, status
+):
+    """A fallback can never satisfy inspection or fabricate a policy verdict."""
+    service = make_opa_service(tmp_path, fail_closed=case != "fail_open")
+    if case == "disabled":
+        service._opa_client = None
+    elif case == "undefined":
+        service._opa_client = RecordingOPAClient(parse_opa_decision({}))
+    elif case.startswith("fail_"):
+        service._opa_client = RecordingOPAClient(error=OPAEvaluationError("unavailable"))
+    else:
+        service._opa_client = RecordingOPAClient(
+            OPAPolicyDecision(
+                allow=case == "allow",
+                decision=verdict,
+                # Policy-owned metadata must not impersonate transport state.
+                metadata={"evaluation_error": True, "undefined": True},
+            )
+        )
+    result = await service.authorize(_request(policy_only=True))
+    assert result.status == status
+    assert result.writ is None
+    assert result.opa_evaluation.state == state
+    assert result.opa_evaluation.effective_allow is effective_allow
+    assert result.opa_evaluation.decision == verdict
+    ledger = service.council.ledger
+    record = next(
+        ledger.get(i).payload
+        for i in range(ledger.length())
+        if ledger.get(i).entry_type == LedgerEntryType.INTENT_REVIEW_RECORDED
+    )
+    assert record["opa"]["evaluation_state"] == state
+    assert record["opa"]["decision"] == verdict

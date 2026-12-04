@@ -71,6 +71,7 @@ from nomos.level_0.types.intent import (
     RollbackStrategy,
     TargetEnvironment,
 )
+from nomos.level_0.types.opa_evaluation import OPAEvaluationSummary
 from nomos.level_0.types.packaged_file import PackagedFile
 from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_0.types.writ import VoteSummary
@@ -115,6 +116,7 @@ from nomos.opa import (
     OPAPolicyDecision,
     build_intent_filter_input,
 )
+from nomos.opa.client import describe_opa_evaluation
 from nomos.store.base import DurableStore
 from nomos.store.postgres_store import PostgresStore
 from nomos.store.redis_store import RedisStore
@@ -544,6 +546,9 @@ class _LoadSheddingOutput(BaseModel):
 class ProposeIntentOutput(_LoadSheddingOutput):
     """Output schema for propose_intent."""
 
+    opa_evaluation: OPAEvaluationSummary | None = Field(
+        default=None, description="OPA-stage diagnostics; null when no evaluation was recorded"
+    )
     api_version: str = API_VERSION_V1
     council_id: str = ""
     success: bool
@@ -850,6 +855,9 @@ class PolicyFeedback(BaseModel):
 class AuthorizeOutput(_LoadSheddingOutput):
     """Output for council_authorize."""
 
+    opa_evaluation: OPAEvaluationSummary | None = Field(
+        default=None, description="OPA-stage diagnostics; null when no evaluation was recorded"
+    )
     api_version: str = API_VERSION_V1
     council_id: str = ""
     status: Literal["approved", "denied", "requires_human_approval", "policy_allowed", "error"] = (
@@ -895,7 +903,12 @@ class AuthorizeOutput(_LoadSheddingOutput):
         # Existing agents render guidance, not necessarily the output schema.
         # Put the protocol note first so bounded renderers retain it, without
         # replacing member/OPA advice or changing the authorization decision.
-        if self.status == "denied":
+        opa_blocked_without_verdict = (
+            self.opa_evaluation is not None
+            and self.opa_evaluation.state in {"error", "undefined"}
+            and self.opa_evaluation.effective_allow is False
+        )
+        if self.status == "denied" and not opa_blocked_without_verdict:
             self.guidance = [
                 _DENIAL_RETRY_GUIDANCE,
                 *[item for item in self.guidance if item != _DENIAL_RETRY_GUIDANCE],
@@ -1685,16 +1698,22 @@ class CouncilService:
                         "deployment configuration if that is intentional.",
                     ],
                     metadata={"fail_closed": True, "evaluation_error": True},
+                    evaluation_state="error",
                 )
             logger.warning("OPA evaluation failed; allowing due to fail_open config")
             return OPAPolicyDecision(
                 allow=True,
                 reasons=["OPA unavailable; fail-open allowed by deployment config"],
                 metadata={"fail_closed": False, "evaluation_error": True},
+                evaluation_state="error",
             )
 
     @staticmethod
     def _opa_denial_error(decision: OPAPolicyDecision) -> str:
+        if decision.evaluation_state == "error":
+            return "OPA evaluation failed; blocked by fail-closed configuration."
+        if decision.evaluation_state == "undefined":
+            return "OPA returned no policy decision; authorization remains blocked."
         reasons = "; ".join(decision.reasons) if decision.reasons else "policy denied the intent"
         return f"Denied by OPA policy: {reasons}"
 
@@ -2143,6 +2162,7 @@ class CouncilService:
             "opa_allowed": (
                 opa_decision is not None
                 and bool(opa_decision.allow)
+                and opa_decision.evaluation_state == "evaluated"
                 and opa_decision.metadata.get("fail_closed") is not False
             ),
             "policy_allows": policy_allows,
@@ -2201,6 +2221,7 @@ class CouncilService:
             tool=tool, intent_id=intent.intent_id, outcome="denied", stages=stages, actors=actors
         )
         return AuthorizeOutput(
+            opa_evaluation=intent._opa_evaluation,
             api_version=input_data.api_version,
             council_id=council_id,
             status="denied",
@@ -2258,6 +2279,7 @@ class CouncilService:
                 tool=tool, intent_id=intent.intent_id, outcome="error", stages=stages, actors=actors
             )
             return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=council_id,
                 status="error",
@@ -2289,6 +2311,7 @@ class CouncilService:
                 tool=tool, intent_id=intent.intent_id, outcome="error", stages=stages, actors=actors
             )
             return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=council_id,
                 status="error",
@@ -2304,6 +2327,7 @@ class CouncilService:
             tool=tool, intent_id=intent.intent_id, outcome="approved", stages=stages, actors=actors
         )
         return AuthorizeOutput(
+            opa_evaluation=intent._opa_evaluation,
             api_version=input_data.api_version,
             council_id=council_id,
             status="approved",
@@ -3223,17 +3247,12 @@ class CouncilService:
                 return None
             return obj.model_dump() if hasattr(obj, "model_dump") else None
 
-        opa_block = None
-        if opa_decision is not None:
-            opa_block = {
-                "enabled": True,
-                "allow": bool(getattr(opa_decision, "allow", True)),
-                "reason": "; ".join(getattr(opa_decision, "reasons", []) or []),
-            }
-
-            explicit_policy_outcome = getattr(opa_decision, "decision", None)
-            if explicit_policy_outcome is not None:
-                opa_block["decision"] = explicit_policy_outcome
+        # A missing snapshot means no evaluation was recorded, not disabled.
+        # It remains attached to this Intent during asynchronous abort cleanup.
+        summary = intent._opa_evaluation
+        if summary is None and opa_decision is not None:
+            summary = describe_opa_evaluation(opa_decision, policy_id=self._settings.opa.policy_id)
+        opa_block = summary.audit_fields() if summary is not None else None
 
         policy_evaluation: dict[str, Any] = {}
         quorum: dict[str, Any] = {}
@@ -3567,6 +3586,7 @@ class CouncilService:
                 council_id=result.council_id,
                 status="error",
                 decision_id=result.decision_id,
+                opa_evaluation=result.opa_evaluation,
                 error=(
                     "Writ expired while the request was being completed; "
                     "no writ issued. Retry the request."
@@ -3717,12 +3737,14 @@ class CouncilService:
             required_permissions=required_perms,
         )
         _stage(stages, tool, "opa", stage_start, intent_id=intent.intent_id)
+        intent._opa_evaluation = describe_opa_evaluation(
+            opa_decision, policy_id=self._settings.opa.policy_id
+        )
         screening_config = self._settings.system_one.screening
         opa_asks = (
             opa_decision is not None
             and opa_decision.decision == "requires_human_approval"
-            and not opa_decision.metadata.get("evaluation_error")
-            and not opa_decision.metadata.get("undefined")
+            and opa_decision.evaluation_state == "evaluated"
         )
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
             intent, _, screening = await self._run_system_one_screening(intent)
@@ -3743,6 +3765,7 @@ class CouncilService:
                     actors=actors,
                 )
                 return ProposeIntentOutput(
+                    opa_evaluation=intent._opa_evaluation,
                     api_version=input_data.api_version,
                     council_id=effective_council_id,
                     success=False,
@@ -3770,6 +3793,7 @@ class CouncilService:
                 actors=actors,
             )
             return ProposeIntentOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 success=True,
@@ -3840,6 +3864,7 @@ class CouncilService:
             if cancelled:
                 raise asyncio.CancelledError
             return ProposeIntentOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 success=False,
@@ -3893,6 +3918,7 @@ class CouncilService:
                     timing_model=timing_model,
                 )
                 return ProposeIntentOutput(
+                    opa_evaluation=intent._opa_evaluation,
                     api_version=input_data.api_version,
                     council_id=effective_council_id,
                     success=False,
@@ -3964,6 +3990,7 @@ class CouncilService:
                         timing_model=timing_model,
                     )
                     return ProposeIntentOutput(
+                        opa_evaluation=intent._opa_evaluation,
                         api_version=input_data.api_version,
                         council_id=effective_council_id,
                         success=False,
@@ -3985,6 +4012,7 @@ class CouncilService:
                         timing_model=timing_model,
                     )
                     return ProposeIntentOutput(
+                        opa_evaluation=intent._opa_evaluation,
                         api_version=input_data.api_version,
                         council_id=effective_council_id,
                         success=False,
@@ -4108,6 +4136,7 @@ class CouncilService:
             if deferred_cancellation:
                 raise asyncio.CancelledError
             return ProposeIntentOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 success=False,
@@ -4212,6 +4241,7 @@ class CouncilService:
         if deferred_cancellation:
             raise asyncio.CancelledError
         return ProposeIntentOutput(
+            opa_evaluation=intent._opa_evaluation,
             api_version=input_data.api_version,
             council_id=effective_council_id,
             success=review_succeeded,
@@ -4775,10 +4805,11 @@ class CouncilService:
             required_permissions={p.value for p in required_perms},
         )
         _stage(stages, tool, "opa", stage_start, intent_id=intent.intent_id)
+        intent._opa_evaluation = describe_opa_evaluation(
+            opa_decision, policy_id=self._settings.opa.policy_id
+        )
         if input_data.policy_only and (
-            opa_decision is None
-            or opa_decision.metadata.get("evaluation_error")
-            or opa_decision.metadata.get("undefined")
+            opa_decision is None or opa_decision.evaluation_state != "evaluated"
         ):
             await self._record_consolidated_review(
                 intent,
@@ -4790,6 +4821,7 @@ class CouncilService:
                 denial_reason="Policy inspection requires an enabled, healthy OPA decision.",
             )
             return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 status="error",
@@ -4801,8 +4833,7 @@ class CouncilService:
         opa_asks = (
             opa_decision is not None
             and opa_decision.decision == "requires_human_approval"
-            and not opa_decision.metadata.get("evaluation_error")
-            and not opa_decision.metadata.get("undefined")
+            and opa_decision.evaluation_state == "evaluated"
         )
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
             stage_start = time.perf_counter()
@@ -4827,6 +4858,7 @@ class CouncilService:
                     actors=actors,
                 )
                 return AuthorizeOutput(
+                    opa_evaluation=intent._opa_evaluation,
                     api_version=input_data.api_version,
                     council_id=effective_council_id,
                     status=screening.enforced_decision,
@@ -4849,8 +4881,7 @@ class CouncilService:
             outcome: Literal["requires_human_approval", "denied"] = (
                 "requires_human_approval"
                 if opa_decision.decision == "requires_human_approval"
-                and not opa_decision.metadata.get("evaluation_error")
-                and not opa_decision.metadata.get("undefined")
+                and opa_decision.evaluation_state == "evaluated"
                 else "denied"
             )
             policy_message = self._opa_denial_error(opa_decision)
@@ -4878,6 +4909,7 @@ class CouncilService:
                 include_in_model_latency=not input_data.policy_only or (opa_asks and needs_model),
             )
             return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 status=outcome,
@@ -4885,7 +4917,9 @@ class CouncilService:
                 error=policy_message,
                 policy=PolicyFeedback(
                     source="opa", policy_id=self._settings.opa.policy_id, reason=policy_message
-                ),
+                )
+                if opa_decision.evaluation_state == "evaluated"
+                else None,
                 guidance=self._opa_denial_guidance(opa_decision),
             )
 
@@ -4901,6 +4935,7 @@ class CouncilService:
                 opa_decision=opa_decision,
             )
             return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 status="policy_allowed",
@@ -5004,6 +5039,7 @@ class CouncilService:
             if cancelled:
                 raise asyncio.CancelledError
             return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 status="denied" if denied_workflow is not None else "error",
@@ -5056,6 +5092,7 @@ class CouncilService:
                     timing_model=timing_model,
                 )
                 return AuthorizeOutput(
+                    opa_evaluation=intent._opa_evaluation,
                     api_version=input_data.api_version,
                     council_id=effective_council_id,
                     status="error",
@@ -5140,6 +5177,7 @@ class CouncilService:
                         timing_model=timing_model,
                     )
                     return AuthorizeOutput(
+                        opa_evaluation=intent._opa_evaluation,
                         api_version=input_data.api_version,
                         council_id=effective_council_id,
                         status="error",
@@ -5172,6 +5210,7 @@ class CouncilService:
                         timing_model=timing_model,
                     )
                     return AuthorizeOutput(
+                        opa_evaluation=intent._opa_evaluation,
                         api_version=input_data.api_version,
                         council_id=effective_council_id,
                         status="denied",
@@ -5199,6 +5238,7 @@ class CouncilService:
                         timing_model=timing_model,
                     )
                     return AuthorizeOutput(
+                        opa_evaluation=intent._opa_evaluation,
                         api_version=input_data.api_version,
                         council_id=effective_council_id,
                         status="error",
@@ -5288,6 +5328,7 @@ class CouncilService:
                     actors=actors,
                 )
                 return AuthorizeOutput(
+                    opa_evaluation=intent._opa_evaluation,
                     api_version=input_data.api_version,
                     council_id=effective_council_id,
                     status="denied",
@@ -5382,6 +5423,7 @@ class CouncilService:
                 if deferred_cancellation:
                     raise asyncio.CancelledError
                 return AuthorizeOutput(
+                    opa_evaluation=intent._opa_evaluation,
                     api_version=input_data.api_version,
                     council_id=effective_council_id,
                     status="denied",
@@ -5402,6 +5444,7 @@ class CouncilService:
             if deferred_cancellation:
                 raise asyncio.CancelledError
             return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 status="error",
@@ -5500,6 +5543,7 @@ class CouncilService:
             if deferred_cancellation:
                 raise asyncio.CancelledError
             return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 status="error",
@@ -5585,6 +5629,7 @@ class CouncilService:
                 timing_model=timing_model,
             )
             return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 status="denied",
@@ -5629,6 +5674,7 @@ class CouncilService:
                 timing_model=timing_model,
             )
             return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 status="error",
@@ -5659,6 +5705,7 @@ class CouncilService:
         workflow = self._council.get_workflow(intent.intent_id)
         if workflow is None or workflow.state != WorkflowState.APPROVED:
             return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 status="error",
@@ -5691,6 +5738,7 @@ class CouncilService:
                 timing_model=timing_model,
             )
             return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 status="error",
@@ -5719,6 +5767,7 @@ class CouncilService:
                 timing_model=timing_model,
             )
             return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
                 status="error",
@@ -5747,6 +5796,7 @@ class CouncilService:
             timing_model=timing_model,
         )
         return AuthorizeOutput(
+            opa_evaluation=intent._opa_evaluation,
             api_version=input_data.api_version,
             council_id=effective_council_id,
             status="approved",

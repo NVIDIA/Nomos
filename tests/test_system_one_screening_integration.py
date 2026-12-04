@@ -656,3 +656,30 @@ async def test_shadow_duplicate_observation_is_isolated_between_concurrent_reque
     results = [evaluate_screening(vector, client._config.screening) for vector in vectors]
     assert sorted(result.decision for result in results) == ["denied", "error"]
     assert all(result.enforced_decision == "continue" for result in results)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["authorize", "propose"])
+@pytest.mark.parametrize("opa_asks", [False, True])
+async def test_screening_outcome_keeps_prior_opa_verdict(tmp_path, api, opa_asks):
+    """A later screening denial must not erase or misattribute the OPA result."""
+    verdict = "requires_human_approval" if opa_asks else "allow"
+    service, _ = _service(
+        tmp_path,
+        scores={DENY: 0.95, ASK: 0.1},
+        opa=OPAPolicyDecision(allow=not opa_asks, decision=verdict),
+    )
+    request = _request()
+    result = (
+        await service.authorize(request)
+        if api == "authorize"
+        else await service.propose_intent(
+            ProposeIntentInput(**request.model_dump(exclude={"policy_only"}, exclude_none=True))
+        )
+    )
+    assert result.opa_evaluation.state == "evaluated"
+    assert result.opa_evaluation.decision == verdict
+    assert (result.status if api == "authorize" else result.state) == "denied"
+    if api == "authorize":
+        assert result.policy.source == "decision_model"
+        assert result.writ is None
