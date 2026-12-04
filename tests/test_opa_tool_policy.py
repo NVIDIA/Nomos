@@ -611,3 +611,43 @@ def test_legacy_executable_path_correction_keeps_specific_remediation():
     assert revised["allow"] is True
     assert revised["reasons"] == []
     assert revised["guidance"] == []
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("chmod --reference=template 777", "allow"),
+        ("chmod --reference=template 0777", "allow"),
+        ("chmod --reference template 777", "allow"),
+        ("chmod --reference 777 target", "allow"),
+        ("chmod --reference 0777 target", "allow"),
+        ("chmod -R --reference=template 777", "allow"),
+        ("/usr/bin/chmod --reference=template 777", "allow"),
+        ("./build/chmod --reference=template 777", "allow"),
+        ("chmod --reference=template -- 777", "allow"),
+        ("chmod 777 target --reference=template", "deny"),
+        ("chmod 777 target --reference template", "deny"),
+        ("chmod 777 file", "deny"),
+        ("chmod 0777 file", "deny"),
+        ("chmod -R 0777 directory", "deny"),
+        ("chmod 777 -- --reference=template", "deny"),
+        ("chmod -- 777 --reference=template", "deny"),
+        ("chmod -R 0777 -- --reference template", "deny"),
+        ("chmod --reference=template 777; chmod 777 target", "deny"),
+        ("chmod 777 target; chmod --reference=template 777", "deny"),
+    ],
+)
+def test_chmod_reference_mode_is_distinct_from_numeric_permissions(command, expected):
+    """Reference mode avoids only the numeric-mode veto, not other policy checks."""
+    response = evaluate_shell_policy(command)
+    assert response["decision"] == expected
+    assert response["allow"] is (expected == "allow")
+    reason = "World-writable executable permissions are forbidden."
+    assert (reason in response["reasons"]) is (expected == "deny")
+
+
+def test_configured_command_veto_still_applies_to_chmod_reference_mode():
+    response = evaluate_shell_policy("chmod --reference=template 777", ["chmod"])
+    assert response["decision"] == "deny"
+    assert response["allow"] is False
+    assert any("configured shell policy" in reason for reason in response["reasons"])

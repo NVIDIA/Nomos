@@ -524,9 +524,19 @@ after the profile is explicitly enabled and the tool is bound.
 | `sudo` | Forbidden |
 | Login `su`, including `-`, `-l`, combined `-lc`, and `--login` | Forbidden |
 | `chmod` setting numeric mode `777` or `0777` | Forbidden |
+| `chmod --reference=template 777` or `chmod --reference 777 target` | No literal numeric-mode veto: `777` is a filename. Other policy and authorization checks still apply. |
 | Dispatch wrappers such as `env`, `exec`, `command` or `eval`, and shell inline code such as `bash -lc 'id'` | Continue to Council review unless an explicit rule matches known facts |
 | Unsupported or dynamic shell syntax, including variable expansion and bare `time` | Continue to Council review unless an explicit rule matches known facts |
 | Other literal invocations, including `git status`, `python3 script.py` and `./build/test --list` | Continue to Council review |
+
+With `chmod --reference=FILE` or `chmod --reference FILE`, permissions come from
+the reference file rather than an explicit mode. The numeric-mode rule does not
+infer that file's permissions or approve the operation. Reference options are
+recognized only before the first positional argument and `--`. Thus
+`chmod 777 -- --reference=template` is still denied. A trailing reference option
+also does not waive the numeric-mode veto: its interpretation can depend on the
+host's option-parsing environment, which this policy does not establish. Use
+the full `--reference` spelling before operands for this classification.
 
 This is a conservative **static grammar**, not a Bash interpreter or a sandbox.
 It describes simple commands and literal lists joined by `&&`, `||`, `;` or LF
