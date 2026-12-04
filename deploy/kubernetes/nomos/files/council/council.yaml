@@ -266,6 +266,9 @@ opa:
   # are opt-in OPA inputs under any profile; the profile selects the policy rules.
   # Enabling forwarding requires verified HTTPS, including for local-bash.
   forward_tool_arguments: "${COUNCIL_OPA_FORWARD_TOOL_ARGUMENTS:-false}"
+  # Exact tool name -> argument containing its shell command (e.g. shell.run: command).
+  # Requires forwarding; an empty map configures no shell analysis for OPA.
+  shell_tool_arguments: {}
   # Additional executable basenames forbidden by the local-bash profile.
   # Populate with your deployment's reviewed list; exact names, not paths/globs.
   # Requires forwarding, policy_id: local-bash and an explicit shell_tool_arguments binding.
