@@ -82,7 +82,13 @@ def _intent(*, arguments=None):
 
 @pytest.mark.parametrize("structured", [False, True])
 def test_both_input_shapes_copy_operator_prohibitions(structured):
-    config = OPAConfig(denied_shell_commands=["zeta-tool", "demo-tool"])
+    config = OPAConfig(
+        url="https://opa.example",
+        policy_id="local-bash",
+        forward_tool_arguments=True,
+        shell_tool_arguments={"shell.run": "command"},
+        denied_shell_commands=["zeta-tool", "demo-tool"],
+    )
     intent = _intent(arguments={"command": "echo hello"} if structured else None)
     document = build_intent_filter_input(
         intent, request_type="authorize", authenticated=True, opa_config=config
@@ -97,7 +103,28 @@ def test_both_input_shapes_copy_operator_prohibitions(structured):
 
 def test_default_input_contains_no_operator_prohibitions():
     document = build_intent_filter_input(_intent(), request_type="authorize", authenticated=True)
-    assert document["council"]["opa_denied_shell_commands"] == []
+    assert "opa_denied_shell_commands" not in document["council"]
+
+
+def test_local_bash_input_includes_empty_operator_prohibitions():
+    config = OPAConfig(
+        url="https://opa.example",
+        policy_id="local-bash",
+        forward_tool_arguments=True,
+        shell_tool_arguments={"shell.run": "command"},
+    )
+    intent = _intent(arguments={"command": "echo hello"})
+    document = build_intent_filter_input(
+        intent, request_type="authorize", authenticated=True, opa_config=config
+    )
+    assert document["council"] == {
+        "id": intent.council_id,
+        "opa_policy_id": "local-bash",
+        "opa_tool_input_version": 1,
+        "opa_denied_shell_commands": [],
+        "opa_relaxed_bare_command_words": [],
+        "opa_relaxed_working_dir_prefixes": [],
+    }
 
 
 def test_tool_arguments_cannot_replace_council_owned_prohibitions():

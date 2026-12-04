@@ -337,3 +337,22 @@ def test_command_count_is_also_bounded_by_the_shared_word_limit():
     assert beyond["fully_parsed"] is False
     assert len(beyond["commands"]) == MAX_COMMAND_WORDS
     assert "word limit" in beyond["reason"]
+
+
+@pytest.mark.parametrize(
+    ("suffix", "argv"),
+    [
+        ("2> log", ["%s"]),
+        ("2 > log", ["%s", "2"]),
+        ("12>>log", ["%s"]),
+        ("'2'>log", ["%s", "2"]),
+        ('"2">log', ["%s", "2"]),
+        (r"\2>log", ["%s", "2"]),
+        (r"name\ 2>log", ["%s", "name 2"]),
+        ("2>&1", ["%s"]),
+    ],
+)
+def test_redirection_descriptor_is_not_a_proven_program_argument(suffix, argv):
+    result = analyze_shell_command("printf '%s' " + suffix)
+    assert result["fully_parsed"] is False
+    assert result["commands"] == [{"executable": "printf", "name": "printf", "argv": argv}]

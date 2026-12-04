@@ -25,6 +25,7 @@ deletion under the opt-in `local-bash` profile is represented as follows:
 
 ```json
 {
+  "nomos_result_version": 1,
   "allow": true,
   "decision": "allow",
   "reasons": []
@@ -35,6 +36,7 @@ deletion under the opt-in `local-bash` profile is represented as follows:
 
 ```json
 {
+  "nomos_result_version": 1,
   "allow": false,
   "decision": "requires_human_approval",
   "reasons": ["Deletion requires human approval."]
@@ -80,10 +82,13 @@ precedence, including recursive forced deletion and login-shell user switching.
 | An unsupported or dynamic expression with no matching explicit rule | Continue normal model review, rather than automatically requiring a human. |
 
 A failed or undefined policy evaluation is not a human-approval requirement.
-Only an explicit `decision: requires_human_approval` can request one. Boolean
-policies remain compatible, but cannot express the new outcome. If a response
-supplies both an explicit decision and an allow boolean, they must agree.
-Invalid or contradictory responses are evaluation errors.
+Only an explicit `decision: requires_human_approval` in a response declaring
+`nomos_result_version: 1` can request one. The bundled policy includes that
+version marker. Unversioned boolean policies retain their original verdict,
+including when they have an application-specific `decision` field, but cannot
+express the new outcome. In the versioned format, optional `allow`/`allowed`
+booleans must agree with the decision (`false` for a human requirement).
+Invalid or contradictory versioned responses are evaluation errors.
 
 There is no `git push`-specific rule in this profile. Parsing does not resolve
 script contents, executable identity or arbitrary effects; host confinement and

@@ -34,11 +34,21 @@ def _request(**kwargs):
 
 def test_human_requirement_contradicts_allow():
     with pytest.raises(OPAEvaluationError):
-        parse_opa_decision({"result": {"allow": True, "decision": "requires_human_approval"}})
+        parse_opa_decision(
+            {
+                "result": {
+                    "nomos_result_version": 1,
+                    "allow": True,
+                    "decision": "requires_human_approval",
+                }
+            }
+        )
 
 
 def test_explicit_human_requirement_needs_no_redundant_boolean():
-    parsed = parse_opa_decision({"result": {"decision": "requires_human_approval"}})
+    parsed = parse_opa_decision(
+        {"result": {"nomos_result_version": 1, "decision": "requires_human_approval"}}
+    )
     assert parsed.decision == "requires_human_approval"
     assert parsed.allow is False
     assert parsed.reasons == ["OPA policy requires human approval"]
@@ -408,7 +418,7 @@ async def test_agent_receives_guidance_for_the_final_decision(tmp_path, monkeypa
     guidance = " ".join(response["guidance"])
     if command.startswith("rm -rf"):
         assert result.status == "denied"
-        assert "Do not retry" in guidance
+        assert "Do not repeat it" in guidance
         assert "Submit the intended literal" not in guidance
         assert "or request human approval" not in guidance
     else:
@@ -506,3 +516,22 @@ async def test_inspection_retains_typed_evaluation_provenance(
     )
     assert record["opa"]["evaluation_state"] == state
     assert record["opa"]["decision"] == verdict
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_closed", [True, False])
+@pytest.mark.parametrize("include_boolean", [True, False])
+async def test_versioned_human_requirement_stays_distinct_from_denial(
+    tmp_path,
+    fail_closed,
+    include_boolean,
+):
+    service = make_opa_service(tmp_path, fail_closed=fail_closed)
+    response = {"nomos_result_version": 1, "decision": "requires_human_approval"}
+    if include_boolean:
+        response["allow"] = False
+    service._opa_client = RecordingOPAClient(parse_opa_decision({"result": response}))
+    result = await service.authorize(_request())
+    assert result.status == "requires_human_approval"
+    assert result.writ is None
+    assert result.opa_evaluation.state == "evaluated"
