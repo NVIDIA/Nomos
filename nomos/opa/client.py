@@ -478,7 +478,7 @@ def build_intent_filter_input(
             tool_input["workspace"] = _workspace_root(
                 tool_input["tool_arguments"].get(workspace_key)
             )
-        command_key = opa_config.shell_tool_arguments.get(material.tool_name)
+        command_key = opa_config.shell_command_arguments.get(material.tool_name)
         if command_key is not None:
             tool_input["shell_analysis"] = analyze_shell_command(
                 tool_input["tool_arguments"].get(command_key)

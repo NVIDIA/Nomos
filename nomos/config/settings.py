@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import unicodedata
+from collections.abc import Mapping
 from enum import StrEnum
 from itertools import pairwise
 from pathlib import Path
@@ -720,6 +721,17 @@ class CodeReviewConfig(BaseModel):
 class OPAConfig(BaseModel):
     """Configuration for Open Policy Agent intent filtering."""
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_obsolete_shell_binding_name(cls, data: Any) -> Any:
+        """Reject the draft field name rather than silently disabling shell analysis."""
+        if isinstance(data, Mapping) and "shell_tool_arguments" in data:
+            raise ValueError(
+                "opa.shell_tool_arguments was renamed to opa.shell_command_arguments; "
+                "update the configuration key"
+            )
+        return data
+
     enabled: bool = Field(default=True, description="Evaluate intents with OPA before council")
     url: str = Field(default="http://localhost:8181", description="OPA base URL")
     decision_path: str = Field(
@@ -779,7 +791,7 @@ class OPAConfig(BaseModel):
         ),
     )
 
-    shell_tool_arguments: dict[str, str] = Field(
+    shell_command_arguments: dict[str, str] = Field(
         default_factory=dict,
         description=(
             "Exact structured tool names mapped to their command argument key. "
@@ -823,9 +835,9 @@ class OPAConfig(BaseModel):
                 )
         return sorted(set(value))
 
-    @field_validator("shell_tool_arguments")
+    @field_validator("shell_command_arguments")
     @classmethod
-    def validate_shell_tool_arguments(cls, value: dict[str, str]) -> dict[str, str]:
+    def validate_shell_command_arguments(cls, value: dict[str, str]) -> dict[str, str]:
         """Reject empty bindings instead of silently leaving a guarded tool unclassified."""
         if any(not key.strip() or not argument.strip() for key, argument in value.items()):
             raise ValueError("OPA shell tool names and command argument keys must not be empty")
@@ -834,10 +846,10 @@ class OPAConfig(BaseModel):
     @model_validator(mode="after")
     def require_local_bash_binding(self) -> "OPAConfig":
         """Reject incomplete argument policies before a review can omit required inputs."""
-        if self.policy_id == "local-bash" and not self.shell_tool_arguments:
-            raise ValueError("local-bash requires at least one shell_tool_arguments binding")
+        if self.policy_id == "local-bash" and not self.shell_command_arguments:
+            raise ValueError("local-bash requires at least one shell_command_arguments binding")
         if (
-            self.shell_tool_arguments or self.workspace_arguments
+            self.shell_command_arguments or self.workspace_arguments
         ) and not self.forward_tool_arguments:
             raise ValueError("OPA argument bindings require forward_tool_arguments: true")
         if self.forward_tool_arguments and not self.url.startswith("https://"):

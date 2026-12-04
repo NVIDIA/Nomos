@@ -274,10 +274,10 @@ opa:
   forward_tool_arguments: "${COUNCIL_OPA_FORWARD_TOOL_ARGUMENTS:-false}"
   # Exact tool name -> argument containing its shell command (e.g. shell.run: command).
   # Requires forwarding; an empty map configures no shell analysis for OPA.
-  shell_tool_arguments: {}
+  shell_command_arguments: {}
   # Additional executable basenames forbidden by the local-bash profile.
   # Populate with your deployment's reviewed list; exact names, not paths/globs.
-  # Requires forwarding, policy_id: local-bash and an explicit shell_tool_arguments binding.
+  # Requires forwarding, policy_id: local-bash and an explicit shell_command_arguments binding.
   # Empty adds no prohibitions beyond the bundled policy rules.
   denied_shell_commands: []
   # Optional exact tool -> top-level argument key for a host-declared root.
