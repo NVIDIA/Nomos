@@ -370,8 +370,7 @@ def test_referenced_profile_uses_final_deep_merged_chairman(
 )
 def test_shipped_yaml_preserves_enabled_unanimous_mode_and_all_parsed_values(relative_path):
     # Pin the complete shipped profile, including the intentional Nemotron 3.5
-    # default migration, empty shell-command deny list and workspace mapping.
-    # Comments/formatting are intentionally ignored; the
+    # default migration. Comments/formatting are intentionally ignored; the
     # public-config tests separately assert the model and every role's routing.
     root = Path(settings_module.__file__).resolve().parents[2]
     document = yaml.safe_load((root / relative_path).read_text(encoding="utf-8"))
@@ -380,15 +379,10 @@ def test_shipped_yaml_preserves_enabled_unanimous_mode_and_all_parsed_values(rel
         f"given={relative_path!r}: shipped mode must remain "
         f"enabled=true/allow_quorum=false; got {mode!r}"
     )
-    assert document["opa"]["denied_shell_commands"] == []
-    assert document["opa"]["workspace_arguments"] == {}
-    assert (
-        document["opa"]["forward_tool_arguments"] == "${COUNCIL_OPA_FORWARD_TOOL_ARGUMENTS:-false}"
-    )
     canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     digest = hashlib.sha256(canonical.encode()).hexdigest()
     # Public pinned YAML semantic SHA-256, not a credential; retain the full literal.
-    # Re-pinned for the default-off OPA argument-forwarding option.
+    # Re-pinned for the system_one block (member zero), which ships with every level off.
     expected = "b99adfcee9e2093c215c8c7c8c8fef1ad1189d8bd562187b55662ab60532063c"  # pragma: allowlist secret  # noqa: E501
     assert digest == expected, (
         f"given={relative_path!r}: all parsed release-template values must match pinned base; "

@@ -415,10 +415,15 @@ async def test_agent_receives_guidance_for_the_final_decision(tmp_path, monkeypa
     assert "policy_decision" not in result.model_dump()
     # Denials prepend retry-safety advice; human requests retain approval guidance.
     assert set(response["guidance"]).issubset(result.guidance)
-    guidance = " ".join(response["guidance"])
+    guidance = " ".join(result.guidance)
     if command.startswith("rm -rf"):
         assert result.status == "denied"
-        assert "Do not repeat it" in guidance
+        assert response["guidance"] == []
+        assert set(response["reasons"]).issubset(result.guidance)
+        assert (
+            "Safer revisions within the user's authorized goal require fresh authorization"
+            in guidance
+        )
         assert "Submit the intended literal" not in guidance
         assert "or request human approval" not in guidance
     else:
