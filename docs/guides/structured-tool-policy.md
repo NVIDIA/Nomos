@@ -89,6 +89,7 @@ and derives shell facts for that bound command:
 input:
   council:
     opa_policy_id: local-bash
+    opa_tool_input_version: 1
   intent:
     command_type: api
     command: ""
@@ -347,6 +348,21 @@ shown in the YAML excerpts); legacy shell requests may also supply packaged-file
 metadata, whereas structured authorization rejects packaged-file execution
 fields.
 
+### Upgrade and rollback compatibility
+
+For `local-bash`, Council adds `council.opa_tool_input_version: 1`. The bundled
+policy rejects inputs without this supported version rather than silently
+skipping bound-command checks from an older Council. This is Council-owned
+compatibility metadata, not an authentication assertion. A compatible producer
+can still omit `shell_analysis` for a genuinely unbound tool; that call continues
+ordinary Council review. Default and custom profiles receive no new version key.
+
+The new policy fails closed with an older or otherwise incompatible input
+producer. Upgrade and roll back Council and its bundled OPA policy together;
+mixed-version operation is unsupported. An older policy may ignore newer
+compatibility metadata. Keep expanded forwarding disabled for profiles that do
+not need it.
+
 See the [OPA input builder](../../nomos/opa/client.py) and the
 [bundled Rego rules](../../policies/intent_filter.rego) for the implementation.
 
@@ -473,7 +489,11 @@ not paths or wildcard patterns. In this synthetic example, `restricted-helper`,
 all match the configured name; `restricted-helper-extra` does not.
 
 The Council sends this configuration to OPA as
-`input.council.opa_denied_shell_commands`, separately from tool arguments.
+`input.council.opa_denied_shell_commands` only for `policy_id: local-bash`,
+separately from tool arguments. Default and custom profiles retain their legacy
+`council` fields: this list and `opa_tool_input_version` are absent, even when
+argument forwarding is enabled. The local-bash profile includes an empty list
+when no deployment prohibitions are configured.
 A model-supplied argument cannot replace the configured list. A matching
 prohibition stops normal authorization before model review. Human approval
 cannot override that denial.
@@ -567,12 +587,25 @@ OPA returns a `decision` describing policy. The authorization API returns a
 | `deny` | `status: denied`, no writ. | Block; human approval cannot override policy. |
 | `requires_human_approval` | `status: requires_human_approval`, no writ. | Obtain application-owned human approval; see the [human-approval guide](opa-human-approval.md). |
 
-The built-in OPA document also exposes the legacy `allow` boolean (`true` only
-for `decision: allow`). Custom policies can return `decision` alone, a boolean,
-or a legacy boolean-only `allow`/`allowed` object. If both decision and boolean
-are supplied, they must agree. Invalid or contradictory responses are evaluation
-errors. The obsolete `policy_decision` field is rejected rather than interpreted
-as execution authority.
+The built-in OPA document declares `nomos_result_version: 1`. In this format,
+`decision` is required and must be `allow`, `deny`, or
+`requires_human_approval`. The optional legacy
+`allow`/`allowed` booleans must agree with it. Unknown versions, invalid decisions,
+contradictions, and the obsolete `policy_decision` discriminator are evaluation
+errors, handled according to `opa.fail_closed`.
+
+For example, a custom policy can opt into strict validation by returning:
+
+```json
+{"nomos_result_version": 1, "decision": "deny", "allow": false, "reasons": ["Policy denied the operation."]}
+```
+
+Unversioned responses preserve the original contract: a boolean result, or an
+object containing boolean `allow` (falling back to `allowed` only when `allow`
+is absent). Other fields, including custom `decision` and `policy_decision`
+values, do not change that verdict. For example,
+`{"allow": false, "decision": "blocked-by-custom-policy"}` remains a policy
+denial under either `opa.fail_closed` setting; it is not a parsing error.
 
 At the public authorization boundary, `status` is the outcome field:
 `approved`, `denied`, `requires_human_approval`, `policy_allowed`, or `error`.
@@ -592,7 +625,7 @@ response is shown below; IDs are illustrative and guidance ordering can vary:
   "writ": null,
   "guidance": [
     "Safer revisions within the user's authorized goal require fresh authorization. Do not invent permissions or justification, or repeat unchanged policy-denied requests. If no compliant alternative exists, stop and ask for clarification.",
-    "This operation is forbidden. Do not retry it or seek human approval to override this denial."
+    "This operation is forbidden. Do not repeat it, reproduce its forbidden effect through another route, or seek human approval to override this denial."
   ],
   "error": "Denied by OPA policy: Recursive forced deletion is forbidden.; Deletion requires human approval."
 }

@@ -268,7 +268,7 @@ opa:
   url: "${COUNCIL_OPA_URL:-http://opa:8181}"
   decision_path: "${COUNCIL_OPA_DECISION_PATH:-/v1/data/nomos/intent/decision}"
   policy_id: "${COUNCIL_OPA_POLICY_ID:-strict-shell}"
-  # Exact tool arguments, admitted runtime context and bound shell/workspace facts
+  # Exact tool arguments and bound shell/workspace facts
   # are opt-in OPA inputs under any profile; the profile selects the policy rules.
   # Enabling forwarding requires verified HTTPS, including for local-bash.
   forward_tool_arguments: "${COUNCIL_OPA_FORWARD_TOOL_ARGUMENTS:-false}"

@@ -133,12 +133,14 @@ def _literal_list_spans(command: str) -> Iterator[_CommandSpan]:
     One extra source character preserves truncated-word detection at the bound.
     """
     source = command[:MAX_COMMAND_CHARS]
-    start = index = 0
+    start = index = word_offset = 0
     quote = ""
     needs_command = False
     word_start = True
     while index < len(source):
         char = source[index]
+        if word_start and char not in " \t":
+            word_offset = index
         if char == "\x00":
             yield _CommandSpan(start, len(command), False)
             return
@@ -180,7 +182,14 @@ def _literal_list_spans(command: str) -> Iterator[_CommandSpan]:
             word_start = True
             index += 1
             continue
-        if char in "$`(){}<>*?[]~\r" or (char == "#" and word_start):
+        if char in "<>":
+            # Bash removes an unquoted, attached numeric descriptor from argv.
+            # Stop at the source boundary; shlex otherwise emits it as an argument.
+            descriptor = source[word_offset:index]
+            end = word_offset if descriptor.isascii() and descriptor.isdecimal() else index
+            yield _CommandSpan(start, end, False, "Shell redirection cannot be fully analyzed.")
+            return
+        if char in "$`(){}*?[]~\r" or (char == "#" and word_start):
             syntax = source[index : index + 3] if char == "$" else char
             yield _CommandSpan(start, len(command), False, _syntax_limitation(syntax))
             return
