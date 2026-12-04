@@ -14,7 +14,11 @@ from nomos.config.settings import CouncilSettings, OPAConfig
 from nomos.level_0.types import CouncilMember, Intent
 from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_0.types.tool_call import ToolCallRequest
-from nomos.llm.council_agent import IntentEvaluation, _format_intent_for_review
+from nomos.llm.council_agent import (
+    IntentEvaluation,
+    _format_intent_for_review,
+    _review_system_prompt,
+)
 from nomos.nat.functions import AuthorizeInput, CouncilService
 from nomos.opa.client import build_intent_filter_input
 
@@ -228,7 +232,9 @@ def test_only_admitted_live_context_reaches_review_and_opa(tmp_path):
     accepted, error = service(tmp_path)._trusted_runtime_context(req, identity())
     assert error is None
     intent._trusted_runtime_context = accepted
-    prompt = _format_intent_for_review(intent)
+    assert "Operator-Trusted Host Runtime Resolution" not in _format_intent_for_review(intent)
+    prompt = _review_system_prompt("Reviewer priorities", intent)
+    assert prompt.startswith("Reviewer priorities\n\n")
     assert "Operator-Trusted Host Runtime Resolution" in prompt
     assert '"execution_root":"/host/projects/demo"' in prompt
     assert "not proof of confinement" in prompt
