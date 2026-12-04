@@ -127,6 +127,10 @@ class DurableStore(Protocol):
 
     async def list_trusted_executors(self) -> list[dict[str, str]]: ...
 
+    async def claim_host_approval(self, approval_key: str, intent_id: str) -> bool:
+        """Atomically consume an opaque approval key once, across replicas/restarts."""
+        ...
+
     # ── writs / outcomes / intents ────────────────────────────────────
     async def store_writ(self, writ_id: str, writ_data: dict[str, Any]) -> None: ...
 

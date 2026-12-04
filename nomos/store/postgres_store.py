@@ -562,6 +562,16 @@ class PostgresStore:
             "executor_id": executor_id,
         }
 
+    async def claim_host_approval(self, approval_key: str, intent_id: str) -> bool:
+        """Reserve a unique approval using the database constraint, not a local cache."""
+        async with self.pool.connection() as conn:
+            cursor = await conn.execute(
+                "INSERT INTO host_approval_claims (approval_key, intent_id) VALUES (%s, %s) "
+                "ON CONFLICT (approval_key) DO NOTHING RETURNING approval_key",
+                (approval_key, intent_id),
+            )
+            return await cursor.fetchone() is not None
+
     async def store_intent(self, intent_id: str, intent_data: dict[str, Any]) -> None:
         from psycopg.types.json import Json
 

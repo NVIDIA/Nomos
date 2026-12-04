@@ -516,6 +516,16 @@ class RedisStore:
 
     # ── Intent operations ─────────────────────────────────────────────
 
+    async def claim_host_approval(self, approval_key: str, intent_id: str) -> bool:
+        """Persist consumption without TTL; refreshing an assertion must not reuse approval."""
+        return bool(
+            await self.client.set(
+                self._key("host_approvals", approval_key),
+                intent_id,
+                nx=True,
+            )
+        )
+
     async def store_intent(self, intent_id: str, intent_data: dict[str, Any]) -> None:
         """Store intent request and decision, and add to agent's LIFO queue."""
         key = self._key("intents", intent_id)

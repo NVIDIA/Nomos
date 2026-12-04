@@ -1,0 +1,104 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Delegated approval assertions and their Council-signed authorization basis."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from typing import Literal
+
+from pydantic import ConfigDict, Field, field_validator, model_validator
+
+from nomos.level_0.types.runtime_context import ToolRuntimeContext
+from nomos.level_0.types.tool_call import ToolCallOperation, ToolCallRequest
+from nomos.strict_json import DuplicateSafeJsonModel
+
+MAX_ATTESTATION_WINDOW_SECONDS = 120
+CLOCK_SKEW_SECONDS = 5
+
+
+def runtime_digest(runtime: ToolRuntimeContext | None) -> str | None:
+    """Hash the normalized context, preserving the distinction from no context."""
+    if runtime is None:
+        return None
+    value = ToolRuntimeContext.model_validate(runtime.model_dump(mode="json"))
+    return hashlib.sha256(
+        json.dumps(
+            value.model_dump(mode="json"),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+class HostApprovalAttestation(DuplicateSafeJsonModel):
+    """An authenticated, separately permissioned caller vouches for host checks.
+
+    This is not a JWT or independent proof of a person's identity. The caller
+    must have validated the host's saved approval and exact operation before
+    creating this short-lived assertion. Council admission grants that account
+    delegated authority and does not infer trust from the source string.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    version: Literal[1]
+    source: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z][A-Za-z0-9_.:-]*$")
+    approval_id: str = Field(min_length=1, max_length=256, pattern=r"^[^\x00-\x20\x7f]+$")
+    operation: ToolCallOperation
+    runtime_context_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    attested_at: float
+    expires_at: float
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def strict_version(cls, value: object) -> object:
+        if type(value) is not int or value != 1:
+            raise ValueError("host approval version must be integer 1")
+        return value
+
+    @field_validator("attested_at", "expires_at", mode="before")
+    @classmethod
+    def finite_time(cls, value: object) -> object:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not 0 <= value <= 1e12
+            or not math.isfinite(value)
+        ):
+            raise ValueError("approval times must be finite numbers")
+        return value
+
+    @model_validator(mode="after")
+    def bounded_window(self) -> HostApprovalAttestation:
+        if not 0 < self.expires_at - self.attested_at <= MAX_ATTESTATION_WINDOW_SECONDS:
+            raise ValueError(
+                "approval assertion must have a positive window of at most 120 seconds"
+            )
+        return self
+
+    def validate_for(self, call: ToolCallRequest, now: float) -> None:
+        """Require a fresh assertion for the exact operation and normalized runtime."""
+        if self.attested_at > now + CLOCK_SKEW_SECONDS or now >= self.expires_at:
+            raise ValueError("host approval assertion is not current")
+        if self.operation != call.to_operation():
+            raise ValueError("host approval operation does not match")
+        if self.runtime_context_sha256 != runtime_digest(call.runtime_context):
+            raise ValueError("host approval runtime does not match")
+
+    def consumption_key(self, authenticated_agent_id: str) -> str:
+        """Use one durable claim across councils and replicas; never expose raw IDs."""
+        value = [authenticated_agent_id, self.source, self.approval_id]
+        return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
+
+
+class HostApprovalAuthorization(HostApprovalAttestation):
+    """Signed provenance of a grant issued without fabricating Council votes."""
+
+    kind: Literal["host_human_approval"] = "host_human_approval"
+    authenticated_agent_id: str = Field(min_length=1, max_length=256)
+    policy_check_id: str = Field(min_length=1, max_length=256)
+    policy_decision: Literal["allow", "requires_human_approval"]

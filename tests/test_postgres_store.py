@@ -223,3 +223,17 @@ class TestAccountAdminParity:
         await store.delete_token_index("hash-8")
         assert await store.find_agent_by_token_hash("hash-8") is None
         assert "agent-8" in await store.list_account_ids()
+
+
+@pytest.mark.parametrize("store", BACKENDS, indirect=True)
+@pytest.mark.asyncio
+async def test_host_approval_consumption_is_atomic_and_persistent(store):
+    import asyncio
+
+    results = await asyncio.gather(
+        *[store.claim_host_approval("opaque-approval-key", f"intent-{i}") for i in range(12)]
+    )
+    assert results.count(True) == 1
+    assert results.count(False) == 11
+    assert await store.claim_host_approval("opaque-approval-key", "fresh-assertion") is False
+    assert await store.claim_host_approval("different-approval", "intent-other") is True
