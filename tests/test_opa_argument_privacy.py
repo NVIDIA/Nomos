@@ -169,7 +169,7 @@ def test_forwarding_does_not_create_runtime_context_from_tool_arguments_or_works
             url="https://opa.example",
             policy_id="custom-policy",
             forward_tool_arguments=True,
-            shell_tool_arguments={"shell.run": "command"},
+            shell_command_arguments={"shell.run": "command"},
             workspace_arguments={"shell.run": "root"},
         ),
     )["intent"]
