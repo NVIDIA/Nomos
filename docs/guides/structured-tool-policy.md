@@ -459,6 +459,40 @@ commands, descriptions or other sensitive metadata, so use protected transport
 for sensitive reviews even without expanded input. Network isolation does not
 encrypt traffic. Restrict access to OPA and its logs in either mode.
 
+### Enable forwarding in the deployed Council
+
+Edit the existing `opa` section in the profile selected by your Council catalog;
+keep its policy selection, bindings and TLS settings. This fragment enables
+forwarding without selecting a different policy:
+
+```yaml
+opa:
+  enabled: true
+  url: https://opa:8181  # Example: use your configured HTTPS listener.
+  forward_tool_arguments: true
+```
+
+Use the [mTLS guide](../mtls.md) to provision the listener and certificates first.
+Apply the fragment to the complete existing profile, rather than replacing the
+profile with it. The configuration to update depends on the deployment:
+
+| Deployment | Profile to update |
+| --- | --- |
+| Compose bootstrap | `deploy/dynamic-config/council.yaml`, selected by the catalog mounted at `/app/dynamic-config/local_council_catalog.yaml`. The bootstrap seeds this copy only when missing; editing `configs/council.yaml` or its separate mount does not update an existing copy. |
+| Helm, service storage | Supply the complete updated profile with `--set-file council.configOverride=PATH` on your existing Helm upgrade. It is mounted under `/bootstrap-config`; the Council configuration checksum triggers a rollout. |
+| Helm, PVC storage | Update the profile selected by the persistent catalog under `/app/dynamic-config`. Bootstrap uses `cp -n`, so a changed ConfigMap or `council.configOverride` does not overwrite an existing persistent profile. |
+
+For a custom catalog, follow its selected `config_file` instead. Restart Council
+after updating a file, or wait for the Helm rollout to finish.
+
+**Environment alternative:** the shipped YAML reads
+`${COUNCIL_OPA_FORWARD_TOOL_ARGUMENTS:-false}`, but the stock Compose and Helm
+Council environment lists do not pass that variable through. Exporting it in
+your terminal alone does not enable forwarding. Either set the literal YAML
+value above or explicitly add `COUNCIL_OPA_FORWARD_TOOL_ARGUMENTS=true` to the
+Council container's environment through your deployment configuration, then
+recreate the container or roll out the pods. The default remains `false`.
+
 ## Opt in to the local Bash profile
 
 Existing profiles keep their existing rules. Enable this profile explicitly
