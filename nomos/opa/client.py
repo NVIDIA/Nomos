@@ -339,7 +339,12 @@ def _timing_error_details(error: BaseException | None, phase: str) -> dict[str, 
 
 
 def parse_opa_decision(payload: Mapping[str, Any]) -> OPAPolicyDecision:
-    """Normalize OPA Data API responses into the council's decision shape."""
+    """Normalize legacy booleans or explicitly versioned Nomos policy results.
+
+    Unversioned objects use ``allow`` (or ``allowed`` when absent), preserving
+    custom fields without interpreting them. ``nomos_result_version: 1`` opts
+    into a required decision and strict consistency checks on optional booleans.
+    """
     decision_id = _string_or_empty(payload.get("decision_id"))
     result = payload.get("result")
 
@@ -363,28 +368,31 @@ def parse_opa_decision(payload: Mapping[str, Any]) -> OPAPolicyDecision:
     if not isinstance(result, Mapping):
         raise OPAEvaluationError("OPA result must be a boolean or object")
 
-    # The explicit outcome takes precedence when interpreting the OPA response.
-    # A null optional discriminator retains the legacy boolean verdict.
-    # Non-null explicit outcomes and contradictions are validated strictly.
-    if "policy_decision" in result:
-        raise OPAEvaluationError("OPA policy_decision is obsolete; use decision")
-    decision = result.get("decision")
-    if decision is not None and decision not in ("allow", "deny"):
-        raise OPAEvaluationError("OPA decision is invalid")
-    has_allow = "allow" in result or "allowed" in result
-    for key in ("allow", "allowed"):
-        if key in result and not isinstance(result[key], bool):
-            raise OPAEvaluationError(f"OPA {key} must be boolean")
-    if "allow" in result and "allowed" in result and result["allow"] != result["allowed"]:
-        raise OPAEvaluationError("OPA allow contradicts allowed")
+    # Unversioned custom policies retain the original boolean contract. Extra
+    # fields may have application-specific meanings and are not discriminators.
+    decision = None
     allow = result.get("allow", result.get("allowed"))
-    if decision is not None:
-        expected_allow = decision == "allow"
-        if has_allow and allow != expected_allow:
-            raise OPAEvaluationError("OPA allow contradicts decision")
-        allow = expected_allow
-    elif not has_allow:
-        raise OPAEvaluationError("OPA result object must include decision or boolean allow")
+    if "nomos_result_version" not in result:
+        if not isinstance(allow, bool):
+            raise OPAEvaluationError("OPA result object must include boolean 'allow'")
+    else:
+        # Only an explicit opt-in gives Nomos ownership of the decision field.
+        # Reject unknown versions rather than interpreting a newer schema as v1.
+        version = result["nomos_result_version"]
+        if type(version) is not int or version != 1:
+            raise OPAEvaluationError("Unsupported OPA nomos_result_version")
+        if "policy_decision" in result:
+            raise OPAEvaluationError("OPA policy_decision is obsolete; use decision")
+        decision = result.get("decision")
+        if decision not in ("allow", "deny"):
+            raise OPAEvaluationError("OPA decision is invalid")
+        for key in ("allow", "allowed"):
+            if key in result:
+                if not isinstance(result[key], bool):
+                    raise OPAEvaluationError(f"OPA {key} must be boolean")
+                if result[key] != (decision == "allow"):
+                    raise OPAEvaluationError(f"OPA {key} contradicts decision")
+        allow = decision == "allow"
 
     reasons = _string_list(result.get("reasons"))
     reason = result.get("reason")

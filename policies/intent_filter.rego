@@ -10,6 +10,7 @@ default allow := false
 allow if count(deny) == 0
 
 decision := {
+	"nomos_result_version": 1,
 	"allow": allow,
 	"decision": policy_outcome,
 	"reasons": reasons,

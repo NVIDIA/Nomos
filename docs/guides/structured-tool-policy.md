@@ -562,14 +562,24 @@ OPA returns a `decision` describing policy. The authorization API returns a
 | `allow` | Continue Council review; `approved` with a writ only if authorized. | Execute only after validating the writ. |
 | `deny` | `status: denied`, no writ. | Block; human approval cannot override policy. |
 
-The built-in OPA document also exposes the legacy `allow` boolean (`true` only
-for `decision: allow`). Custom policies can return `decision` alone, a boolean,
-or a legacy boolean-only `allow`/`allowed` object. A null optional `decision`
-is treated as absent and preserves that boolean verdict. A null decision without
-a boolean is not a verdict. If a non-null decision and boolean are supplied,
-they must agree. Invalid or contradictory responses are evaluation
-errors. The obsolete `policy_decision` field is rejected rather than interpreted
-as execution authority.
+The built-in OPA document declares `nomos_result_version: 1`. In this format,
+`decision` is required and must be `allow` or `deny`. The optional legacy
+`allow`/`allowed` booleans must agree with it. Unknown versions, invalid decisions,
+contradictions, and the obsolete `policy_decision` discriminator are evaluation
+errors, handled according to `opa.fail_closed`.
+
+For example, a custom policy can opt into strict validation by returning:
+
+```json
+{"nomos_result_version": 1, "decision": "deny", "allow": false, "reasons": ["Policy denied the operation."]}
+```
+
+Unversioned responses preserve the original contract: a boolean result, or an
+object containing boolean `allow` (falling back to `allowed` only when `allow`
+is absent). Other fields, including custom `decision` and `policy_decision`
+values, do not change that verdict. For example,
+`{"allow": false, "decision": "blocked-by-custom-policy"}` remains a policy
+denial under either `opa.fail_closed` setting; it is not a parsing error.
 
 At the public authorization boundary, `status` is the outcome field:
 `approved`, `denied`, or `error`. Applications must not infer permission from
