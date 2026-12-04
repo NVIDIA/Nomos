@@ -317,6 +317,7 @@ deny contains "Login-shell user switching is forbidden." if {
 deny contains "World-writable executable permissions are forbidden." if {
 	some command in local_shell_analysis.commands
 	command.name == "chmod"
+	not chmod_uses_reference(command.argv)
 	mode := [arg | some i, arg in command.argv; not startswith(arg, "-"); not earlier_positional(command.argv, i)]
 	count(mode) > 0
 	mode[0] in {"777", "0777"}
@@ -334,6 +335,23 @@ human_review contains "Deletion requires human approval." if {
 human_review contains "User switching requires human approval." if {
 	some command in local_shell_analysis.commands
 	command.name == "su"
+}
+
+# With --reference, permissions come from a file instead of a literal mode.
+# Numeric reference or target filenames must not be mistaken for mode 777.
+# Recognize options only before the first positional word and --. Options
+# following operands are environment-dependent (for example POSIXLY_CORRECT),
+# so they must not exempt an otherwise explicit numeric mode from the veto.
+chmod_uses_reference(argv) if {
+	some i, arg in option_arguments(argv)
+	not earlier_positional(argv, i)
+	arg == "--reference"
+}
+
+chmod_uses_reference(argv) if {
+	some i, arg in option_arguments(argv)
+	not earlier_positional(argv, i)
+	startswith(arg, "--reference=")
 }
 
 # Option parsing stops at --. Preserve option order and do not interpret a
