@@ -1674,7 +1674,13 @@ class CouncilService:
         agent_councils: set[str],
         required_permissions: set[str],
     ) -> OPAPolicyDecision | None:
-        """Evaluate the configured OPA filter, returning None when disabled."""
+        """Evaluate OPA and retain service-derived shell completeness for routing.
+
+        An evaluated allow can cover only a parsed prefix. Keep completeness
+        from our own input projection, independently of OPA response fields or
+        agent metadata, so it cannot accidentally qualify for a Writ fast path.
+        """
+        intent._opa_shell_analysis_complete = None
         if self._opa_client is None:
             return None
 
@@ -1687,6 +1693,9 @@ class CouncilService:
             agent_councils=agent_councils,
             required_permissions=required_permissions,
         )
+        analysis = input_doc["intent"].get("shell_analysis")
+        if isinstance(analysis, dict):
+            intent._opa_shell_analysis_complete = analysis.get("fully_parsed") is True
         try:
             return await self._opa_client.evaluate(input_doc)
         except OPAEvaluationError:
@@ -2167,6 +2176,14 @@ class CouncilService:
                 and bool(opa_decision.allow)
                 and opa_decision.evaluation_state == "evaluated"
                 and opa_decision.metadata.get("fail_closed") is not False
+            ),
+            # A configured shell binding requires complete service-derived
+            # analysis, even if OPA allowed the known prefix. Unbound tools and
+            # legacy shell requests keep their existing fast-path conditions.
+            "shell_analysis_ready": (
+                intent.operation is None
+                or intent.operation.tool_name not in self._settings.opa.shell_tool_arguments
+                or intent._opa_shell_analysis_complete is True
             ),
             "policy_allows": policy_allows,
             "floor_fired": _deterministic_threshold_floor(intent) is not None,
