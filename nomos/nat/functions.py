@@ -4588,6 +4588,7 @@ class CouncilService:
                     deterministic.decision
                     in {DecisionType.DENY, DecisionType.REQUIRE_QUORUM, DecisionType.ESCALATE}
                     or deterministic.required_approvers > 1
+                    or deterministic.required_quorum_weight > 1
                     or deterministic.conditions
                 ):
                     await self._record_consolidated_review(

@@ -371,3 +371,27 @@ async def test_failed_writ_persistence_withholds_signed_grant(tmp_path, monkeypa
     assert result.writ is None
     assert len(svc._durable_store.claims) == 1
     assert "private write failure" not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requirement", ["required_approvers", "required_quorum_weight"])
+async def test_host_approval_preserves_additional_approval_requirements(
+    tmp_path, monkeypatch, requirement
+):
+    from nomos.level_1.policy.rules import DecisionType, PolicyRule
+
+    svc = service(tmp_path, monkeypatch)
+    svc.council._policy_engine.rules.add(
+        PolicyRule(
+            rule_id="additional-approval",
+            name="Additional operator approval requirement",
+            priority=0,
+            decision=DecisionType.REQUIRE_APPROVAL,
+            **{"required_approvers": 1, requirement: 2},
+        )
+    )
+    result = await svc.authorize(request())
+    assert result.status == "denied"
+    assert result.writ is None
+    assert not svc._durable_store.claims
+    assert not svc._durable_store.writs
