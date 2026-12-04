@@ -358,3 +358,16 @@ async def test_assertion_expiring_during_signing_is_not_delivered(tmp_path, monk
     assert result.writ is None
     assert len(svc._durable_store.claims) == 1
     assert not svc._durable_store.writs
+
+
+@pytest.mark.asyncio
+async def test_failed_writ_persistence_withholds_signed_grant(tmp_path, monkeypatch):
+    svc = service(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        svc._durable_store, "store_writ", AsyncMock(side_effect=OSError("private write failure"))
+    )
+    result = await svc.authorize(request())
+    assert result.status == "error"
+    assert result.writ is None
+    assert len(svc._durable_store.claims) == 1
+    assert "private write failure" not in result.model_dump_json()

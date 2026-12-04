@@ -297,6 +297,10 @@ class WritFactory:
                 )
             except Exception as e:
                 logger.warning("Failed to store writ in durable storage: %s", type(e).__name__)
+                if authorization_basis is not None:
+                    # Delegated grants require a durable authorization record.
+                    # Keep consumption claimed; a partial write is not retried.
+                    raise
 
         if time.time() >= now + ttl:
             # Storing can outlast what was left of the window. The stored
