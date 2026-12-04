@@ -43,8 +43,9 @@ def build_intent_review_ledger_payload(
 ) -> dict[str, Any]:
     """Build the schema-v1 consolidated review record.
 
-    All evaluation-trace sections default to empty so a deny-before-review path
-    (e.g. OPA deny, policy deny) produces a valid record with no votes.
+    Unevaluated trace sections remain empty so a deny-before-review path
+    produces a valid record with no votes. ``opa=None`` means no OPA evaluation
+    was recorded; it must not manufacture a disabled stage or an allow verdict.
     """
     return {
         "schema_version": SCHEMA_VERSION,
@@ -53,7 +54,7 @@ def build_intent_review_ledger_payload(
         "council_id": council_id,
         "agent_id": agent_id,
         "intent": intent_dict,
-        "opa": opa or {"enabled": False, "allow": True, "reason": ""},
+        "opa": opa,
         "policy_evaluation": policy_evaluation or {},
         "chairman": chairman or {},
         "code_review": code_review or {},

@@ -24,6 +24,7 @@ import httpx
 
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent
+from nomos.level_0.types.opa_evaluation import OPAEvaluationSummary
 from nomos.level_1.policy.paths import normalized_path_references
 from nomos.level_1.policy.shell import extract_shell_command_words
 from nomos.opa.shell_analysis import analyze_shell_command
@@ -54,6 +55,31 @@ class OPAPolicyDecision:
     decision_id: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
     decision: Literal["allow", "deny"] | None = None
+    # Set by transport/service code, never inferred from policy-owned metadata.
+    evaluation_state: Literal["evaluated", "undefined", "error"] = "evaluated"
+
+
+def describe_opa_evaluation(
+    decision: OPAPolicyDecision | None, *, policy_id: str
+) -> OPAEvaluationSummary:
+    """Project a completed OPA stage into diagnostics, never execution permission.
+
+    Call only after evaluation returns: ``None`` then means disabled. Before the
+    stage is reached, keep the request's summary unset instead of inventing one.
+    Policy metadata cannot manufacture this service-owned evaluation state.
+    """
+    if decision is None:
+        return OPAEvaluationSummary(state="disabled", policy_id=policy_id)
+    state = decision.evaluation_state
+    return OPAEvaluationSummary(
+        state=state,
+        policy_id=policy_id,
+        effective_allow=decision.allow,
+        decision=(decision.decision or ("allow" if decision.allow else "deny"))
+        if state == "evaluated"
+        else None,
+        reason="; ".join(decision.reasons),
+    )
 
 
 class OPAHttpClient:
@@ -324,6 +350,7 @@ def parse_opa_decision(payload: Mapping[str, Any]) -> OPAPolicyDecision:
             guidance=["Check that the configured OPA decision path returns a result object."],
             decision_id=decision_id,
             metadata={"undefined": True},
+            evaluation_state="undefined",
         )
 
     if isinstance(result, bool):

@@ -592,6 +592,59 @@ A denial does not permit execution. A safer revision requires fresh
 authorization; a person cannot override a hard policy prohibition through an
 ordinary approval card.
 
+## Policy verdicts and OPA availability
+
+A blocked authorization does not always mean a policy rule prohibited the
+operation. OPA may have failed to respond. Responses from `council_authorize`
+and `council_propose_intent` include a diagnostic `opa_evaluation` object so
+applications can distinguish the evaluated verdict from deployment fallback.
+
+| `opa_evaluation.state` | `effective_allow` | `decision` | Meaning |
+| --- | --- | --- | --- |
+| `evaluated` | `true` or `false` | `allow` or `deny` | OPA returned a usable policy verdict; an allow continues review. |
+| `error` | `false` | `null` | Evaluation failed; fail-closed configuration blocks the request. |
+| `error` | `true` | `null` | Evaluation failed; fail-open configuration permits further Council review. OPA did not approve the operation. |
+| `undefined` | `false` | `null` | OPA returned no decision. The request remains blocked, including with fail-open configured. |
+| `disabled` | `null` | `null` | The request reached the OPA stage, but OPA was disabled. |
+
+`opa_evaluation: null` means no OPA evaluation was recorded for this response,
+for example because authentication failed before that stage. It must not be
+interpreted as an OPA allow or as proof that OPA was disabled.
+
+For example, an unavailable OPA service under fail-closed configuration produces
+these selected response fields:
+
+```json
+{
+  "status": "denied",
+  "writ": null,
+  "policy": null,
+  "opa_evaluation": {
+    "state": "error",
+    "policy_id": "local-bash",
+    "effective_allow": false,
+    "decision": null,
+    "reason": "OPA evaluation failed"
+  },
+  "error": "OPA evaluation failed; blocked by fail-closed configuration."
+}
+```
+
+A matched `council_authorize` policy denial still has `policy.source: opa` and its configured policy
+identifier/reason. An operational failure or undefined result does not claim a
+matched prohibition. Clients can advise retrying an unavailable evaluation when
+appropriate, without suggesting that a person may override policy.
+
+The review audit's `opa` block carries the same summary under `evaluation_state`,
+`effective_allow`, `decision`, `policy_id` and `reason`. Its existing `allow`
+field is retained as the effective routing value, not proof of an evaluated
+allow. Disabled OPA has `enabled: false` and `allow: null`; `opa: null` means
+no evaluation was recorded. Audit readers must accept that nullable block;
+existing stored records are not rewritten. Neither a missing evaluation nor a
+disabled stage implies approval. The snapshot stays with the request during normal
+review, fast paths and cancellation cleanup, and does not become agent-supplied
+Intent metadata or signed execution authority.
+
 ## Validation
 
 Run the Python contracts and the actual Rego engine together:
@@ -599,7 +652,7 @@ Run the Python contracts and the actual Rego engine together:
 ```sh
 NOMOS_TEST_OPA_BINARY=/path/to/opa python -m pytest \
   tests/test_opa_tool_policy.py tests/test_opa_client.py \
-  tests/test_opa_nat_integration.py
+  tests/test_opa_nat_integration.py tests/test_opa_evaluation_state.py
 opa test policies/intent_filter.rego policies/intent_filter_test.rego
 ```
 
