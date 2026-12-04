@@ -15,6 +15,23 @@ test_option_arguments_preserve_first_delimiter_boundary if {
 	intent.option_arguments(["-r", "--", "-f", "--"]) == ["-r"]
 }
 
+test_chmod_reference_options_distinguish_numeric_filenames if {
+	intent.chmod_uses_reference(["--reference=template", "777"])
+	intent.chmod_uses_reference(["--reference", "template", "777"])
+	intent.chmod_uses_reference(["--reference", "777", "target"])
+	intent.chmod_uses_reference(["-R", "--reference=template", "--", "777"])
+}
+
+test_chmod_reference_options_respect_delimiters_and_exact_names if {
+	not intent.chmod_uses_reference(["777", "file"])
+	not intent.chmod_uses_reference(["777", "--", "--reference=template"])
+	not intent.chmod_uses_reference(["--", "777", "--reference", "template"])
+	not intent.chmod_uses_reference(["777", "--reference-other=template"])
+	not intent.chmod_uses_reference(["777", "file--reference=template"])
+	not intent.chmod_uses_reference(["777", "target", "--reference=template"])
+	not intent.chmod_uses_reference(["777", "target", "--reference", "template"])
+}
+
 test_rm_long_option_prefixes_respect_delimiters if {
 	intent.rm_recursive(["--rec", "output"])
 	intent.rm_recursive(["--r", "output"])
