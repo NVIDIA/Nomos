@@ -831,8 +831,7 @@ OPA denials include service-owned attribution:
   "policy": {
     "source": "opa",
     "policy_id": "local-bash",
-    "reason": "Denied by OPA policy: Recursive forced deletion is forbidden.",
-    "question_ids": []
+    "reason": "Denied by OPA policy: Recursive forced deletion is forbidden."
   }
 }
 ```
