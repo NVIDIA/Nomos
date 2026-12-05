@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_valid
 from .attestation import AttestationVector
 from .opa_evaluation import OPAEvaluationSummary
 from .packaged_file import PackagedFile
+from .runtime_context import ToolRuntimeContext
 from .tool_call import ToolCallOperation, ToolCallRequest
 
 INTENT_DESCRIPTION_MAX_LENGTH = 16000
@@ -162,6 +163,10 @@ class Intent(BaseModel):
     # Exact business arguments are needed only while the Council reviews this
     # request. The durable Intent and signed writ carry the derived operation.
     _tool_review_material: ToolCallRequest | None = PrivateAttr(default=None)
+    # Set only after authenticated issuer/source/tool trust checks. Keep full host
+    # paths out of ordinary Intent metadata; structured Writs bind this context
+    # explicitly as an execution condition when it is present.
+    _trusted_runtime_context: ToolRuntimeContext | None = PrivateAttr(default=None)
     # Recorded only after the OPA stage returns. Retain diagnostics with this
     # request for response/audit consistency, including cancellation cleanup;
     # never serialize them as agent-supplied Intent or signed authority fields.
