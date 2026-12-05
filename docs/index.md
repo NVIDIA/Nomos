@@ -58,6 +58,7 @@ signed receipt. Start with the [README](../README.md) for the one-page overview.
 | [Configuration](reference/configuration.md) | `configs/council.yaml`, executor YAML, executor profiles, risk-based Writ lifetimes |
 | [Structured tool policy](guides/structured-tool-policy.md) | Actual tool arguments in OPA, shell analysis, hard-denial rules and policy explanations |
 | [Tool runtime context](guides/tool-runtime-context.md) | Admit host-reported runtime facts and bind their execution conditions into structured Writs |
+| [OPA human approval](guides/opa-human-approval.md) | Explicit human-required policy outcomes and policy-only inspection after host approval |
 | [Council protocol skill](../skills/council-protocol/SKILL.md) | Loadable instructions for agents that write council requests |
 | [Development](development.md) | Repository layout, tests, the in-process kernel example |
 
