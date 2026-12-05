@@ -53,8 +53,7 @@ For an ordinary `council_authorize` request, the second response produces:
   "policy": {
     "source": "opa",
     "policy_id": "local-bash",
-    "reason": "Human approval required by OPA policy: Deletion requires human approval.",
-    "question_ids": []
+    "reason": "Human approval required by OPA policy: Deletion requires human approval."
   },
   "guidance": [
     "This operation requires human approval. Do not execute before approval."
