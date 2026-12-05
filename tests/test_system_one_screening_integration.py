@@ -309,31 +309,46 @@ async def test_replay_model_overload_applies_only_with_denial_questions(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["shadow", "enforce"])
 @pytest.mark.parametrize("deny_rules", [False, True])
-@pytest.mark.parametrize("opa_asks", [False, True])
+@pytest.mark.parametrize("opa_verdict", ["allow", "deny", "requires_human_approval"])
+@pytest.mark.parametrize("initial_average", [None, 10.0])
 async def test_replay_policy_timing_samples_only_when_screening_ran(
-    tmp_path, monkeypatch, mode, deny_rules, opa_asks
+    tmp_path, monkeypatch, mode, deny_rules, opa_verdict, initial_average
 ):
     rules = RULES if deny_rules else {ASK: RULES[ASK]}
-    decision = "requires_human_approval" if opa_asks else "deny"
     service, client = _service(
-        tmp_path, mode=mode, rules=rules, opa=OPAPolicyDecision(allow=False, decision=decision)
+        tmp_path,
+        mode=mode,
+        rules=rules,
+        opa=OPAPolicyDecision(allow=opa_verdict == "allow", decision=opa_verdict),
     )
     _no_council(monkeypatch, service)
-    service._intent_latency_ewma_s = 10.0
+    service._intent_latency_ewma_s = initial_average
     telemetry = []
     monkeypatch.setattr(service._telemetry, "publish_later", telemetry.append)
     try:
         result = await service.authorize(_request(policy_only=True))
-        assert result.status == ("requires_human_approval" if opa_asks else "denied")
-        assert len(telemetry) == 1
-        if opa_asks and deny_rules:
+        assert (
+            result.status
+            == {
+                "allow": "policy_allowed",
+                "deny": "denied",
+                "requires_human_approval": "requires_human_approval",
+            }[opa_verdict]
+        )
+        (event,) = telemetry
+        assert event["outcome"] == result.status
+        assert event["intent_id"] == result.decision_id
+        assert event["stages"]["total"] >= event["stages"]["opa"] >= 0
+        if opa_verdict != "deny" and deny_rules:
             assert client.calls == [{DENY}]
-            assert service._intent_latency_ewma_s == pytest.approx(
-                8.0 + 0.2 * telemetry[0]["stages"]["total"] / 1000, abs=0.0001
+            sample = event["stages"]["total"] / 1000
+            expected_average = (
+                sample if initial_average is None else 0.8 * initial_average + 0.2 * sample
             )
+            assert service._intent_latency_ewma_s == pytest.approx(expected_average, abs=0.0001)
         else:
             assert client.calls == []
-            assert service._intent_latency_ewma_s == 10.0
+            assert service._intent_latency_ewma_s == initial_average
     finally:
         await service.aclose()
 

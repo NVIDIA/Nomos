@@ -4970,7 +4970,8 @@ class CouncilService:
                 outcome="policy_allowed",
                 stages=stages,
                 actors=actors,
-                include_in_model_latency=False,
+                # A successful replay can include denial-only model screening.
+                include_in_model_latency=needs_model,
             )
             return AuthorizeOutput(
                 opa_evaluation=intent._opa_evaluation,
