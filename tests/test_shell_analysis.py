@@ -89,7 +89,6 @@ def test_any_literal_executable_is_analysis_input(command, executable, name, arg
         "for item in output",
         "case item in",
         "function cleanup",
-        "cat input | head",
         "echo hello > output",
         "echo $(id)",
         "echo `id`",
@@ -189,7 +188,7 @@ def test_character_limit_cannot_invent_a_denylisted_executable_from_partial_word
         ('echo "$(id)"', "Command-substitution"),
         ('echo "$((1 + 2))"', "Arithmetic-expansion"),
         ("echo `id`", "Command-substitution"),
-        ("echo hi | echo there", "composition"),
+        ("echo hi &> out", "redirection"),
         ("echo hi > out", "redirection"),
         ("cat *.txt", "Globbing"),
         ("cat ~/file", "Home-directory"),
@@ -223,7 +222,7 @@ def test_analysis_reason_does_not_echo_private_command_material():
     assert "$TARGET" not in result["reason"]
 
 
-@pytest.mark.parametrize("separator", [";", "&&", "||", "\n"])
+@pytest.mark.parametrize("separator", [";", "&&", "||", "\n", "|", "|&", "&"])
 def test_literal_lists_describe_every_command_without_moving_arguments(separator):
     result = analyze_shell_command(f"ls -l sample.txt {separator} rm -- sample.txt")
     assert result == {
@@ -241,6 +240,8 @@ def test_literal_lists_describe_every_command_without_moving_arguments(separator
     [
         ("echo 'hello; sudo id'", ["hello; sudo id"]),
         ('echo "hello && rm -rf sample"', ["hello && rm -rf sample"]),
+        ('echo "hello |& sudo id &"', ["hello |& sudo id &"]),
+        (r"echo hello\| sudo\ id\&", ["hello|", "sudo id&"]),
         (r"echo hello\; sudo\ id", ["hello;", "sudo id"]),
         ("echo 'a\nb'", ["a\nb"]),
         ("echo '$TARGET'", ["$TARGET"]),
@@ -255,11 +256,33 @@ def test_quoted_or_escaped_syntax_remains_literal_argument_data(command, expecte
     assert result["commands"] == [{"executable": "echo", "name": "echo", "argv": expected}]
 
 
-@pytest.mark.parametrize("operator", ["&&", "||"])
-def test_literal_lists_accept_blank_lines_after_conditional_operators(operator):
+@pytest.mark.parametrize("operator", ["&&", "||", "|", "|&"])
+def test_literal_lists_accept_blank_lines_after_conditional_or_pipeline_operators(operator):
     result = analyze_shell_command(f"\n echo ok {operator}\n\n rm file;\n")
     assert result["fully_parsed"] is True
     assert [item["name"] for item in result["commands"]] == ["echo", "rm"]
+
+
+@pytest.mark.parametrize(
+    ("command", "names"),
+    [("echo ok &", ["echo"]), ("echo ok &\n", ["echo"]), ("echo ok&cat file&", ["echo", "cat"])],
+)
+def test_background_lists_allow_a_trailing_terminator(command, names):
+    result = analyze_shell_command(command)
+    assert result["fully_parsed"] is True
+    assert [item["name"] for item in result["commands"]] == names
+
+
+def test_mixed_pipelines_and_lists_preserve_each_programs_arguments():
+    result = analyze_shell_command("printf hello|cat -n |& head -1 && echo done & wait")
+    assert result["fully_parsed"] is True
+    assert [(item["name"], item["argv"]) for item in result["commands"]] == [
+        ("printf", ["hello"]),
+        ("cat", ["-n"]),
+        ("head", ["-1"]),
+        ("echo", ["done"]),
+        ("wait", []),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -267,6 +290,12 @@ def test_literal_lists_accept_blank_lines_after_conditional_operators(operator):
     [
         "echo ok &&",
         "echo ok ||",
+        "echo ok |",
+        "echo ok |&",
+        "echo ok | ; sudo id",
+        "echo ok & | sudo id",
+        "echo ok |& & sudo id",
+        "echo ok &| sudo id",
         "echo ok && ; sudo id",
         "echo ok || || sudo id",
         "echo ok; ; sudo id",
@@ -276,6 +305,9 @@ def test_literal_lists_accept_blank_lines_after_conditional_operators(operator):
         "echo ok ||| sudo id",
         "; sudo id",
         "&& sudo id",
+        "| sudo id",
+        "|& sudo id",
+        "& sudo id",
     ],
 )
 def test_malformed_lists_do_not_claim_completion_or_invent_later_commands(command):
@@ -296,8 +328,10 @@ def test_malformed_lists_do_not_claim_completion_or_invent_later_commands(comman
         ("echo ok; if true; then sudo id; fi", ["echo"]),
         ("echo ok; cat $(echo '; sudo id'); rm file", ["echo", "cat"]),
         ("echo ok; cat < file; sudo id", ["echo", "cat"]),
-        ("echo ok; cat file | sudo id", ["echo", "cat"]),
-        ("echo ok; cat file & sudo id", ["echo", "cat"]),
+        ("echo ok | cat $FILE; sudo id", ["echo", "cat"]),
+        ("echo ok & cat $FILE; sudo id", ["echo", "cat"]),
+        ("echo ok &>file; sudo id", ["echo"]),
+        ("echo ok &>>file; sudo id", ["echo"]),
         ("echo ok; cat # comment; sudo id", ["echo", "cat"]),
         ("echo ok; cat *.txt; sudo id", ["echo", "cat"]),
     ],
@@ -309,8 +343,9 @@ def test_unsupported_tail_stops_facts_before_nested_or_unproven_commands(command
     assert [item["name"] for item in result["commands"]] == expected_names
 
 
-def test_list_word_limit_is_shared_across_commands():
-    command = "echo ok; runner " + "a " * (MAX_COMMAND_WORDS - 3)
+@pytest.mark.parametrize("separator", [";", "|", "|&", "&"])
+def test_list_word_limit_is_shared_across_commands(separator):
+    command = f"echo ok{separator} runner " + "a " * (MAX_COMMAND_WORDS - 3)
     result = analyze_shell_command(command)
     assert result["fully_parsed"] is True
     assert sum(1 + len(item["argv"]) for item in result["commands"]) == MAX_COMMAND_WORDS
@@ -320,8 +355,9 @@ def test_list_word_limit_is_shared_across_commands():
     assert sum(1 + len(item["argv"]) for item in beyond["commands"]) <= MAX_COMMAND_WORDS
 
 
-def test_list_character_limit_does_not_invent_a_later_executable():
-    prefix = "echo ok; "
+@pytest.mark.parametrize("separator", [";", "|", "|&", "&"])
+def test_list_character_limit_does_not_invent_a_later_executable(separator):
+    prefix = f"echo ok{separator} "
     command = prefix + " " * (MAX_COMMAND_CHARS - len(prefix) - 4) + "sudo-not-the-command"
     result = analyze_shell_command(command)
     assert result["fully_parsed"] is False
@@ -350,6 +386,8 @@ def test_command_count_is_also_bounded_by_the_shared_word_limit():
         (r"\2>log", ["%s", "2"]),
         (r"name\ 2>log", ["%s", "name 2"]),
         ("2>&1", ["%s"]),
+        ("2&>log", ["%s", "2"]),
+        ("2&>>log", ["%s", "2"]),
     ],
 )
 def test_redirection_descriptor_is_not_a_proven_program_argument(suffix, argv):
