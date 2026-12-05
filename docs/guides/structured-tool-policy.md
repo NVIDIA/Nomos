@@ -136,8 +136,9 @@ the exact `executable` spelling, its basename as `name`, and its arguments as
 `argv`. For example, `./build/test --list` produces `executable: ./build/test`,
 `name: test` and `argv: [--list]`; it does not require a recognized-command list.
 
-Literal command lists separated by `&&`, `||`, `;` or LF newlines retain each
-command's own arguments. For example, `ls -l sample.txt && rm sample.txt` produces:
+Literal command lists separated by `&&`, `||`, `;`, LF newlines, pipelines
+(`|` or `|&`) or background `&` retain each command's own arguments.
+For example, `ls -l sample.txt && rm sample.txt` produces:
 
 ```yaml
 fully_parsed: true
@@ -156,6 +157,9 @@ human approval for that whole proposed call. Each command retains its own
 arguments. `echo ready; sudo id` is denied by the existing `sudo` rule. Both sides of a conditional list are inspected without predicting
 exit codes. Quoted or escaped separators stay inside argument data: printing
 `"ready; sudo id"` does not describe an invocation of `sudo`.
+The same applies to `echo ready | sudo id` and `echo ready & sudo id`: OPA sees
+both proposed invocations and the `sudo` rule denies the call. Analysis does not
+predict pipe contents, execution order or whether a background process finishes.
 
 An incomplete analysis can still retain literal command facts. For example,
 `rm -rf "$TARGET"` produces:
@@ -583,14 +587,15 @@ host's option-parsing environment, which this policy does not establish. Use
 the full `--reference` spelling before operands for this classification.
 
 This is a conservative **static grammar**, not a Bash interpreter or a sandbox.
-It describes simple commands and literal lists joined by `&&`, `||`, `;` or LF
-newlines, preserving quoted/escaped argument boundaries. It
+The host's actual shell and version still determine whether this syntax can execute.
+It describes simple commands and literal lists joined by `&&`, `||`, `;`, LF
+newlines, `|`, `|&` or `&`, preserving quoted/escaped argument boundaries. It
 does not restrict executable names or directories: bare names (`git`), absolute
 paths (`/workspace/project/build/test`) and relative paths (`./build/test`) can
 all be analyzed. An absolute path is not required. Relative paths are resolved
 by the host against the actual working directory; bare names use the host's
 command lookup. The analyzer does not resolve those paths or inspect executable
-contents. Expansion, globbing, pipelines, background execution, redirection,
+contents. Expansion, globbing, redirection (including `&>` and `&>>`),
 comments, control constructs, line continuations and malformed syntax can
 produce `fully_parsed: false`. At the first unsupported construct, analysis
 stops collecting later commands and retains only established prefix facts.
@@ -600,6 +605,9 @@ files are not recursively analyzed. These are analysis limits, not automatic
 human-approval rules. The full proposed command still goes to Council review
 when no explicit denial or human-review rule applies. The character and word
 limits apply to the whole list, not separately to each command.
+Fully parsed literal pipelines and background lists may qualify for an optional
+approval fast path only when every other policy and fast-path condition passes;
+these operators alone do not force Council review or establish execution safety.
 
 The supplied Rego rules make the command-policy decisions. They match the
 parsed basename, so `/workspace/project/build/rm -rf output` is subject to the
