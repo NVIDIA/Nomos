@@ -12,6 +12,8 @@ import copy
 import logging
 import math
 import os
+import unicodedata
+from collections.abc import Mapping
 from enum import StrEnum
 from itertools import pairwise
 from pathlib import Path
@@ -719,6 +721,17 @@ class CodeReviewConfig(BaseModel):
 class OPAConfig(BaseModel):
     """Configuration for Open Policy Agent intent filtering."""
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_obsolete_shell_binding_name(cls, data: Any) -> Any:
+        """Reject the draft field name rather than silently disabling shell analysis."""
+        if isinstance(data, Mapping) and "shell_tool_arguments" in data:
+            raise ValueError(
+                "opa.shell_tool_arguments was renamed to opa.shell_command_arguments; "
+                "update the configuration key"
+            )
+        return data
+
     enabled: bool = Field(default=True, description="Evaluate intents with OPA before council")
     url: str = Field(default="http://localhost:8181", description="OPA base URL")
     decision_path: str = Field(
@@ -746,12 +759,21 @@ class OPAConfig(BaseModel):
         default=True,
         description="Deny intents when OPA is enabled but cannot return a decision",
     )
+    forward_tool_arguments: bool = Field(
+        default=False,
+        description=(
+            "Opt in to forwarding exact structured tool arguments "
+            "and explicitly bound shell/workspace facts to OPA under any policy profile. "
+            "Requires verified HTTPS; when off, preserve existing metadata input."
+        ),
+    )
     policy_id: str = Field(
         default="strict-shell",
         description=(
             "Named bundled OPA policy profile. strict-shell requires absolute "
             "executables; git-workflow-local and read-only-relaxed may permit "
-            "configured bare command words under configured working directories."
+            "configured bare command words under configured working directories. "
+            "local-bash classifies explicitly bound structured shell tools."
         ),
     )
     relaxed_bare_command_words: list[str] = Field(
@@ -769,10 +791,90 @@ class OPAConfig(BaseModel):
         ),
     )
 
-    @field_validator("enabled", "fail_closed", mode="before")
+    shell_command_arguments: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Exact structured tool names mapped to their command argument key. "
+            "Derives intent.shell_analysis under any policy profile when argument forwarding "
+            "is enabled. Empty adds no shell analysis; command keys are never inferred."
+        ),
+    )
+
+    workspace_arguments: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Exact structured tool names mapped to the top-level argument containing "
+            "the host-declared workspace root. Exposes intent.workspace to OPA under "
+            "any policy profile; mapping does not authenticate the argument."
+        ),
+    )
+
+    denied_shell_commands: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Exact executable basenames forbidden by the local-bash policy. "
+            "Operator configuration, not tool arguments; names are case-sensitive "
+            "and are not paths or patterns. This does not identify binary contents "
+            "or commands hidden inside arbitrary programs."
+        ),
+    )
+
+    @field_validator("denied_shell_commands")
+    @classmethod
+    def validate_denied_shell_commands(cls, value: list[str]) -> list[str]:
+        """Normalize exact names without accepting paths or silently trimming typos."""
+        for name in value:
+            if not name or any(
+                char in "/\\*?[]" or char.isspace() or unicodedata.category(char) == "Cc"
+                for char in name
+            ):
+                raise ValueError(
+                    "OPA denied_shell_commands must be nonempty executable basenames "
+                    "without paths, whitespace, control characters or glob patterns; "
+                    "command names are literal"
+                )
+        return sorted(set(value))
+
+    @field_validator("shell_command_arguments")
+    @classmethod
+    def validate_shell_command_arguments(cls, value: dict[str, str]) -> dict[str, str]:
+        """Reject empty bindings instead of silently leaving a guarded tool unclassified."""
+        if any(not key.strip() or not argument.strip() for key, argument in value.items()):
+            raise ValueError("OPA shell tool names and command argument keys must not be empty")
+        return value
+
+    @model_validator(mode="after")
+    def require_local_bash_binding(self) -> "OPAConfig":
+        """Reject incomplete argument policies before a review can omit required inputs."""
+        if self.policy_id == "local-bash" and not self.shell_command_arguments:
+            raise ValueError("local-bash requires at least one shell_command_arguments binding")
+        if (
+            self.shell_command_arguments or self.workspace_arguments
+        ) and not self.forward_tool_arguments:
+            raise ValueError("OPA argument bindings require forward_tool_arguments: true")
+        if self.forward_tool_arguments and not self.url.startswith("https://"):
+            raise ValueError("OPA forward_tool_arguments requires an https:// URL")
+        return self
+
+    @field_validator("workspace_arguments")
+    @classmethod
+    def validate_workspace_arguments(cls, value: dict[str, str]) -> dict[str, str]:
+        """Reject ambiguous bindings without rewriting exact JSON argument keys."""
+        if any(
+            not item or item != item.strip() or any(unicodedata.category(c) == "Cc" for c in item)
+            for pair in value.items()
+            for item in pair
+        ):
+            raise ValueError(
+                "OPA workspace tool names and argument keys must be nonempty, "
+                "without surrounding whitespace or control characters"
+            )
+        return value
+
+    @field_validator("enabled", "fail_closed", "forward_tool_arguments", mode="before")
     @classmethod
     def resolve_bool_env_vars(cls, value: Any, info) -> Any:
-        default = True
+        default = info.field_name != "forward_tool_arguments"
         return _resolve_env_reference(value, default)
 
     @field_validator("url", mode="before")

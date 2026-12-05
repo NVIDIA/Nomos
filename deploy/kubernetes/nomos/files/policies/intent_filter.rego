@@ -10,7 +10,9 @@ default allow := false
 allow if count(deny) == 0
 
 decision := {
+	"nomos_result_version": 1,
 	"allow": allow,
+	"decision": policy_outcome,
 	"reasons": reasons,
 	"guidance": guidance,
 	"metadata": {
@@ -49,6 +51,7 @@ valid_policy_ids := {
 	"strict-shell",
 	"git-workflow-local",
 	"read-only-relaxed",
+	"local-bash",
 }
 
 default_git_workflow_words := {
@@ -236,3 +239,116 @@ remediation contains "Use a public interface for keys/secrets or narrow the targ
 	some ref in object.get(input.intent, "normalized_path_refs", [])
 	sensitive_path_match(ref, path)
 }
+
+# Explicit outcomes retain the legacy allow boolean for existing consumers.
+policy_outcome := "deny" if count(deny) > 0
+
+else := "allow"
+
+# The local-bash profile must distinguish old producers from compatible
+# producers intentionally reviewing a tool with no command binding.
+deny contains "The local-bash policy requires a compatible structured-tool input producer." if {
+	policy_id == "local-bash"
+	object.get(input.council, "opa_tool_input_version", null) != 1
+}
+
+local_shell_analysis := input.intent.shell_analysis if policy_id == "local-bash"
+
+# Deployment-owned prohibitions are evaluated before automated or human review.
+# Matching uses the parsed basename even when the executable has a custom path.
+deny contains sprintf("Command %q is forbidden by the configured shell policy.", [command.name]) if {
+	some command in local_shell_analysis.commands
+	command.name in object.get(input.council, "opa_denied_shell_commands", [])
+}
+
+deny contains "Recursive forced deletion is forbidden." if {
+	some command in local_shell_analysis.commands
+	command.name == "rm"
+	rm_recursive(command.argv)
+	rm_force(command.argv)
+}
+
+rm_recursive(argv) if {
+	some arg in option_arguments(argv)
+	long_option_abbreviation(arg, "--recursive")
+}
+
+rm_recursive(argv) if {
+	some arg in option_arguments(argv)
+	regex.match(`^-[^-]*[rR]`, arg)
+}
+
+rm_force(argv) if {
+	some arg in option_arguments(argv)
+	long_option_abbreviation(arg, "--force")
+}
+
+rm_force(argv) if {
+	some arg in option_arguments(argv)
+	regex.match(`^-[^-]*f`, arg)
+}
+
+# GNU rm accepts unambiguous long-option prefixes. Require at least one letter
+# after -- so the option delimiter itself can never match.
+long_option_abbreviation(arg, option) if {
+	startswith(arg, "--")
+	count(arg) >= 3
+	startswith(option, arg)
+}
+
+deny contains "Privilege escalation with sudo is forbidden." if {
+	some command in local_shell_analysis.commands
+	command.name == "sudo"
+}
+
+deny contains "Login-shell user switching is forbidden." if {
+	some command in local_shell_analysis.commands
+	command.name == "su"
+	some arg in command.argv
+	login_su_option(arg)
+}
+
+deny contains "World-writable executable permissions are forbidden." if {
+	some command in local_shell_analysis.commands
+	command.name == "chmod"
+	not chmod_uses_reference(command.argv)
+	mode := [arg | some i, arg in command.argv; not startswith(arg, "-"); not earlier_positional(command.argv, i)]
+	count(mode) > 0
+	mode[0] in {"777", "0777"}
+}
+
+# With --reference, permissions come from a file instead of a literal mode.
+# Numeric reference or target filenames must not be mistaken for mode 777.
+# Recognize options only before the first positional word and --. Options
+# following operands are environment-dependent (for example POSIXLY_CORRECT),
+# so they must not exempt an otherwise explicit numeric mode from the veto.
+chmod_uses_reference(argv) if {
+	some i, arg in option_arguments(argv)
+	not earlier_positional(argv, i)
+	arg == "--reference"
+}
+
+chmod_uses_reference(argv) if {
+	some i, arg in option_arguments(argv)
+	not earlier_positional(argv, i)
+	startswith(arg, "--reference=")
+}
+
+# Option parsing stops at --. Preserve option order and do not interpret a
+# filename such as -rf after that delimiter as a destructive option.
+option_arguments(argv) := [arg |
+	# Find the first delimiter once instead of rescanning argv for every word.
+	end := min(array.concat([count(argv)], [i | some i, value in argv; value == "--"]))
+	some i, arg in argv
+	i < end
+]
+
+earlier_positional(argv, i) if {
+	some j, value in argv
+	j < i
+	not startswith(value, "-")
+}
+
+login_su_option(arg) if arg in {"-", "--login"}
+
+login_su_option(arg) if regex.match(`^-[^-]*l`, arg)
