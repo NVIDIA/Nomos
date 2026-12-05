@@ -609,6 +609,38 @@ Fully parsed literal pipelines and background lists may qualify for an optional
 approval fast path only when every other policy and fast-path condition passes;
 these operators alone do not force Council review or establish execution safety.
 
+### Legacy and structured shell analysis
+
+The two helpers serve different purposes. The legacy
+[`extract_shell_command_words`](../../nomos/level_1/policy/shell.py) supplies a
+flat list of command words from `intent.command`; it does not attach each
+command's arguments or report whether it understood the whole shell expression.
+The structured [`analyze_shell_command`](../../nomos/opa/shell_analysis.py)
+supplies separate command/argument records from the explicitly bound tool
+argument, plus `fully_parsed`. The examples below compare the helpers on the
+same text; they do not enable legacy projection for a structured request.
+
+| Shell example | Legacy command words | Structured analysis |
+| --- | --- | --- |
+| `echo ready; sudo id` | `echo`, `sudo` | Both commands, with their own arguments; complete. Literal `&&`, `\|\|` and background `&` also preserve both commands. |
+| `printf hello \| wc -c` | `printf`, `wc` | Both commands and their arguments; complete. |
+| `printf hello \|& wc -c` | Only `printf` | Both commands and their arguments; complete. |
+| `echo ready` followed by a newline and `sudo id` | Only `echo` | Both commands and their arguments; complete. |
+| `echo ready > log; sudo id` | `echo`, `sudo` | Only the established `echo ready` prefix; incomplete at redirection. |
+| `cat "$TARGET"; sudo id` | `cat`, `sudo` | Only the literal `cat` prefix; incomplete at expansion. No later command is inferred. |
+| `MODE=test sudo id` | `sudo` | No command facts; assignment prefixes remain incomplete. |
+| `echo '\|' sudo id` | `echo`, `sudo` | Only `echo`, with literal arguments `\|`, `sudo`, `id`; complete. The quoted pipe does not invoke `sudo`. |
+| `bash -lc 'sudo id'` | Only `bash` | Only `bash` and its literal arguments; complete. Neither helper inspects the script body. |
+
+Here, **complete** means `fully_parsed: true` within the bounded grammar, not
+permission to execute. The structured analyzer intentionally stops at dynamic
+or unsupported syntax instead of guessing about later commands. A retained
+prefix can still trigger an explicit denial. Otherwise, incomplete analysis
+for a bound tool rules out both model approval fast paths and leaves the full
+proposal to Council review. Literal script arguments and script filenames can
+be complete without revealing what the script does; they still require every
+other authorization check. This PR leaves the legacy helper unchanged.
+
 The supplied Rego rules make the command-policy decisions. They match the
 parsed basename, so `/workspace/project/build/rm -rf output` is subject to the
 same recursive forced-deletion rule as `/bin/rm -rf output`. This is a
