@@ -480,6 +480,7 @@ async def test_policy_only_authorization_receives_workspace_without_minting_a_wr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("initial_average", [None, 10.0])
 @pytest.mark.parametrize(
     ("case", "state", "effective_allow", "verdict", "status"),
     [
@@ -493,10 +494,13 @@ async def test_policy_only_authorization_receives_workspace_without_minting_a_wr
     ],
 )
 async def test_inspection_retains_typed_evaluation_provenance(
-    tmp_path, case, state, effective_allow, verdict, status
+    tmp_path, monkeypatch, initial_average, case, state, effective_allow, verdict, status
 ):
     """A fallback can never satisfy inspection or fabricate a policy verdict."""
     service = make_opa_service(tmp_path, fail_closed=case != "fail_open")
+    service._intent_latency_ewma_s = initial_average
+    telemetry = []
+    monkeypatch.setattr(service._telemetry, "publish_later", telemetry.append)
     if case == "disabled":
         service._opa_client = None
     elif case == "undefined":
@@ -518,6 +522,11 @@ async def test_inspection_retains_typed_evaluation_provenance(
     assert result.opa_evaluation.state == state
     assert result.opa_evaluation.effective_allow is effective_allow
     assert result.opa_evaluation.decision == verdict
+    (event,) = telemetry
+    assert event["outcome"] == status
+    assert event["intent_id"] == result.decision_id
+    assert event["stages"]["total"] >= event["stages"]["opa"] >= 0
+    assert service._intent_latency_ewma_s == initial_average
     ledger = service.council.ledger
     record = next(
         ledger.get(i).payload
