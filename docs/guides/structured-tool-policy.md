@@ -482,6 +482,11 @@ recreate the container or roll out the pods. The default remains `false`.
 
 ## Opt in to the local Bash profile
 
+This change preserves legacy shell-command support and the existing policy
+defaults. Removing legacy command support belongs in a follow-up, where the
+eventual default profile's name can also be decided. The opt-in profile remains
+`local-bash`; it is not renamed after the structured input format.
+
 Existing profiles keep their existing rules. Enable this profile explicitly
 and bind each exact tool name to the argument containing its command:
 
