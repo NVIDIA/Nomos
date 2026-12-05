@@ -185,6 +185,9 @@ def _review(service):
     "arguments",
     [
         {"command": "echo ready; restricted-helper task"},
+        {"command": "echo ready | restricted-helper task"},
+        {"command": "echo ready |& restricted-helper task"},
+        {"command": "echo ready & restricted-helper task"},
         {"command": 'restricted-helper "$REPORT_PATH"'},
     ],
 )

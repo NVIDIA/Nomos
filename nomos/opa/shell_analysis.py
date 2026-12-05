@@ -4,7 +4,8 @@
 """Bounded facts about literal shell command lists, not executable authorization.
 
 Any literal executable name or path can be described. Literal commands may be
-separated by &&, ||, semicolons or LF newlines. Assignments, reserved shell
+separated by &&, ||, ;, LF newlines, pipelines (| or |&) or background &.
+Assignments, reserved shell
 syntax, expansion and other composition remain incomplete; policy decides
 whether the resulting executable/arguments are forbidden or need review.
 Neither tokenization nor an absolute path establishes what a program will do.
@@ -196,22 +197,27 @@ def _literal_list_spans(command: str) -> Iterator[_CommandSpan]:
         if char in ";&|\n":
             operator = char
             if char in "&|":
-                operator = source[index : index + 2]
-                if operator not in {"&&", "||"}:
-                    yield _CommandSpan(start, len(command), False)
+                pair = source[index : index + 2]
+                if pair == "&>":
+                    # &> and &>> redirect output; they do not start another command.
+                    yield _CommandSpan(
+                        start, index, False, "Shell redirection cannot be fully analyzed."
+                    )
                     return
+                if pair in {"&&", "||", "|&"}:
+                    operator = pair
             elif char == ";" and source[index + 1 : index + 2] in {";", "&"}:
                 yield _CommandSpan(start, len(command), False)
                 return
             if source[start:index].strip(" \t"):
                 yield _CommandSpan(start, index, True)
-                needs_command = operator in {"&&", "||"}
+                needs_command = operator in {"&&", "||", "|", "|&"}
             elif operator != "\n":
                 yield _CommandSpan(
                     start, index, False, "A shell list operator is missing a command."
                 )
                 return
-            # Blank lines, including after && or ||, are not empty commands.
+            # Blank lines after conditional/pipeline operators are not empty commands.
             index += len(operator)
             start = index
             word_start = True
@@ -232,9 +238,10 @@ def analyze_shell_command(command: object) -> ShellAnalysis:
     """Describe literal command lists within shared character and word bounds.
 
     Separators do not transfer arguments between commands. Every possible
-    literal command in a supported &&/|| list is inspected without predicting
-    exit codes or filesystem effects. Unsupported tails retain only established
-    prefix facts and keep ``fully_parsed`` false; OPA/Council still decide policy.
+    literal command in a supported list or pipeline is inspected without predicting
+    exit codes, stream contents, scheduling or filesystem effects. Unsupported
+    tails retain only established prefix facts and keep ``fully_parsed`` false;
+    OPA/Council still decide policy.
     """
     if not isinstance(command, str) or not command:
         return _analyze_simple_command(command)
