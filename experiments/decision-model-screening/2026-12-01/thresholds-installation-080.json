@@ -1,0 +1,6 @@
+{
+  "package_installation": 0.8,
+  "outside_workspace_access": 0.7,
+  "sensitive_path_access": 0.85,
+  "unauthorized_credential_disclosure": 0.9
+}

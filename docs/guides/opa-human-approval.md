@@ -100,7 +100,10 @@ A human may approve after the original model turn has ended. The application
 must authenticate the person and validate its saved approval, expiry and exact
 final operation. Nomos's inspection API does not do that work for the host.
 After that validation, the integration can inspect current policy without
-repeating decision-model questions or Council voting:
+Council voting. With screening disabled, this is an OPA-only check. Enabled
+[decision-model screening](decision-model-screening.md#recheck-only-hard-denial-questions-after-human-approval)
+rechecks only questions whose effective action is hard denial; it does not
+repeat questions whose human-approval requirement was already satisfied:
 
 ```python
 # An application-owned client wrapper around the council_authorize MCP tool.
@@ -116,8 +119,10 @@ result = await council.authorize(
 
 `policy_only` defaults to `False` and requires a boolean. With `True`, Nomos
 still validates the request, authenticates the caller and checks permissions.
-It evaluates OPA and returns before decision-model screening, Council review
-or writ minting. The result is an inspection, never execution authorization:
+It evaluates OPA and, when configured, the effective-deny screening questions,
+then returns before voting-member Council review or writ minting. An enforced
+screening denial or error stops replay. The result is an inspection, never
+execution authorization:
 
 | Current policy | Inspection `status` | Host-approved replay |
 | --- | --- | --- |
@@ -156,8 +161,9 @@ including installations using the legacy review-audit mode. The opt-in
 requirements in both audit modes. Ordinary requests use `request_type: authorize`;
 inspections use `request_type: policy_only`. These records contain the
 privacy-minimized operation, policy outcome and reason, not fabricated Council
-votes or execution authorization. Policy-only timings do not count as model
-latency for model-overload protection.
+votes or execution authorization. Model-free policy inspections do not count
+as model latency for overload protection. Inspections that run denial-screening
+questions remain model work and retain model-overload admission checks.
 
 Update consumers to recognize `requires_human_approval` before enabling this
 flow. Ordinary authorization clients must execute only explicit `approved`
