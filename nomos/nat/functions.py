@@ -834,16 +834,15 @@ _DENIAL_RETRY_GUIDANCE = (
 
 
 class PolicyFeedback(BaseModel):
-    """Service-owned explanation for a policy outcome, never execution authority.
+    """Service-owned OPA attribution, never execution authority.
 
-    OPA names its configured policy; decision-model screening names the matched
-    questions. Consumers must not infer either source by parsing reason text.
+    The configured policy identifier and reason let clients explain the outcome
+    without guessing its source from prose.
     """
 
-    source: Literal["opa", "decision_model"]
+    source: Literal["opa"]
     reason: str
     policy_id: str | None = None
-    question_ids: list[str] = Field(default_factory=list)
 
 
 class AuthorizeOutput(_LoadSheddingOutput):
