@@ -4707,6 +4707,15 @@ class CouncilService:
                 opa_decision=opa_decision,
                 denial_reason="Policy inspection requires an enabled, healthy OPA decision.",
             )
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                include_in_model_latency=False,
+            )
             return AuthorizeOutput(
                 opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
@@ -4772,6 +4781,15 @@ class CouncilService:
                 final_state="policy_evaluated",
                 decision="policy_allowed",
                 opa_decision=opa_decision,
+            )
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome="policy_allowed",
+                stages=stages,
+                actors=actors,
+                include_in_model_latency=False,
             )
             return AuthorizeOutput(
                 opa_evaluation=intent._opa_evaluation,
