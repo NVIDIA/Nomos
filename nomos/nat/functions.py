@@ -36,7 +36,7 @@ from pydantic import (
 )
 
 from nomos.auth.authenticator import AgentAuthenticator, AgentIdentity
-from nomos.auth.permissions import categorize_intent
+from nomos.auth.permissions import PermissionScope, categorize_intent
 from nomos.auth.signing_executor import (
     SigningCapacityError,
     WritSigningExecutor,
@@ -1613,23 +1613,23 @@ class CouncilService:
     def _trusted_runtime_context(
         self, request: AuthorizeInput, identity: AgentIdentity | None
     ) -> tuple[ToolRuntimeContext | None, str | None]:
-        """Admit host facts only for an authenticated, operator-configured issuer.
+        """Admit host facts only from an account permitted to attest runtime context.
 
-        A source string alone proves nothing. Snapshot the accepted facts before
-        any asynchronous review; these facts grant neither approval nor a writ.
+        The operator grants the permission in the authenticated account store;
+        request names, source labels and business arguments cannot grant it.
+        Snapshot accepted facts before asynchronous review. This permission
+        vouches for reported runtime facts, not human approval or execution.
         """
         material = request.tool_call
         context = material.runtime_context if material is not None else None
         if context is None:
             return None, None
         assert material is not None
-        if identity is None or not any(
-            host.agent_id == identity.agent_id
-            and host.source == context.source
-            and material.tool_name in host.tools
-            for host in self._settings.runtime_context.trusted_hosts
+        if (
+            identity is None
+            or PermissionScope.RUNTIME_CONTEXT_ATTEST.value not in identity.permissions
         ):
-            return None, "Runtime context issuer is not trusted for this authenticated tool request"
+            return None, "Authenticated runtime_context:attest permission required"
         try:
             # Frozen models can still contain mutable lists. Revalidate a fresh
             # JSON-shaped snapshot rather than trusting an already-built model.

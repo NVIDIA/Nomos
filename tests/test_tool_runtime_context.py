@@ -53,34 +53,40 @@ def request(**overrides):
     )
 
 
-def service(tmp_path, *, trusted=True):
+def service(tmp_path):
     settings = CouncilSettings(
         council_id="test",
         require_auth=False,
         members=[],
         council_key_path=str(tmp_path / "keys"),
         opa={"enabled": False},
-        runtime_context={
-            "trusted_hosts": (
-                [
-                    {
-                        "agent_id": "host-client",
-                        "source": "example.application",
-                        "tools": ["files.run"],
-                    }
-                ]
-                if trusted
-                else []
-            )
-        },
     )
     return CouncilService(settings)
 
 
-def identity(name="host-client"):
+def identity(name="host-client", *, attest=True, permissions=None):
     return AgentIdentity(
-        agent_id=name, display_name="Test host", permissions={"tool:write"}, councils={"test"}
+        agent_id=name,
+        display_name="Test host",
+        permissions=(
+            {"tool:write"} | ({"runtime_context:attest"} if attest else set())
+            if permissions is None
+            else permissions
+        ),
+        councils={"test"},
     )
+
+
+def test_runtime_attestation_permission_needs_no_council_allowlist(tmp_path):
+    """An account grant replaces repeated issuer/source/tool YAML registration."""
+    svc = CouncilService(
+        CouncilSettings(require_auth=False, members=[], council_key_path=str(tmp_path / "keys"))
+    )
+    actor = identity("another-account")
+    actor.permissions.add("runtime_context:attest")
+    admitted, error = svc._trusted_runtime_context(request(source="another.application"), actor)
+    assert error is None
+    assert admitted.source == "another.application"
 
 
 @pytest.mark.parametrize("version", [True, 1.0, "1", 2])
@@ -122,21 +128,40 @@ def test_remote_windows_paths_are_not_resolved_on_this_service():
 
 
 @pytest.mark.parametrize(
-    "who,trusted,source",
-    [
-        (None, True, "example.application"),
-        ("other", True, "example.application"),
-        ("host-client", False, "example.application"),
-        ("host-client", True, "other.application"),
-    ],
+    "permissions",
+    [set(), {"tool:write"}, {"host_approval:attest"}, {"runtime_context:attest-extra"}],
 )
-def test_trust_uses_authenticated_identity_source_and_exact_tool(tmp_path, who, trusted, source):
-    svc = service(tmp_path, trusted=trusted)
-    accepted, error = svc._trusted_runtime_context(
-        request(source=source), identity(who) if who else None
-    )
+def test_runtime_authority_requires_exact_account_permission(tmp_path, permissions):
+    actor = identity(permissions=permissions)
+    accepted, error = service(tmp_path)._trusted_runtime_context(request(), actor)
     assert accepted is None
-    assert error
+    assert error == "Authenticated runtime_context:attest permission required"
+
+
+def test_unauthenticated_runtime_context_is_rejected_even_without_required_auth(tmp_path):
+    accepted, error = service(tmp_path)._trusted_runtime_context(request(), None)
+    assert accepted is None
+    assert "runtime_context:attest" in error
+
+
+def test_request_names_and_business_arguments_cannot_grant_runtime_permission(tmp_path):
+    req = request()
+    req.tool_call.arguments["permissions"] = ["runtime_context:attest"]
+    accepted, error = service(tmp_path)._trusted_runtime_context(req, identity(attest=False))
+    assert accepted is None
+    assert "runtime_context:attest" in error
+
+
+@pytest.mark.parametrize("obsolete", [{}, None, {"trusted_hosts": []}])
+def test_obsolete_yaml_trust_is_rejected_with_permission_migration(obsolete):
+    with pytest.raises(ValidationError, match="runtime_context:attest"):
+        CouncilSettings(runtime_context=obsolete)
+
+
+def test_request_without_runtime_context_needs_no_attestation_permission(tmp_path):
+    req = request()
+    req.tool_call = req.tool_call.model_copy(update={"runtime_context": None})
+    assert service(tmp_path)._trusted_runtime_context(req, identity(attest=False)) == (None, None)
 
 
 def test_accepted_context_is_snapshotted_and_does_not_change_writ_operation(tmp_path):
@@ -254,15 +279,29 @@ def test_only_admitted_live_context_reaches_review_and_opa(tmp_path):
 
 @pytest.mark.asyncio
 async def test_untrusted_context_stops_before_opa_or_members(tmp_path, monkeypatch):
-    svc = service(tmp_path, trusted=False)
+    svc = service(tmp_path)
     monkeypatch.setattr(
-        svc, "_resolve_pre_intent_agent", AsyncMock(return_value=(identity(), None))
+        svc, "_resolve_pre_intent_agent", AsyncMock(return_value=(identity(attest=False), None))
     )
     opa = AsyncMock()
     monkeypatch.setattr(svc, "_evaluate_opa_filter", opa)
     result = await svc.authorize(request())
     assert result.status == "error"
     assert result.error_code == "untrusted_runtime_context"
+    opa.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_runtime_permission_does_not_grant_tool_execution(tmp_path, monkeypatch):
+    svc = service(tmp_path)
+    actor = identity(permissions={"runtime_context:attest"})
+    monkeypatch.setattr(svc, "_resolve_pre_intent_agent", AsyncMock(return_value=(actor, None)))
+    opa = AsyncMock()
+    monkeypatch.setattr(svc, "_evaluate_opa_filter", opa)
+    result = await svc.authorize(request())
+    assert result.status == "denied"
+    assert result.missing_permissions == ["tool:write"]
+    assert not result.writ
     opa.assert_not_awaited()
 
 
@@ -317,11 +356,12 @@ def test_decision_model_receives_admitted_runtime_and_refuses_changed_redacted_f
         build_state(intent, max_chars=10)
 
 
-def test_wrong_exact_tool_cannot_inherit_host_trust(tmp_path):
+def test_runtime_reporting_permission_is_account_wide_not_a_tool_allowlist(tmp_path):
     req = request()
     req.tool_call = req.tool_call.model_copy(update={"tool_name": "files.other"})
     admitted, error = service(tmp_path)._trusted_runtime_context(req, identity())
-    assert admitted is None and error
+    assert error is None
+    assert admitted == req.tool_call.runtime_context
 
 
 def test_decision_model_refuses_redaction_of_admitted_runtime_context(tmp_path):
