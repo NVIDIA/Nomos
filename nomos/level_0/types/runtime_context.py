@@ -91,8 +91,9 @@ class RuntimeLocation(DuplicateSafeJsonModel):
 class ToolRuntimeContext(DuplicateSafeJsonModel):
     """Host-reported review facts, also bound as conditions in a structured Writ.
 
-    Admission trusts a configured source; it is not independent certification or
-    execution approval. A verified Writ and host execution checks remain required.
+    Admission requires an authenticated account with runtime-attestation authority;
+    the source is a provenance label, not an identity credential. This is neither
+    independent certification nor execution approval. Writ and host checks remain.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)

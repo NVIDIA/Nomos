@@ -227,21 +227,12 @@ async def test_each_authorization_route_signs_the_admitted_runtime(tmp_path, mon
             members=[],
             opa={"enabled": False},
             council_key_path=str(tmp_path / "keys"),
-            runtime_context={
-                "trusted_hosts": [
-                    {
-                        "agent_id": "example-agent",
-                        "source": "example.application",
-                        "tools": ["files.run"],
-                    }
-                ]
-            },
         )
     )
     identity = AgentIdentity(
         agent_id="example-agent",
         display_name="Example host",
-        permissions={"tool:write"},
+        permissions={"tool:write", "runtime_context:attest"},
         councils={"test"},
     )
     monkeypatch.setattr(

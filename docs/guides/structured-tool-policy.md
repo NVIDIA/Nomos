@@ -380,6 +380,82 @@ not need it.
 OPA has loaded. The same identifier can remain present across policy revisions,
 so it is not enough to verify a rollout.
 
+#### Roll out and verify the loaded policy
+
+The Helm chart hashes the packaged policy ConfigMap data into OPA's pod-template
+annotation, `checksum/opa-policy`. Changing that data on a Helm upgrade or rollback
+therefore replaces OPA pods even when the image and arguments stay the same.
+Other `global.podAnnotations` are preserved; this checksum key is chart-owned.
+Editing the live ConfigMap outside Helm does not update the checksum or trigger
+this rollout. A changed checksum is a restart trigger, **not proof that the
+intended policy is loaded**, and Council/OPA rolling updates are not atomic.
+
+1. Pause new guarded requests and let in-flight reviews finish using your
+   deployment's maintenance controls. Keep the previous chart and values for
+   rollback. Upgrade Council and OPA together
+   with the reviewed chart and values; wait for both Deployments to finish before
+   resuming traffic. For example, with release and namespace `nomos`:
+
+   ```sh
+   helm upgrade nomos deploy/kubernetes/nomos --namespace nomos \
+     --values reviewed-values.yaml --wait
+   kubectl -n nomos rollout status deployment/nomos-opa
+   kubectl -n nomos rollout status deployment/nomos-council
+   kubectl -n nomos get pods \
+     -l app.kubernetes.io/instance=nomos,app.kubernetes.io/component=opa
+   ```
+
+2. Check **each replacement OPA pod**, not a single response from the
+   load-balanced Service. In a separate terminal, forward one pod at a time:
+
+   ```sh
+   kubectl -n nomos port-forward pod/OPA_POD_NAME 18181:8181
+   ```
+
+   Replace `OPA_POD_NAME` with a pod returned above. From an authorized operator
+   environment, read its [loaded policy modules](https://www.openpolicyagent.org/docs/rest-api#policy-api).
+   This mTLS example uses your existing authorized client certificate and keeps
+   the Service DNS name for certificate verification while connecting to the
+   forwarded pod:
+
+   ```sh
+   umask 077
+   curl --fail --silent --show-error --noproxy nomos-opa \
+     --connect-to nomos-opa:8181:127.0.0.1:18181 \
+     --cacert "$OPA_CA_FILE" \
+     --cert "$OPA_CLIENT_CERT_FILE" --key "$OPA_CLIENT_KEY_FILE" \
+     https://nomos-opa:8181/v1/policies > loaded-opa-policies.json
+   ```
+
+   Use the names and certificate paths for your deployment. For an existing
+   HTTP-only development deployment, use its configured HTTP transport; do not
+   disable TLS verification on an HTTPS deployment or weaken Policy API access
+   controls to run this check.
+
+3. Compare the module's **loaded source** from that response with the packaged
+   file in the reviewed release chart. OPA's module ID may include the input file
+   path, so discover it from the list rather than assuming it equals `policy_id`.
+
+   ```sh
+   python3 - <<'PY'
+   import json
+   from pathlib import Path
+
+   expected = Path("deploy/kubernetes/nomos/files/policies/intent_filter.rego").read_bytes()
+   loaded = json.loads(Path("loaded-opa-policies.json").read_text())["result"]
+   modules = [m for m in loaded if m["id"].rsplit("/", 1)[-1] == "intent_filter.rego"]
+   if len(modules) != 1 or modules[0]["raw"].encode("utf-8") != expected:
+       raise SystemExit("Loaded OPA policy differs from the reviewed chart; keep traffic paused.")
+   print("Loaded OPA policy matches the reviewed chart.")
+   PY
+   ```
+
+4. Repeat for every replacement pod and run controlled authorization-only allow
+   and deny probes without an execution callback before resuming traffic. A
+   health check, mounted-file check, or unchanged `policy_id` is insufficient.
+   If verification fails, keep requests paused, restore Council and OPA together
+   using the previous reviewed release, and repeat the checks after rollback.
+
 See the [OPA input builder](../../nomos/opa/client.py) and the
 [bundled Rego rules](../../policies/intent_filter.rego) for the implementation.
 

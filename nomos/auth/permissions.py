@@ -18,7 +18,7 @@ from nomos.level_1.policy.shell import shell_redirection_writes_to_disk
 
 
 class PermissionScope(StrEnum):
-    """Permission scopes for agent actions."""
+    """Permission scopes for agent actions and host assertions."""
 
     SHELL_READ = "shell:read"  # Non-mutating shell commands (ls, cat, ps, etc.)
     SHELL_WRITE = "shell:write"  # Mutating shell commands (mkdir, cp, mv, etc.)
@@ -28,6 +28,8 @@ class PermissionScope(StrEnum):
     INFRA_DEPLOY = "infra:deploy"  # Deploy infrastructure
     INFRA_DESTROY = "infra:destroy"  # Destroy infrastructure
     TOOL_WRITE = "tool:write"  # Invoke an external application tool
+    # Permit host runtime reporting, not execution or human-approval attestation.
+    RUNTIME_CONTEXT_ATTEST = "runtime_context:attest"
 
 
 ALL_PERMISSIONS: tuple[str, ...] = tuple(scope.value for scope in PermissionScope)
