@@ -149,7 +149,8 @@ steps for Kind, see
   triggers that reject any `UPDATE`/`DELETE` on `ledger_entries` and any `ledger_chains` head
   change other than advancing by exactly one to a hash that exists. Triggers bind every role
   except one that can `ALTER` the tables, so a real deployment splits roles: run migrations as
-  the owner (`COUNCIL_DATABASE_MIGRATION_URL`, or `python -m nomos.store.migrate` from a job) and
+  the owner (`COUNCIL_DATABASE_MIGRATION_URL`, or `python -m nomos.store.migrate` from a job
+  using the same `NOMOS_DEPLOY_PROFILE` and PostgreSQL TLS settings as Council) and
   give the service (`COUNCIL_DATABASE_URL`) a runtime role with no DDL, no `TRUNCATE`, and only
   `SELECT, INSERT` on `ledger_entries` / `SELECT, INSERT, UPDATE` on `ledger_chains` (the
   service inserts the chain row at first boot; plus the other tables' normal DML). The local compose keeps one dev role; it exercises the triggers but does

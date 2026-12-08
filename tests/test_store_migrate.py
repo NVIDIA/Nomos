@@ -582,3 +582,41 @@ def test_cli_prefers_migration_dsn(monkeypatch, migration_dsn):
 
     assert migrate.main() == 0
     assert run_migrations.call_args.args == (migration_dsn or runtime_dsn,)
+
+
+@pytest.mark.parametrize(
+    "source", ["--dsn", "COUNCIL_DATABASE_MIGRATION_URL", "COUNCIL_DATABASE_URL"]
+)
+@pytest.mark.parametrize("secure", [False, True])
+def test_standalone_migration_validates_the_effective_dsn_before_connecting(
+    monkeypatch, capsys, source, secure
+):
+    import sys
+    from unittest.mock import Mock
+
+    from nomos.store import migrate
+
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "production")
+    monkeypatch.delenv("COUNCIL_DATABASE_MIGRATION_URL", raising=False)
+    monkeypatch.delenv("COUNCIL_DATABASE_URL", raising=False)
+    dsn = "host=db.example dbname=nomos user=owner"
+    if secure:
+        dsn += " sslmode=verify-full sslrootcert=ca.pem sslcert=client.pem sslkey=client.key"
+    argv = ["nomos.store.migrate", "--dry-run"]
+    if source == "--dsn":
+        argv.extend([source, dsn])
+    else:
+        monkeypatch.setenv(source, dsn)
+    monkeypatch.setattr(sys, "argv", argv)
+    run_migrations = Mock(return_value=[])
+    monkeypatch.setattr(migrate, "run_migrations", run_migrations)
+
+    if secure:
+        assert migrate.main() == 0
+        assert run_migrations.call_args.args == (dsn,)
+    else:
+        with pytest.raises(SystemExit) as error:
+            migrate.main()
+        assert error.value.code == 2
+        assert "sslmode=verify-full" in capsys.readouterr().err
+        run_migrations.assert_not_called()

@@ -30,6 +30,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from nomos_runtime import TLSConfigurationError, require_strict_postgres, strict_transport_profile
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_MIGRATIONS_DIR = Path(__file__).parent / "migrations"
@@ -305,6 +307,12 @@ def main() -> int:
     args = parser.parse_args()
     if not args.dsn:
         parser.error("--dsn, COUNCIL_DATABASE_MIGRATION_URL, or COUNCIL_DATABASE_URL is required")
+    try:
+        require_strict_postgres(
+            args.dsn, strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE"))
+        )
+    except TLSConfigurationError as exc:
+        parser.error(str(exc))
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     applied = run_migrations(args.dsn, migrations_dir=args.dir, dry_run=args.dry_run)
     verb = "would apply" if args.dry_run else "applied"

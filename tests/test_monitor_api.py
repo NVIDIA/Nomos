@@ -960,6 +960,7 @@ def test_dashboard_script_treats_failed_signature_as_broken():
     assert "content_hash: contentHash" in script
     assert "JSON.stringify([entry.chain_id, entry.sequence, entry.content_hash])" in script
     assert '"entry checks passed"' in script
+    assert "Metadata (outside the signed content hash)" in script
     assert "entry.signature_valid !== false" in script
     assert 'entry.signature_valid === false) return { cls: "broken"' in script
     for renderer in ("function renderLedgerRow(entry) {", "function renderLedgerDetail(entry) {"):

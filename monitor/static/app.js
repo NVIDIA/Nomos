@@ -870,7 +870,7 @@ function renderLedgerDetail(entry) {
       <pre>${escapeHtml(JSON.stringify(entry.payload || {}, null, 2))}</pre>
     </div>
     <div class="payload-block">
-      <div class="payload-title">Metadata</div>
+      <div class="payload-title">Metadata (outside the signed content hash)</div>
       <pre>${escapeHtml(JSON.stringify(entry.metadata || {}, null, 2))}</pre>
     </div>`;
 }
