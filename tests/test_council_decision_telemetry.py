@@ -155,6 +155,7 @@ async def test_a_request_refused_at_authentication_is_still_published(tool):
     assert record["tool"] == f"council_{tool}"
     assert (record["intent_id"], record["outcome"], record["error_class"]) == ("", "error", "auth")
     assert (record["agent_id"], record["agent_authenticated"]) == ("agent-1", False)
+    assert record["pre_auth_refusal"] is True
     assert set(record["stages"]) == {"auth", "total"}
     assert record["decision"]["approval_votes"] == 0
 

@@ -734,6 +734,33 @@ async def test_api_ledger_verification_stays_on_the_initial_snapshot(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", [False, True])
+async def test_only_operator_approved_ledger_scopes_are_forwarded(
+    api_ledger_client, monkeypatch, allowed
+):
+    monkeypatch.setenv("MONITOR_LEDGER_COUNCILS", "other" if allowed else "")
+    genesis = _ledger_entry(0, {"chain_id": "ledger-test"}, None)
+    requests = []
+
+    async def upstream(request):
+        args = json.loads(request.content)
+        requests.append(args)
+        response = _api_ledger_response([genesis], args).json()
+        response["council_id"] = args.get("council_id", "default")
+        return httpx.Response(200, json=response)
+
+    async with api_ledger_client(upstream) as client:
+        for validate in ("false", "true"):
+            listing = await client.get(
+                "/api/ledger", params={"council_id": "other", "validate": validate}
+            )
+            assert bool(listing.json()["entries"]) is allowed
+        detail = await client.get("/api/ledger/ledger-test/0", params={"council_id": "other"})
+        assert detail.status_code == (200 if allowed else 404)
+    assert all((request.get("council_id") == "other") is allowed for request in requests)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "selection", [{"council_id": "named-council"}, {"chain_id": "ledger-other"}]
 )

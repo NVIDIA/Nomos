@@ -373,6 +373,8 @@ class _Stream:
     async def xrevrange(self, _stream: str, count: int) -> list[tuple[str, dict[str, str]]]:
         if self.fail:
             raise ConnectionError("connection refused")
+        if _stream.endswith(":preauth"):
+            return []
         return list(reversed(self.entries))[:count]
 
 
@@ -469,7 +471,8 @@ async def test_api_ledger_validation_walks_the_whole_chain(monkeypatch):
     assert full["summary"]["validated_entry_count"] == 11
     assert full["summary"]["signed_entry_count"] == 11
     assert calls[0] == {"cursor": None, "limit": 1}
-    assert all(call["council_id"] == "council-b" for call in calls[2:])
+    assert "council_id" not in calls[2]  # discover the upstream default before selecting it
+    assert all(call["council_id"] == "council-b" for call in calls[3:])
 
 
 @pytest.mark.asyncio

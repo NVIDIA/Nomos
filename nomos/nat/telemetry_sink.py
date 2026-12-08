@@ -50,7 +50,9 @@ class RedisTelemetrySink:
             # One JSON field keeps nested stages/actors/limiters lossless; the
             # stream entry ID supplies the timestamp, so the record needs no ts.
             await self._client.xadd(  # type: ignore[union-attr]
-                self._stream,
+                self._stream + ":preauth"
+                if payload.get("pre_auth_refusal") is True
+                else self._stream,
                 {"data": json.dumps(payload, separators=(",", ":"))},
                 maxlen=self._maxlen,
                 approximate=True,

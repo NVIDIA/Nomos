@@ -234,10 +234,11 @@ async def load_ledger_page_from_api(
     integrity: str = "",
     validate: bool = False,
     council_id: str = "",
+    allowed_councils: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Load one ledger page through the council API (same shape as file mode).
 
-    `council_id` selects whose ledger to read; empty means the council's default.
+    Named selections filter the upstream default unless the operator explicitly allows retargeting.
     """
     limit = max(1, min(limit, MAX_PAGE_LIMIT))
     fetch_limit = FILTER_SCAN_LIMIT if any((entry_type, query, integrity)) else limit
@@ -251,11 +252,13 @@ async def load_ledger_page_from_api(
             client,
             api_url,
             "council_ledger_page",
-            _tool_args(council_id, cursor=None, limit=1),
+            _tool_args(council_id if council_id in allowed_councils else "", cursor=None, limit=1),
             deadline=deadline,
         )
         if head_page.get("error"):
             raise ValueError(str(head_page["error"]))
+        if council_id and head_page.get("council_id") != council_id:
+            return _empty_page(limit, validate, error="selected Council is unavailable")
         council_chain_id = str(head_page.get("chain_id") or "")
         reported_head_sequence = head_page.get("head_sequence", -1)
         if validate and (type(reported_head_sequence) is not int or reported_head_sequence < -1):
@@ -323,6 +326,8 @@ async def load_ledger_page_from_api(
                 and not _starts_at_snapshot_head(raw_entries, chain)
             ):
                 page = None
+            if page is not None and council_id and page.get("council_id") != council_id:
+                return _empty_page(limit, validate, error="selected Council is unavailable")
             if page is None:
                 can_scan = False
             else:
@@ -387,6 +392,7 @@ async def get_ledger_entry_from_api(
     chain_id: str,
     sequence: int,
     council_id: str = "",
+    allowed_councils: frozenset[str] = frozenset(),
 ) -> dict[str, Any] | None:
     """Fetch one entry (with its successor for link verification) via the API."""
     try:
@@ -394,9 +400,11 @@ async def get_ledger_entry_from_api(
             client,
             api_url,
             "council_ledger_page",
-            _tool_args(council_id, cursor=sequence + 1, limit=2),
+            _tool_args(
+                council_id if council_id in allowed_councils else "", cursor=sequence + 1, limit=2
+            ),
         )
-        if page.get("error"):
+        if page.get("error") or (council_id and page.get("council_id") != council_id):
             return None
         council_chain_id = str(page.get("chain_id") or "")
         if chain_id and council_chain_id != chain_id:

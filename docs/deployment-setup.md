@@ -416,6 +416,7 @@ Optional settings and their defaults:
 | `MONITOR_PORT` | `9901` | Compose, deploy output, signup | Public monitor/MCP port. |
 | `MONITOR_LEDGER_PATHS` | `/app/ledger/*.jsonl` | Monitor | Ledger files used by dashboard. |
 | `MONITOR_LEDGER_SOURCE` | `files` | Monitor | `files` reads `MONITOR_LEDGER_PATHS`; `api` reads the ledger through the council's `council_ledger_page` tool, so the monitor needs no ledger volume. The Helm chart sets `api` in service deployments. |
+| `MONITOR_LEDGER_COUNCILS` | empty | Monitor | Comma-separated additional Council IDs that every dashboard user may read in API mode. By default the selector filters the upstream default Council. In Helm, set `monitor.ledgerCouncils`. |
 | `MONITOR_LEDGER_API_URL` | Council host of `MONITOR_UPSTREAM` | Monitor | Base URL of the council's tool endpoint, used when the ledger source is `api`. |
 | `MONITOR_LEDGER_API_TOKEN` | Empty | Monitor | Bearer token sent on ledger tool calls when the endpoint requires one (for example a read-only MCP bridge). Use a credential scoped to ledger reads, never a management credential. The Helm chart does not set it. |
 | `MONITOR_STATS_SOURCE` | `inline` | Monitor | `inline` counts the requests the monitor proxies on `/mcp`. `redis` replays the council's telemetry stream instead; use it when the council gateway owns `/mcp` and the monitor no longer sees requests. The Helm chart selects `redis` when `councilGateway.enabled` is true. |

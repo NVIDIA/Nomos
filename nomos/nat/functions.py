@@ -278,6 +278,8 @@ def _decision_telemetry(method: Any) -> Any:
                     _complete_telemetry(payload, scope, input_data, result)
                 except Exception:  # telemetry must never fail a decision
                     logger.debug("council telemetry facts skipped", exc_info=True)
+                if self.auth_required and not scope.get("agent_id"):
+                    payload["pre_auth_refusal"] = True
                 self._telemetry.publish_later(payload)
 
     return wrapper
@@ -369,6 +371,9 @@ class CouncilTelemetryPublisher:
             )
         self._tasks: set[asyncio.Task[None]] = set()
         self._lane_tasks: dict[str, set[asyncio.Task[None]]] = {"http": set(), "redis": set()}
+        # Each sink has one independent best-effort admission for a refusal
+        # reported before authentication. It cannot fill the decision queue.
+        self._refusal_tasks: dict[str, set[asyncio.Task[None]]] = {"http": set(), "redis": set()}
         self._capacity = {"http": cfg.http_capacity, "redis": cfg.redis_capacity}
         self._slots = {
             "http": asyncio.Semaphore(cfg.http_concurrency),
@@ -409,8 +414,9 @@ class CouncilTelemetryPublisher:
         for name, enabled in (("redis", self._redis_sink.active), ("http", self._enabled)):
             if not enabled:
                 continue
-            tasks = self._lane_tasks[name]
-            if len(tasks) >= self._capacity[name]:
+            refusal = payload.get("pre_auth_refusal") is True
+            tasks = self._refusal_tasks[name] if refusal else self._lane_tasks[name]
+            if len(tasks) >= (1 if refusal else self._capacity[name]):
                 self._dropped += 1
                 self._dropped_by_sink[name] += 1
                 count = self._dropped_by_sink[name]

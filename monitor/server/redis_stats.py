@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 # The dashboard polls three endpoints at 1 Hz per open tab. One replay per
 # second serves all of them instead of re-parsing the stream for each call.
 REPLAY_TTL_SECONDS = 1.0
+MAX_REPLAYED_REFUSALS = 100
 
 
 def _entry_ts_seconds(entry_id: str) -> float:
@@ -100,9 +101,10 @@ class RedisStatsReader:
             return self._cached
 
     async def _replay(self) -> MetricsRegistry:
+        refusal_limit = min(MAX_REPLAYED_REFUSALS, self._history_limit)
         registry = MetricsRegistry(
             window_seconds=self._window_seconds,
-            history_limit=self._history_limit,
+            history_limit=self._history_limit + refusal_limit,
             stats_source="redis",
         )
         try:
@@ -112,8 +114,21 @@ class RedisStatsReader:
             logger.warning("redis stats read failed: %s", exc)
             self._error = f"{type(exc).__name__}: {exc}"[:200]
             return self._cached if self._cached is not None else registry
-        self._error = ""
+        try:
+            refusals = await self._client.xrevrange(f"{self._stream}:preauth", count=refusal_limit)
+        except Exception as exc:
+            # The main stream can still provide fresh decisions, for example
+            # during a rolling upgrade of Redis ACLs.
+            self._error = f"pre-authentication stream: {type(exc).__name__}"
+            refusals = []
+        else:
+            self._error = ""
         self._last_success = time.time()
+        entries = sorted(
+            [*entries, *refusals],
+            key=lambda entry: _entry_ts_seconds(_as_str(entry[0])),
+            reverse=True,
+        )
         self._records = len(entries)
         self._skipped = 0
 

@@ -119,3 +119,11 @@ estimate that load shedding projects from.
 A caller claim marked `agent_authenticated: false` stays visible in Recent
 Requests with its unverified label. It counts toward overall request and error
 totals. Per-agent activity and last-seen timestamps exclude these claims.
+
+When authentication is required, each sink admits at most one pending pre-authentication
+refusal independently of its decision queue. Redis writes these receipts to the capped
+`<telemetry stream>:preauth` stream. Monitor includes up to 100 recent refusals alongside
+the decision stream's existing history budget, ordered by time. If Redis ACLs restrict
+individual keys, grant the publisher and Monitor the same write and read access respectively
+to the new stream. When its read fails, metrics still include the main stream and source
+status reports the partial read.

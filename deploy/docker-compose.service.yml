@@ -107,6 +107,7 @@ services:
     environment:
       MONITOR_LEDGER_SOURCE: api
       MONITOR_LEDGER_API_URL: http://council:9901
+      MONITOR_LEDGER_COUNCILS: ${MONITOR_LEDGER_COUNCILS:-}
 
   agent-signup:
     depends_on:

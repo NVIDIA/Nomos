@@ -287,6 +287,9 @@ def build_app(
     app.add_middleware(NoStoreStaticMiddleware)
     app.add_middleware(DashboardBasicAuthMiddleware)
     ledger_validation_lock = asyncio.Lock()
+    allowed_ledger_councils = frozenset(
+        _split_env_list(os.environ.get("MONITOR_LEDGER_COUNCILS", ""))
+    )
 
     registry = MetricsRegistry(
         window_seconds=window_seconds,
@@ -424,6 +427,7 @@ def build_app(
                     integrity=integrity,
                     validate=validate,
                     council_id=council_id,
+                    allowed_councils=allowed_ledger_councils,
                 )
         return load_ledger_page(
             patterns=app.state.ledger_patterns,
@@ -445,6 +449,7 @@ def build_app(
                 chain_id=chain_id,
                 sequence=sequence,
                 council_id=council_id,
+                allowed_councils=allowed_ledger_councils,
             )
         else:
             entry = get_ledger_entry(
