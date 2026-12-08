@@ -60,6 +60,7 @@ not the resulting image; review the actual image's components before redistribut
 | [base64ct](https://crates.io/crates/base64ct/1.8.3) | 1.8.3 | `Apache-2.0 OR MIT` |
 | [bitflags](https://crates.io/crates/bitflags/2.13.2) | 2.13.2 | `MIT OR Apache-2.0` |
 | [block-buffer](https://crates.io/crates/block-buffer/0.10.4) | 0.10.4 | `MIT OR Apache-2.0` |
+| [block-buffer](https://crates.io/crates/block-buffer/0.12.1) | 0.12.1 | `MIT OR Apache-2.0` |
 | [bumpalo](https://crates.io/crates/bumpalo/3.20.3) | 3.20.3 | `MIT OR Apache-2.0` |
 | [bytes](https://crates.io/crates/bytes/1.12.1) | 1.12.1 | `MIT` |
 | [cc](https://crates.io/crates/cc/1.9.0) | 1.9.0 | `MIT OR Apache-2.0` |
@@ -72,17 +73,20 @@ not the resulting image; review the actual image's components before redistribut
 | [clap_lex](https://crates.io/crates/clap_lex/1.1.1) | 1.1.1 | `MIT OR Apache-2.0` |
 | [colorchoice](https://crates.io/crates/colorchoice/1.0.5) | 1.0.5 | `MIT OR Apache-2.0` |
 | [const-oid](https://crates.io/crates/const-oid/0.9.6) | 0.9.6 | `Apache-2.0 OR MIT` |
+| [const-oid](https://crates.io/crates/const-oid/0.10.3) | 0.10.3 | `Apache-2.0 OR MIT` |
 | [core-foundation](https://crates.io/crates/core-foundation/0.10.1) | 0.10.1 | `MIT OR Apache-2.0` |
 | [core-foundation-sys](https://crates.io/crates/core-foundation-sys/0.8.7) | 0.8.7 | `MIT OR Apache-2.0` |
 | [cpufeatures](https://crates.io/crates/cpufeatures/0.2.17) | 0.2.17 | `MIT OR Apache-2.0` |
 | [cpufeatures](https://crates.io/crates/cpufeatures/0.3.1) | 0.3.1 | `MIT OR Apache-2.0` |
 | [crypto-bigint](https://crates.io/crates/crypto-bigint/0.5.5) | 0.5.5 | `Apache-2.0 OR MIT` |
 | [crypto-common](https://crates.io/crates/crypto-common/0.1.7) | 0.1.7 | `MIT OR Apache-2.0` |
+| [crypto-common](https://crates.io/crates/crypto-common/0.2.2) | 0.2.2 | `MIT OR Apache-2.0` |
 | [curve25519-dalek](https://crates.io/crates/curve25519-dalek/4.1.3) | 4.1.3 | `BSD-3-Clause` |
 | [curve25519-dalek-derive](https://crates.io/crates/curve25519-dalek-derive/0.1.1) | 0.1.1 | `MIT/Apache-2.0` |
 | [der](https://crates.io/crates/der/0.7.10) | 0.7.10 | `Apache-2.0 OR MIT` |
 | [deranged](https://crates.io/crates/deranged/0.5.9) | 0.5.9 | `MIT OR Apache-2.0` |
 | [digest](https://crates.io/crates/digest/0.10.7) | 0.10.7 | `MIT OR Apache-2.0` |
+| [digest](https://crates.io/crates/digest/0.11.3) | 0.11.3 | `MIT OR Apache-2.0` |
 | [displaydoc](https://crates.io/crates/displaydoc/0.2.7) | 0.2.7 | `MIT OR Apache-2.0` |
 | [ecdsa](https://crates.io/crates/ecdsa/0.16.9) | 0.16.9 | `Apache-2.0 OR MIT` |
 | [ed25519](https://crates.io/crates/ed25519/2.2.3) | 2.2.3 | `Apache-2.0 OR MIT` |
@@ -121,6 +125,7 @@ not the resulting image; review the actual image's components before redistribut
 | [http-body-util](https://crates.io/crates/http-body-util/0.1.5) | 0.1.5 | `MIT` |
 | [httparse](https://crates.io/crates/httparse/1.10.1) | 1.10.1 | `MIT OR Apache-2.0` |
 | [httpdate](https://crates.io/crates/httpdate/1.0.3) | 1.0.3 | `MIT OR Apache-2.0` |
+| [hybrid-array](https://crates.io/crates/hybrid-array/0.4.15) | 0.4.15 | `MIT OR Apache-2.0` |
 | [hyper](https://crates.io/crates/hyper/1.12.0) | 1.12.0 | `MIT` |
 | [hyper-rustls](https://crates.io/crates/hyper-rustls/0.27.10) | 0.27.10 | `Apache-2.0 OR ISC OR MIT` |
 | [hyper-timeout](https://crates.io/crates/hyper-timeout/0.5.2) | 0.5.2 | `MIT OR Apache-2.0` |
@@ -232,6 +237,7 @@ not the resulting image; review the actual image's components before redistribut
 | [serde_path_to_error](https://crates.io/crates/serde_path_to_error/0.1.20) | 0.1.20 | `MIT OR Apache-2.0` |
 | [serde_urlencoded](https://crates.io/crates/serde_urlencoded/0.7.1) | 0.7.1 | `MIT/Apache-2.0` |
 | [sha2](https://crates.io/crates/sha2/0.10.9) | 0.10.9 | `MIT OR Apache-2.0` |
+| [sha2](https://crates.io/crates/sha2/0.11.1) | 0.11.1 | `MIT OR Apache-2.0` |
 | [sharded-slab](https://crates.io/crates/sharded-slab/0.1.7) | 0.1.7 | `MIT` |
 | [shlex](https://crates.io/crates/shlex/2.0.1) | 2.0.1 | `MIT OR Apache-2.0` |
 | [signal-hook-registry](https://crates.io/crates/signal-hook-registry/1.4.8) | 1.4.8 | `MIT OR Apache-2.0` |
