@@ -57,6 +57,10 @@ def build_screen_text(intent: Intent, channels: Iterable[str]) -> tuple[str, lis
     """Return a stable labelled bundle of selected nonempty prose channels."""
     sections: list[tuple[str, str]] = []
     for channel in channels:
+        if channel == "description" and intent._shell_description_generated:
+            # The server's fallback includes command bytes. Keep it in the
+            # intent for OPA and Writ hashing, outside the requester prose screen.
+            continue
         if channel in {"description", "justification", "context", "blast_radius"}:
             value = getattr(intent, channel) or ""
         elif channel == "evidence":

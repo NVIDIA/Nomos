@@ -108,15 +108,18 @@ async def test_enforce_denies_before_downstream_review(tmp_path, route, outcome)
 
 
 @pytest.mark.asyncio
-async def test_omitted_authorize_description_keeps_command_out_of_screen(tmp_path):
+@pytest.mark.parametrize("description", ["", "Execute: /bin/echo status"])
+async def test_authorize_screens_only_requester_description(tmp_path, description):
     svc = service(tmp_path)
     screen = Screen("blocked")
     svc._guardrails_client = screen
     try:
-        result = await svc.authorize(request("authorize", tmp_path, description=""))
+        result = await svc.authorize(request("authorize", tmp_path, description=description))
         assert result.status == "denied"
         assert len(screen.texts) == 1
-        assert "/bin/echo status" not in screen.texts[0]
+        assert ("[channel: description]" in screen.texts[0]) is bool(description)
+        assert ("/bin/echo status" in screen.texts[0]) is bool(description)
+        assert "[channel: justification]" in screen.texts[0]
     finally:
         await svc.aclose_workflows()
 

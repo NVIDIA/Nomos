@@ -1924,7 +1924,7 @@ class CouncilService:
                 structured_kwargs["evidence"] = input_data.evidence
             return structured_kwargs
 
-        description = input_data.description or "Execute shell command"
+        description = input_data.description or f"Execute: {input_data.command[:80]}"
         if len(description) < 10:
             # Pad to the 10-char minimum without deriving a repeat count from
             # user-controlled data (sonar S6680).
