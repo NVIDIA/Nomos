@@ -79,11 +79,12 @@ class FakeWorkflowStore:
         return len(removed)
 
 
-def _council(store=None) -> SecurityCouncil:
+def _council(store=None, **config_overrides) -> SecurityCouncil:
     config = CouncilConfig(
         council_id="test-council",
         require_justification=True,
         default_token_ttl_seconds=300,
+        **config_overrides,
     )
     council = SecurityCouncil(config=config, workflow_store=store)
     council.register_action_handler(NoOpHandler())
@@ -273,3 +274,33 @@ def test_non_shell_intent_passes_council_review_and_execution():
 
     assert council.preflight_intent(intent).success
     assert _drive_to_completed(council, intent).state == WorkflowState.COMPLETED
+
+
+def test_synchronous_owner_can_retire_a_legacy_tokenized_workflow():
+    store = FakeWorkflowStore()
+    intent = _noop_intent()
+    original = _council(store)
+    assert original.submit_intent(intent).success
+    for member in ("alice", "bob"):
+        original.approve_intent(intent.intent_id, member)
+    assert original.mint_token(intent.intent_id) is not None
+    # Model a snapshot written by a version that accepted a trailing newline.
+    store.rows[intent.intent_id]["workflow_json"]["intent"]["command"] = "/bin/echo hello\n"
+
+    owner = _council(store, max_pending_intents=1)
+    restored = owner.get_workflow(intent.intent_id)
+    assert restored.state == WorkflowState.TOKEN_MINTED
+    writes = store.upserts
+    assert not owner.execute_intent(intent.intent_id).success
+    assert restored.state == WorkflowState.TOKEN_MINTED
+    assert store.upserts == writes
+    next_intent = _noop_intent("next")
+    assert owner.preflight_intent(next_intent).error == "Maximum pending intents exceeded"
+
+    reason = "Retired unsupported legacy command"
+    assert owner.abort_intent_review(intent.intent_id, reason)
+    assert not owner.abort_intent_review(intent.intent_id, reason)
+    saved = _council(store).get_workflow(intent.intent_id)
+    assert saved.state == WorkflowState.FAILED
+    assert saved.error == reason
+    assert owner.preflight_intent(next_intent).success

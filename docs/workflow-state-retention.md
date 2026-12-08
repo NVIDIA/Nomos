@@ -92,6 +92,21 @@ shared-store status methods. List reads are bounded by configured admission
 capacity (up to 10000 remote rows), with `has_more=true` when that read is truncated. Service reload safety additionally relies on the service leases and
 close lifecycle of the council registry.
 
+### Retiring a legacy workflow in a synchronous integration
+
+After an upgrade, a synchronous `SecurityCouncil` can load a stored shell
+workflow whose command uses unsupported line syntax. If its state is
+`TOKEN_MINTED`, an execution refusal preserves the record. Ordinary expiry
+skips this state, so the workflow still occupies a pending slot.
+
+Once the owning application has confirmed that execution will not proceed,
+it can close the workflow using its existing Python API. On the owning
+council instance, call `get_workflow(intent_id)` to load and inspect the
+record, then `abort_intent_review(intent_id, reason)` to record a terminal
+`FAILED` outcome and release its pending slot. The reason appears in the
+workflow's `error` field. This transition addresses workflow accounting.
+Any previously issued capability retains its own expiry and revocation rules.
+
 ## Configuration and validation
 
 These are CouncilSettings YAML keys. For a single council, put them beside
