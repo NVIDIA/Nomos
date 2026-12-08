@@ -276,7 +276,8 @@ def test_non_shell_intent_passes_council_review_and_execution():
     assert _drive_to_completed(council, intent).state == WorkflowState.COMPLETED
 
 
-def test_synchronous_owner_can_retire_a_legacy_tokenized_workflow():
+@pytest.mark.parametrize("write_outage", [False, True])
+def test_synchronous_owner_can_retire_a_legacy_tokenized_workflow(write_outage):
     store = FakeWorkflowStore()
     intent = _noop_intent()
     original = _council(store)
@@ -298,9 +299,19 @@ def test_synchronous_owner_can_retire_a_legacy_tokenized_workflow():
     assert owner.preflight_intent(next_intent).error == "Maximum pending intents exceeded"
 
     reason = "Retired unsupported legacy command"
+    store.fail = write_outage
     assert owner.abort_intent_review(intent.intent_id, reason)
-    assert not owner.abort_intent_review(intent.intent_id, reason)
-    saved = _council(store).get_workflow(intent.intent_id)
-    assert saved.state == WorkflowState.FAILED
-    assert saved.error == reason
+    assert restored.state == WorkflowState.FAILED
     assert owner.preflight_intent(next_intent).success
+    store.fail = False
+    assert not owner.abort_intent_review(intent.intent_id, reason)
+
+    if write_outage:
+        assert store.get_workflow(intent.intent_id)["state"] == WorkflowState.TOKEN_MINTED.value
+        recovery_owner = _council(store)
+        assert recovery_owner.get_workflow(intent.intent_id).state == WorkflowState.TOKEN_MINTED
+        assert recovery_owner.abort_intent_review(intent.intent_id, reason)
+
+    saved = store.get_workflow(intent.intent_id)
+    assert saved["state"] == WorkflowState.FAILED.value
+    assert saved["error"] == reason
