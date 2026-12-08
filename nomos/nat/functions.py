@@ -4574,6 +4574,19 @@ class CouncilService:
                 error=auth_error,
             )
 
+        # Inspections promise account-attributed policy results even when ordinary
+        # development requests may be anonymous. Reject before building an Intent
+        # or recording a policy review under an unverified caller-supplied ID.
+        if input_data.policy_only and agent_identity is None:
+            _stage(stages, tool, "total", total_start)
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                error="Policy inspection requires a valid Council account token.",
+                error_code="authentication_required",
+            )
+
         trusted_runtime, runtime_error = self._trusted_runtime_context(input_data, agent_identity)
         if runtime_error:
             _stage(stages, tool, "total", total_start)

@@ -116,6 +116,9 @@ result = await council.authorize(
 
 `policy_only` defaults to `False` and requires a boolean. With `True`, Nomos
 still validates the request, authenticates the caller and checks permissions.
+A valid Council account token is required even when `require_auth: false`
+allows ordinary development requests without authentication. Inspections are
+recorded under the account identified by that token, not a caller-supplied identity.
 It evaluates OPA and returns before decision-model screening, Council review
 or writ minting. The result is an inspection, never execution authorization:
 
