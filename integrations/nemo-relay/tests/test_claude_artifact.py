@@ -87,7 +87,7 @@ def test_root_and_nested_directory_permissions(tmp_path):
     root = tmp_path / "root"
     root.mkdir(mode=0o700)
     nested = root / "sub"
-    nested.mkdir()
+    nested.mkdir(mode=0o755)
     path = nested / "data"
     path.write_bytes(b"data")
     policy = ArtifactPolicy.from_config({"root": str(root)})
