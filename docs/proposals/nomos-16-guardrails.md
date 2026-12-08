@@ -123,6 +123,12 @@ block/error while setting effective allow true. The optional `guardrails`
 review field is `null` when disabled or never reached, including OPA denials.
 Older records lacking it remain valid. Cancellation propagates to the caller.
 
+Enable consolidated review audit when screening decisions must be recorded.
+The deployed Council enables it by default. Legacy in-memory integrations can
+enforce a block without writing a screening decision row. A pre-workflow veto
+waits for the consolidated append. If storage fails, the request returns an
+error and this pre-workflow path has no pending workflow to retry the append.
+
 ## Sidecar protocol and deployment
 
 The council needs the optional HTTP extra (`uv sync --extra guardrails`), not the
@@ -161,6 +167,10 @@ Helm's `guardrails.enabled` provisions the optional service. Independently,
 aligned for the internal sidecar. Multi-council catalogs still supply explicit
 per-council profiles and endpoints. Network policies and external endpoint
 allowlists remain an operator responsibility; allow only intended destinations.
+Before enabling enforcement, run a clean input and a known block through the
+selected profile from the Council network. Pod readiness and the profile list
+alone do not exercise that path. For an external sidecar, allow Council egress
+to its destination and use HTTPS wherever the network is untrusted.
 Disabled councils do not depend on sidecar health for startup or requests.
 The read-only sidecar filesystem uses a writable runtime volume for temporary
 files, home, and caches. On plain Kubernetes set an allowed writable volume
@@ -194,6 +204,11 @@ sidecar/provider access controls, encrypted transport where required, log
 redaction, retention/deletion, and incident handling for the actual deployment.
 Avoid publicly exposing the sidecar. No authentication or provider secret is
 embedded in these example URLs or profiles.
+
+The council profile read exposes the configured endpoint, mode, and failure
+policy. Deployments that restrict this information should configure the management
+token and set `allow_unauthenticated_read: false` on the profile read tools.
+[Council management authentication](../reference/mcp-api.md)
 
 ## Recovery and verification
 
