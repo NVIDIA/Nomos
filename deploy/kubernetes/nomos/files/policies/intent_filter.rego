@@ -174,7 +174,8 @@ deny contains sprintf("Intent command references sensitive path %q.", [path]) if
 # shell words the executor will expand. The intent normalizer expands braces
 # and resolves globs when possible. Unresolved globs can match protected names.
 sensitive_path_referenced(path) if {
-	some ref in object.get(input.intent, "normalized_path_refs", [])
+	# Older Council versions only supply the legacy path-like projection.
+	some ref in object.get(input.intent, "normalized_literal_path_refs", object.get(input.intent, "normalized_path_refs", []))
 	sensitive_path_match(ref, path)
 }
 

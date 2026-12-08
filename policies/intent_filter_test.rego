@@ -303,6 +303,14 @@ test_allows_quoted_metacharacters_as_literal_reference if {
 	decision.allow
 }
 
+test_consumes_classified_literal_refs_when_available if {
+	decision := intent.decision with input as input_with({
+		"normalized_path_refs": ["/workspace/reports/{draft,final}/summary.json"],
+		"normalized_literal_path_refs": ["/workspace/reports/final/summary.json"],
+	}) with intent.sensitive_paths as {"/workspace/reports/final"}
+	not decision.allow
+}
+
 test_denies_brace_expanded_literal_reference if {
 	decision := intent.decision with input as input_with({
 		"command": "/bin/ls {x,/etc/shadow}",

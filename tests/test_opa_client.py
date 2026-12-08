@@ -138,6 +138,31 @@ def test_build_intent_filter_input_resolves_relative_glob_references():
 
     assert input_doc["intent"]["normalized_glob_refs"] == ["/etc/shado?"]
     assert "/etc/shado?" not in input_doc["intent"]["normalized_path_refs"]
+    assert "/etc/shado?" not in input_doc["intent"]["normalized_literal_path_refs"]
+
+
+def test_build_intent_filter_input_preserves_legacy_unexpanded_reference():
+    pattern = "/workspace/reports/{draft,final}/*.json"
+    intent = Intent.create(
+        agent_id="agent-opa",
+        description="List report names",
+        target_resource="/workspace",
+        command=f"/bin/ls {pattern}",
+        working_directory="/workspace",
+        justification="Testing compatibility with older path policies",
+        blast_radius="Read-only",
+    )
+
+    shaped = build_intent_filter_input(intent, request_type="authorize", authenticated=True)[
+        "intent"
+    ]
+
+    assert pattern in shaped["normalized_path_refs"]
+    assert pattern not in shaped["normalized_literal_path_refs"]
+    assert shaped["normalized_glob_refs"] == [
+        "/workspace/reports/draft/*.json",
+        "/workspace/reports/final/*.json",
+    ]
 
 
 def test_build_intent_filter_input_keeps_quoted_metacharacters_literal():
@@ -297,10 +322,10 @@ def test_build_intent_filter_input_brace_boundary(count):
     ]
     if count == 64:
         assert shaped["normalized_glob_refs"] == []
-        assert "/tmp/.ssh" in shaped["normalized_path_refs"]
+        assert "/tmp/.ssh" in shaped["normalized_literal_path_refs"]
     else:
         assert shaped["normalized_glob_refs"] == ["/*"]
-        assert "/tmp/.ssh" not in shaped["normalized_path_refs"]
+        assert "/tmp/.ssh" not in shaped["normalized_literal_path_refs"]
 
 
 def _serve(handler):

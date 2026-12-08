@@ -22,7 +22,7 @@ import httpx
 
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent
-from nomos.level_1.policy.paths import normalized_references
+from nomos.level_1.policy.paths import legacy_normalized_path_references, normalized_references
 from nomos.level_1.policy.shell import extract_shell_command_words
 from nomos_runtime import (
     ClientTLSConfig,
@@ -395,7 +395,13 @@ def build_intent_filter_input(
             "shell_command_words": extract_shell_command_words(intent.command)
             if str(intent.command_type) == "shell" and intent.command
             else [],
-            "normalized_path_refs": literal_refs,
+            # Preserve the original projection for policies that only read this field.
+            "normalized_path_refs": legacy_normalized_path_references(
+                intent.command,
+                working_directory=intent.working_directory,
+                target_resource=intent.target_resource,
+            ),
+            "normalized_literal_path_refs": literal_refs,
             "normalized_glob_refs": glob_refs,
             "working_directory": intent.working_directory,
             "target_host": intent.target_host,

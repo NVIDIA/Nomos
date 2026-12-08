@@ -46,6 +46,7 @@ from __future__ import annotations
 import fnmatch
 import posixpath
 import re
+import shlex
 
 SENSITIVE_PATHS = frozenset(
     {
@@ -97,6 +98,29 @@ def normalized_glob_references(
         command, working_directory=working_directory, target_resource=target_resource
     )
     return sorted(globs)
+
+
+def legacy_normalized_path_references(
+    command: str,
+    *,
+    working_directory: str = "",
+    target_resource: str = "",
+) -> list[str]:
+    """Project path-like words for OPA policies that predate glob classification."""
+    cwd = _normalize_path(working_directory)
+    refs = {ref for ref in (cwd, _normalize_path(target_resource)) if ref}
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        words = command.split()
+    for word in words:
+        candidate = word.strip(_SHELL_WORD_EDGE_CHARS)
+        if _looks_path_like(candidate) and (ref := _normalize_path(candidate, cwd=cwd)):
+            refs.add(ref)
+    return sorted(refs)
 
 
 def normalized_references(
