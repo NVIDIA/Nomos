@@ -283,7 +283,7 @@ def separated_ledger_roles(request, tmp_path_factory):
     ledger_stage = getattr(request, "param", None)
     if ledger_stage in {"0005", "legacy"}:
         migrations_dir = tmp_path_factory.mktemp(f"ledger-{ledger_stage}")
-        excluded = {"0006_ledger_genesis_guard.sql"}
+        excluded = {"0006_ledger_genesis_guard.sql", "0007_ledger_head_consistency.sql"}
         if ledger_stage == "legacy":
             excluded.add("0005_ledger_append_only.sql")
         for path in DEFAULT_MIGRATIONS_DIR.glob("*.sql"):
@@ -480,7 +480,7 @@ def test_genesis_guard_upgrades_existing_0005_without_repair(separated_ledger_ro
 
     from nomos.level_0.crypto import ContentHash
     from nomos.level_1.ledger.postgres_storage import PostgresLedgerStorage
-    from nomos.store.migrate import DEFAULT_MIGRATIONS_DIR, run_migrations
+    from nomos.store.migrate import run_migrations
 
     owner_dsn, runtime_dsn = separated_ledger_roles
     # This is the actual old function installed through the normal runner.
@@ -509,11 +509,23 @@ def test_genesis_guard_upgrades_existing_0005_without_repair(separated_ledger_ro
                 "SELECT * FROM ledger_entries ORDER BY chain_id, sequence"
             ).fetchall()
             heads_before = conn.execute("SELECT * FROM ledger_chains ORDER BY chain_id").fetchall()
-        assert run_migrations(owner_dsn) == ["0006_ledger_genesis_guard"]
-        assert run_migrations(owner_dsn) == []
-        # The SQL replacement itself is idempotent as well as the runner.
+        assert run_migrations(owner_dsn) == [
+            "0006_ledger_genesis_guard",
+            "0007_ledger_head_consistency",
+        ]
         with psycopg.connect(owner_dsn) as conn:
-            conn.execute((DEFAULT_MIGRATIONS_DIR / "0006_ledger_genesis_guard.sql").read_text())
+            settings = conn.execute(
+                """SELECT p.proconfig FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE n.nspname = current_schema() AND p.proname IN
+                ('ledger_entries_next_only', 'ledger_chains_head_monotonic',
+                 'ledger_entries_require_committed_head')"""
+            ).fetchall()
+            assert len(settings) == 3
+            assert all(
+                len(config) == 1 and config[0].endswith(", pg_temp") for (config,) in settings
+            )
+        assert run_migrations(owner_dsn) == []
+        with psycopg.connect(owner_dsn) as conn:
             assert (
                 conn.execute("SELECT * FROM ledger_entries ORDER BY chain_id, sequence").fetchall()
                 == before
@@ -690,3 +702,30 @@ class TestDescendingPage:
         fast = chain.get_descending(4, 3)
         slow = LedgerStorage.get_descending(chain._storage, 4, 3)
         assert [e.to_dict() for e in fast] == [e.to_dict() for e in slow]
+
+
+@pytest.mark.parametrize("separated_ledger_roles", ["legacy"], indirect=True)
+def test_ledger_upgrade_repairs_missing_materialized_head_hash(separated_ledger_roles):
+    import psycopg
+    from psycopg_pool import ConnectionPool
+
+    from nomos.level_1.ledger.postgres_storage import PostgresLedgerStorage
+    from nomos.store.migrate import run_migrations
+
+    owner_dsn, runtime_dsn = separated_ledger_roles
+    signer = InMemorySigner(KeyPair.generate(key_id="legacy-head"))
+    chain_id = "legacy-head-repair"
+    with ConnectionPool(runtime_dsn, min_size=1, max_size=2, timeout=5) as pool:
+        storage = PostgresLedgerStorage(pool, chain_id, council_id="council-pg-test")
+        chain = LedgerChain(storage=storage, signer=signer, chain_id=chain_id)
+        genesis = chain.initialize(creator_id="legacy-reader")
+        with psycopg.connect(owner_dsn) as conn:
+            conn.execute(
+                "UPDATE ledger_chains SET current_head_hash = NULL WHERE chain_id = %s",
+                (chain_id,),
+            )
+
+        assert "0007_ledger_head_consistency" in run_migrations(owner_dsn)
+        entry = chain.append(LedgerEntryType.INTENT_SUBMITTED, {"intent_id": "after-upgrade"})
+        assert entry.previous_hash == genesis.content_hash
+        assert chain.status().signatures_verified

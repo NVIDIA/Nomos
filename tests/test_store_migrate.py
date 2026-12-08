@@ -43,6 +43,7 @@ class TestPendingMigrations:
         assert names[:2] == ["0001_durable_store", "0002_ledger"]
         assert "0005_ledger_append_only" in names
         assert "0006_ledger_genesis_guard" in names
+        assert "0007_ledger_head_consistency" in names
         assert names == sorted(names)
 
 
@@ -543,3 +544,21 @@ class TestConcurrentIndexBuilds:
         ]
         assert blocked_runner.result(timeout=30) is None
         assert _index_validity(scratch_schema)["t_v_idx"] is True
+
+
+@pytest.mark.parametrize("migration_dsn", ["postgresql://owner/store", ""])
+def test_cli_prefers_migration_dsn(monkeypatch, migration_dsn):
+    import sys
+    from unittest.mock import Mock
+
+    from nomos.store import migrate
+
+    runtime_dsn = "postgresql://runtime/store"
+    monkeypatch.setattr(sys, "argv", ["nomos.store.migrate"])
+    monkeypatch.setenv("COUNCIL_DATABASE_MIGRATION_URL", migration_dsn)
+    monkeypatch.setenv("COUNCIL_DATABASE_URL", runtime_dsn)
+    run_migrations = Mock(return_value=[])
+    monkeypatch.setattr(migrate, "run_migrations", run_migrations)
+
+    assert migrate.main() == 0
+    assert run_migrations.call_args.args == (migration_dsn or runtime_dsn,)

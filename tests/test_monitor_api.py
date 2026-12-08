@@ -787,7 +787,7 @@ async def test_ledger_api_full_validation_checks_links_across_pages(monkeypatch)
     assert chain["fully_validated"] is True
     assert chain["is_valid"] is False
     assert chain["broken_at"] == 1
-    assert chain["signatures_verified"] is True  # every signature is genuine
+    assert chain["signatures_verified"] is False
 
 
 @pytest.mark.asyncio
@@ -825,7 +825,7 @@ async def test_ledger_api_full_validation_catches_a_spliced_genesis(monkeypatch)
 
     chain = full.json()["chains"][0]
     assert chain["fully_validated"] is True
-    assert chain["signatures_verified"] is True
+    assert chain["signatures_verified"] is False
     assert chain["is_valid"] is False
     assert chain["broken_at"] == 0
 
@@ -1133,3 +1133,31 @@ async def test_ledger_api_full_walk_rejects_chain_switch():
     )
     assert result.get("error")
     assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_ledger_api_full_validation_reports_busy_and_deadline(monkeypatch):
+    import asyncio
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from monitor.server import ledger_api
+
+    private = Ed25519PrivateKey.generate()
+    entries = _signed_ledger_entries(private, count=2)
+    lock = asyncio.Lock()
+    keys = [private.public_key().public_bytes_raw()]
+    async with lock:
+        busy, calls = await _load_scripted_ledger(entries, [], keys, validation_lock=lock)
+    assert busy["error"] == "ledger validation already in progress"
+    assert len(calls) == 2
+
+    async def slow_validation(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ledger_api, "_validate_whole_chain", slow_validation)
+    monkeypatch.setattr(ledger_api, "VALIDATION_TIMEOUT_SECONDS", 0)
+    timed_out, calls = await _load_scripted_ledger(entries, [], keys, validation_lock=lock)
+    assert timed_out["error"] == "ledger validation exceeded time budget"
+    assert len(calls) == 2
+    assert not lock.locked()

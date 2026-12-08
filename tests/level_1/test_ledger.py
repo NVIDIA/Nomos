@@ -249,6 +249,38 @@ class TestLedgerChain:
         with pytest.raises(ValueError, match="council-key"):
             LedgerChain(verifier_keys={"council-key": "ab" * 32})  # type: ignore[dict-item]
 
+    def test_known_verifier_does_not_mark_an_unsigned_legacy_chain_verified(self):
+        from nomos.level_1.ledger.chain import ChainValidationError
+        from nomos.level_1.ledger.storage import InMemoryLedgerStorage
+
+        storage = InMemoryLedgerStorage()
+        LedgerChain(storage=storage).initialize("legacy")
+        key = KeyPair.generate(key_id="reader")
+        reader = LedgerChain(storage=storage, verifier_keys={key.key_id: key.public_key})
+        with pytest.raises(ChainValidationError, match="Entry is unsigned"):
+            reader.validate()
+
+    @pytest.mark.parametrize("recovers", [True, False])
+    def test_signer_public_key_is_validated_and_retried(self, recovers):
+        from nomos.level_1.ledger.chain import ChainValidationError
+
+        class IntermittentSigner(Signer):
+            key_available = False
+
+            def public_key_bytes(self) -> bytes:
+                return super().public_key_bytes() if self.key_available else b"short"
+
+        signer = IntermittentSigner(KeyPair.generate(key_id="temporary"))
+        chain = LedgerChain(signer=signer)
+        chain.initialize("test")
+        assert not chain.status().is_valid
+        signer.key_available = recovers
+        if recovers:
+            assert chain.status().signatures_verified
+        else:
+            with pytest.raises(ChainValidationError, match="32-byte Ed25519"):
+                chain.validate()
+
     def test_no_keys_means_hash_only_and_says_so(self):
         chain = LedgerChain()
         chain.initialize(creator_id="test")

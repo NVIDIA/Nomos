@@ -77,6 +77,7 @@ class LedgerChain:
         self._hasher = hasher or ContentHasher()
         self._clock = clock or SystemClock()
         self._signer = signer
+        self._signer_key_history = getattr(signer, "ledger_public_keys", None)
         self._append_lock = threading.Lock()
         self._chain_id = chain_id or f"chain-{uuid.uuid4().hex[:12]}"
         self._verifier = Verifier()
@@ -87,14 +88,14 @@ class LedgerChain:
         self._signer_key_registered = False
         self._register_signer_key(strict=False)
 
-    def _register_signer_key(self, *, strict: bool) -> None:
+    def _register_signer_key(self, *, strict: bool, refresh: bool = False) -> None:
         """Trust our own signer's public key so validate() can verify what we wrote.
 
         Signer providers expose ``public_key_bytes()``; the Vault provider
         fetches it over the network, so a failure at construction is logged and
         retried from validate(), where it is fatal (fail closed).
         """
-        if self._signer_key_registered or self._signer is None:
+        if self._signer is None or (self._signer_key_registered and not refresh):
             return
         public_key_bytes = getattr(self._signer, "public_key_bytes", None)
         if not callable(public_key_bytes):
@@ -106,7 +107,14 @@ class LedgerChain:
                 )
             return
         try:
-            self._verifier.register_public_key(self._signer.key_id, public_key_bytes())
+            keys = (
+                self._signer_key_history()
+                if callable(self._signer_key_history)
+                else (public_key_bytes(),)
+            )
+            if not keys or any(not isinstance(key, bytes) or len(key) != 32 for key in keys):
+                raise ValueError("expected raw 32-byte Ed25519 signer public keys")
+            self._verifier.register_public_keys(self._signer.key_id, keys)
         except Exception as exc:
             if strict:
                 raise ChainValidationError(
@@ -267,6 +275,7 @@ class LedgerChain:
 
         self._register_signer_key(strict=True)
         verify_sigs = bool(self._verifier.key_ids())
+        refresh_available = callable(self._signer_key_history)
         prev_hash: ContentHash | None = None
 
         for entry in self._storage.iterate():
@@ -291,6 +300,18 @@ class LedgerChain:
                     )
 
             if verify_sigs and not self.verify_signatures(entry):
+                # A running Vault signer may have rotated since key registration.
+                # Refresh at most once per walk, and only for its own identity.
+                if (
+                    refresh_available
+                    and self._signer is not None
+                    and any(sig.signer_id == self._signer.key_id for sig in entry.signatures)
+                ):
+                    refresh_available = False
+                    self._register_signer_key(strict=True, refresh=True)
+                    if self.verify_signatures(entry):
+                        prev_hash = entry.content_hash
+                        continue
                 raise ChainValidationError(
                     "Signature verification failed"
                     if entry.signatures

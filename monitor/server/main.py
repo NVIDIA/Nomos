@@ -15,6 +15,7 @@ scrape hop and complicate deployment without buying anything.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import csv
 import hmac
@@ -328,6 +329,7 @@ def build_app(
     app.state.upstream_health_url = upstream_health_url
     app.state.ledger_patterns = ledger_patterns
     app.state.ledger_public_keys = ledger_public_keys
+    app.state.ledger_validation_lock = asyncio.Lock()
     app.state.ledger_source = ledger_source
     app.state.ledger_api_url = ledger_api_url
     app.state.internal_token = internal_token
@@ -412,6 +414,7 @@ def build_app(
                 integrity=integrity,
                 validate=validate,
                 public_keys=app.state.ledger_public_keys,
+                validation_lock=app.state.ledger_validation_lock,
             )
         return load_ledger_page(
             patterns=app.state.ledger_patterns,

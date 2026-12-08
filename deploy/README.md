@@ -141,6 +141,10 @@ steps for Kind, see
   next-entry and head rules. Repeating the migration runner is safe. Historical rows
   are left untouched: an already malformed genesis remains invalid and must be
   investigated separately; this migration does not repair or certify stored chains.
+- **Ledger head consistency upgrade** — migration `0007_ledger_head_consistency.sql`
+  binds trigger lookups to the ledger schema, copies the hash from the stored entry
+  for a pre-existing head sequence, and requires entry insertion and head advancement
+  in the same transaction. It does not change historical entries or certify the chain.
 - **Ledger is append-only at the database** — migration `0005_ledger_append_only.sql` installs
   triggers that reject any `UPDATE`/`DELETE` on `ledger_entries` and any `ledger_chains` head
   change other than advancing by exactly one to a hash that exists. Triggers bind every role
@@ -164,7 +168,12 @@ steps for Kind, see
   rotation keep the previous versions' public keys in the list alongside the current one;
   otherwise every entry signed before the rotation reads as tampered. If the variable is set
   but none of its entries loads, the monitor refuses to start rather than serve unverified
-  entries under a verifying configuration.
+  entries under a verifying configuration. Vault-backed Compose service mode defaults to
+  hash and link checks until keys are provisioned. Local-signer Compose defaults to its
+  exported key file. An explicit empty value selects hash and link checks in either mode.
+  API-mode full validation allows one history walk per Monitor process, with a 15-second
+  deadline. If the walk is busy or times out, Monitor returns an incomplete check rather
+  than certifying the chain.
 - **agent-signup** runs the service-mode (Postgres) console. If the service is not
   healthy, verification reports it as a non-fatal soft failure.
 

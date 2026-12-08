@@ -167,8 +167,8 @@ def load_trusted_public_keys(specs: list[str] | None) -> list[bytes]:
 
     Each spec is ``hex:<64 hex chars>`` or a path to a key file holding either
     the raw 32 bytes (the council's exported ``council.pub``) or 64 hex chars.
-    Unreadable or malformed specs are logged and skipped so a missing default
-    path never stops the monitor from serving.
+    Unreadable or malformed specs are logged and skipped. App startup checks
+    whether a configured key list yielded a usable key.
     """
     keys: list[bytes] = []
     for spec in specs or []:

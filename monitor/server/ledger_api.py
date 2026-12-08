@@ -12,6 +12,7 @@ renders them through the same view/verification layer as file mode
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -36,6 +37,8 @@ logger = logging.getLogger(__name__)
 
 # The council serves at most this many entries per page.
 COUNCIL_PAGE_CAP = 200
+# Bound the work of an optional full history check independently of request timeouts.
+VALIDATION_TIMEOUT_SECONDS = 15.0
 
 
 async def _call_tool(
@@ -200,7 +203,9 @@ async def _validate_whole_chain(
                 raise ValueError("ledger cursor does not match the next expected sequence")
         elif raw_next is not None:
             raise ValueError("ledger cursor continues past genesis")
-    return replace(chain, fully_validated=True, signatures_verified=signatures_verified)
+    return replace(
+        chain, fully_validated=True, signatures_verified=signatures_verified and chain.is_valid
+    )
 
 
 async def load_ledger_page_from_api(
@@ -215,6 +220,7 @@ async def load_ledger_page_from_api(
     integrity: str = "",
     validate: bool = False,
     public_keys: list[bytes] | None = None,
+    validation_lock: asyncio.Lock | None = None,
 ) -> dict[str, Any]:
     """Load one ledger page through the council API (same shape as file mode)."""
     limit = max(1, min(limit, MAX_PAGE_LIMIT))
@@ -287,9 +293,20 @@ async def load_ledger_page_from_api(
 
         if validate:
             if head_sequence >= 0:
-                chain = await _validate_whole_chain(
-                    client, api_url, chain, head_sequence, public_keys=public_keys
-                )
+                lock = validation_lock if validation_lock is not None else asyncio.Lock()
+                if lock.locked():
+                    return _empty_page(
+                        limit, validate, error="ledger validation already in progress"
+                    )
+                try:
+                    async with lock, asyncio.timeout(VALIDATION_TIMEOUT_SECONDS):
+                        chain = await _validate_whole_chain(
+                            client, api_url, chain, head_sequence, public_keys=public_keys
+                        )
+                except TimeoutError:
+                    return _empty_page(
+                        limit, validate, error="ledger validation exceeded time budget"
+                    )
             else:
                 chain = replace(chain, fully_validated=True)
 
