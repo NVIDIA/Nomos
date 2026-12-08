@@ -13,10 +13,9 @@ use crate::{
         middleware::v1::*,
     },
     provider::{DecisionProvider, ProviderError},
-    strict_json,
+    sha256_hex, strict_json,
     timeouts::Timeouts,
 };
-use sha2::{Digest, Sha256};
 use std::{
     pin::Pin,
     sync::Arc,
@@ -390,7 +389,7 @@ impl supervisor_middleware_server::SupervisorMiddleware for ReviewService {
             let base_state = observation(&request, self.max_body_bytes)?;
             let (state, enriched) = self.enrich_context(&request, &base_state, &catalog).await?;
             tracing::info!(catalog=%catalog.catalog_version, question_count=catalog.rules.len(),
-                body_sha256=%format!("{:x}",Sha256::digest(&request.body)),
+                body_sha256=%sha256_hex(&request.body),
                 "review_input_validated");
             let model_started=Instant::now();
             let first = self.provider.assess(state,&catalog).await;
