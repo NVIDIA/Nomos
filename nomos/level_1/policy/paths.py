@@ -27,8 +27,8 @@ Glob grammar
 Relative globs
     Resolved against the working directory, or against the target resource
     when it is an absolute path and no working directory was given. A relative
-    glob with neither is dropped: an unresolved relative pattern is never
-    compared with absolute sensitive roots.
+    glob with neither is kept for matching protected names by component.
+    An unresolved relative pattern is never compared with absolute roots.
 
 Classification and limits
     A character-level classifier tracks quotes and backslash escapes, removes
@@ -59,11 +59,9 @@ SENSITIVE_PATHS = frozenset(
 )
 
 _SHELL_WORD_EDGE_CHARS = " \t\r\n\"'`;,|&()<>"
-_GLOB_ELIGIBLE_CHARS = "*?[{"
 _GLOB_MATCH_CHARS = "*?["
 _SHELL_CONTROL_CHARS = "();<>|&"
 _LEADING_SLASHES = re.compile(r"^/{2,}")
-_BRACE_GROUP = re.compile(r"\{([^{}]*,[^{}]*)\}")
 _MAX_BRACE_ALTERNATIVES = 64
 # Stands in for a brace pattern with more alternatives than the policy will
 # enumerate. Both Python and Rego treat it as uncertainty for every protected
@@ -92,13 +90,26 @@ def normalized_glob_references(
 ) -> list[str]:
     """Extract normalized, brace-expanded glob references from a command.
 
-    Every returned pattern is absolute (resolved against the working directory
-    or target resource) and contains at least one of ``* ? [``.
+    Patterns contain at least one of ``* ? [``. Without an absolute base,
+    relative patterns are retained for protected-name matching.
     """
     _literals, globs = _extract_references(
         command, working_directory=working_directory, target_resource=target_resource
     )
     return sorted(globs)
+
+
+def normalized_references(
+    command: str,
+    *,
+    working_directory: str = "",
+    target_resource: str = "",
+) -> tuple[list[str], list[str]]:
+    """Extract sorted literal and glob references in one scan."""
+    literals, globs = _extract_references(
+        command, working_directory=working_directory, target_resource=target_resource
+    )
+    return sorted(literals), sorted(globs)
 
 
 def references_sensitive_path(
@@ -139,136 +150,140 @@ def _extract_references(
     else:
         glob_base = ""
 
-    for word, glob_eligible in _classified_tokens(command):
-        candidate = word.strip(_SHELL_WORD_EDGE_CHARS)
+    for word, syntax in _classified_tokens(command):
+        start = len(word) - len(word.lstrip(_SHELL_WORD_EDGE_CHARS))
+        end = len(word.rstrip(_SHELL_WORD_EDGE_CHARS))
+        candidate = word[start:end]
         if not candidate:
             continue
-        if glob_eligible and any(char in candidate for char in _GLOB_ELIGIBLE_CHARS):
-            for alternative in _expand_braces(candidate):
-                alternative = alternative.strip(_SHELL_WORD_EDGE_CHARS)
-                if not alternative:
-                    continue
-                if _has_glob_chars(alternative):
-                    resolved = _resolve_glob(alternative, glob_base)
-                    if resolved:
-                        globs.add(resolved)
-                elif _looks_path_like(alternative):
-                    normalized = _normalize_path(alternative, cwd=cwd)
-                    if normalized:
-                        literals.add(normalized)
-            continue
-        if not _looks_path_like(candidate):
-            continue
-        normalized = _normalize_path(candidate, cwd=cwd)
-        if normalized:
-            literals.add(normalized)
+        for alternative, active_syntax in _expand_braces(candidate, syntax[start:end]):
+            if not alternative:
+                continue
+            if _has_glob_chars(active_syntax):
+                globs.add(_resolve_glob(alternative, glob_base))
+            elif _looks_path_like(alternative):
+                normalized = _normalize_path(alternative, cwd=cwd)
+                if normalized:
+                    literals.add(normalized)
 
     return literals, globs
 
 
-def _classified_tokens(command: str) -> list[tuple[str, bool]]:
-    """Return ``(word, glob_eligible)`` pairs for a command.
+def _classified_tokens(command: str) -> list[tuple[str, str]]:
+    """Return each word alongside its unquoted, unescaped shell characters.
 
-    Words are split the way the shell splits them, with quotes removed and
-    backslash escapes applied. A word is glob-eligible only when at least one
-    of its metacharacters is unquoted and unescaped: the shell expands nothing
-    inside quotes or after a backslash, but ``"/etc/"shado?`` and
-    ``/etc/sha\\do?`` still expand, so quoting is tracked per character rather
-    than per word. A backslash-newline outside single quotes is a line
-    continuation and is removed, so a pattern split across lines is still one
-    pattern. Unquoted control characters ``();<>|&`` end a word and are
-    emitted on their own, as ``shlex`` does with ``punctuation_chars``.
+    The syntax string keeps the same offsets as the word. Quoted and escaped
+    characters are masked so they cannot open, close or split a brace group.
     """
-    tokens: list[tuple[str, bool]] = []
-    text: list[str] = []
-    active = False
+    tokens: list[tuple[str, str]] = []
+    chars: list[str] = []
+    syntax: list[str] = []
     in_word = False
     quote = ""
-    i = 0
-    n = len(command)
+
+    def append(ch: str, *, active: bool = False) -> None:
+        chars.append(ch)
+        syntax.append(ch if active else "\0")
 
     def flush() -> None:
-        nonlocal text, active, in_word
+        nonlocal in_word
         if in_word:
-            tokens.append(("".join(text), active))
-        text = []
-        active = False
+            tokens.append(("".join(chars), "".join(syntax)))
+        chars.clear()
+        syntax.clear()
         in_word = False
 
-    while i < n:
+    i = 0
+    while i < len(command):
         ch = command[i]
         if quote == "'":
             if ch == "'":
                 quote = ""
             else:
-                text.append(ch)
+                append(ch)
         elif quote == '"':
             if ch == '"':
                 quote = ""
-            elif ch == "\\" and i + 1 < n and command[i + 1] == "\n":
+            elif ch == "\\" and i + 1 < len(command) and command[i + 1] == "\n":
                 i += 1  # line continuation: the shell removes both characters
-            elif ch == "\\" and i + 1 < n and command[i + 1] in '"\\$`':
+            elif ch == "\\" and i + 1 < len(command) and command[i + 1] in '"\\$`':
                 i += 1
-                text.append(command[i])
+                append(command[i])
             else:
-                text.append(ch)
+                append(ch)
         elif ch in " \t\r\n":
             flush()
         elif ch in _SHELL_CONTROL_CHARS:
             flush()
-            tokens.append((ch, False))
+            tokens.append((ch, "\0"))
         elif ch in "'\"":
             quote = ch
             in_word = True
         elif ch == "\\":
-            if i + 1 < n and command[i + 1] == "\n":
+            if i + 1 < len(command) and command[i + 1] == "\n":
                 i += 1  # line continuation: the word continues on the next line
-            elif i + 1 < n:
+            elif i + 1 < len(command):
                 in_word = True
                 i += 1
-                text.append(command[i])
+                append(command[i])
             else:
                 in_word = True
         else:
             in_word = True
-            text.append(ch)
-            if ch in _GLOB_ELIGIBLE_CHARS:
-                active = True
+            append(ch, active=True)
         i += 1
     flush()
     return tokens
 
 
-def _expand_braces(value: str) -> list[str]:
-    """Iteratively expand innermost ``{a,b}`` groups and their products.
+def _first_brace_group(syntax: str) -> tuple[int, int, int] | None:
+    """Find the first closing active group with alternatives in one scan."""
+    groups: list[tuple[int, int]] = []
+    for index, char in enumerate(syntax):
+        if char == "{":
+            groups.append((index, 0))
+        elif char == "," and groups:
+            start, commas = groups[-1]
+            groups[-1] = (start, commas + 1)
+        elif char == "}" and groups:
+            start, commas = groups.pop()
+            if commas:
+                return start, index, commas
+    return None
 
-    Expansion is bounded: past ``_MAX_BRACE_ALTERNATIVES`` the word is not
-    enumerated any further and ``_UNBOUNDED_GLOB`` is returned in its place.
-    A pattern the policy cannot enumerate must be treated as one that could
-    expand to anything, so the sentinel matches every protected path or name
-    rather than a silently truncated list. Count each group's alternatives
-    before splitting or extending, keeping intermediate lists bounded too.
-    """
-    results = [value]
+
+def _expand_braces(word: str, syntax: str) -> list[tuple[str, str]]:
+    """Expand active comma groups while retaining per-character syntax."""
+    if "{" not in syntax:
+        return [(word, syntax)]
+    results = [(word, syntax)]
     while True:
-        expanded: list[str] = []
+        expanded: list[tuple[str, str]] = []
         changed = False
-        for item in results:
+        for item, active in results:
             if len(expanded) == _MAX_BRACE_ALTERNATIVES:
-                return [_UNBOUNDED_GLOB]
-            match = _BRACE_GROUP.search(item)
+                return [(_UNBOUNDED_GLOB, _UNBOUNDED_GLOB)]
+            match = _first_brace_group(active)
             if match is None:
-                expanded.append(item)
+                expanded.append((item, active))
                 continue
+            start, end, comma_count = match
+            if len(expanded) + comma_count + 1 > _MAX_BRACE_ALTERNATIVES:
+                return [(_UNBOUNDED_GLOB, _UNBOUNDED_GLOB)]
             changed = True
-            alternatives = match.group(1)
-            if len(expanded) + alternatives.count(",") + 1 > _MAX_BRACE_ALTERNATIVES:
-                return [_UNBOUNDED_GLOB]
-            head, tail = item[: match.start()], item[match.end() :]
-            expanded.extend(head + alternative + tail for alternative in alternatives.split(","))
-        results = expanded
+            left = start + 1
+            for right in range(left, end + 1):
+                if active[right] == "," or right == end:
+                    expanded.append(
+                        (
+                            item[:start] + item[left:right] + item[end + 1 :],
+                            active[:start] + active[left:right] + active[end + 1 :],
+                        )
+                    )
+                    left = right + 1
         if not changed:
-            return results
+            return expanded
+        results = expanded
 
 
 def _has_glob_chars(value: str) -> bool:
@@ -280,7 +295,7 @@ def _resolve_glob(value: str, base: str) -> str:
         return _collapse_leading_slashes(posixpath.normpath(value))
     if base:
         return _collapse_leading_slashes(posixpath.normpath(posixpath.join(base, value)))
-    return ""
+    return posixpath.normpath(value)
 
 
 def _literal_matches(path: str, sensitive: str) -> bool:
@@ -294,6 +309,8 @@ def _glob_matches(path: str, sensitive: str) -> bool:
     if path == _UNBOUNDED_GLOB:
         return True
     if sensitive.startswith("/"):
+        if not path.startswith("/"):
+            return False
         if path == sensitive or path.startswith(f"{sensitive}/"):
             return True
         return _glob_matches_absolute(path, sensitive)

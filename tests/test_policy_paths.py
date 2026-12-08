@@ -71,12 +71,10 @@ def test_relative_glob_falls_back_to_absolute_target_resource() -> None:
     assert normalized_glob_references("/bin/ls *", target_resource="/etc") == ["/etc/*"]
 
 
-def test_unresolved_relative_glob_is_dropped() -> None:
-    # Without a directory to resolve against, a relative pattern cannot be
-    # compared with absolute roots; `*` must not match `/etc/shadow`.
-    for command in ("/bin/ls ./*", "/bin/ls */shadow", "/bin/ls ?etc/shadow", "/bin/ls ./../*"):
-        assert normalized_glob_references(command) == []
-        assert not references_sensitive_path(command)
+@pytest.mark.parametrize("pattern", ["*", "*/report", "?reports/archive", "../*"])
+def test_unresolved_relative_glob_does_not_match_an_absolute_root(pattern: str) -> None:
+    assert normalized_glob_references(pattern) == [pattern]
+    assert not references_sensitive_path(pattern, sensitive_paths={"/reports/archive"})
 
 
 def test_quoted_and_escaped_metacharacters_are_literal() -> None:
@@ -222,24 +220,28 @@ def test_brace_overflow_protects_custom_sets(container, protected, count) -> Non
     assert not references_sensitive_path(command, sensitive_paths=container())
 
 
-def test_brace_exact_boundary_and_nested_cartesian_products() -> None:
+def _expanded_text(pattern: str) -> list[str]:
     from nomos.level_1.policy.paths import _expand_braces
 
+    return [word for word, _ in _expand_braces(pattern, pattern)]
+
+
+def test_brace_exact_boundary_and_nested_cartesian_products() -> None:
     group = ",".join(f"safe{i}" for i in range(63)) + ",.ssh"
     command = f"/bin/cat /tmp/{{{group}}}"
-    assert len(_expand_braces(f"/tmp/{{{group}}}")) == 64
+    assert len(_expanded_text(f"/tmp/{{{group}}}")) == 64
     assert normalized_glob_references(command) == []
     assert references_sensitive_path(command, sensitive_paths={".ssh"})
     assert not references_sensitive_path(command, sensitive_paths={"/etc/shadow"})
     eight = ",".join(str(i) for i in range(8))
-    assert len(_expand_braces(f"/tmp/{{{eight}}}{{{eight}}}")) == 64
+    assert len(_expanded_text(f"/tmp/{{{eight}}}{{{eight}}}")) == 64
     for pattern in (
         f"/tmp/{{{eight},8}}{{{eight}}}/suffix",
         f"/tmp/prefix{{outer,{{{group}}}}}/suffix",
     ):
-        assert _expand_braces(pattern) == ["/*"]
+        assert _expanded_text(pattern) == ["/*"]
         assert references_sensitive_path(f"/bin/cat {pattern}", sensitive_paths={".ssh"})
-    assert _expand_braces("/tmp/{a,{b,c}}/suffix") == [
+    assert _expanded_text("/tmp/{a,{b,c}}/suffix") == [
         "/tmp/a/suffix",
         "/tmp/b/suffix",
         "/tmp/a/suffix",
@@ -250,12 +252,10 @@ def test_brace_exact_boundary_and_nested_cartesian_products() -> None:
 def test_oversized_brace_group_is_bounded_before_allocating_alternatives() -> None:
     import tracemalloc
 
-    from nomos.level_1.policy.paths import _expand_braces
-
     pattern = "/tmp/{" + ",".join(["x"] * 100_000) + "}"
     tracemalloc.start()
     try:
-        assert _expand_braces(pattern) == ["/*"]
+        assert _expanded_text(pattern) == ["/*"]
         _current, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -269,3 +269,25 @@ def test_broad_glob_uncertainty_and_bounded_dotfile_controls() -> None:
     assert not references_sensitive_path("/bin/ls /tmp/*", sensitive_paths={".ssh"})
     assert not references_sensitive_path("/bin/ls /tmp/{a,b}*", sensitive_paths={".ssh"})
     assert not references_sensitive_path('/bin/echo "/tmp/{a,b}"', sensitive_paths={".ssh"})
+
+
+def test_brace_group_preserves_literal_quoted_punctuation() -> None:
+    from nomos.level_1.policy.paths import _classified_tokens, _expand_braces
+
+    [(word, syntax)] = _classified_tokens("reports/{'draft,}'-v1,final}.txt")
+    assert [item for item, _ in _expand_braces(word, syntax)] == [
+        "reports/draft,}-v1.txt",
+        "reports/final.txt",
+    ]
+
+
+def test_unclosed_braces_leave_the_word_literal() -> None:
+    assert _expanded_text("reports/{a,b,c.txt") == ["reports/{a,b,c.txt"]
+
+
+def test_baseless_glob_is_available_for_name_matching() -> None:
+    assert normalized_glob_references("reports/archive.v1/*.json") == ["reports/archive.v1/*.json"]
+    assert references_sensitive_path("reports/archive.v1/*.json", sensitive_paths={"archive.v1"})
+    assert not references_sensitive_path(
+        "reports/archive.v1/*.json", sensitive_paths={"/reports/archive.v1"}
+    )

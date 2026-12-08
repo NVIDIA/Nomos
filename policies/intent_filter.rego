@@ -171,8 +171,8 @@ deny contains sprintf("Intent command references sensitive path %q.", [path]) if
 }
 
 # Literal references are compared as paths. Glob references are unquoted
-# shell words the executor will expand, already resolved to absolute patterns
-# and brace-expanded by the intent normalizer, so only "* ? [" remain.
+# shell words the executor will expand. The intent normalizer expands braces
+# and resolves globs when possible. Unresolved globs can match protected names.
 sensitive_path_referenced(path) if {
 	some ref in object.get(input.intent, "normalized_path_refs", [])
 	sensitive_path_match(ref, path)
@@ -243,6 +243,7 @@ sensitive_glob_match(ref, path) if {
 sensitive_glob_match(ref, path) if {
 	startswith(path, "/")
 	norm := normalized_ref(ref)
+	startswith(norm, "/")
 	is_glob(norm)
 	startswith(glob_prefix(norm), sprintf("%s/", [path]))
 }
@@ -250,6 +251,7 @@ sensitive_glob_match(ref, path) if {
 sensitive_glob_match(ref, path) if {
 	startswith(path, "/")
 	norm := normalized_ref(ref)
+	startswith(norm, "/")
 	is_glob(norm)
 	prefix := glob_prefix(norm)
 	prefix != ""
@@ -259,6 +261,7 @@ sensitive_glob_match(ref, path) if {
 sensitive_glob_match(ref, path) if {
 	startswith(path, "/")
 	norm := normalized_ref(ref)
+	startswith(norm, "/")
 	is_glob(norm)
 	glob.match(norm, [], path)
 }
@@ -289,7 +292,7 @@ glob_part_reaches_name(part, name) if {
 
 glob_part_reaches_name(part, name) if {
 	dotfile_visible(part, name)
-	glob.match(part, [], name)
+	glob.match(part, null, name)
 }
 
 deny contains "Packaged file paths must be relative." if {

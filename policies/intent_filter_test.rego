@@ -313,7 +313,7 @@ test_denies_brace_expanded_literal_reference if {
 	`Intent command references sensitive path "/etc/shadow".` in decision.reasons
 }
 
-test_denies_bracket_glob_sensitive_file_reference if {
+test_denies_conservative_prefix_of_sensitive_file_reference if {
 	decision := intent.decision with input as input_with({
 		"command": "/bin/ls /[!x]tc/shadow",
 		"shell_command_words": ["/bin/ls"],
@@ -386,4 +386,14 @@ test_bounded_globs_with_dotfile_only_protection if {
 	intent.decision.allow with input as input_with({"normalized_glob_refs": ["/tmp/*"]}) with intent.sensitive_paths as {".ssh"}
 	not intent.sensitive_glob_match("/tmp/*", ".ssh")
 	intent.sensitive_glob_match("/tmp/.ss*", ".ssh")
+}
+
+test_bracket_glob_matches_dotted_name_component if {
+	intent.glob_part_reaches_name("[a]rchive*", "archive.v1")
+	not intent.glob_part_reaches_name("[a]rchive*", "backup.v1")
+}
+
+test_baseless_glob_can_match_name_but_not_absolute_root if {
+	intent.sensitive_glob_match("reports/archive.v1/*.json", "archive.v1")
+	not intent.sensitive_glob_match("reports/archive.v1/*.json", "/reports/archive.v1")
 }

@@ -22,7 +22,7 @@ import httpx
 
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent
-from nomos.level_1.policy.paths import normalized_glob_references, normalized_path_references
+from nomos.level_1.policy.paths import normalized_references
 from nomos.level_1.policy.shell import extract_shell_command_words
 from nomos_runtime import (
     ClientTLSConfig,
@@ -359,6 +359,11 @@ def build_intent_filter_input(
     """Build the structured input document sent to OPA for intent filtering."""
     if opa_config is None:
         opa_config = OPAConfig()
+    literal_refs, glob_refs = normalized_references(
+        intent.command,
+        working_directory=intent.working_directory,
+        target_resource=intent.target_resource,
+    )
     return {
         "request": {
             "type": request_type,
@@ -390,16 +395,8 @@ def build_intent_filter_input(
             "shell_command_words": extract_shell_command_words(intent.command)
             if str(intent.command_type) == "shell" and intent.command
             else [],
-            "normalized_path_refs": normalized_path_references(
-                intent.command,
-                working_directory=intent.working_directory,
-                target_resource=intent.target_resource,
-            ),
-            "normalized_glob_refs": normalized_glob_references(
-                intent.command,
-                working_directory=intent.working_directory,
-                target_resource=intent.target_resource,
-            ),
+            "normalized_path_refs": literal_refs,
+            "normalized_glob_refs": glob_refs,
             "working_directory": intent.working_directory,
             "target_host": intent.target_host,
             "target_environment": str(intent.target_environment or ""),
