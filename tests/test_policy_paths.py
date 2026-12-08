@@ -360,3 +360,10 @@ def test_glob_in_ancestor_component_can_reference_protected_descendant() -> None
     assert not references_sensitive_path(
         "list /pub*/quarterly/summary.txt", sensitive_paths=protected
     )
+
+
+def test_parent_traversal_preserves_glob_uncertainty() -> None:
+    assert normalized_glob_references("list /fixture/reports*/../index.txt") == ["/*"]
+    assert normalized_glob_references("list /fixture/reports*/draft/../index.txt") == [
+        "/fixture/reports*/index.txt"
+    ]

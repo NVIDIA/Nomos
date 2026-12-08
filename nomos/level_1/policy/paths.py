@@ -24,6 +24,8 @@ Glob grammar
     Overflow is represented by ``/*`` and matches every nonempty protected
     set, including name-only sets. This can conservatively deny oversized groups and
     broad ``/*`` patterns even when ordinary globbing would exclude dotfiles.
+    A parent traversal that would cancel a glob component is also represented
+    by ``/*``. Its destination depends on runtime expansion and filesystem state.
 
 Relative globs
     Resolved against the working directory, or against the target resource
@@ -71,8 +73,8 @@ _MAX_BRACE_ALTERNATIVES = 64
 _MAX_PATH_INPUT_CHARS = 64 * 1024
 _MAX_PATH_WORK_CHARS = 256 * 1024
 _MAX_PATH_REFERENCES = 1024
-# Stands in for a brace pattern with more alternatives than the policy will
-# enumerate. Both Python and Rego treat it as uncertainty for every protected
+# Stands in for brace overflow or a parent traversal across a glob component.
+# Both Python and Rego treat it as uncertainty for every protected
 # path/name, including dotfiles that ordinary shell ``*`` would exclude.
 _UNBOUNDED_GLOB = "/*"
 
@@ -368,6 +370,19 @@ def _has_glob_chars(value: str) -> bool:
 
 
 def _resolve_glob(value: str, base: str) -> str:
+    # A parent of a matched component is resolved by the executor after
+    # expansion. Lexical cancellation could erase the only wildcard and
+    # present a concrete destination we never observed.
+    if ".." in value:
+        parents: list[str] = []
+        for component in value.split("/"):
+            if component in ("", "."):
+                continue
+            if component == ".." and parents and parents[-1] != "..":
+                if _has_glob_chars(parents.pop()):
+                    return _UNBOUNDED_GLOB
+            else:
+                parents.append(component)
     if value.startswith("/"):
         return _collapse_leading_slashes(posixpath.normpath(value))
     if base:
