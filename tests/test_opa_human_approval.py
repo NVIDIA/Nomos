@@ -125,6 +125,52 @@ async def test_ordinary_optional_auth_request_still_reaches_opa_without_identity
     assert opa.calls[0]["request"]["authenticated"] is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consolidated_audit", [True, False])
+@pytest.mark.parametrize("policy_only", [True, False])
+async def test_permission_denied_inspection_records_verified_identity_and_reason(
+    tmp_path, consolidated_audit, policy_only
+):
+    """Inspection permission refusals are recorded in both audit modes."""
+    service = _authenticated_opa_service(tmp_path)
+    service.council.config.consolidated_review_audit = consolidated_audit
+    identity = AgentIdentity(agent_id="agent-1", display_name="No permissions", permissions=set())
+    service._authenticator.authenticate.return_value = identity
+    opa = RecordingOPAClient(OPAPolicyDecision(allow=True))
+    service._opa_client = opa
+
+    result = await service.authorize(_request(policy_only=policy_only))
+
+    assert result.status == "denied"
+    assert result.error == "Insufficient permissions"
+    assert result.missing_permissions
+    assert result.writ is None
+    assert opa.calls == []
+    ledger = service.council.ledger
+    records = [
+        entry.payload
+        for index in range(ledger.length())
+        if (entry := ledger.get(index)).entry_type == LedgerEntryType.INTENT_REVIEW_RECORDED
+    ]
+    if not policy_only:
+        # Keep the existing ordinary authorization path unchanged.
+        assert records == []
+        return
+    assert len(records) == 1
+    record = records[0]
+    assert record["intent_id"] == result.decision_id
+    assert record["agent_id"] == "agent-1"
+    assert record["request_type"] == "policy_only"
+    assert record["final"]["state"] == "denied"
+    assert record["final"]["decision"] == "deny"
+    assert record["final"]["denial_reason"] == (
+        "Insufficient permissions: " + ", ".join(result.missing_permissions)
+    )
+    assert record["opa"] is None
+    assert record["quorum"] == {}
+    assert ledger.validate()
+
+
 def test_human_requirement_contradicts_allow():
     with pytest.raises(OPAEvaluationError):
         parse_opa_decision(

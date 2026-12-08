@@ -4677,6 +4677,19 @@ class CouncilService:
                 p.value for p in required_perms if p.value not in agent_permissions
             )
             if missing_permissions:
+                if input_data.policy_only:
+                    # Record the authenticated refusal without inventing an OPA
+                    # verdict: permission checks stop inspection before policy runs.
+                    await self._record_consolidated_review(
+                        intent,
+                        request_type="policy_only",
+                        final_state="denied",
+                        decision="deny",
+                        denial_reason=(
+                            "Insufficient permissions: " + ", ".join(missing_permissions)
+                        ),
+                        stages=stages,
+                    )
                 _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
                 self._publish_latency(
                     tool=tool,
