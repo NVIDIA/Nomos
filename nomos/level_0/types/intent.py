@@ -167,6 +167,8 @@ class Intent(BaseModel):
     # paths out of ordinary Intent metadata; structured Writs bind this context
     # explicitly as an execution condition when it is present.
     _trusted_runtime_context: ToolRuntimeContext | None = PrivateAttr(default=None)
+    # Shell authorization records fallback provenance for Council prompt rendering.
+    _shell_description_generated: bool = PrivateAttr(default=False)
     # Recorded only after the OPA stage returns. Retain diagnostics with this
     # request for response/audit consistency, including cancellation cleanup;
     # never serialize them as agent-supplied Intent or signed authority fields.

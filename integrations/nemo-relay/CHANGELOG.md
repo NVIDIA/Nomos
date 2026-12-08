@@ -12,8 +12,8 @@ What changed for operators and integrators. Interface-level detail: [`DESIGN.md`
 The first release, from NVIDIA/Nomos. The versions under [development history](#development-history-standalone-repository-unpublished)
 were never published.
 
-- **Requires NeMo Relay 0.11** (`>=0.11.0,<0.12`; was `>=0.9.0,<1.0`): the worker SDK, bindings and CLI move
-  together, and Relay 0.10 refuses to add the plugin. 0.11 fixes the codec limitation with several edited tools
+- **Requires NeMo Relay 0.11.2.** The worker SDK, test bindings and test CLI are pinned to 0.11.2.
+  The manifest declares `>=0.11.2,<0.12`. Relay 0.11 fixes the codec limitation with several edited tools
   ([findings](docs/findings.md)), so the one-guarded-tool workaround is no longer needed.
 - **Authorization runs before Relay's caches.** H3 runs at priority 90 (was 10000), below the tool and LLM caches
   (150) and NeMo Guardrails (100): before, a tool-cache hit returned before the Council was asked.
