@@ -36,6 +36,8 @@ spec:
       app.kubernetes.io/component: guardrails
   template:
     metadata:
+      annotations:
+        checksum/guardrails-profile: {{ (.Files.Glob (printf "files/guardrails/%s/*" .Values.guardrails.configId)).AsConfig | sha256sum }}
       labels:
         {{- include "nomos.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: guardrails

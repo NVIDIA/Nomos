@@ -28,7 +28,8 @@ INFRA_IMAGES=(
 build_image() {
   local dockerfile="$1"
   local image="$2"
-  docker build -f "$ROOT_DIR/$dockerfile" -t "$image:$IMAGE_TAG" "$ROOT_DIR"
+  local context="${3:-$ROOT_DIR}"
+  docker build -f "$ROOT_DIR/$dockerfile" -t "$image:$IMAGE_TAG" "$context"
   kind load docker-image "$image:$IMAGE_TAG" --name "$KIND_CLUSTER_NAME"
 }
 
@@ -77,7 +78,7 @@ build_image deploy/Dockerfile.executor nomos/executor
 build_image deploy/Dockerfile.openshell nomos/openshell
 build_image deploy/Dockerfile.agent-signup nomos/agent-signup
 if [[ "${NOMOS_BUILD_GUARDRAILS:-false}" == "true" ]]; then
-  build_image deploy/guardrails/Dockerfile nomos/guardrails
+  build_image deploy/guardrails/Dockerfile nomos/guardrails "$ROOT_DIR/deploy/guardrails"
 fi
 
 for img in "${INFRA_IMAGES[@]}"; do

@@ -132,6 +132,8 @@ The `python:3.12-slim` base tag remains floating, so image rebuilds are not
 fully reproducible; production deployments should review and pin an approved
 base-image digest. The adapter sends a screen-only input-rails
 request to `/v1/chat/completions` with the selected `config_id`.
+The bundled image disables NeMo's implicit multi-turn cache because each screen
+is an independent request. The adapter never sends a thread identifier.
 A clean response must contain typed executed-input evidence and exactly echo
 the submitted prose. Transformations, invalid responses, transport failures,
 and budget overruns are normalized errors. The adapter does not follow

@@ -19,7 +19,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, TypeVar, cast
 
@@ -184,9 +184,16 @@ class PendingReviewAudit:
     workflow: IntentWorkflow
     request_type: str
     payload: dict[str, Any] | None = None
+    guardrails_decision: GuardrailsScreenDecision | None = None
 
 
-_workflow_request: ContextVar[dict[str, Intent] | None] = ContextVar(
+@dataclass
+class _WorkflowRequest:
+    intents: dict[str, Intent] = field(default_factory=dict)
+    guardrails: dict[str, GuardrailsScreenDecision] = field(default_factory=dict)
+
+
+_workflow_request: ContextVar[_WorkflowRequest | None] = ContextVar(
     "workflow_request", default=None
 )
 
@@ -1917,7 +1924,7 @@ class CouncilService:
                 structured_kwargs["evidence"] = input_data.evidence
             return structured_kwargs
 
-        description = input_data.description or f"Execute: {input_data.command[:80]}"
+        description = input_data.description or "Execute shell command"
         if len(description) < 10:
             # Pad to the 10-char minimum without deriving a repeat count from
             # user-controlled data (sonar S6680).
@@ -2239,13 +2246,13 @@ class CouncilService:
         """Pure loop-owned policy evaluation and reservation; no persistence I/O."""
         scope = _workflow_request.get()
         if scope is not None:
-            scope[intent.intent_id] = intent
+            scope.intents[intent.intent_id] = intent
         return self._council.preflight_intent(intent)
 
     def _submit_intent(self, intent: Intent, **kwargs: Any) -> Any:
         scope = _workflow_request.get()
         if scope is not None:
-            scope[intent.intent_id] = intent
+            scope.intents[intent.intent_id] = intent
         result = self._council.submit_intent(intent, **kwargs)
         if result.workflow is not None:
             self._council._active_reviews.add(intent.intent_id)
@@ -2273,8 +2280,8 @@ class CouncilService:
                     "CouncilService requires consolidated audit for I/O-backed ledgers; "
                     "use synchronous SecurityCouncil for legacy integrations"
                 )
-        owned: dict[str, Intent] = {}
-        token = _workflow_request.set(owned)
+        scope = _WorkflowRequest()
+        token = _workflow_request.set(scope)
         self.start_workflow_maintenance()
         interrupted = False
         try:
@@ -2285,7 +2292,7 @@ class CouncilService:
         finally:
 
             async def finish() -> None:
-                for key, intent in owned.items():
+                for key, intent in scope.intents.items():
                     workflow = self._council._workflows.get(key)
                     if workflow is None:
                         continue
@@ -2321,7 +2328,12 @@ class CouncilService:
                         self._forget_undecided_review(key)
                     elif workflow.state == WorkflowState.AWAITING_APPROVAL or unrecorded:
                         self._undecided_reviews.setdefault(
-                            key, PendingReviewAudit(workflow, request_type)
+                            key,
+                            PendingReviewAudit(
+                                workflow,
+                                request_type,
+                                guardrails_decision=scope.guardrails.get(key),
+                            ),
                         )
                         self._council._record_owed.add(key)
                     try:
@@ -2415,6 +2427,7 @@ class CouncilService:
                     final_state=workflow.state.value,
                     decision="aborted",
                     workflow=workflow,
+                    guardrails_decision=pending.guardrails_decision,
                     denial_reason=_EXPIRED_REVIEW_REASON
                     if expired
                     else workflow.error or _REVIEW_FAILED_MESSAGE,
@@ -3026,6 +3039,9 @@ class CouncilService:
         if not self._council.config.consolidated_review_audit:
             return
         key = intent.intent_id
+        scope = _workflow_request.get()
+        if guardrails_decision is None and scope is not None:
+            guardrails_decision = scope.guardrails.get(key)
         pending = self._undecided_reviews.get(key)
         payload = pending.payload if pending is not None and decision == "aborted" else None
         if payload is None:
@@ -3058,7 +3074,9 @@ class CouncilService:
                 and workflow is not None
                 and self._council._workflows.get(key) is workflow
             ):
-                self._undecided_reviews[key] = PendingReviewAudit(workflow, request_type, payload)
+                self._undecided_reviews[key] = PendingReviewAudit(
+                    workflow, request_type, payload, guardrails_decision
+                )
                 self._council._record_owed.add(key)
             raise
         duration_ms = _log_latency(
@@ -3664,6 +3682,8 @@ class CouncilService:
 
         stage_start = time.perf_counter()
         guardrails_decision = await self._evaluate_guardrails(intent)
+        if guardrails_decision is not None and (scope := _workflow_request.get()) is not None:
+            scope.guardrails[intent.intent_id] = guardrails_decision
         _stage(stages, tool, "guardrails", stage_start, intent_id=intent.intent_id)
         if guardrails_decision is not None and not guardrails_decision.allow:
             await self._record_consolidated_review(
@@ -4702,6 +4722,8 @@ class CouncilService:
 
         stage_start = time.perf_counter()
         guardrails_decision = await self._evaluate_guardrails(intent)
+        if guardrails_decision is not None and (scope := _workflow_request.get()) is not None:
+            scope.guardrails[intent.intent_id] = guardrails_decision
         _stage(stages, tool, "guardrails", stage_start, intent_id=intent.intent_id)
         if guardrails_decision is not None and not guardrails_decision.allow:
             await self._record_consolidated_review(

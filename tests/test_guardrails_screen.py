@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
 from pathlib import Path
@@ -13,6 +14,7 @@ import yaml
 
 from nomos.config.settings import CouncilSettings, GuardrailsConfig, OPAConfig
 from nomos.guardrails import GuardrailsEvaluationError, GuardrailsScreenDecision
+from nomos.level_0.clock import MockClock
 from nomos.level_0.types import Intent
 from nomos.level_1.ledger import LedgerEntryType
 from nomos.level_4.council.workflow import WorkflowState
@@ -103,6 +105,68 @@ async def test_enforce_denies_before_downstream_review(tmp_path, route, outcome)
     assert len(screen.texts) == 1
     assert "/bin/echo status" not in screen.texts[0]
     assert "REMOTE_PRIVATE_MARKER" not in (result.error or "")
+
+
+@pytest.mark.asyncio
+async def test_omitted_authorize_description_keeps_command_out_of_screen(tmp_path):
+    svc = service(tmp_path)
+    screen = Screen("blocked")
+    svc._guardrails_client = screen
+    try:
+        result = await svc.authorize(request("authorize", tmp_path, description=""))
+        assert result.status == "denied"
+        assert len(screen.texts) == 1
+        assert "/bin/echo status" not in screen.texts[0]
+    finally:
+        await svc.aclose_workflows()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True], ids=["expiry", "cancellation"])
+async def test_guardrails_result_survives_pending_review_cleanup(tmp_path, monkeypatch, cancelled):
+    svc = service(tmp_path)
+    svc._guardrails_client = Screen("clean")
+    clock = MockClock()
+    svc.council._clock = clock
+    svc.council.config.default_token_ttl_seconds = 1
+    started = asyncio.Event()
+
+    async def stay_pending(_intent, *, workflow, **_kwargs):
+        assert workflow.state == WorkflowState.AWAITING_APPROVAL
+        started.set()
+        if cancelled:
+            await asyncio.Event().wait()
+        return [], [], 0, workflow, True
+
+    monkeypatch.setattr(svc, "_collect_review_outcome", stay_pending)
+    task = asyncio.create_task(invoke(svc, "propose_intent", tmp_path))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        if cancelled:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            [audit] = [
+                entry
+                for entry in svc.council.ledger._storage.iterate()
+                if entry.entry_type == LedgerEntryType.INTENT_REVIEW_RECORDED
+            ]
+            assert audit.payload["final"]["state"] == "failed"
+        else:
+            result = await task
+            assert result.state == WorkflowState.AWAITING_APPROVAL.value
+            assert svc.council.ledger.get_review_by_intent(result.intent_id) is None
+            clock.advance(seconds=2)
+            await svc._record_expired_reviews()
+            audit = svc.council.ledger.get_review_by_intent(result.intent_id)
+            assert audit.payload["final"]["state"] == "expired"
+        assert audit.payload["guardrails"]["status"] == "clean"
+        assert audit.payload["guardrails"]["allow"] is True
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await svc.aclose_workflows()
 
 
 @pytest.mark.asyncio
@@ -277,3 +341,34 @@ def test_internal_screen_policy_allows_catalog_councils_and_target_port(service_
     )
     assert service["spec"]["ports"][0]["port"] == service_port
     assert service["spec"]["ports"][0]["targetPort"] == "http"
+
+
+def test_profile_only_change_updates_guardrails_pod_checksum(tmp_path):
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required for the Guardrails rollout regression")
+    source_chart = Path(__file__).resolve().parents[1] / "deploy/kubernetes/nomos"
+    chart = tmp_path / "nomos"
+    shutil.copytree(source_chart, chart)
+
+    def pod_checksum():
+        rendered = subprocess.run(
+            [helm, "template", "nomos", str(chart), "--set", "guardrails.enabled=true"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        deploy = next(
+            doc
+            for doc in yaml.safe_load_all(rendered.stdout)
+            if doc
+            and doc["kind"] == "Deployment"
+            and doc["metadata"]["name"].endswith("-guardrails")
+        )
+        return deploy["spec"]["template"]["metadata"]["annotations"]["checksum/guardrails-profile"]
+
+    before = pod_checksum()
+    config = chart / "files/guardrails/default-council/config.yml"
+    config.write_text(config.read_text() + "\n# revised guardrails profile\n")
+    assert pod_checksum() != before
