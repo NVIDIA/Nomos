@@ -40,8 +40,9 @@ Classification and limits
     as ``{1..9}`` are not evaluated. Unsupported forms carry no guarantee of
     safe execution. Conservative prefix matching can also deny bounded globs
     that would not reach a protected path on a particular filesystem.
-    A shared request budget bounds source text, brace expansion, and both
-    OPA projections, including the base path prepended to each reference.
+    Each of the two OPA projections has the same fixed budget, including
+    the base path prepended to each reference. Total normalization work per
+    request is bounded by twice that budget.
 """
 
 from __future__ import annotations
@@ -134,9 +135,9 @@ def _legacy_normalized_path_references(
     command: str,
     working_directory: str,
     target_resource: str,
-    budget: _PathBudget,
 ) -> list[str]:
     """Project path-like words for OPA policies that predate glob classification."""
+    budget = _PathBudget(command, working_directory, target_resource)
     cwd, target = _normalize_metadata(working_directory, target_resource, budget)
     refs = {ref for ref in (cwd, target) if ref}
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
@@ -158,12 +159,11 @@ def _legacy_normalized_path_references(
 def opa_path_references(
     command: str, *, working_directory: str = "", target_resource: str = ""
 ) -> tuple[list[str], list[str], list[str]]:
-    """Return the legacy, literal and glob OPA projections under one budget."""
-    budget = _PathBudget(command, working_directory, target_resource)
+    """Bound the classified and legacy passes independently during policy upgrades."""
     literals, globs = _extract_references(
-        command, working_directory=working_directory, target_resource=target_resource, budget=budget
+        command, working_directory=working_directory, target_resource=target_resource
     )
-    legacy = _legacy_normalized_path_references(command, working_directory, target_resource, budget)
+    legacy = _legacy_normalized_path_references(command, working_directory, target_resource)
     return legacy, sorted(literals), sorted(globs)
 
 
@@ -194,10 +194,8 @@ def _extract_references(
     *,
     working_directory: str,
     target_resource: str,
-    budget: _PathBudget | None = None,
 ) -> tuple[set[str], set[str]]:
-    if budget is None:
-        budget = _PathBudget(command, working_directory, target_resource)
+    budget = _PathBudget(command, working_directory, target_resource)
     cwd, target = _normalize_metadata(working_directory, target_resource, budget)
     literals = {ref for ref in (cwd, target) if ref}
     globs: set[str] = set()

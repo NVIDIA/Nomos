@@ -405,3 +405,8 @@ test_baseless_glob_can_match_name_but_not_absolute_root if {
 	intent.sensitive_glob_match("reports/archive.v1/*.json", "archive.v1")
 	not intent.sensitive_glob_match("reports/archive.v1/*.json", "/reports/archive.v1")
 }
+
+test_glob_in_ancestor_component_can_reference_protected_descendant if {
+	intent.sensitive_glob_match("/rep*/quarterly/summary.txt", "/reports/quarterly")
+	not intent.sensitive_glob_match("/pub*/quarterly/summary.txt", "/reports/quarterly")
+}

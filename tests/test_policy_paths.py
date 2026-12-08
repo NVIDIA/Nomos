@@ -312,7 +312,7 @@ def test_preserves_literal_brace_directory_alongside_expansions() -> None:
     assert references_sensitive_path(command, sensitive_paths={original})
 
 
-def test_opa_projections_share_a_budget_for_repeated_base_paths(monkeypatch) -> None:
+def test_opa_compatibility_projection_has_its_own_bounded_budget(monkeypatch) -> None:
     monkeypatch.setattr(paths, "_MAX_PATH_WORK_CHARS", 100)
     command = "/bin/ls alpha.txt beta.txt"
     cwd = "/workspace/reports"
@@ -320,8 +320,12 @@ def test_opa_projections_share_a_budget_for_repeated_base_paths(monkeypatch) -> 
     assert "/workspace/reports/alpha.txt" in normalized_path_references(
         command, working_directory=cwd
     )
+    legacy, literals, _ = opa_path_references(command, working_directory=cwd)
+    assert legacy == literals
+    assert "/workspace/reports/beta.txt" in legacy
+
     with pytest.raises(PathNormalizationLimitError):
-        opa_path_references(command, working_directory=cwd)
+        opa_path_references(command + " charlie.txt delta.txt", working_directory=cwd)
 
 
 def test_reference_budget_counts_repeated_values_before_deduplication(monkeypatch) -> None:
@@ -348,3 +352,11 @@ def test_brace_expansion_counts_against_reference_work_budget(monkeypatch) -> No
     assert normalized_path_references("/bin/ls /reports/summary.txt")
     with pytest.raises(PathNormalizationLimitError):
         normalized_path_references("/bin/ls /reports/{draft,final}.txt")
+
+
+def test_glob_in_ancestor_component_can_reference_protected_descendant() -> None:
+    protected = {"/reports/quarterly"}
+    assert references_sensitive_path("list /rep*/quarterly/summary.txt", sensitive_paths=protected)
+    assert not references_sensitive_path(
+        "list /pub*/quarterly/summary.txt", sensitive_paths=protected
+    )

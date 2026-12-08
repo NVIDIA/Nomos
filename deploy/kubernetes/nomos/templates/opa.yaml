@@ -38,7 +38,7 @@ spec:
         app.kubernetes.io/component: opa
       annotations:
         checksum/opa-policies: {{ (.Files.Glob "files/policies/*").AsConfig | sha256sum }}
-        {{- with .Values.global.podAnnotations }}
+        {{- with omit (.Values.global.podAnnotations | default dict) "checksum/opa-policies" }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
