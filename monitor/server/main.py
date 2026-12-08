@@ -31,7 +31,11 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from monitor.server.ledger import get_ledger_entry, load_ledger_page
-from monitor.server.ledger_api import get_ledger_entry_from_api, load_ledger_page_from_api
+from monitor.server.ledger_api import (
+    LedgerAPIUnavailableError,
+    get_ledger_entry_from_api,
+    load_ledger_page_from_api,
+)
 from monitor.server.metrics import MetricsRegistry, Snapshot
 from monitor.server.proxy import forward_mcp
 from monitor.server.redis_stats import RedisStatsReader
@@ -443,14 +447,17 @@ def build_app(
     async def ledger_entry(chain_id: str, sequence: int) -> JSONResponse:
         require_ledger_dashboard_auth()
         if app.state.ledger_source == "api":
-            entry = await get_ledger_entry_from_api(
-                app.state.ledger_api_client,
-                app.state.ledger_api_url,
-                council_token=app.state.council_ledger_token,
-                bridge_token=app.state.ledger_bridge_token,
-                chain_id=chain_id,
-                sequence=sequence,
-            )
+            try:
+                entry = await get_ledger_entry_from_api(
+                    app.state.ledger_api_client,
+                    app.state.ledger_api_url,
+                    council_token=app.state.council_ledger_token,
+                    bridge_token=app.state.ledger_bridge_token,
+                    chain_id=chain_id,
+                    sequence=sequence,
+                )
+            except LedgerAPIUnavailableError:
+                return JSONResponse({"error": "ledger_unavailable"}, status_code=503)
         else:
             entry = get_ledger_entry(
                 chain_id=chain_id,

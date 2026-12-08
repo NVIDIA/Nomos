@@ -146,6 +146,10 @@ roll the same consumers together. After their rollouts complete, verify that
 the Assurance checkpoint advances from an expected signed ledger entry and
 that direct Monitor readers return an authenticated ledger page without a
 reader authentication error.
+When an authenticated dashboard user opens a ledger entry, HTTP 503 with
+`ledger_unavailable` means Monitor could not read the Council ledger. Check the
+reader credential and Council availability. HTTP 404 means the read succeeded
+and the requested chain or sequence was absent.
 
 Replace placeholder identities in the example values before installation. Set
 `images.assurance` to the image you built and made available to the cluster

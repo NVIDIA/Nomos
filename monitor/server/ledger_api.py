@@ -224,6 +224,10 @@ async def load_ledger_page_from_api(
         return _empty_page(limit, validate, error="council ledger API unavailable")
 
 
+class LedgerAPIUnavailableError(Exception):
+    """The Council failed to return a usable ledger page."""
+
+
 async def get_ledger_entry_from_api(
     client: httpx.AsyncClient,
     api_url: str,
@@ -243,12 +247,17 @@ async def get_ledger_entry_from_api(
             council_token=council_token,
             bridge_token=bridge_token,
         )
-        if page.get("error"):
-            return None
-        council_chain_id = str(page.get("chain_id") or "")
+        council_chain_id = page.get("chain_id")
+        raw_entries = page.get("entries")
+        if (
+            page.get("error")
+            or not isinstance(council_chain_id, str)
+            or not council_chain_id
+            or not isinstance(raw_entries, list)
+        ):
+            raise ValueError("invalid Council ledger page")
         if chain_id and council_chain_id != chain_id:
             return None
-        raw_entries = list(page.get("entries") or [])
         views = _views_from_page(raw_entries, council_chain_id)
         for view in views:
             if view.sequence == sequence:
@@ -256,7 +265,7 @@ async def get_ledger_entry_from_api(
         return None
     except Exception as exc:
         logger.warning("council ledger API unavailable: %s", type(exc).__name__)
-        return None
+        raise LedgerAPIUnavailableError from exc
 
 
 def _empty_page(limit: int, validate: bool, *, error: str) -> dict[str, Any]:

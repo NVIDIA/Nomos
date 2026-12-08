@@ -115,3 +115,47 @@ async def test_direct_monitor_sends_ledger_credential_only_on_private_tool_calls
         "tools/call",
     ]
     assert all("test-ledger-credential" not in json.dumps(body) for body in calls[:2])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upstream", "expected_status"),
+    [
+        ({"error": "reader credential rejected"}, 503),
+        ({"unexpected": "response"}, 503),
+        ({"chain_id": "test", "entries": []}, 404),
+        ({"chain_id": "other", "entries": []}, 404),
+    ],
+)
+@pytest.mark.parametrize("direct", [True, False], ids=["private-mcp", "http-bridge"])
+async def test_entry_lookup_distinguishes_unavailable_from_absent(
+    monkeypatch, upstream, expected_status, direct
+):
+    monkeypatch.setenv("MONITOR_LEDGER_SOURCE", "api")
+    monkeypatch.setenv("MONITOR_LEDGER_API_URL", "http://council")
+    monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", "test-dashboard")
+    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "test-proxy")
+    key = "MONITOR_COUNCIL_LEDGER_READ_TOKEN" if direct else "MONITOR_LEDGER_API_TOKEN"
+    monkeypatch.setenv(key, "test-ledger-credential")
+
+    def handle(request):
+        if not direct:
+            return httpx.Response(200, json=upstream)
+        body = json.loads(request.content)
+        if body["method"] == "initialize":
+            result = {"protocolVersion": "2025-03-26"}
+        elif body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        else:
+            result = {"content": [{"type": "text", "text": json.dumps(upstream)}]}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    app = build_app(upstream_transport=httpx.MockTransport(handle))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://monitor"
+    ) as client:
+        response = await client.get("/api/ledger/test/1", auth=("admin", "test-dashboard"))
+    assert response.status_code == expected_status
+    assert response.json() == {
+        "error": "ledger_unavailable" if expected_status == 503 else "not_found"
+    }
