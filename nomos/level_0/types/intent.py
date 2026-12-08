@@ -162,6 +162,8 @@ class Intent(BaseModel):
     # Exact business arguments are needed only while the Council reviews this
     # request. The durable Intent and signed writ carry the derived operation.
     _tool_review_material: ToolCallRequest | None = PrivateAttr(default=None)
+    # Shell authorization records fallback provenance for Council prompt rendering.
+    _shell_description_generated: bool = PrivateAttr(default=False)
     # Recorded only after the OPA stage returns. Retain diagnostics with this
     # request for response/audit consistency, including cancellation cleanup;
     # never serialize them as agent-supplied Intent or signed authority fields.
