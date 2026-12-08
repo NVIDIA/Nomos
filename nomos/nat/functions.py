@@ -4702,6 +4702,19 @@ class CouncilService:
                 error=auth_error,
             )
 
+        # Inspections promise account-attributed policy results even when ordinary
+        # development requests may be anonymous. Reject before building an Intent
+        # or recording a policy review under an unverified caller-supplied ID.
+        if input_data.policy_only and agent_identity is None:
+            _stage(stages, tool, "total", total_start)
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                error="Policy inspection requires a valid Council account token.",
+                error_code="authentication_required",
+            )
+
         trusted_runtime, runtime_error = self._trusted_runtime_context(input_data, agent_identity)
         if runtime_error:
             _stage(stages, tool, "total", total_start)
@@ -4797,6 +4810,19 @@ class CouncilService:
                 p.value for p in required_perms if p.value not in agent_permissions
             )
             if missing_permissions:
+                if input_data.policy_only:
+                    # Record the authenticated refusal without inventing an OPA
+                    # verdict: permission checks stop inspection before policy runs.
+                    await self._record_consolidated_review(
+                        intent,
+                        request_type="policy_only",
+                        final_state="denied",
+                        decision="deny",
+                        denial_reason=(
+                            "Insufficient permissions: " + ", ".join(missing_permissions)
+                        ),
+                        stages=stages,
+                    )
                 _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
                 self._publish_latency(
                     tool=tool,

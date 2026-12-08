@@ -6,12 +6,14 @@
 import asyncio
 import json
 import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
 
 from nomos.auth.authenticator import AgentIdentity
+from nomos.auth.permissions import ALL_PERMISSIONS
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import ToolCallRequest
 from nomos.level_1.ledger.entry import LedgerEntryType
@@ -26,10 +28,147 @@ from nomos.opa import (
 from tests.opa_test_support import RecordingOPAClient, evaluate_shell_policy, make_opa_service
 
 
+def _authenticated_opa_service(tmp_path, **kwargs):
+    """Keep policy tests authenticated without depending on an account store."""
+    service = make_opa_service(tmp_path, **kwargs)
+    identity = AgentIdentity(
+        agent_id="agent-1",
+        display_name="Test application",
+        permissions=set(ALL_PERMISSIONS),
+        councils={service.council_id},
+    )
+    service._authenticator = SimpleNamespace(authenticate=AsyncMock(return_value=identity))
+    return service
+
+
 def _request(**kwargs):
     return AuthorizeInput(
-        agent_id="agent-1", command="/bin/echo hello", working_directory="/tmp", **kwargs
+        agent_id="agent-1",
+        auth_token="test-token",
+        command="/bin/echo hello",
+        working_directory="/tmp",
+        **kwargs,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_auth", [True, False])
+@pytest.mark.parametrize("authentication", ["missing_token", "invalid_token", "unavailable"])
+async def test_policy_inspection_rejects_unverified_identity_before_opa_and_audit(
+    tmp_path, require_auth, authentication
+):
+    """Optional authentication never permits anonymous policy inspection."""
+    service = make_opa_service(tmp_path)
+    service._settings.require_auth = require_auth
+    if authentication != "unavailable":
+        service._authenticator = SimpleNamespace(authenticate=AsyncMock(return_value=None))
+    opa = RecordingOPAClient(OPAPolicyDecision(allow=True))
+    service._opa_client = opa
+    ledger = service.council.ledger
+    initial_length = ledger.length()
+    request = _request(policy_only=True)
+    if authentication == "missing_token":
+        request = request.model_copy(update={"auth_token": ""})
+
+    result = await service.authorize(request)
+
+    assert result.status == "error"
+    assert "token" in result.error.lower() or "authentication" in result.error.lower()
+    if not require_auth:
+        assert result.error_code == "authentication_required"
+    assert result.writ is None
+    assert result.decision_id == ""
+    assert opa.calls == []
+    assert ledger.length() == initial_length
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_auth", [True, False])
+async def test_policy_inspection_attributes_opa_and_audit_to_token_identity(tmp_path, require_auth):
+    """The verified account wins over a different caller-supplied agent ID."""
+    service = _authenticated_opa_service(tmp_path)
+    service._settings.require_auth = require_auth
+    opa = RecordingOPAClient(OPAPolicyDecision(allow=True))
+    service._opa_client = opa
+    request = _request(policy_only=True).model_copy(update={"agent_id": "unverified-label"})
+
+    result = await service.authorize(request)
+
+    assert result.status == "policy_allowed", result.error
+    assert result.writ is None
+    service._authenticator.authenticate.assert_awaited_once_with("test-token")
+    assert len(opa.calls) == 1
+    assert opa.calls[0]["request"]["authenticated"] is True
+    assert opa.calls[0]["agent"]["id"] == "agent-1"
+    assert opa.calls[0]["intent"]["agent_id"] == "agent-1"
+    ledger = service.council.ledger
+    records = [
+        entry.payload
+        for index in range(ledger.length())
+        if (entry := ledger.get(index)).entry_type == LedgerEntryType.INTENT_REVIEW_RECORDED
+    ]
+    assert len(records) == 1
+    assert records[0]["agent_id"] == "agent-1"
+    assert records[0]["intent"]["agent_id"] == "agent-1"
+    assert records[0]["request_type"] == "policy_only"
+
+
+@pytest.mark.asyncio
+async def test_ordinary_optional_auth_request_still_reaches_opa_without_identity(tmp_path):
+    """The inspection guard does not change ordinary development authorization."""
+    service = make_opa_service(tmp_path)
+    opa = RecordingOPAClient(OPAPolicyDecision(allow=False, decision="deny"))
+    service._opa_client = opa
+    result = await service.authorize(_request())
+    assert result.status == "denied"
+    assert len(opa.calls) == 1
+    assert opa.calls[0]["request"]["authenticated"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consolidated_audit", [True, False])
+@pytest.mark.parametrize("policy_only", [True, False])
+async def test_permission_denied_inspection_records_verified_identity_and_reason(
+    tmp_path, consolidated_audit, policy_only
+):
+    """Inspection permission refusals are recorded in both audit modes."""
+    service = _authenticated_opa_service(tmp_path)
+    service.council.config.consolidated_review_audit = consolidated_audit
+    identity = AgentIdentity(agent_id="agent-1", display_name="No permissions", permissions=set())
+    service._authenticator.authenticate.return_value = identity
+    opa = RecordingOPAClient(OPAPolicyDecision(allow=True))
+    service._opa_client = opa
+
+    result = await service.authorize(_request(policy_only=policy_only))
+
+    assert result.status == "denied"
+    assert result.error == "Insufficient permissions"
+    assert result.missing_permissions
+    assert result.writ is None
+    assert opa.calls == []
+    ledger = service.council.ledger
+    records = [
+        entry.payload
+        for index in range(ledger.length())
+        if (entry := ledger.get(index)).entry_type == LedgerEntryType.INTENT_REVIEW_RECORDED
+    ]
+    if not policy_only:
+        # Keep the existing ordinary authorization path unchanged.
+        assert records == []
+        return
+    assert len(records) == 1
+    record = records[0]
+    assert record["intent_id"] == result.decision_id
+    assert record["agent_id"] == "agent-1"
+    assert record["request_type"] == "policy_only"
+    assert record["final"]["state"] == "denied"
+    assert record["final"]["decision"] == "deny"
+    assert record["final"]["denial_reason"] == (
+        "Insufficient permissions: " + ", ".join(result.missing_permissions)
+    )
+    assert record["opa"] is None
+    assert record["quorum"] == {}
+    assert ledger.validate()
 
 
 def test_human_requirement_contradicts_allow():
@@ -60,7 +199,7 @@ def test_explicit_human_requirement_needs_no_redundant_boolean():
 async def test_policy_blocks_before_models_and_never_mints_writ(
     tmp_path, monkeypatch, decision, policy_only
 ):
-    service = make_opa_service(tmp_path)
+    service = _authenticated_opa_service(tmp_path)
     service._opa_client = RecordingOPAClient(
         OPAPolicyDecision(allow=False, decision=decision, reasons=["Policy reason"])
     )
@@ -98,7 +237,7 @@ async def test_policy_blocks_before_models_and_never_mints_writ(
 async def test_model_overload_only_sheds_requests_that_use_models(
     tmp_path, monkeypatch, policy_only
 ):
-    service = make_opa_service(tmp_path)
+    service = _authenticated_opa_service(tmp_path)
     opa = RecordingOPAClient(OPAPolicyDecision(allow=True))
     monkeypatch.setattr(opa, "aclose", AsyncMock(), raising=False)
     service._opa_client = opa
@@ -133,7 +272,7 @@ async def test_model_overload_only_sheds_requests_that_use_models(
 async def test_policy_only_timings_preserve_model_overload_protection(
     tmp_path, monkeypatch, initial_average, rejection
 ):
-    service = make_opa_service(tmp_path)
+    service = _authenticated_opa_service(tmp_path)
     opa = RecordingOPAClient(
         OPAPolicyDecision(allow=False, decision="deny" if rejection == "permissions" else rejection)
     )
@@ -177,7 +316,7 @@ async def test_policy_only_timings_preserve_model_overload_protection(
 
 @pytest.mark.asyncio
 async def test_policy_only_allow_is_not_an_execution_authorization(tmp_path, monkeypatch):
-    service = make_opa_service(tmp_path)
+    service = _authenticated_opa_service(tmp_path)
     service._opa_client = RecordingOPAClient(OPAPolicyDecision(allow=True))
 
     async def unexpected(*args, **kwargs):
@@ -214,7 +353,7 @@ async def test_policy_audit_waits_for_inflight_review(
     appends on a dedicated thread. File-backed services require consolidated
     auditing; in-memory legacy mode still records explicit policy inspections.
     """
-    service = make_opa_service(tmp_path)
+    service = _authenticated_opa_service(tmp_path)
     ledger = service.council.ledger
     storage = (
         FileLedgerStorage(tmp_path / "concurrent-ledger.jsonl")
@@ -306,7 +445,7 @@ async def test_policy_audit_waits_for_inflight_review(
 async def test_policy_only_never_accepts_disabled_undefined_or_unavailable_opa(
     tmp_path, condition, fail_closed
 ):
-    service = make_opa_service(tmp_path, fail_closed=fail_closed)
+    service = _authenticated_opa_service(tmp_path, fail_closed=fail_closed)
     if condition == "disabled":
         service._opa_client = None
     elif condition == "undefined":
@@ -338,7 +477,7 @@ def test_policy_only_requires_a_boolean():
 async def test_policy_outcomes_record_verdict_without_actual_arguments_in_legacy_audit_mode(
     tmp_path, policy_only, decision
 ):
-    service = make_opa_service(tmp_path)
+    service = _authenticated_opa_service(tmp_path)
     service.council.config.consolidated_review_audit = False
     service._settings.opa = OPAConfig(
         url="https://opa.example",
@@ -351,6 +490,7 @@ async def test_policy_outcomes_record_verdict_without_actual_arguments_in_legacy
     )
     request = AuthorizeInput(
         agent_id="agent-1",
+        auth_token="test-token",
         council_id="opa-test-council",
         policy_only=policy_only,
         tool_call=ToolCallRequest(
@@ -404,7 +544,7 @@ def test_real_opa_requires_human_for_selected_operations(command):
 async def test_agent_receives_guidance_for_the_final_decision(tmp_path, monkeypatch, command):
     response = evaluate_shell_policy(command)
     decision = parse_opa_decision({"result": response})
-    service = make_opa_service(tmp_path)
+    service = _authenticated_opa_service(tmp_path)
     service._opa_client = RecordingOPAClient(decision)
 
     async def unexpected(*args, **kwargs):
@@ -450,7 +590,7 @@ def test_fully_parsed_command_can_still_need_human_approval():
 @pytest.mark.asyncio
 async def test_policy_only_authorization_receives_workspace_without_minting_a_writ(tmp_path):
     """Exercise the service handoff, not just the input-builder helper."""
-    service = make_opa_service(tmp_path)
+    service = _authenticated_opa_service(tmp_path)
     service._settings.opa = OPAConfig(
         url="https://opa.example",
         forward_tool_arguments=True,
@@ -461,6 +601,7 @@ async def test_policy_only_authorization_receives_workspace_without_minting_a_wr
     result = await service.authorize(
         AuthorizeInput(
             agent_id="agent-1",
+            auth_token="test-token",
             council_id=service.council_id,
             description="Review the selected workspace",
             justification="Exercise structured policy inspection",
@@ -497,7 +638,7 @@ async def test_inspection_retains_typed_evaluation_provenance(
     tmp_path, monkeypatch, initial_average, case, state, effective_allow, verdict, status
 ):
     """A fallback can never satisfy inspection or fabricate a policy verdict."""
-    service = make_opa_service(tmp_path, fail_closed=case != "fail_open")
+    service = _authenticated_opa_service(tmp_path, fail_closed=case != "fail_open")
     service._intent_latency_ewma_s = initial_average
     telemetry = []
     monkeypatch.setattr(service._telemetry, "publish_later", telemetry.append)
@@ -545,7 +686,7 @@ async def test_versioned_human_requirement_stays_distinct_from_denial(
     fail_closed,
     include_boolean,
 ):
-    service = make_opa_service(tmp_path, fail_closed=fail_closed)
+    service = _authenticated_opa_service(tmp_path, fail_closed=fail_closed)
     response = {"nomos_result_version": 1, "decision": "requires_human_approval"}
     if include_boolean:
         response["allow"] = False

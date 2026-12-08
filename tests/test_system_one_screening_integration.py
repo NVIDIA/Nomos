@@ -8,10 +8,13 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
+from nomos.auth.authenticator import AgentIdentity
+from nomos.auth.permissions import ALL_PERMISSIONS
 from nomos.config.settings import CouncilSettings, OPAConfig, SystemOneConfig
 from nomos.level_0.types import Attestation, AttestationVector, Intent
 from nomos.llm.limiter import EndpointLimiter
@@ -102,6 +105,19 @@ def _service(
         ),
     )
     service = CouncilService(settings)
+    # Replay inspection requires a verified account even in optional-auth tests.
+    # Ordinary requests omit the token and retain their anonymous test setup.
+    identity = AgentIdentity(
+        agent_id="agent-1",
+        display_name="Screening test application",
+        permissions=set(ALL_PERMISSIONS),
+        councils={settings.council_id},
+    )
+    service._authenticator = SimpleNamespace(
+        authenticate=AsyncMock(
+            side_effect=lambda token: identity if token == "test-token" else None
+        )
+    )
     client = RecordingDecisionClient(scores, error)
     service._system_one_client = client
     service._opa_client = ClosingOPAClient(opa or OPAPolicyDecision(allow=True))
@@ -111,6 +127,7 @@ def _service(
 def _request(*, policy_only=False):
     return AuthorizeInput(
         agent_id="agent-1",
+        auth_token="test-token" if policy_only else "",
         command="/bin/echo hello",
         working_directory="/tmp",
         description="Inspect the test workspace",
