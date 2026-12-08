@@ -636,6 +636,36 @@ async def test_async_cancellation_before_admission_submits_nothing(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_async_resolver_cancelled_as_result_becomes_ready(monkeypatch):
+    import asyncio
+    from concurrent.futures import Future
+
+    from nomos.level_0 import tool_catalog
+
+    job = Future()
+    monkeypatch.setattr(tool_catalog._RESOLVER_EXECUTOR, "submit", lambda *args: job)
+    waiting = asyncio.Event()
+    shield = asyncio.shield
+
+    def cancel_on_delivery(awaitable):
+        delivery = shield(awaitable)
+        # Register first, so cancellation runs after delivery becomes ready
+        # but before the resolver gets its turn to consume the result.
+        delivery.add_done_callback(lambda _: caller.cancel())
+        waiting.set()
+        return delivery
+
+    monkeypatch.setattr(asyncio, "shield", cancel_on_delivery)
+    resolver = tool_catalog.AsyncToolCatalogResolver()
+    caller = asyncio.create_task(resolver.resolve(council_id="c", tools=()))
+    await waiting.wait()
+    job.set_result(None)
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    assert resolver._admission._value == 4
+
+
+@pytest.mark.asyncio
 async def test_async_expired_admission_and_submit_failure_recover(monkeypatch, worker_control):
     from types import SimpleNamespace
 
