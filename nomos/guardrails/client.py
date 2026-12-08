@@ -57,9 +57,8 @@ def build_screen_text(intent: Intent, channels: Iterable[str]) -> tuple[str, lis
     """Return a stable labelled bundle of selected nonempty prose channels."""
     sections: list[tuple[str, str]] = []
     for channel in channels:
-        if channel == "description" and intent._shell_description_generated:
-            # The server's fallback includes command bytes. Keep it in the
-            # intent for OPA and Writ hashing, outside the requester prose screen.
+        if channel == "description" and intent._description_generated:
+            # Preserve the fallback for authorization while screening only requester prose.
             continue
         if channel in {"description", "justification", "context", "blast_radius"}:
             value = getattr(intent, channel) or ""
@@ -144,8 +143,6 @@ def parse_screen_response(
     if not isinstance(payload, Mapping):
         raise GuardrailsEvaluationError(reason_code="invalid_response")
     content = _response_content(payload)
-    if content is not None and "NOMOS_SCREEN_BLOCKED" in content:
-        return _blocked_decision()
     guardrails = payload.get("guardrails")
     log = guardrails.get("log") if isinstance(guardrails, Mapping) else None
     rails = log.get("activated_rails") if isinstance(log, Mapping) else None

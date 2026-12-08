@@ -113,9 +113,23 @@ def test_incomplete_trace_rejected(trace):
 
 def test_block_is_fixed_local_text():
     marker = "USER_PRIVATE_MARKER"
-    result = parse_screen_response(payload("NOMOS_SCREEN_BLOCKED " + marker))
+    result = parse_screen_response(payload("NOMOS_SCREEN_BLOCKED " + marker, stop=True))
     assert result.blocked and not result.allow and result.status == "blocked"
     assert marker not in str(result.findings) + str(result.metadata)
+
+
+def test_clean_echo_can_include_the_refusal_label():
+    text = "The documented refusal label is NOMOS_SCREEN_BLOCKED."
+    result = parse_screen_response(payload(text), expected_text=text)
+    assert result.allow and not result.blocked and result.status == "clean"
+
+
+def test_refusal_text_without_input_evidence_is_invalid():
+    data = payload("NOMOS_SCREEN_BLOCKED")
+    del data["guardrails"]
+    with pytest.raises(GuardrailsEvaluationError) as error:
+        parse_screen_response(data, expected_text="safe prose")
+    assert error.value.reason_code == "invalid_response"
 
 
 def test_error_message_does_not_echo_remote_data():

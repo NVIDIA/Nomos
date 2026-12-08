@@ -125,6 +125,40 @@ async def test_authorize_screens_only_requester_description(tmp_path, descriptio
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("description", ["", "Authorize structured tool call: status.read"])
+async def test_structured_authorize_screens_only_requester_description(tmp_path, description):
+    svc = service(tmp_path, channels=["description"])
+    screen = Screen("error")
+    svc._guardrails_client = screen
+    reviewed = []
+
+    async def opa(intent, **_kwargs):
+        reviewed.append(intent.description)
+        return OPAPolicyDecision(allow=True)
+
+    svc._evaluate_opa_filter = opa
+    try:
+        await svc.authorize(
+            AuthorizeInput(
+                api_version="v2",
+                council_id=svc.council_id,
+                agent_id="runtime-test-agent",
+                description=description,
+                tool_call={
+                    "tool_name": "status.read",
+                    "arguments": {},
+                    "subject": "sample-service",
+                },
+            )
+        )
+        assert reviewed == ["Authorize structured tool call: status.read"]
+        expected = [f"[channel: description]\n{description}"] if description else []
+        assert screen.texts == expected
+    finally:
+        await svc.aclose_workflows()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancelled", [False, True], ids=["expiry", "cancellation"])
 async def test_guardrails_result_survives_pending_review_cleanup(tmp_path, monkeypatch, cancelled):
     svc = service(tmp_path)
