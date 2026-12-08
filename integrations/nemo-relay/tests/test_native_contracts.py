@@ -4,6 +4,7 @@
 """Own tests for detached native boundary records; no broker or native execution."""
 
 import dataclasses
+import hashlib
 import inspect
 import json
 import subprocess
@@ -272,3 +273,57 @@ def test_broker_configuration_repr_hides_role_credentials():
         "/fixture/broker.sock", 1000, {"native": b"dummy-private-role-value"}, c.NativeLimits()
     )
     assert "dummy-private-role-value" not in repr(broker)
+
+
+@pytest.fixture
+def receipt():
+    return c.ObservationReceipt(
+        "observation-id", "ev_" + "f" * 32, "plugin_certified", hashlib.sha256(b"x").hexdigest(), True
+    )
+
+
+@pytest.mark.parametrize("event", ["PostToolUse", "PostToolUseFailure"])
+def test_observed_reply_contains_only_validated_receipt_id(receipt, event):
+    reply = c.HookReply.from_observation(receipt, b"x", event=event, terminal=True, feedback_bytes=8192)
+    assert (reply.exit_code, reply.stderr, reply.decision) == (0, "", "observed")
+    assert json.loads(reply.stdout) == {
+        "hookSpecificOutput": {
+            "hookEventName": event,
+            "additionalContext": "Nomos tool observation receipt: " + receipt.evidence_id,
+        }
+    }
+    at_limit = dict(event=event, terminal=True, feedback_bytes=len(reply.stdout))
+    assert c.HookReply.from_observation(receipt, b"x", **at_limit) == reply
+    at_limit["feedback_bytes"] -= 1
+    assert c.HookReply.from_observation(receipt, b"x", **at_limit).stdout == "{}"
+
+
+@pytest.mark.parametrize("status", ["plugin_certified", "signed_unaccepted", "unavailable", "quarantined"])
+def test_non_citable_receipt_omits_hint(receipt, status):
+    hidden = dataclasses.replace(receipt, citable=False, evidence_status=status)
+    reply = c.HookReply.from_observation(
+        hidden, b"x", event="PostToolUse", terminal=True, feedback_bytes=8192
+    )
+    assert reply == c.HookReply(0, "{}", "", "observed")
+
+
+@pytest.mark.parametrize(
+    "change,terminal",
+    [
+        ({"captured_sha256": "0" * 64}, True),
+        ({"evidence_status": "quarantined"}, True),
+        ({"evidence_id": None}, True),
+        ({"evidence_id": "ev_" + "0" * 32 + "\n"}, True),
+        ({"evidence_id": "ev_" + "A" * 32}, True),
+        ({}, False),
+    ],
+)
+def test_inconsistent_citable_receipt_never_reaches_hook_context(receipt, change, terminal):
+    with pytest.raises(ValueError):
+        c.HookReply.from_observation(
+            dataclasses.replace(receipt, **change),
+            b"x",
+            event="PostToolUse",
+            terminal=terminal,
+            feedback_bytes=8192,
+        )

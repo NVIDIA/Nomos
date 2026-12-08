@@ -38,8 +38,11 @@ then governed by Nomos, with no application code changes:
    plugin cannot tell which conversation a call belongs to, it refuses rather than guesses.
 
 This design describes direct mode. The optional cooperative native route has a dedicated worker and broker.
-See the [operator guide](docs/native-governance-integrator.md) for broker and worker settings, readiness checks
-and the limits of native evidence.
+The worker binds the evidence policy at request open. A claimed tool's post-hook can publish a receipt ID
+after the broker certifies the observation. A later catalog lookup filters transcript-visible IDs to eligible
+records from that session. Authorization revalidates the model's explicit selections before submitting them.
+See the [operator guide](docs/native-governance-integrator.md#how-the-model-discovers-and-cites-observations)
+for the protocol and its limits.
 
 **Constraints:** Relay worker SDK `nemo-relay-plugin==0.11.2` (`grpc-v1`) · Nomos command-v1 and structured-tool-v2
 wire contracts (writ, `ExecutionResult`, `council_authorize`) · guarded calls sequential within a conversation, concurrent across

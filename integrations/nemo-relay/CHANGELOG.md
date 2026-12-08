@@ -14,7 +14,9 @@ were never published.
 
 - **Adds experimental cooperative native CLI governance** for Codex CLI 0.166.0 and Claude Code 2.1.318.
   A dedicated worker and broker correlate supported tool calls, issue single-use claims and record hook
-  observations. Enforced profiles refuse activation. Native OpenAI Responses streaming requires a
+  observations. With evidence enabled, the hooks publish citable receipt IDs for the model to select
+  on a later turn. The broker verifies the selection before submitting it to the Council.
+  Enforced profiles refuse activation. Native OpenAI Responses streaming requires a
   [patched Relay binary](docs/native-relay-compatibility.md). The [operator guide](docs/native-governance-integrator.md)
   lists the gateway, native hook and live Council checks required before launch.
 - **Requires NeMo Relay 0.11.2.** The worker SDK, test bindings and test CLI are pinned to 0.11.2.

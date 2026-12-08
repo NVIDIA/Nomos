@@ -21,7 +21,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from . import native_contracts as c
-from .llm_request import INTENT_FIELDS, intent_problems
+from .llm_request import INTENT_FIELDS, MAX_CITATIONS, intent_problems
 from .nomos_client import Council
 from .repository import EvidenceStore, StoreError
 from .signing import PluginSigner
@@ -435,7 +435,12 @@ class NativeCore:
         return binding
 
     def open_request(
-        self, binding: c.RequestBinding, schemas: tuple[c.ToolSchema, ...], user_context: str
+        self,
+        binding: c.RequestBinding,
+        schemas: tuple[c.ToolSchema, ...],
+        user_context: str,
+        *,
+        evidence_enabled: bool = False,
     ) -> c.RequestHandle:
         session = self._session(binding.session)
         for identity in (binding.request_id, binding.attempt_id, binding.route_id):
@@ -444,7 +449,7 @@ class NativeCore:
             raise _error("native_session_mismatch")
         if session["value"]["blocked"]:
             raise _error("session_requires_reconciliation", "unknown")
-        if not isinstance(schemas, tuple) or not schemas:
+        if not isinstance(schemas, tuple) or not schemas or type(evidence_enabled) is not bool:
             raise _error("native_binding_mismatch")
         catalog = [_data(item) for item in schemas]
         _json_bounds(catalog, bytes_limit=self._s.limits.schema_bytes)
@@ -474,6 +479,7 @@ class NativeCore:
         value = {
             "handle": _data(handle),
             "schemas": catalog,
+            "evidence_enabled": evidence_enabled,
             "bindings": selected,
             "user": user,
             "cancelled": False,
@@ -556,6 +562,7 @@ class NativeCore:
             data = {
                 "capture": snapshot,
                 "capture_id": receipt.capture_id,
+                "publish_evidence": held["value"].get("evidence_enabled", False),
                 "invocation": None,
                 "claim": None,
                 "permit": None,
@@ -929,6 +936,17 @@ class NativeCore:
             and _hex(observer.acceptance_evidence_sha256)
         )
 
+    def observe_for_hook(
+        self, observation: c.NativeObservation, *, deadline: float | None, reserved_rpc: tuple | None
+    ) -> c.ObservationReceipt:
+        """Keep the complete audit receipt; disclose an ID only on an evidence-enabled request."""
+        receipt = self.observe(observation, deadline=deadline, reserved_rpc=reserved_rpc)
+        if receipt.citable and self._observer_accepted():
+            call = self._get("call", self._key(observation.call))
+            if call["value"].get("publish_evidence") is True:
+                return receipt
+        return dataclasses.replace(receipt, evidence_id=None, citable=False)
+
     def observe(
         self,
         observation: c.NativeObservation,
@@ -978,9 +996,31 @@ class NativeCore:
             )
         ):
             raise _error("invalid_native_observation", "unknown")
+        preview = observation.claude_capture
+        if preview is not None:
+            digest = preview.artifact_digest
+            if (
+                observation.source != "claude.PostToolUse"
+                or self._tools[data["capture"]["tool_name"]].native_name != "Bash"
+                or preview.cli_preview is not True
+                or observation.complete
+                or (
+                    digest is not None
+                    and (
+                        observation.finality != "terminal"
+                        or not _hex(digest.sha256)
+                        or type(digest.bytes) is not int
+                        or digest.bytes < 0
+                    )
+                )
+            ):
+                raise _error("invalid_native_observation", "unknown")
         _identifier(observation.event_id)
         snapshot = dataclasses.asdict(observation)
         del snapshot["captured"]
+        if preview is None:
+            # Keep legacy observations replayable against journaled records.
+            del snapshot["claude_capture"]
         # Keep an exact replay comparison without duplicating the captured bytes
         # in the journal. A retained certificate owns the only full output copy.
         audit = {
@@ -1119,44 +1159,67 @@ class NativeCore:
         self._commit(changes, deadline=deadline, reserved_rpc=reserved_rpc)
         return receipt
 
+    def _verified_evidence(self, row: dict, scope: str) -> dict:
+        if row["scope"] != scope:
+            raise _error("evidence_scope_mismatch")
+        evidence = row["value"]
+        if (
+            not evidence["receipt"]["citable"]
+            or not self._observer_accepted()
+            or self._get("call", evidence["call"])["state"] != "CERTIFIED"
+        ):
+            raise _error("evidence_unavailable")
+        try:
+            verify_plugin_certified(
+                evidence["result"],
+                self.signer.public_key_hex,
+                executor_id=self.signer.executor_id,
+                agent_id=self._s.agent_id,
+                council_id=self._s.council_id,
+                writ_id=evidence["writ_id"],
+            )
+        except EvidenceError as exc:
+            raise _error("evidence_integrity_failure") from exc
+        return evidence
+
     def _certificates(self, binding: c.SessionBinding, visible_ids: tuple[str, ...]) -> list[dict]:
         self._session(binding)
-        if len(visible_ids) > 20 or len(set(visible_ids)) != len(visible_ids):
+        if len(visible_ids) > MAX_CITATIONS or len(set(visible_ids)) != len(visible_ids):
             raise _error("invalid_evidence_selection")
-        result = []
-        for evidence_id in visible_ids:
-            row = self._get("evidence", evidence_id)
-            if row["scope"] != self._key(binding):
-                raise _error("evidence_scope_mismatch")
-            evidence = row["value"]
-            if (
-                not evidence["receipt"]["citable"]
-                or not self._observer_accepted()
-                or self._get("call", evidence["call"])["state"] != "CERTIFIED"
-            ):
-                raise _error("evidence_unavailable")
-            try:
-                verify_plugin_certified(
-                    evidence["result"],
-                    self.signer.public_key_hex,
-                    executor_id=self.signer.executor_id,
-                    agent_id=self._s.agent_id,
-                    council_id=self._s.council_id,
-                    writ_id=evidence["writ_id"],
-                )
-            except EvidenceError as exc:
-                raise _error("evidence_integrity_failure") from exc
-            result.append(evidence["result"])
+        scope = self._key(binding)
+        result = [
+            self._verified_evidence(self._get("evidence", evidence_id), scope)["result"]
+            for evidence_id in visible_ids
+        ]
         if len(canonical(result)) > self._s.store_limits.max_citation_bytes:
             raise _error("evidence_unavailable")
         return result
 
     def catalog(self, binding: c.SessionBinding, visible_ids: tuple[str, ...]) -> tuple[c.EvidenceEntry, ...]:
-        self._certificates(binding, visible_ids)
-        return tuple(
-            c.EvidenceEntry(**self._get("evidence", evidence_id)["value"]["entry"])
-            for evidence_id in visible_ids
-        )
+        """Suggest eligible visible observations. Authorization strictly rechecks the actual selection."""
+        if self._session(binding)["value"]["blocked"]:
+            raise _error("session_requires_reconciliation", "unknown")
+        if len(visible_ids) > MAX_CITATIONS:
+            raise _error("invalid_evidence_selection")
+        scope = self._key(binding)
+        entries = []
+        remaining = min(self._s.limits.feedback_bytes, self._s.limits.rpc_bytes)
+        for evidence_id in dict.fromkeys(visible_ids):
+            try:
+                row = self._get("evidence", evidence_id, required=False)
+                if row is None or row["scope"] != scope:
+                    continue
+                evidence = self._verified_evidence(row, scope)
+            except c.NativeError as exc:
+                if exc.code in ("native_state_expired", "evidence_unavailable"):
+                    continue
+                raise
+            entry = evidence["entry"]
+            size = len(canonical(entry)) + 1  # Includes its comma in the catalog array.
+            if size <= remaining:
+                entries.append(c.EvidenceEntry(**entry))
+                remaining -= size
+        return tuple(entries)
 
     def cancel_request(
         self, request: c.RequestHandle, reason: str, *, reserved_rpc: tuple | None = None

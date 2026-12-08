@@ -48,9 +48,15 @@ when the CLI is about to act.
 For example, when Claude Code is about to run `Bash`, its pre-tool hook presents the actual invocation
 to the broker. The broker matches the session, call ID, tool and arguments, asks the Council, verifies
 the writ, and issues a permit the hook must claim once. A denial or Council error produces no permit.
-After a successful claim, Claude dispatches the tool. A post-hook
-reports what the CLI observed, which the broker can sign. Independent confirmation of execution requires
+After a successful claim, Claude dispatches the tool. Its post-hook reports what the CLI observed.
+With evidence enabled and an accepted observer key, the hook returns a receipt ID for a citable
+success or failure. On a later turn, the model can select visible receipts through `nomos.evidence`.
+The broker verifies the selection and sends those signed observations to the Council. Independent confirmation of execution requires
 a separate trusted source. A native worker receiving an ordinary H3 call returns `unsupported_native_path`.
+
+Claude can supply an inline preview of large Bash output. An optional supervisor setting also
+includes the digest and size of the complete saved result file in the signed observation.
+[Configure Claude persisted-output evidence](docs/native-governance-integrator.md#claude-bash-persisted-output)
 
 The control branch applies only to the reviewed inventory. Tool names in the figure illustrate the protocol.
 The Codex profile supports reviewed MCP tools. An execution with no terminal report remains uncertain.

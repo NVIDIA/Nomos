@@ -637,6 +637,23 @@ async def test_native_mcp_status_observation(binding, is_error, outcome):
     assert observation["complete"] is False
 
 
+@pytest.mark.parametrize("failed", [False, True])
+async def test_citable_mcp_receipt_becomes_codex_context(binding, failed):
+    evidence_id = "ev_" + "8" * 32
+    receipt = {"evidence_id": evidence_id, "evidence_status": "plugin_certified", "citable": True}
+    broker = MutatingBroker(binding, "result.observe", lambda r: {"receipt": r["receipt"] | receipt})
+    await codex_pre(event(), binding, broker)
+    response = {"content": [{"type": "text", "text": "private tool content"}], "isError": failed}
+    result = await codex_post(event(True) | {"tool_response": response}, binding, broker)
+    assert (result.exit_code, result.stderr, result.decision) == (0, "", "observed")
+    assert json.loads(result.stdout) == {
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "additionalContext": "Nomos tool observation receipt: " + evidence_id,
+        }
+    }
+
+
 @pytest.mark.parametrize("status", ["not_executed", "unknown"])
 async def test_broker_correlation_refusal_keeps_execution_status(binding, status):
     from nemo_relay_nomos.native_contracts import NativeError

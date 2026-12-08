@@ -232,7 +232,8 @@ def test_main_missing_config_refuses_without_secret_echo(monkeypatch, capsys):
     assert "native" in capsys.readouterr().err.lower()
 
 
-async def test_all_rpc_methods_keep_one_authority_and_return_exact_wrappers(broker):
+@pytest.mark.parametrize("advertise", [None, False, True], ids=["legacy", "disabled", "enabled"])
+async def test_all_rpc_methods_keep_one_authority_and_return_exact_wrappers(broker, advertise):
     from nemo_relay_nomos.native_rpc import _record
 
     f, cfg = broker
@@ -264,7 +265,12 @@ async def test_all_rpc_methods_keep_one_authority_and_return_exact_wrappers(brok
         (
             await relay.call(
                 "request.open",
-                {"binding": _marshal(rb), "schemas": _marshal(offered), "user_context": "append marker"},
+                {
+                    "binding": _marshal(rb),
+                    "schemas": _marshal(offered),
+                    "user_context": "append marker",
+                    **({} if advertise is None else {"evidence_enabled": advertise}),
+                },
             )
         )["request"],
     )
@@ -309,9 +315,14 @@ async def test_all_rpc_methods_keep_one_authority_and_return_exact_wrappers(brok
             await native.call("result.observe", {**payload, "deadline": deadline})
         assert error.value.code == code and error.value.execution_status == "unknown"
     receipt = (await native.call("result.observe", {**payload, "deadline": f["now"][0] + 1}))["receipt"]
-    assert receipt["citable"] is True
+    stored = f["core"].observe(observation)
+    assert stored.citable and stored.evidence_id
+    assert receipt["evidence_status"] == "plugin_certified"
+    assert receipt["citable"] is (advertise is True)
+    assert receipt["evidence_id"] == (stored.evidence_id if advertise else None)
+    assert (await native.call("result.observe", payload))["receipt"] == receipt
     catalog = await relay.call(
-        "evidence.catalog", {"binding": _marshal(session), "visible_ids": [receipt["evidence_id"]]}
+        "evidence.catalog", {"binding": _marshal(session), "visible_ids": [stored.evidence_id]}
     )
     assert catalog["entries"][0]["outcome"] == "failure"
     assert await relay.call("request.cancel", {"request": _marshal(handle), "reason": "test complete"}) == {
@@ -820,8 +831,11 @@ async def test_terminal_rpc_capacity_survives_full_ordinary_replay_quota(broker,
     read = {"binding": _marshal(f["session"]), "visible_ids": []}
     for _ in range(64):
         reply = await raw_call(cfg, envelope("relay", "evidence.catalog", read))
-        if not reply["ok"]:
+        assert not reply["ok"]
+        if reply["error"]["code"] == "storage_quota_exceeded":
             break
+        # A catalog read while a claim is outstanding still consumes an ordinary replay fence.
+        assert reply["error"]["code"] == "session_requires_reconciliation"
     assert not reply["ok"] and reply["error"]["code"] == "storage_quota_exceeded"
     fresh = dataclasses.replace(other.binding, request_id="new-request", attempt_id="new-attempt")
     new_request = envelope(
@@ -919,3 +933,18 @@ async def test_terminal_rpc_capacity_survives_full_ordinary_replay_quota(broker,
     assert not (await raw_call(cfg, close_rpc))["ok"]
     tombstone = f["store"].native_get("rpc", key, now=f["now"][0])
     assert tombstone["critical"] and tombstone["expired"] and tombstone["value"] is None
+
+
+async def test_catalog_suggestions_fit_exact_response_frame_and_continue_after_large_entry(
+    broker, monkeypatch
+):
+    f, cfg = broker
+    ids = [f"ev_{i:032x}" for i in range(3)]
+    entries = tuple(
+        c.EvidenceEntry(eid, "toy", {"value": "a" * size}, "success", 1.0)
+        for eid, size in zip(ids, (600000, 600000, 8), strict=True)
+    )
+    monkeypatch.setattr(f["core"], "catalog", lambda binding, visible_ids: entries)
+    relay = BrokerClient(cfg.socket_path, "relay", cfg.role_credentials["relay"], f["activation"], cfg.limits)
+    result = await relay.call("evidence.catalog", {"binding": _marshal(f["session"]), "visible_ids": ids})
+    assert [entry["evidence_id"] for entry in result["entries"]] == [ids[0], ids[2]]

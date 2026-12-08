@@ -92,12 +92,21 @@ class Council:
 
 @pytest.fixture
 def fixture(request):
+    yield from native_case(getattr(request, "param", None))
+
+
+def native_case(option=None, *, harness="claude", schema=TOOL_SCHEMA):
+    """Build an isolated native activation around the harness's pinned provider tool definition."""
+    profile, version = {
+        "claude": ("native-claude-2.1.318-cooperative-v1", "2.1.318"),
+        "codex": ("native-codex-0.166-cooperative-v1", "0.166.0"),
+    }[harness]
     now = [1001.0]
-    overrides = request.param if hasattr(request, "param") and isinstance(request.param, dict) else {}
+    overrides = option if isinstance(option, dict) else {}
     limits = c.StoreLimits(certified_local_results=True, **overrides)
     store = EvidenceStore(("agent-test", "council-test", "broker-test"), limits)
     signer = PluginSigner(bytes.fromhex(SIGNING_KEY))
-    schema_digest = sha256_hex(canonical(TOOL_SCHEMA))
+    schema_digest = sha256_hex(canonical(schema))
     context = c.ExecutionContext(
         "/fixture/work", (), "05" * 32, False, "none", False, schema_digest, "00" * 32
     )
@@ -124,7 +133,7 @@ def fixture(request):
             acceptance_evidence_sha256="ef" * 32,
         ),
         limits,
-        "native-claude-2.1.318-cooperative-v1",
+        profile,
         True,
         (bindings[0].provider_name,),
         bindings,
@@ -132,18 +141,18 @@ def fixture(request):
         "00" * 32,
         "own-test-v1",
     )
-    if hasattr(request, "param") and isinstance(request.param, str):
-        if request.param == "short-trust":
+    if isinstance(option, str):
+        if option == "short-trust":
             settings = dataclasses.replace(
                 settings,
                 trust={**settings.trust, "valid_until": 1005.0},
                 observer_trust=dataclasses.replace(settings.observer_trust, valid_until=2000.0),
             )
-        elif request.param == "empty-executor-map":
+        elif option == "empty-executor-map":
             settings = dataclasses.replace(settings, trust={**settings.trust, "executors": {}})
         else:
             settings = dataclasses.replace(
-                settings, observer_trust=dataclasses.replace(settings.observer_trust, status=request.param)
+                settings, observer_trust=dataclasses.replace(settings.observer_trust, status=option)
             )
     council = Council()
     counter = itertools.count()
@@ -159,22 +168,24 @@ def fixture(request):
         "01" * 32,
         True,
     )
+    predicates = PREDICATES if harness == "claude" else {**PREDICATES, "failure_is_denial": "unsupported"}
     report = c.CapabilityReport(
-        "claude",
+        harness,
         settings.profile,
-        c.RuntimeManifest("/fixture/claude", "2.1.318", "02" * 32, "linux"),
+        c.RuntimeManifest(f"/fixture/{harness}", version, "02" * 32, "linux"),
         "01" * 32,
-        PREDICATES,
+        predicates,
         False,
-        ("final_input_binding", "protected_origin", "protected_signer"),
+        tuple(key for key, status in predicates.items() if status != "verified"),
         ("03" * 32,),
     )
     activation = core.open_activation(spec, report)
     session = core.bind_session(activation.activation_id, "native-session-test", "root", "route-test")
     request = core.open_request(
         c.RequestBinding(session, "request-test", "attempt-test", "route-test"),
-        (c.ToolSchema(bindings[0].provider_name, TOOL_SCHEMA, True),),
+        (c.ToolSchema(bindings[0].provider_name, schema, True),),
         "append marker",
+        evidence_enabled=True,
     )
     key = c.CallKey(request.binding, "response-test", "call-test-1")
     capture = c.CapturedCall(
@@ -505,6 +516,31 @@ def test_redaction_covers_values_keys_encodings_and_recursive_sensitive_fields(t
     assert decision["nested"]["WriT"] == "never-export"
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_hook_receipt_follows_request_policy_and_current_trust(fixture, enabled):
+    f = fixture
+    core = f["core"]
+    binding = dataclasses.replace(f["request"].binding, request_id="receipt-policy")
+    schema = c.ToolSchema(TOOL_NAME, TOOL_SCHEMA, True)
+    handle = core.open_request(binding, (schema,), "write marker", evidence_enabled=enabled)
+    capture = dataclasses.replace(
+        f["capture"],
+        request=handle,
+        key=dataclasses.replace(f["capture"].key, request=binding),
+        intent={**INTENT, "turn": handle.turn_token},
+    )
+    f["capture"] = capture
+    f["invocation"] = dataclasses.replace(f["invocation"], call=capture.key)
+    event = observed(f, await claimed(f))
+    reply = core.observe_for_hook(event, deadline=None, reserved_rpc=None)
+    audit = core.observe(event)
+    assert audit.citable and audit.evidence_id
+    assert reply == (audit if enabled else dataclasses.replace(audit, citable=False, evidence_id=None))
+    f["now"][0] = f["settings"].observer_trust.valid_until
+    replay = core.observe_for_hook(event, deadline=None, reserved_rpc=None)
+    assert replay == dataclasses.replace(audit, citable=False, evidence_id=None)
+
+
 async def claimed(f):
     f["core"].capture(f["capture"])
     decision = await f["core"].authorize(f["invocation"])
@@ -745,8 +781,10 @@ async def test_unknown_or_revoked_observer_is_never_citable(fixture):
     assert not receipt.citable
     assert receipt.evidence_status in ("unavailable", "signed_unaccepted")
     if receipt.evidence_id:
-        with pytest.raises(c.NativeError):
-            f["core"].catalog(f["session"], (receipt.evidence_id,))
+        assert f["core"].catalog(f["session"], (receipt.evidence_id,)) == ()
+        with pytest.raises(c.NativeError) as refused:
+            f["core"]._certificates(f["session"], (receipt.evidence_id,))
+        assert refused.value.code == "evidence_unavailable"
 
 
 async def test_changed_post_quarantines_prior_certificate_and_blocks_session(fixture):
@@ -1160,10 +1198,10 @@ async def test_current_pinned_trust_rechecked_for_existing_catalog_and_citation(
         assert len(f["core"].catalog(f["session"], ids)) == 1
         assert len(f["core"]._certificates(f["session"], ids)) == 1
     else:
-        for operation in (f["core"].catalog, f["core"]._certificates):
-            with pytest.raises(c.NativeError) as refused:
-                operation(f["session"], ids)
-            assert refused.value.code == "evidence_unavailable"
+        assert f["core"].catalog(f["session"], ids) == ()
+        with pytest.raises(c.NativeError) as refused:
+            f["core"]._certificates(f["session"], ids)
+        assert refused.value.code == "evidence_unavailable"
     # Unrelated work may still select no evidence; expiry never grants evidence.
     assert f["core"].catalog(f["session"], ()) == ()
 
@@ -1196,3 +1234,50 @@ async def test_invalid_evidence_before_claim_does_not_reserve_session(fixture):
     assert len(f["council"].calls) == 1
     assert f["council"].calls[0]["certified_evidence"] == []
     assert core.claim(authorized.permit_id, invocation).boundary == "prehook_claimed"
+
+
+async def test_ambient_catalog_filters_foreign_missing_repeated_and_expired_receipts(fixture):
+    f = fixture
+    core = f["core"]
+    receipt = core.observe(observed(f, await claimed(f)))
+    eid = receipt.evidence_id
+    missing = "ev_" + "f" * 32
+    assert [e.evidence_id for e in core.catalog(f["session"], (missing, eid, eid))] == [eid]
+    other_activation = core.open_activation(f["spec"], f["report"])
+    other = core.bind_session(other_activation.activation_id, "other-session", "root", "route-test")
+    assert core.catalog(other, (eid,)) == ()
+    with pytest.raises(c.NativeError) as refused:
+        core._certificates(other, (eid,))
+    assert refused.value.code == "evidence_scope_mismatch"
+    with pytest.raises(c.NativeError) as refused:
+        core.catalog(f["session"], (eid,) * 21)
+    assert refused.value.code == "invalid_evidence_selection"
+    row = core._get("evidence", eid)
+    core._commit([core._change("evidence", eid, row["scope"], row["value"], row["state"], row, f["now"][0])])
+    assert core.catalog(f["session"], (eid,)) == ()
+    with pytest.raises(c.NativeError) as refused:
+        core._certificates(f["session"], (eid,))
+    assert refused.value.code == "native_state_expired"
+
+
+async def test_ambient_entry_budget_does_not_change_explicit_selection_and_bad_signature_refuses(fixture):
+    f = fixture
+    core = f["core"]
+    receipt = core.observe(observed(f, await claimed(f)))
+    ids = (receipt.evidence_id,)
+    (entry,) = core.catalog(f["session"], ids)
+    size = len(canonical(dataclasses.asdict(entry))) + 1
+    for budget, expected in ((size - 1, ()), (size, (entry,))):
+        core._s = dataclasses.replace(
+            core._s, limits=dataclasses.replace(core._s.limits, feedback_bytes=budget)
+        )
+        assert core.catalog(f["session"], ids) == expected
+        assert len(core._certificates(f["session"], ids)) == 1
+    row = core._get("evidence", ids[0])
+    value = row["value"]
+    value["result"]["evidence"]["signature"] = "00" * 64
+    core._commit([core._change("evidence", ids[0], row["scope"], value, row["state"], row)])
+    for operation in (core.catalog, core._certificates):
+        with pytest.raises(c.NativeError) as refused:
+            operation(f["session"], ids)
+        assert refused.value.code == "evidence_integrity_failure"

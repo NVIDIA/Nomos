@@ -13,7 +13,7 @@ from enum import Enum
 from typing import Any, cast
 from weakref import WeakValueDictionary
 
-from .llm_request import render_message, transcript_ids
+from .llm_request import recent_evidence_ids, render_message
 from .native_codec import (
     ResponseCodec,
     array,
@@ -235,6 +235,7 @@ class NativeRelayAdapter:
                         "binding": _record(request.binding),
                         "schemas": [_record(s) for s in schemas],
                         "user_context": user_text,
+                        "evidence_enabled": self.policy.evidence_enabled,
                     },
                 ),
                 {"request"},
@@ -250,21 +251,25 @@ class NativeRelayAdapter:
             text = render_message(handle.turn_token, [])
             if self.policy.evidence_enabled:
                 messages = body.get("input" if request.api == "openai_responses" else "messages", [])
-                _, visible = transcript_ids(messages if isinstance(messages, list) else [])
-                catalog = _exact(
-                    await self.broker.call(
-                        "evidence.catalog",
-                        {
-                            "binding": _record(request.binding.session),
-                            "visible_ids": cast(Any, visible),
-                        },
-                    ),
-                    {"entries"},
-                )
+                visible = recent_evidence_ids(messages if isinstance(messages, list) else [messages])
+                payload = {"binding": _record(request.binding.session), "visible_ids": cast(Any, visible)}
+                # A real authenticated RPC includes credentials and binding data in its frame.
+                if hasattr(self.broker, "remaining_request_bytes"):
+                    while visible and self.broker.remaining_request_bytes("evidence.catalog", payload) < 0:
+                        visible.pop()
+                catalog = _exact(await self.broker.call("evidence.catalog", payload), {"entries"})
                 entries = array(catalog["entries"])
+                offered = set(visible)
                 for entry in entries:
                     _exact(entry, {"evidence_id", "tool_name", "arguments", "outcome", "created_at"})
-                text = render_message(handle.turn_token, entries)
+                    if (
+                        not isinstance(entry["evidence_id"], str)
+                        or entry["evidence_id"] not in offered
+                        or entry["outcome"] not in ("success", "failure")
+                    ):
+                        raise refuse("broker_protocol_error")
+                    offered.remove(entry["evidence_id"])
+                text = render_message(handle.turn_token, [{**e, "certified": True} for e in entries])
             self._check_route(handle)
             body["tools"] = cast(Any, tools)
             _instruct(body, request.api, text)

@@ -152,7 +152,8 @@ async def _dispatch(
         core.close_activation(**payload, reserved_rpc=reserved_rpc)
         return {"closed": True}
     if method == "request.open":
-        _keys(payload, ("binding", "schemas", "user_context"))
+        fields = ("binding", "schemas", "user_context")
+        _keys(payload, (*fields, "evidence_enabled") if "evidence_enabled" in payload else fields)
         binding = _record(c.RequestBinding, payload["binding"])
         _session_scope(binding.session, activation, epoch)
         if not isinstance(payload["schemas"], list) or not isinstance(payload["user_context"], str):
@@ -163,6 +164,7 @@ async def _dispatch(
                     binding,
                     tuple(_record(c.ToolSchema, item) for item in payload["schemas"]),
                     payload["user_context"],
+                    evidence_enabled=payload.get("evidence_enabled", False),
                 )
             )
         }
@@ -209,7 +211,11 @@ async def _dispatch(
         observation = _record(c.NativeObservation, payload["observation"])
         _session_scope(observation.native.session, activation, epoch)
         _session_scope(observation.call.request.session, activation, epoch)
-        return {"receipt": _marshal(core.observe(observation, deadline=deadline, reserved_rpc=reserved_rpc))}
+        return {
+            "receipt": _marshal(
+                core.observe_for_hook(observation, deadline=deadline, reserved_rpc=reserved_rpc)
+            )
+        }
     if method == "evidence.catalog":
         _keys(payload, ("binding", "visible_ids"))
         binding = _record(c.SessionBinding, payload["binding"])
@@ -330,6 +336,18 @@ async def _serve(
                     "result": result,
                     "error": None,
                 }
+                if method == "evidence.catalog":
+                    # Hints arrive newest first. Fit the actual reply including RPC overhead
+                    # and the aggregate JSON complexity limit before writing it to the client.
+                    entries = result["entries"]
+                    included: list = []
+                    result["entries"] = included
+                    for entry in entries:
+                        included.append(entry)
+                        try:
+                            _encode(response, config.limits)
+                        except c.NativeError:
+                            included.pop()
         except asyncio.CancelledError:
             raise
         except c.NativeError as exc:

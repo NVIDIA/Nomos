@@ -38,4 +38,20 @@ CLI reported afterward. In these tests the observer key had unverified trust, so
 remained `UNACCEPTED`. Codex 0.172.0 and Claude Code 2.1.333 could complete a model turn, but Nomos
 refused native activation for both with `unsupported_runtime_capability`.
 
+### Receipt discovery and selection
+
+A second container evaluation ran the pinned clients against a scripted model provider and a mock
+Council. With a registered observer, both CLIs returned the post-hook receipt to the next model
+request. A selected receipt reached the Council as a verifiable signed observation. The Council
+denied the follow-up and the tool ran only once. With unverified observer trust, the broker kept a
+signed audit record and neither CLI exposed a citable ID. In a separate Claude run, the model
+selected the older of two visible receipts and the Council received exactly that certificate.
+Claude also received guidance after a denial, revised the command, and cited the signed
+`PostToolUseFailure` observation when the revised command failed.
+
+The [wrapped workflow regression](../tests/test_wrapped_receipt_workflow.py) follows both selection
+and omission through each harness's hooks, Relay and the mock Council. The
+[broker tests](../tests/test_native_core.py) also cover stale receipts, changed trust, foreign
+sessions and invalid signatures.
+
 [Codex adapter tests](../tests/test_native_codex.py) · [Claude adapter tests](../tests/test_native_claude.py) · [Broker tests](../tests/test_native_core.py)

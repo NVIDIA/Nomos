@@ -1969,3 +1969,49 @@ async def test_failed_cancellation_blocks_provider_dispatch_for_other_admission(
     with pytest.raises(NativeError) as error:
         await (anext(result) if stream else result)
     assert error.value.code == "native_route_closed" and provider.calls == 0
+
+
+@pytest.mark.parametrize("invalid", ["", "foreign", "duplicate", "outcome"])
+async def test_catalog_pre_rpc_budget_and_certified_provider_instructions(invalid):
+    ids = [f"ev_{i:032x}" for i in range(30)]
+
+    class Catalog(Broker):
+        def remaining_request_bytes(self, method, payload):
+            assert method == "evidence.catalog"
+            return 2 - len(payload["visible_ids"])
+
+        async def call(self, method, payload):
+            if method != "evidence.catalog":
+                return await super().call(method, payload)
+            self.calls.append((method, deepcopy(payload)))
+            assert payload["visible_ids"] == [ids[0], ids[-1]]
+            entry = {
+                "evidence_id": ids[0],
+                "tool_name": "toy",
+                "arguments": {"value": "marker"},
+                "outcome": "success",
+                "created_at": 1.0,
+            }
+            if invalid == "foreign":
+                entry["evidence_id"] = ids[1]
+            if invalid == "outcome":
+                entry["outcome"] = "unknown"
+            return {"entries": [entry, entry] if invalid == "duplicate" else [entry]}
+
+    broker = Catalog()
+    relay = adapter(broker)
+    relay.policy = dataclasses.replace(relay.policy, evidence_enabled=True)
+    request = ModelRequest(
+        binding(),
+        "openai_chat",
+        {"messages": [{"role": "user", "content": " ".join([*ids, ids[0]])}], "tools": [tool()]},
+    )
+    if invalid:
+        with pytest.raises(NativeError) as refused:
+            await relay.augment(request)
+        assert refused.value.code == "broker_protocol_error"
+        assert broker.calls[-1][0] == "request.cancel"
+    else:
+        result = await relay.augment(request)
+        assert f"{ids[0]} | toy | success | certified |" in result.body["messages"][-1]["content"]
+        assert "plugin-signed" not in result.body["messages"][-1]["content"]

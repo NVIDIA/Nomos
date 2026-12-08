@@ -631,9 +631,13 @@ async def codex_post(
             receipt = _inner(await broker.call("result.observe", payload), "receipt", ObservationReceipt)
             if deadline is not None and time.time() >= deadline:
                 raise _error("native_readiness_unavailable")
-            if receipt.captured_sha256 != hashlib.sha256(captured).hexdigest():
-                raise _error("invalid_broker_reply")
-        return HookReply(0, "{}", "", "observed")
+        return HookReply.from_observation(
+            receipt,
+            captured,
+            event="PostToolUse",
+            terminal=record["finality"] == "terminal" and outcome in ("success", "failure"),
+            feedback_bytes=binding.limits.feedback_bytes,
+        )
     except Exception:
         return _deny(binding, post=True)
 

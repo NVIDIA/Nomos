@@ -197,6 +197,7 @@ def _record(cls: Any, value: Any) -> Any:
         if "captured" in value or "captured_base64" not in value:
             raise _refuse()
         value["captured"] = value.pop("captured_base64")
+        value.setdefault("claude_capture", None)
     expected = {field.name for field in dataclasses.fields(cls)}
     if cls in (c.NativeSettings, c.RelayPolicy) and "excluded_offers" not in value:
         value["excluded_offers"] = []

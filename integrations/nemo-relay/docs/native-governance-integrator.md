@@ -85,6 +85,46 @@ binding-evidence record identifies the reviewed SDK, gateway and configuration p
 stream and adverse canary evidence and security acceptance. The worker writes the registration
 record only after the SDK registrations return.
 
+## Claude Bash persisted output
+
+Claude's `PostToolUse` and `PostToolUseFailure` hooks accept up to 1 MiB of UTF-8 JSON on stdin.
+The pre-hook and operator-file limit is 64 KiB. The adapter validates the complete event,
+matches the claim and classifies the outcome before retaining a UTF-8 prefix of the result.
+The prefix fits both the configured observation limit and the authenticated broker request,
+including metadata and base64 encoding. An invalid or oversized event leaves the claim unresolved.
+
+In a signed observation, `claude_capture.cli_preview` identifies Bash output that Claude
+persisted and returned as a preview. Separately, `truncated` records whether Nomos shortened
+the hook result further. `captured_sha256` covers the exact retained bytes. A truncated JSON
+excerpt can end in the middle of a JSON value.
+
+By default the Claude hook observes the inline result. For large Bash output, Claude Code can
+provide a preview and save the output in a local file. If evidence policy needs a digest of
+that file, the supervisor can add the following optional member to `launch_spec.config.content`
+before calculating the effective configuration digest. Set `root` to the private directory
+used for this session's saved tool results. Its owner-only directory can be the root itself or
+an ancestor. The hook process must own that directory and each intervening directory down to
+the file. Those directories must exclude group and other writes. This accommodates the CLI creating
+`tool-results` with mode `0755` inside private session storage.
+
+```json
+{
+  "persisted_artifact": {
+    "root": "/run/nomos/claude/session-42/tool-results",
+    "max_bytes": 1048576
+  }
+}
+```
+
+With this option enabled, a terminal Bash result that supplies `persistedOutputPath` and
+`persistedOutputSize` can carry the byte count and SHA-256 of the saved artifact in its
+signed observation. `max_bytes` defaults to 8 MiB and can be lowered. The hook streams an
+owned, regular, single-link file beneath the configured directory and checks that its size
+matches the reported size and it stayed stable while being read. A missing, inaccessible,
+oversized or changed file yields no artifact digest. The signed inline excerpt remains
+available under the usual evidence policy. The artifact digest describes the saved file.
+It does not establish the completeness of the original command's output.
+
 ## Prepare and launch a test session
 
 Set `NATIVE_MANIFEST` to the absolute path of `native-manifest.json` in the session's private
@@ -151,6 +191,22 @@ blocked. The journal retains the capture's SHA-256, byte length and hook metadat
 result exceeds the output, result or citation limit, its receipt has no evidence ID. A verified
 terminal outcome can still release its session. An interrupted or unknown outcome keeps it blocked.
 
-A successful post-hook writes `{}` to stdout. Autonomous first use of a native evidence ID requires an independent,
-permitted way to expose it to the model. The broker limits retained state and returned outputs.
-Council SDK response materialization happens before the broker can apply its size bound.
+### How the model discovers and cites observations
+
+Deploy the worker, broker and hook adapters from the same plugin build. With
+`relay_policy.evidence_enabled` enabled, the broker can return a receipt ID for a terminal success
+or failure signed by a currently accepted observer. The post-hook includes that ID in the CLI's
+`hookSpecificOutput.additionalContext` when the feedback fits. Other successful reports return
+`{}`. The broker keeps the audit record independently of what the hook can publish.
+
+On the next model request, the worker looks for the 20 most recently mentioned distinct receipt
+IDs in the transcript. The broker filters them to certified observations from the active session,
+within its display budget. The catalog shows the ID, tool, bounded arguments and outcome. The
+model can leave `nomos.evidence` empty or select IDs for its next guarded call. The broker
+checks the entire selection again, including scope, signature, current trust and the combined
+citation size, before sending the selected signed results to the Council as `certified_evidence`.
+A stale hint can disappear from the catalog. Explicitly citing it refuses the call.
+
+A missing post-hook supplies no receipt. A CLI or provider that omits the hook context from later
+requests can leave the model without a discoverable ID. Council SDK response materialization
+happens before the broker can apply its size bound.

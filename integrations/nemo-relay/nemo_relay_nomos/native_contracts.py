@@ -10,6 +10,9 @@ Existing storage limits retain their original settings.Limits type identity.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -306,6 +309,18 @@ class ClaimReceipt:
 
 
 @dataclass(frozen=True)
+class PersistedArtifactDigest:
+    sha256: str
+    bytes: int
+
+
+@dataclass(frozen=True)
+class ClaudeCapture:
+    cli_preview: bool
+    artifact_digest: PersistedArtifactDigest | None
+
+
+@dataclass(frozen=True)
 class NativeObservation:
     call: CallKey
     native: NativeKey
@@ -320,6 +335,7 @@ class NativeObservation:
     original_bytes: int | None
     finality: Literal["terminal", "launch", "unknown"]
     executed_arguments_sha256: str | None
+    claude_capture: ClaudeCapture | None = None
 
 
 @dataclass(frozen=True)
@@ -424,6 +440,41 @@ class HookReply:
     stdout: str
     stderr: str
     decision: Literal["deny", "allow", "observed"]
+
+    @classmethod
+    def from_observation(
+        cls,
+        receipt: ObservationReceipt,
+        captured: bytes,
+        *,
+        event: Literal["PostToolUse", "PostToolUseFailure"],
+        terminal: bool,
+        feedback_bytes: int,
+    ) -> HookReply:
+        """Expose only a verified, citable terminal receipt to the next model turn."""
+        if receipt.captured_sha256 != hashlib.sha256(captured).hexdigest():
+            raise ValueError("Observation digest mismatch")
+        if receipt.citable:
+            evidence_id = receipt.evidence_id
+            if (
+                not terminal
+                or receipt.evidence_status != "plugin_certified"
+                or evidence_id is None
+                or re.fullmatch(r"ev_[0-9a-f]{32}", evidence_id) is None
+            ):
+                raise ValueError("Invalid citable observation receipt")
+            output = json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": event,
+                        "additionalContext": "Nomos tool observation receipt: " + evidence_id,
+                    }
+                },
+                separators=(",", ":"),
+            )
+            if len(output) <= feedback_bytes:  # The fixed message and validated ID are ASCII.
+                return cls(0, output, "", "observed")
+        return cls(0, "{}", "", "observed")
 
 
 @dataclass(frozen=True)

@@ -448,6 +448,31 @@ async def test_duplicate_binding_rejected(binding, event):
     ).decision == "deny"
 
 
+@pytest.mark.parametrize("kind", ["PostToolUse", "PostToolUseFailure"])
+async def test_citable_terminal_receipt_becomes_claude_context(binding, event, kind):
+    evidence_id = "ev_" + "9" * 32
+    receipt = {"evidence_id": evidence_id, "evidence_status": "plugin_certified", "citable": True}
+    broker = AlterBroker(binding, "result.observe", lambda r: {"receipt": r["receipt"] | receipt})
+    await claude_pre(event, binding, broker)
+    if kind == "PostToolUse":
+        result = await claude_post(
+            {**event, "hook_event_name": kind, "tool_response": {"ok": True}}, binding, broker
+        )
+    else:
+        result = await claude_failure(
+            {**event, "hook_event_name": kind, "error": "private tool error", "is_interrupt": False},
+            binding,
+            broker,
+        )
+    assert (result.exit_code, result.stderr, result.decision) == (0, "", "observed")
+    assert json.loads(result.stdout) == {
+        "hookSpecificOutput": {
+            "hookEventName": kind,
+            "additionalContext": "Nomos tool observation receipt: " + evidence_id,
+        }
+    }
+
+
 async def test_post_broker_failure_and_tampered_receipt(binding, event):
     for alter in (
         lambda r: {"receipt": {**r["receipt"], "captured_sha256": "0" * 64}},
@@ -1635,3 +1660,25 @@ def test_main_terminal_receipt_wait_ends_at_readiness_deadline(operator_case, mo
     assert claude_main([command, "--manifest", case["manifest"]]) == 2
     assert submitted == [1000.05] and cancelled == [True]
     assert capsys.readouterr().err.strip() == "Nomos could not confirm the tool outcome."
+
+
+def test_artifact_policy_is_validated_during_configuration(launch):
+    accepted = mutate_config(launch, {"persisted_artifact": {"root": "/private/session"}})
+    assert claude_configuration(accepted).files
+    invalid = mutate_config(launch, {"persisted_artifact": {"root": "relative"}})
+    with pytest.raises(ValueError):
+        claude_configuration(invalid)
+
+
+async def test_no_room_for_capture_keeps_claim_unresolved(binding, event):
+    class NoSpace(Broker):
+        def remaining_request_bytes(self, method, payload):
+            return 3
+
+    broker = NoSpace(binding)
+    assert (await claude_pre(event, binding, broker)).decision == "allow"
+    reply = await claude_post(
+        {**event, "hook_event_name": "PostToolUse", "tool_response": "é"}, binding, broker
+    )
+    assert reply.exit_code == 2
+    assert all(method != "result.observe" for method, _ in broker.calls)

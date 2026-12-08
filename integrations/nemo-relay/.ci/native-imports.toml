@@ -4,10 +4,11 @@
 # Allowed direct imports within nemo_relay_nomos. Cycles are rejected.
 [dependencies]
 __init__ = ["plugin"]
+claude_artifact = []
 langchain_result = ["wire"]
 llm_request = []
 native_broker = ["native_contracts", "native_core", "native_rpc", "nomos_client", "repository", "settings", "signing", "values"]
-native_claude = ["native_contracts", "native_rpc", "values"]
+native_claude = ["claude_artifact", "native_contracts", "native_rpc", "values"]
 native_codec = ["llm_request", "native_contracts", "tool_call", "wire"]
 native_codex = ["native_contracts", "native_rpc", "values"]
 native_contracts = ["settings", "values"]

@@ -305,3 +305,14 @@ The accepted domain keeps the existing `nomos-json-v1` bytes and digest format.
 **Pinned by:** `tests/test_review_regressions.py::test_integer_digit_boundary`,
 `test_oversized_nested_integer_is_refused_before_authorization`, and
 `test_invalid_changed_held_arguments_are_refused`.
+
+## Wrapped CLIs can carry citable observation IDs across tool calls (2026-12-03)
+
+Claude Code 2.1.318 and Codex CLI 0.166.0 both delivered a post-hook receipt ID to the next
+model request in the [container evaluation](native-testing.md#receipt-discovery-and-selection).
+This lets the model choose a prior observation without reading broker state. The hook publishes
+an opaque ID. The broker supplies the original signed result after validating the selection.
+When observer trust was unverified, the hook returned no ID and the Council received no citation.
+
+**Pinned by** the [wrapped receipt workflow test](../tests/test_wrapped_receipt_workflow.py) and the
+[Claude](../tests/test_native_claude.py) and [Codex](../tests/test_native_codex.py) adapter tests.

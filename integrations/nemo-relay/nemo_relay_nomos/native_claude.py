@@ -31,6 +31,7 @@ from typing import Any, Literal, Union, cast, get_args, get_origin, get_type_hin
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+from .claude_artifact import ArtifactPolicy, artifact_digest
 from .native_contracts import (
     BrokerPort,
     CallKey,
@@ -48,6 +49,7 @@ from .native_contracts import (
     NativeKey,
     NativeLimits,
     NativeToolBinding,
+    ObservationReceipt,
     RequestBinding,
     RuntimeManifest,
     SessionBinding,
@@ -55,6 +57,8 @@ from .native_contracts import (
 from .native_rpc import BrokerClient, require_native_host
 from .values import resolve
 
+_CONTROL_BYTES = 65536
+_POST_EVENT_BYTES = 1024 * 1024
 _PROFILE = "native-claude-2.1.318-cooperative-v1"
 _UNAVAILABLE = "Nomos governance unavailable; action denied."
 _UNCONFIRMED = "Nomos could not confirm the tool outcome."
@@ -87,18 +91,19 @@ def _wire(record: Any) -> JsonObject:
     return json.loads(_json(asdict(record)))
 
 
-def _check_json(value: Any, *, budget: int) -> None:
+def _check_json(value: Any, *, budget: int, post_event: bool = False) -> None:
     nodes = 0
+    text_bytes = 0
 
     def visit(item: Any, depth: int) -> None:
-        nonlocal nodes
+        nonlocal nodes, text_bytes
         nodes += 1
         if depth > 32 or nodes > 10000:
             raise _invalid()
         if item is None or type(item) is bool:
             return
         if type(item) is str:
-            item.encode("utf-8", "strict")
+            text_bytes += len(item.encode("utf-8", "strict"))
             return
         if type(item) is int and -(10**640) < item < 10**640:
             return
@@ -110,13 +115,16 @@ def _check_json(value: Any, *, budget: int) -> None:
             return
         if isinstance(item, dict) and len(item) <= 1024 and all(type(k) is str for k in item):
             for key, child in item.items():
-                key.encode("utf-8", "strict")
+                text_bytes += len(key.encode("utf-8", "strict"))
                 visit(child, depth + 1)
             return
         raise _invalid()
 
     visit(value, 0)
-    if len(_json(value).encode()) > budget:
+    # Command stdin is bounded before parsing. Bound decoded text for direct
+    # Python callers too, without charging a post event for JSON escape expansion.
+    size = text_bytes if post_event else len(_json(value).encode())
+    if size > budget:
         raise _invalid()
 
 
@@ -236,7 +244,10 @@ def _binding_check(binding: HookBinding) -> None:
 
 def _event(event: JsonObject, binding: HookBinding, kind: str) -> NativeToolBinding:
     _binding_check(binding)
-    _check_json(event, budget=binding.limits.rpc_bytes)
+    post_event = kind in ("PostToolUse", "PostToolUseFailure")
+    _check_json(
+        event, budget=_POST_EVENT_BYTES if post_event else binding.limits.rpc_bytes, post_event=post_event
+    )
     required = {"hook_event_name", "session_id", "cwd", "tool_name", "tool_input", "tool_use_id"}
     extra = {
         "agent_id",
@@ -479,9 +490,12 @@ async def _observe(
     *,
     failure: bool,
     readiness_expires_at: float | None = None,
+    artifact_policy: ArtifactPolicy | None = None,
 ) -> HookReply:
     try:
-        kind = "PostToolUseFailure" if failure else "PostToolUse"
+        kind: Literal["PostToolUseFailure", "PostToolUse"] = (
+            "PostToolUseFailure" if failure else "PostToolUse"
+        )
         _event(event, binding, kind)
         resolved = await _resolve(event, binding, broker)
         if resolved.native is None or resolved.claim_id is None:
@@ -491,9 +505,6 @@ async def _observe(
             if failure
             else event["tool_response"]
         )
-        captured = _json(value).encode()
-        truncated = len(captured) > binding.limits.observation_bytes
-        captured = captured[: binding.limits.observation_bytes]
         source = "claude." + kind
         outcome = ("cancelled" if event["is_interrupt"] else "failure") if failure else "success"
         if not failure and type(value) is dict:
@@ -525,42 +536,69 @@ async def _observe(
             "source": source,
             "outcome": outcome,
             "representation": "hook_json",
-            "captured_base64": base64.b64encode(captured).decode(),
+            "captured_base64": "",
             "complete": False,
-            "truncated": truncated,
+            "truncated": False,
             "original_bytes": None,
             "finality": finality,
             "executed_arguments_sha256": None,
         }
+        if (
+            not failure
+            and event["tool_name"] == "Bash"
+            and isinstance(value, dict)
+            and isinstance(value.get("persistedOutputPath"), str)
+            and value["persistedOutputPath"]
+        ):
+            digest = artifact_digest(value, artifact_policy) if finality == "terminal" else None
+            observation["claude_capture"] = {
+                "cli_preview": True,
+                "artifact_digest": dict(digest) if digest is not None else None,
+            }
         payload: JsonObject = {"observation": observation}
         if readiness_expires_at is not None:
             if time.time() >= readiness_expires_at:
                 raise _invalid()
             payload["deadline"] = readiness_expires_at
-        result = _object(await _rpc(broker, binding, "result.observe", payload), "receipt")
-        receipt = _object(
-            result["receipt"], "observation_id evidence_id evidence_status captured_sha256 citable"
-        )
-        _text(receipt["observation_id"])
-        if receipt["evidence_id"] is not None:
-            _text(receipt["evidence_id"])
-        if (
-            receipt["captured_sha256"] != hashlib.sha256(captured).hexdigest()
-            or type(receipt["citable"]) is not bool
-            or receipt["evidence_status"]
-            not in ("signed_unaccepted", "plugin_certified", "unavailable", "quarantined")
-            or receipt["citable"]
-            and (receipt["evidence_status"] != "plugin_certified" or receipt["evidence_id"] is None)
-        ):
+        # Reserve the complete authenticated frame before adding base64 output.
+        # The initial false spelling also covers the shorter true spelling.
+        if hasattr(broker, "remaining_request_bytes"):
+            remaining = broker.remaining_request_bytes("result.observe", payload)
+        else:
+            remaining = binding.limits.rpc_bytes - len(_json(payload, ensure_ascii=False).encode())
+        maximum = min(binding.limits.observation_bytes, 3 * (remaining // 4))
+        if maximum <= 0:
             raise _invalid()
-        return HookReply(0, "{}", "", "observed")
+        captured = _json(value, ensure_ascii=False).encode()
+        if len(captured) > maximum:
+            observation["truncated"] = True
+            captured = captured[:maximum].decode("utf-8", errors="ignore").encode()
+        observation["captured_base64"] = base64.b64encode(captured).decode()
+        result = _object(await _rpc(broker, binding, "result.observe", payload), "receipt")
+        receipt: ObservationReceipt = _construct(ObservationReceipt, result["receipt"])
+        _text(receipt.observation_id)
+        if receipt.evidence_id is not None:
+            _text(receipt.evidence_id)
+        return HookReply.from_observation(
+            receipt,
+            captured,
+            event=kind,
+            terminal=finality == "terminal",
+            feedback_bytes=binding.limits.feedback_bytes,
+        )
     except Exception:
         return _deny(binding, post=True)
 
 
-async def claude_post(event: JsonObject, binding: HookBinding, broker: BrokerPort) -> HookReply:
+async def claude_post(
+    event: JsonObject,
+    binding: HookBinding,
+    broker: BrokerPort,
+    *,
+    artifact_policy: ArtifactPolicy | None = None,
+) -> HookReply:
     """Submit a bounded observation of the claimed foreground tool result."""
-    return await _observe(event, binding, broker, failure=False)
+    return await _observe(event, binding, broker, failure=False, artifact_policy=artifact_policy)
 
 
 async def claude_failure(event: JsonObject, binding: HookBinding, broker: BrokerPort) -> HookReply:
@@ -630,8 +668,13 @@ def claude_capabilities(
     _check_json(config.content, budget=1048576)
     content = _object(
         config.content,
-        "profile acknowledge_cooperative_limits runtime_sha256 hook_timeout_seconds synchronous on_failure tool_bindings unsupported_reachable relay_gateway_url relay_registration_digest native_settings",
+        "profile acknowledge_cooperative_limits runtime_sha256 hook_timeout_seconds synchronous on_failure tool_bindings unsupported_reachable relay_gateway_url relay_registration_digest native_settings"
+        + (" persisted_artifact" if "persisted_artifact" in config.content else ""),
     )
+    try:
+        ArtifactPolicy.from_config(content.get("persisted_artifact"))
+    except ValueError as exc:
+        raise _invalid() from exc
     _digest(content["runtime_sha256"])
     _digest(content["relay_registration_digest"])
     if (
@@ -972,11 +1015,12 @@ def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return value
 
 
-def _strict_json(raw: bytes) -> JsonObject:
-    if not raw or len(raw) > 65536:
+def _strict_json(raw: bytes, *, post_event: bool = False) -> JsonObject:
+    budget = _POST_EVENT_BYTES if post_event else _CONTROL_BYTES
+    if not raw or len(raw) > budget:
         raise _invalid()
     value = json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_pairs)
-    _check_json(value, budget=65536)
+    _check_json(value, budget=budget, post_event=post_event)
     if type(value) is not dict:
         raise _invalid()
     return value
@@ -1210,7 +1254,9 @@ def claude_main(argv: Sequence[str] | None = None) -> int:
             raise _invalid()
         client = BrokerClient(str(endpoint), "native", credential, spec.activation, spec.binding.limits)
         if command in ("pre", "post", "failure"):
-            event = _strict_json(sys.stdin.buffer.read(65537))
+            post_event = command in ("post", "failure")
+            budget = _POST_EVENT_BYTES if post_event else _CONTROL_BYTES
+            event = _strict_json(sys.stdin.buffer.read(budget + 1), post_event=post_event)
             if command == "pre":
                 reply = asyncio.run(claude_pre(event, spec.binding, client))
             else:
@@ -1223,6 +1269,9 @@ def claude_main(argv: Sequence[str] | None = None) -> int:
                             client,
                             failure=command == "failure",
                             readiness_expires_at=expires_at,
+                            artifact_policy=ArtifactPolicy.from_config(
+                                spec.config.content.get("persisted_artifact")
+                            ),
                         ),
                         timeout=max(0.0, expires_at - time.time()),
                     )
