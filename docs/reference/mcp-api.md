@@ -54,8 +54,19 @@ async with streamablehttp_client(
 | `council_set_council_enabled` | Enable or disable a dynamic council | `management_token`, `council_id`, `enabled` |
 | `council_validate_catalog` | Validate the catalog and referenced profiles | optional `management_token` |
 
-Intent and Writ status reads require a Council member's agent token. Status for
-a foreign intent or Writ is returned as missing. The shared MCP proxy bearer
+Intent status, Writ status and pending approvals require a valid agent token and
+membership in the selected Council. `require_council_membership: false` allows
+nonmembers to submit petitions. A nonmember can therefore submit an intent
+successfully and still receive an authentication error when polling its status.
+If an agent needs to poll, an operator can grant it membership before submission
+or while its intent is pending:
+
+```sh
+python scripts/agent_accounts.py grant-council "$AGENT_ID" "$COUNCIL_ID"
+```
+
+Once enrolled, the agent can poll its existing intent using the same token.
+Status for another agent's intent or Writ is returned as missing. The shared MCP proxy bearer
 only controls access to the transport. Raw ledger reads require the separate
 operator-provisioned `COUNCIL_LEDGER_READ_TOKEN`. Send it as `ledger_read_token`
 over an authorized ledger reader connection. That credential can read the raw

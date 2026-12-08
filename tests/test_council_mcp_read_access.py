@@ -155,6 +155,25 @@ async def test_registered_status_uses_authenticated_owner_and_hides_foreign_exis
 
 
 @pytest.mark.asyncio
+async def test_petition_only_owner_can_poll_existing_intent_after_enrollment(registered_reads):
+    service, _ = registered_reads
+    intent = _pending(OTHER_OWNER)
+    service.council._workflows[intent.intent_id] = intent
+    owner, error = await service._resolve_request_agent(OTHER_OWNER, OUTSIDER_TOKEN)
+    assert owner is not None and error is None
+    query = IntentStatusInput(
+        council_id=COUNCIL_ID, intent_id=intent.intent_id, auth_token=OUTSIDER_TOKEN
+    )
+
+    async with plugin.council_check_status(plugin.CheckStatusConfig(), None) as call:
+        before = json.loads(await call(query))
+        assert not before["found"] and before["error"]
+        owner.councils.add(COUNCIL_ID)
+        after = json.loads(await call(query))
+        assert after["found"] and after["intent_id"] == intent.intent_id
+
+
+@pytest.mark.asyncio
 async def test_registered_pending_filters_durable_before_limit_and_scopes_local_merge(
     registered_reads,
 ):
