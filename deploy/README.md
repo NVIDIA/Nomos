@@ -169,8 +169,8 @@ steps for Kind, see
   signature fails against those keys is shown as broken, so after a Vault transit key
   rotation keep the previous versions' public keys in the list alongside the current one;
   otherwise every entry signed before the rotation reads as tampered. If the variable is set
-  but none of its entries loads, the monitor refuses to start rather than serve unverified
-  entries under a verifying configuration. Vault-backed Compose service mode defaults to
+  but none of its entries loads, ledger reads return HTTP 503. Monitor retries key loading on
+  the next ledger read. The MCP proxy can serve requests while Council exports the key. Vault-backed Compose service mode defaults to
   hash and link checks until keys are provisioned. Local-signer Compose defaults to its
   exported key file. An explicit empty value selects hash and link checks in either mode.
   API-mode full validation allows one history walk per Monitor process, with a 15-second

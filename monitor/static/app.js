@@ -809,9 +809,10 @@ async function loadLedgerDetail(key) {
   if (!key) return;
   if (key === renderedLedgerDetailKey || key === loadingLedgerDetailKey) return;
   loadingLedgerDetailKey = key;
-  const [chainId, sequence] = key.split("::");
+  const [chainId, sequence, contentHash] = JSON.parse(key);
   try {
-    const detail = await fetchJson(`/api/ledger/${encodeURIComponent(chainId)}/${encodeURIComponent(sequence)}`);
+    const params = new URLSearchParams({ content_hash: contentHash });
+    const detail = await fetchJson(`/api/ledger/${encodeURIComponent(chainId)}/${encodeURIComponent(sequence)}?${params}`);
     if (selectedLedgerKey === key) {
       renderLedgerDetail(detail);
       renderedLedgerDetailKey = key;
@@ -850,7 +851,7 @@ function renderLedgerDetail(entry) {
         <div class="ledger-detail-title">${escapeHtml(entry.entry_type || "ledger entry")} #${entry.sequence}</div>
         <div class="ledger-detail-sub">${escapeHtml(entry.chain_id || "")}</div>
       </div>
-      <span class="ledger-chip ${integrity ? "valid" : "broken"}">${integrity ? "valid chain" : "broken chain"}</span>
+      <span class="ledger-chip ${integrity ? "valid" : "broken"}">${integrity ? "entry checks passed" : "entry checks failed"}</span>
     </div>
     <div class="ledger-facts">
       ${ledgerFact("Timestamp", formatLedgerTime(entry.timestamp))}
@@ -887,7 +888,7 @@ function hashBlock(label, value, ok) {
 }
 
 function ledgerKey(entry) {
-  return `${entry.chain_id}::${entry.sequence}`;
+  return JSON.stringify([entry.chain_id, entry.sequence, entry.content_hash]);
 }
 
 function ledgerSearchText(entry) {

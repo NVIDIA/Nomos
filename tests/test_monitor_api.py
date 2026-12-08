@@ -529,7 +529,13 @@ async def test_ledger_api_lists_chains_and_entries(upstream_app, monkeypatch, tm
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
         listing = await client.get("/api/ledger")
-        detail = await client.get("/api/ledger/ledger-council-test/1")
+        detail = await client.get(
+            "/api/ledger/ledger-council-test/1", params={"content_hash": submitted["content_hash"]}
+        )
+        changed = await client.get(
+            "/api/ledger/ledger-council-test/1", params={"content_hash": genesis["content_hash"]}
+        )
+        assert changed.status_code == 409
 
     assert listing.status_code == 200
     payload = listing.json()
@@ -626,7 +632,13 @@ async def test_ledger_api_source_verifies_signatures_with_trusted_keys(monkeypat
     async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
         listing = await client.get("/api/ledger")
         forged = await client.get("/api/ledger/ledger-council-test/1")
-        genuine = await client.get("/api/ledger/ledger-council-test/0")
+        genuine = await client.get(
+            "/api/ledger/ledger-council-test/0", params={"content_hash": entries[0]["content_hash"]}
+        )
+        different = await client.get(
+            "/api/ledger/ledger-council-test/0", params={"content_hash": entries[1]["content_hash"]}
+        )
+        assert different.status_code == 409
         broken_only = await client.get("/api/ledger", params={"integrity": "broken"})
 
     assert listing.status_code == 200
@@ -889,22 +901,55 @@ async def test_ledger_api_full_validation_marks_a_clean_chain_verified(monkeypat
     assert chain["signatures_verified"] is True
 
 
-def test_monitor_refuses_unusable_ledger_public_keys(monkeypatch, tmp_path):
-    """A configured key list that yields no key must not silently fall back to
-    hash-only checking."""
+@pytest.mark.asyncio
+async def test_unavailable_key_blocks_ledger_until_export_and_keeps_proxy_online(
+    upstream_app, monkeypatch, tmp_path
+):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
     from monitor.server.main import build_app
 
     monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
-    missing = tmp_path / "council.pub"
-    monkeypatch.setenv("MONITOR_LEDGER_PUBLIC_KEYS", f"{missing},hex:not-hex")
-
-    with pytest.raises(DeploymentPreflightError) as exc:
-        build_app(
-            upstream_url="http://upstream/mcp",
-            upstream_health_url="http://upstream/healthz",
+    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "proxy-test")
+    key_path = tmp_path / "council.pub"
+    monkeypatch.setenv("MONITOR_LEDGER_PUBLIC_KEYS", str(key_path))
+    monkeypatch.setenv("MONITOR_LEDGER_PATHS", str(tmp_path / "ledger.jsonl"))
+    app = build_app(
+        upstream_url="http://upstream/mcp", upstream_transport=httpx.ASGITransport(app=upstream_app)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://monitor"
+    ) as client:
+        for path in ("/api/ledger", "/api/ledger/chain/0"):
+            assert (await client.get(path)).status_code == 503
+        proxied = await client.post(
+            "/mcp", json={"hello": "proxy"}, headers={"Authorization": "Bearer proxy-test"}
         )
-    assert "MONITOR_LEDGER_PUBLIC_KEYS" in str(exc.value)
-    assert str(missing) in str(exc.value) and "hex:not-hex" in str(exc.value)
+        assert proxied.json() == {"echo": {"hello": "proxy"}}
+        key_path.write_text(Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex())
+        assert (await client.get("/api/ledger")).status_code == 200
+        assert len(app.state.ledger_public_keys) == 1
+
+
+def test_full_file_page_uses_verified_snapshot(tmp_path, monkeypatch):
+    from monitor.server import ledger
+
+    path = tmp_path / "ledger.jsonl"
+    entries = [_ledger_entry(0, {"chain_id": "local"}, None)]
+    entries.append(_ledger_entry(1, {"intent_id": "original"}, entries[0]["content_hash"]))
+    path.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+    load_chain = ledger._load_chain
+
+    def load_and_rotate(*args):
+        snapshot = load_chain(*args)
+        changed = _ledger_entry(1, {"intent_id": "replacement"}, entries[0]["content_hash"])
+        path.write_text("".join(json.dumps(entry) + "\n" for entry in [entries[0], changed]))
+        return snapshot
+
+    monkeypatch.setattr(ledger, "_load_chain", load_and_rotate)
+    result = ledger.load_ledger_page(patterns=[str(path)], validate=True, query="original", limit=1)
+    assert result["chains"][0]["fully_validated"]
+    assert [row["content_hash"] for row in result["entries"]] == [entries[1]["content_hash"]]
 
 
 def test_dashboard_script_treats_failed_signature_as_broken():
@@ -912,6 +957,9 @@ def test_dashboard_script_treats_failed_signature_as_broken():
     from monitor.server.main import STATIC_DIR
 
     script = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    assert "content_hash: contentHash" in script
+    assert "JSON.stringify([entry.chain_id, entry.sequence, entry.content_hash])" in script
+    assert '"entry checks passed"' in script
     assert "entry.signature_valid !== false" in script
     assert 'entry.signature_valid === false) return { cls: "broken"' in script
     for renderer in ("function renderLedgerRow(entry) {", "function renderLedgerDetail(entry) {"):

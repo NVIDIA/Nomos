@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -38,7 +38,6 @@ from monitor.server.proxy import forward_mcp
 from monitor.server.redis_stats import RedisStatsReader
 from nomos_runtime import (
     ClientTLSConfig,
-    DeploymentPreflightError,
     SecretCheck,
     require_secure_url,
     require_strict_client,
@@ -250,16 +249,7 @@ def build_app(
     # configured the dashboard checks hashes and links only and says so.
     ledger_key_specs = _split_env_list(os.environ.get("MONITOR_LEDGER_PUBLIC_KEYS", ""))
     ledger_public_keys = load_trusted_public_keys(ledger_key_specs)
-    if ledger_key_specs and not ledger_public_keys:
-        # The operator asked for signature verification; serving unverified
-        # entries as if that were the configured mode would fail open.
-        raise DeploymentPreflightError(
-            [
-                "MONITOR_LEDGER_PUBLIC_KEYS is set but no usable Ed25519 key loaded from "
-                + ", ".join(repr(spec) for spec in ledger_key_specs)
-            ]
-        )
-    if not ledger_public_keys:
+    if not ledger_key_specs:
         logger.warning("MONITOR_LEDGER_PUBLIC_KEYS not set: ledger signatures will not be verified")
     ledger_source = os.environ.get("MONITOR_LEDGER_SOURCE", "files").strip().lower()
     if ledger_source not in {"files", "api"}:
@@ -392,6 +382,14 @@ def build_app(
         rows = await (await stats_registry()).recent(limit=limit)
         return {"rows": [row.to_dict() for row in rows]}
 
+    def ledger_keys() -> list[bytes]:
+        if ledger_key_specs and not ledger_public_keys:
+            # Compose can start Monitor before Council exports its key.
+            ledger_public_keys.extend(load_trusted_public_keys(ledger_key_specs))
+            if not ledger_public_keys:
+                raise HTTPException(503, "Ledger verification keys unavailable")
+        return ledger_public_keys
+
     @app.get("/api/ledger")
     async def ledger(
         limit: int = 100,
@@ -402,6 +400,7 @@ def build_app(
         integrity: str = "",
         validate: bool = False,
     ) -> dict[str, Any]:
+        keys = ledger_keys()
         if app.state.ledger_source == "api":
             return await load_ledger_page_from_api(
                 app.state.upstream,
@@ -413,7 +412,7 @@ def build_app(
                 query=query,
                 integrity=integrity,
                 validate=validate,
-                public_keys=app.state.ledger_public_keys,
+                public_keys=keys,
                 validation_lock=app.state.ledger_validation_lock,
             )
         return load_ledger_page(
@@ -425,28 +424,31 @@ def build_app(
             query=query,
             integrity=integrity,
             validate=validate,
-            public_keys=app.state.ledger_public_keys,
+            public_keys=keys,
         )
 
     @app.get("/api/ledger/{chain_id}/{sequence}")
-    async def ledger_entry(chain_id: str, sequence: int) -> JSONResponse:
+    async def ledger_entry(chain_id: str, sequence: int, content_hash: str = "") -> JSONResponse:
+        keys = ledger_keys()
         if app.state.ledger_source == "api":
             entry = await get_ledger_entry_from_api(
                 app.state.upstream,
                 app.state.ledger_api_url,
                 chain_id=chain_id,
                 sequence=sequence,
-                public_keys=app.state.ledger_public_keys,
+                public_keys=keys,
             )
         else:
             entry = get_ledger_entry(
                 chain_id=chain_id,
                 sequence=sequence,
                 patterns=app.state.ledger_patterns,
-                public_keys=app.state.ledger_public_keys,
+                public_keys=keys,
             )
         if entry is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
+        if content_hash and entry["content_hash"] != content_hash:
+            raise HTTPException(409, "Selected ledger entry has changed")
         return JSONResponse(entry)
 
     @app.post("/internal/council-latency")

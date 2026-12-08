@@ -21,7 +21,8 @@ import hashlib
 import json
 import logging
 from base64 import urlsafe_b64decode, urlsafe_b64encode
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -302,6 +303,15 @@ def load_ledger_page(
         if chain_id and chain.chain_id != chain_id:
             continue
         before_seq = before.get(chain.chain_id, chain.head_sequence + 1)
+        if validate:
+            older = (entry for entry in reversed(chain.entries) if 0 <= entry.sequence < before_seq)
+            matching = (
+                entry
+                for entry in islice(older, scan_limit)
+                if _entry_matches(entry, entry_type=entry_type, query=query, integrity=integrity)
+            )
+            candidates.extend(islice(matching, limit))
+            continue
         candidates.extend(
             _read_entries_before(
                 Path(chain.source),
@@ -419,6 +429,8 @@ def _load_chain(path: Path, public_keys: list[bytes] | None = None) -> LedgerCha
         previous = _str(parsed.get("previous_hash"))
         hash_valid = content_hash == expected_hash
         link_valid = previous == previous_hash if entries else previous == ""
+        if entries and not link_valid:
+            entries[-1] = replace(entries[-1], link_valid=False)
         signature_valid = _verify_entry_signatures(parsed, public_keys)
         if broken_at is None and (not hash_valid or not link_valid or signature_valid is False):
             broken_at = _int(parsed.get("sequence"), len(entries))
