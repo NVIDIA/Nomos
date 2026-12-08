@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -262,16 +262,16 @@ def build_app(
     mcp_proxy_token = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "")
     council_ledger_token = os.environ.get("MONITOR_COUNCIL_LEDGER_READ_TOKEN", "")
     ledger_bridge_token = os.environ.get("MONITOR_LEDGER_API_TOKEN", "")
+    ledger_needs_dashboard_auth = False
     if ledger_source == "api":
         if council_ledger_token and ledger_bridge_token:
             raise ValueError("Configure only one Monitor ledger credential")
         ledger_token = council_ledger_token or ledger_bridge_token
-        if ledger_token and (
-            not dashboard_password or ledger_token in {mcp_proxy_token, dashboard_password}
-        ):
-            raise ValueError(
-                "Monitor ledger access needs a dashboard password and a separate reader credential"
-            )
+        if ledger_token and ledger_token in {mcp_proxy_token, dashboard_password}:
+            raise ValueError("Monitor ledger access requires a separate reader credential")
+        ledger_needs_dashboard_auth = bool(ledger_token and not dashboard_password)
+        if ledger_needs_dashboard_auth:
+            logger.warning("Monitor ledger reads are unavailable until a dashboard password is set")
         if council_ledger_token:
             ledger_mcp_endpoint(ledger_api_url)
     _validate_monitor_deployment_preflight(
@@ -397,6 +397,12 @@ def build_app(
         rows = await (await stats_registry()).recent(limit=limit)
         return {"rows": [row.to_dict() for row in rows]}
 
+    def require_ledger_dashboard_auth() -> None:
+        if ledger_needs_dashboard_auth:
+            raise HTTPException(
+                status_code=503, detail="Monitor ledger reads require dashboard authentication"
+            )
+
     @app.get("/api/ledger")
     async def ledger(
         limit: int = 100,
@@ -407,6 +413,7 @@ def build_app(
         integrity: str = "",
         validate: bool = False,
     ) -> dict[str, Any]:
+        require_ledger_dashboard_auth()
         if app.state.ledger_source == "api":
             return await load_ledger_page_from_api(
                 app.state.ledger_api_client,
@@ -434,6 +441,7 @@ def build_app(
 
     @app.get("/api/ledger/{chain_id}/{sequence}")
     async def ledger_entry(chain_id: str, sequence: int) -> JSONResponse:
+        require_ledger_dashboard_auth()
         if app.state.ledger_source == "api":
             entry = await get_ledger_entry_from_api(
                 app.state.ledger_api_client,

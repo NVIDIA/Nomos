@@ -41,15 +41,30 @@ async def test_monitor_propagates_rejected_reader_credential(monkeypatch):
     assert exc.value.response.status_code == 401
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "variable", ["MONITOR_COUNCIL_LEDGER_READ_TOKEN", "MONITOR_LEDGER_API_TOKEN"]
 )
-def test_credentialed_monitor_requires_dashboard_auth(monkeypatch, variable):
+async def test_credentialed_monitor_disables_only_ledger_reads_without_dashboard_auth(
+    monkeypatch, variable
+):
     monkeypatch.setenv("MONITOR_LEDGER_SOURCE", "api")
     monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", "")
     monkeypatch.setenv(variable, "test-ledger-credential")
-    with pytest.raises(ValueError, match="a dashboard password and a separate reader credential"):
-        build_app()
+
+    def handle(request):
+        assert request.url.path == "/mcp"
+        assert b"test-ledger-credential" not in request.content
+        return httpx.Response(200, stream=httpx.ByteStream(b'{"proxied": true}'))
+
+    app = build_app(upstream_transport=httpx.MockTransport(handle))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://monitor"
+    ) as client:
+        assert (await client.get("/livez")).status_code == 200
+        assert (await client.get("/api/ledger")).status_code == 503
+        assert (await client.get("/api/ledger/chain/0")).status_code == 503
+        assert (await client.post("/mcp", json={})).json() == {"proxied": True}
 
 
 @pytest.mark.asyncio

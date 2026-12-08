@@ -240,7 +240,8 @@ def _run_e2e(
     calls: list[str] = []
 
     @contextlib.asynccontextmanager
-    async def _transport(url, headers=None):
+    async def _transport(url, *, http_client):
+        assert http_client.follow_redirects is False
         yield None, None, None
 
     class _Session:
@@ -261,7 +262,7 @@ def _run_e2e(
             payload = submitted if name == "council_propose_intent" else {"entries": entries}
             return SimpleNamespace(content=[SimpleNamespace(text=json.dumps(payload))])
 
-    monkeypatch.setattr(e2e, "streamablehttp_client", _transport)
+    monkeypatch.setattr(e2e, "streamable_http_client", _transport)
     monkeypatch.setattr(e2e, "ClientSession", _Session)
     return asyncio.run(e2e.main()), calls
 
