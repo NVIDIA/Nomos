@@ -35,7 +35,8 @@ Relative globs
 
 Classification and limits
     A character-level classifier tracks quotes and backslash escapes, removes
-    line continuations outside single quotes, and splits shell control tokens.
+    line continuations outside single quotes, skips shell comments at word
+    boundaries, and splits shell control tokens.
     A word remains glob-eligible when any metacharacter is active, including in
     mixed-quoted words such as ``"/etc/"shado?``. This is a policy scanner, not
     a shell interpreter: parameter/command expansion and brace sequences such
@@ -286,6 +287,11 @@ def _classified_tokens(command: str) -> list[tuple[str, str]]:
                 append(ch)
         elif ch in " \t\r\n":
             flush()
+        elif ch == "#" and not in_word:
+            # Shell comments have no quoting syntax and end at the physical newline.
+            i = command.find("\n", i + 1)
+            if i == -1:
+                break
         elif ch in _SHELL_CONTROL_CHARS:
             flush()
             tokens.append((ch, "\0"))

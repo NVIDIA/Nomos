@@ -367,3 +367,16 @@ def test_parent_traversal_preserves_glob_uncertainty() -> None:
     assert normalized_glob_references("list /fixture/reports*/draft/../index.txt") == [
         "/fixture/reports*/index.txt"
     ]
+
+
+@pytest.mark.parametrize(
+    ("source", "words"),
+    [
+        ("list # a reader's note\nnext item", ["list", "next", "item"]),
+        ("list # trailing annotation", ["list"]),
+        ("list;# annotation\nnext", ["list", ";", "next"]),
+        (r'list "#quoted" name#part \#escaped', ["list", "#quoted", "name#part", "#escaped"]),
+    ],
+)
+def test_classifier_skips_only_shell_comments_at_word_boundaries(source, words):
+    assert [word for word, _ in paths._classified_tokens(source)] == words
