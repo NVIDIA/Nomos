@@ -158,13 +158,16 @@ async def _validate_whole_chain(
     head_sequence: int,
     *,
     public_keys: list[bytes] | None,
-) -> LedgerChainView:
-    """Walk every page from the head to sequence 0 and fold each failure in.
+    display_views: list[LedgerEntryView],
+) -> tuple[LedgerChainView, list[LedgerEntryView]]:
+    """Validate history and return the display rows from that same walk.
 
     The display page is capped, so ``validate=True`` must not stop there: an
     older forged or unsigned entry has to reach the chain summary even when it
     sits beyond the first page. Display pagination is left untouched.
     """
+    displayed_hashes = {view.sequence: view.content_hash for view in display_views}
+    validated_display: dict[int, LedgerEntryView] = {}
     signatures_verified = bool(public_keys)
     expected = head_sequence
     newer: dict[str, Any] | None = None  # last entry of the previous (newer) page
@@ -193,7 +196,17 @@ async def _validate_whole_chain(
         if newer is None and raw_entries[0].get("content_hash") != chain.head_hash:
             raise ValueError("ledger head changed during validation")
         views = _views_from_page(raw_entries, chain.chain_id, public_keys, newer_than_first=newer)
+        if newer is None:
+            chain = _chain_view(chain.chain_id, head_sequence, views[0])
         chain = _fold_page_failures(chain, views)
+        for view in views:
+            displayed_hash = displayed_hashes.get(view.sequence)
+            if displayed_hash is not None:
+                if view.content_hash != displayed_hash:
+                    raise ValueError("ledger display page changed during validation")
+                # The earlier read selected the row. Its integrity and
+                # signature metadata must come from the validated walk.
+                validated_display[view.sequence] = view
         newer = raw_entries[-1]
         if any(view.signature_valid is not True for view in views):
             signatures_verified = False
@@ -213,8 +226,15 @@ async def _validate_whole_chain(
                 or genesis_payload.get("chain_id") != chain.chain_id
             ):
                 chain = replace(chain, is_valid=False, broken_at=0)
-    return replace(
-        chain, fully_validated=True, signatures_verified=signatures_verified and chain.is_valid
+    if len(validated_display) != len(display_views):
+        raise ValueError("ledger display page does not match validated sequences")
+    return (
+        replace(
+            chain,
+            fully_validated=True,
+            signatures_verified=signatures_verified and chain.is_valid,
+        ),
+        [validated_display[view.sequence] for view in display_views],
     )
 
 
@@ -276,8 +296,8 @@ async def load_ledger_page_from_api(
         chain = _chain_view(council_chain_id, head_sequence, head_view)
 
         before_seq = before.get(council_chain_id, head_sequence + 1)
-        page_views: list[LedgerEntryView] = []
-        next_cursor_seq: int | None = None
+        views: list[LedgerEntryView] = []
+        raw_next = None
         if head_sequence >= 0 and before_seq > 0:
             page = await _call_tool(
                 client,
@@ -287,19 +307,15 @@ async def load_ledger_page_from_api(
             )
             if page.get("error"):
                 raise ValueError(str(page["error"]))
-            raw_entries = list(page.get("entries") or [])
-            views = _views_from_page(raw_entries, council_chain_id, public_keys)
-            chain = _fold_page_failures(chain, views)
-            for view in views:
-                if _entry_matches(view, entry_type=entry_type, query=query, integrity=integrity):
-                    page_views.append(view)
-                    if len(page_views) >= limit:
-                        break
+            raw_entries = page.get("entries")
+            if validate and (
+                page.get("chain_id") != council_chain_id
+                or not isinstance(raw_entries, list)
+                or len(raw_entries) > fetch_limit
+            ):
+                raise ValueError("invalid ledger display page")
+            views = _views_from_page(list(raw_entries or []), council_chain_id, public_keys)
             raw_next = page.get("next_cursor")
-            if page_views:
-                next_cursor_seq = page_views[-1].sequence
-            elif raw_next is not None:
-                next_cursor_seq = int(raw_next) + 1
 
         if validate:
             if head_sequence >= 0:
@@ -310,8 +326,13 @@ async def load_ledger_page_from_api(
                     )
                 try:
                     async with lock, asyncio.timeout(VALIDATION_TIMEOUT_SECONDS):
-                        chain = await _validate_whole_chain(
-                            client, api_url, chain, head_sequence, public_keys=public_keys
+                        chain, views = await _validate_whole_chain(
+                            client,
+                            api_url,
+                            chain,
+                            head_sequence,
+                            public_keys=public_keys,
+                            display_views=views,
                         )
                 except TimeoutError:
                     return _empty_page(
@@ -319,7 +340,19 @@ async def load_ledger_page_from_api(
                     )
             else:
                 chain = replace(chain, fully_validated=True)
+        else:
+            chain = _fold_page_failures(chain, views)
 
+        page_views = [
+            view
+            for view in views
+            if _entry_matches(view, entry_type=entry_type, query=query, integrity=integrity)
+        ][:limit]
+        next_cursor_seq: int | None = None
+        if page_views:
+            next_cursor_seq = page_views[-1].sequence
+        elif raw_next is not None:
+            next_cursor_seq = int(raw_next) + 1
         has_more = bool(page_views) and (next_cursor_seq or 0) > 0
         next_before = dict(before)
         if next_cursor_seq is not None:

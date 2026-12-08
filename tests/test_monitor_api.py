@@ -920,8 +920,8 @@ def test_dashboard_script_treats_failed_signature_as_broken():
         assert "ledgerSignatureLabel(entry)" in body, renderer
 
 
-async def _load_scripted_ledger(entries, pages, public_keys, **options):
-    """Keep the displayed page honest; independently script the validation walk."""
+async def _load_scripted_ledger(entries, pages, public_keys, *, display_rows=None, **options):
+    """Script the history walk independently of the initial head and display reads."""
     from monitor.server.ledger_api import load_ledger_page_from_api
 
     calls = []
@@ -932,7 +932,11 @@ async def _load_scripted_ledger(entries, pages, public_keys, **options):
         if len(calls) == 1:
             page = {"entries": entries[-1:], "head_sequence": len(entries) - 1}
         elif len(calls) == 2:
-            rows = list(reversed(entries))[: body["limit"]]
+            rows = (
+                display_rows
+                if display_rows is not None
+                else list(reversed(entries))[: body["limit"]]
+            )
             page = {"entries": rows, "next_cursor": rows[-1]["sequence"] - 1}
         else:
             # A faulty implementation must not hang the test runner.
@@ -946,6 +950,52 @@ async def _load_scripted_ledger(entries, pages, public_keys, **options):
             client, "http://council", limit=1, validate=True, public_keys=public_keys, **options
         )
     return result, calls
+
+
+@pytest.mark.asyncio
+async def test_ledger_api_full_walk_rejects_a_stale_display_digest():
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from monitor.server.ledger_api import _encode_cursor
+
+    private = Ed25519PrivateKey.generate()
+    entries = _signed_ledger_entries(private, count=3)
+    stale_row = {**entries[1], "content_hash": "old-display-digest"}
+    result, _ = await _load_scripted_ledger(
+        entries,
+        [{"entries": entries[::-1], "next_cursor": None}],
+        [private.public_key().public_bytes_raw()],
+        cursor=_encode_cursor({"ledger-council-test": 2}),
+        display_rows=[stale_row],
+    )
+    assert result.get("error")
+    assert result["entries"] == []
+    assert result["summary"]["valid_chain_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_ledger_api_full_walk_returns_display_signatures_from_verified_rows():
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from monitor.server.ledger_api import _encode_cursor
+
+    private = Ed25519PrivateKey.generate()
+    entries = _signed_ledger_entries(private, count=3)
+    row_without_signatures = {**entries[1], "signatures": []}
+    result, _ = await _load_scripted_ledger(
+        entries,
+        [{"entries": entries[::-1], "next_cursor": None}],
+        [private.public_key().public_bytes_raw()],
+        cursor=_encode_cursor({"ledger-council-test": 2}),
+        display_rows=[row_without_signatures],
+    )
+    assert result["chains"][0]["signatures_verified"] is True
+    (row,) = result["entries"]
+    assert row["sequence"] == 1
+    assert row["content_hash"] == entries[1]["content_hash"]
+    assert row["signature_valid"] is True
+    assert row["signature_count"] == 1
+    assert row["signer_ids"] == ["council-key"]
 
 
 @pytest.mark.asyncio
