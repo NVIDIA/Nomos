@@ -1209,7 +1209,9 @@ class CouncilService:
             # Migrations may run under a separate owner role so the runtime
             # role never holds the privileges needed to drop the append-only
             # triggers (see COUNCIL_DATABASE_MIGRATION_URL).
-            run_migrations(storage_cfg.migration_dsn or storage_cfg.dsn)
+            run_migrations(
+                storage_cfg.migration_dsn or storage_cfg.dsn, runtime_dsn=storage_cfg.dsn
+            )
         pool = ConnectionPool(
             storage_cfg.dsn,
             min_size=storage_cfg.ledger_pool_min_size,

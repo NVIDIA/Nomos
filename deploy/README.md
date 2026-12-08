@@ -153,7 +153,9 @@ steps for Kind, see
   give the service (`COUNCIL_DATABASE_URL`) a runtime role with no DDL, no `TRUNCATE`, and only
   `SELECT, INSERT` on `ledger_entries` / `SELECT, INSERT, UPDATE` on `ledger_chains` (the
   service inserts the chain row at first boot; plus the other tables' normal DML). The local compose keeps one dev role; it exercises the triggers but does
-  not prove the split. Sketch for the runtime role:
+  not prove the split. In-process startup compares the two connections before migration.
+  They must reach the same database and resolve the same schema and Nomos relations.
+  Sketch for the runtime role:
 
   ```sql
   CREATE ROLE nomos_rt LOGIN PASSWORD '...';

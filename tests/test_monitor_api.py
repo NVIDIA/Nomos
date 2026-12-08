@@ -540,12 +540,15 @@ async def test_ledger_api_lists_chains_and_entries(upstream_app, monkeypatch, tm
     assert detail.json()["payload"]["auth_token"] == "[redacted]"
 
 
-def _signed_ledger_entries(private, count: int = 2) -> list[dict]:
+def _signed_ledger_entries(
+    private, count: int = 2, *, chain_id: str = "ledger-council-test"
+) -> list[dict]:
     """Chain of real Ed25519-signed entries, oldest first."""
     entries: list[dict] = []
     previous = None
     for sequence in range(count):
-        entry = _ledger_entry(sequence, {"intent_id": f"intent-{sequence}"}, previous)
+        payload = {"intent_id": f"intent-{sequence}"} if sequence else {"chain_id": chain_id}
+        entry = _ledger_entry(sequence, payload, previous)
         digest = bytes.fromhex(entry["content_hash"].split(":", 1)[1])
         entry["signatures"] = [
             {"signer_id": "council-key", "signature_hex": private.sign(digest).hex()}
@@ -828,6 +831,30 @@ async def test_ledger_api_full_validation_catches_a_spliced_genesis(monkeypatch)
     assert chain["signatures_verified"] is False
     assert chain["is_valid"] is False
     assert chain["broken_at"] == 0
+
+
+@pytest.mark.asyncio
+async def test_ledger_api_full_validation_requires_genesis_identity(monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    import monitor.server.ledger_api as ledger_api
+
+    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_CAP", 1)
+    key = Ed25519PrivateKey.generate()
+    keys = [key.public_key().public_bytes_raw()]
+    for chain_id in ("ledger-council-test", "another-ledger"):
+        entries = _signed_ledger_entries(key, chain_id=chain_id)
+        council = _council_with_ledger(entries)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=council)) as client:
+            result = await ledger_api.load_ledger_page_from_api(
+                client, "http://council", limit=1, validate=True, public_keys=keys
+            )
+        chain = result["chains"][0]
+        matches = chain_id == chain["chain_id"]
+        assert chain["fully_validated"] is True
+        assert chain["is_valid"] is matches
+        assert chain["signatures_verified"] is matches
+        assert chain["broken_at"] == (None if matches else 0)
 
 
 @pytest.mark.asyncio

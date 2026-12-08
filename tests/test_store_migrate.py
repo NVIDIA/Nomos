@@ -215,6 +215,27 @@ def _applied(dsn: str) -> set[str]:
 class TestConcurrentIndexBuilds:
     """The no-transaction path against a real PostgreSQL, in a scratch schema."""
 
+    @pytest.mark.parametrize("mismatch", ["database", "schema"])
+    def test_startup_target_mismatch_prevents_ddl(self, scratch_schema, mismatch):
+        import psycopg
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+        from nomos.store.migrate import run_migrations
+
+        if mismatch == "database":
+            # Both databases belong to the disposable test PostgreSQL instance.
+            # Keep the logical schema name constant so only the database differs.
+            dbname = conninfo_to_dict(scratch_schema)["dbname"]
+            other_dbname = "postgres" if dbname != "postgres" else "template1"
+            runtime_dsn = make_conninfo(scratch_schema, dbname=other_dbname)
+        else:
+            runtime_dsn = make_conninfo(scratch_schema, options="-c search_path=public")
+
+        with pytest.raises(ValueError, match=rf"migration and runtime DSNs.*same {mismatch}"):
+            run_migrations(scratch_schema, runtime_dsn=runtime_dsn)
+        with psycopg.connect(scratch_schema) as conn:
+            assert conn.execute("SELECT to_regclass('schema_migrations')").fetchone() == (None,)
+
     def test_fresh_database_gets_both_workflow_indexes_valid(self, scratch_schema):
         from nomos.store.migrate import run_migrations
 
@@ -456,12 +477,11 @@ class TestConcurrentIndexBuilds:
             scratch_schema,
             options=f"{options} -c lock_timeout=45000 -c statement_timeout=45000",
         )
+        runtime = make_conninfo(bounded, application_name="migration-runtime")
         pool = ThreadPoolExecutor(max_workers=3)
         try:
-            results = [
-                future.result(timeout=60)
-                for future in [pool.submit(run_migrations, bounded) for _ in range(3)]
-            ]
+            futures = [pool.submit(run_migrations, bounded, runtime_dsn=runtime) for _ in range(3)]
+            results = [future.result(timeout=60) for future in futures]
         finally:
             # Not waited for: a runner that never returns must fail the test at
             # the timeout above, not hold it here.

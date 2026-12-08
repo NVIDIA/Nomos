@@ -201,8 +201,18 @@ async def _validate_whole_chain(
         if expected >= 0:
             if type(raw_next) is not int or raw_next != expected or raw_next >= cursor:
                 raise ValueError("ledger cursor does not match the next expected sequence")
-        elif raw_next is not None:
-            raise ValueError("ledger cursor continues past genesis")
+        else:
+            if raw_next is not None:
+                raise ValueError("ledger cursor continues past genesis")
+            # The API's outer chain ID is asserted. The genesis payload is
+            # covered by the entry hash and by its signature when keys are set.
+            genesis_payload = newer.get("payload")
+            if (
+                not isinstance(genesis_payload, dict)
+                or not chain.chain_id
+                or genesis_payload.get("chain_id") != chain.chain_id
+            ):
+                chain = replace(chain, is_valid=False, broken_at=0)
     return replace(
         chain, fully_validated=True, signatures_verified=signatures_verified and chain.is_valid
     )

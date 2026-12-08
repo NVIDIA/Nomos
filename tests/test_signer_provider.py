@@ -170,6 +170,23 @@ class TestVaultTransitSigner:
         restarted = LedgerChain(storage=storage, signer=fresh_signer)
         assert restarted.status().signatures_verified
 
+    def test_ledger_rejects_wrong_signature_after_key_history_refresh(self, fake_vault):
+        from nomos.level_1.ledger import LedgerChain, LedgerEntryType
+        from nomos.level_1.ledger.chain import ChainValidationError
+
+        signer = VaultTransitSigner(_vault_config(), "council-prod")
+        chain = LedgerChain(signer=signer)
+        chain.initialize("council")
+        fake_vault.rotate()
+        entry = chain.append(LedgerEntryType.INTENT_SUBMITTED, {"intent_id": "after-rotation"})
+        entry.signatures = [signer.sign(b"other signed ledger data")]
+        requests_before = len(fake_vault.requests)
+
+        with pytest.raises(ChainValidationError, match="Signature verification failed"):
+            chain.validate()
+
+        assert fake_vault.requests[requests_before:] == [("GET", "transit/keys/council-prod", None)]
+
     def test_signs_via_transit_and_verifies(self, fake_vault):
         signer = VaultTransitSigner(_vault_config(), "council-prod")
         sig = signer.sign(b"writ canonical bytes")

@@ -25,6 +25,7 @@ import argparse
 import logging
 import os
 import re
+import secrets
 import time
 from pathlib import Path
 from typing import Any
@@ -184,9 +185,37 @@ def _acquire_migration_lock(conn: Any, key: int) -> None:
         conn.autocommit = False
 
 
+def _require_same_migration_target(owner: Any, runtime: Any) -> None:
+    """Confirm both roles resolve the same database and relations before DDL."""
+    # Advisory locks are database-local. This works with role-specific DSNs
+    # and aliases, without relying on server addresses or a privileged query.
+    probe_key = secrets.randbits(63)
+    owner.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)", (probe_key,))
+    runtime_probe = runtime.execute(
+        "SELECT pg_catalog.pg_try_advisory_xact_lock(%s)", (probe_key,)
+    ).fetchone()
+    if runtime_probe != (False,):
+        raise ValueError("PostgreSQL migration and runtime DSNs must select the same database")
+
+    # Compare resolved relations as well as the schema for newly created tables.
+    target = """
+        SELECT pg_catalog.current_schema(),
+               pg_catalog.to_regclass('schema_migrations')::oid,
+               pg_catalog.to_regclass('accounts')::oid,
+               pg_catalog.to_regclass('council_workflows')::oid,
+               pg_catalog.to_regclass('ledger_chains')::oid,
+               pg_catalog.to_regclass('ledger_entries')::oid
+    """
+    owner_target = owner.execute(target).fetchone()
+    runtime_target = runtime.execute(target).fetchone()
+    if owner_target is None or owner_target[0] is None or owner_target != runtime_target:
+        raise ValueError("PostgreSQL migration and runtime DSNs must resolve the same schema")
+
+
 def run_migrations(
     dsn: str,
     *,
+    runtime_dsn: str | None = None,
     migrations_dir: Path = DEFAULT_MIGRATIONS_DIR,
     dry_run: bool = False,
 ) -> list[str]:
@@ -196,7 +225,8 @@ def run_migrations(
     make losers wait (see ``_acquire_migration_lock``), and they observe the
     winner's rows in schema_migrations. The run lock is taken first and held
     throughout; the migration lock, which earlier runners also take, is never
-    held while waiting for the run lock.
+    held while waiting for the run lock. Set runtime_dsn when startup uses a
+    separate owner role to verify that migrations target the runtime store.
     """
     import psycopg
 
@@ -204,6 +234,13 @@ def run_migrations(
     with psycopg.connect(dsn) as conn:
         _acquire_migration_lock(conn, MIGRATION_RUN_LOCK_KEY)
         _acquire_migration_lock(conn, MIGRATION_LOCK_KEY)
+        if runtime_dsn and runtime_dsn != dsn:
+            # Compare under the migration locks so another replica cannot
+            # change the set of visible relations midway through the check.
+            with psycopg.connect(runtime_dsn) as runtime:
+                _require_same_migration_target(conn, runtime)
+            conn.commit()  # Release the target probe's transaction lock.
+
         with conn.cursor() as cur:
             cur.execute(
                 """

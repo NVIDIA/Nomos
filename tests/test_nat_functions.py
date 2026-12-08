@@ -2630,5 +2630,5 @@ def test_ledger_startup_keeps_migration_and_runtime_dsn_separate(monkeypatch, mi
     monkeypatch.setattr(postgres_storage, "PostgresLedgerStorage", Mock())
 
     CouncilService._build_postgres_ledger_storage(service, "test-chain")
-    run_migrations.assert_called_once_with(migration_dsn or runtime_dsn)
+    run_migrations.assert_called_once_with(migration_dsn or runtime_dsn, runtime_dsn=runtime_dsn)
     assert pool.call_args.args == (runtime_dsn,)

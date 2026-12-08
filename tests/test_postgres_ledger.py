@@ -408,6 +408,34 @@ class TestRestrictedRuntimeLedger:
         with runtime_ledger_pool.connection() as conn, pytest.raises(errors.InsufficientPrivilege):
             conn.execute(statement)
 
+    def test_runtime_requires_the_head_update_at_commit(self, runtime_ledger_pool):
+        from psycopg import errors
+
+        chain = TestAppendOnlyTriggers._seeded(runtime_ledger_pool)
+        head = chain.get_head()
+        payload = {"intent_id": "pending-append"}
+        entry = chain._build_next(head, LedgerEntryType.INTENT_SUBMITTED, payload, None)
+
+        with runtime_ledger_pool.connection() as conn:
+            with pytest.raises(errors.IntegrityConstraintViolation, match="advance the chain head"):
+                with conn.transaction():
+                    chain._storage._insert_entry(conn, entry)
+                    assert conn.execute(
+                        "SELECT sequence FROM ledger_entries WHERE chain_id = %s AND sequence = %s",
+                        (CHAIN_ID, entry.sequence),
+                    ).fetchone() == (entry.sequence,)
+            assert (
+                conn.execute(
+                    "SELECT sequence FROM ledger_entries WHERE chain_id = %s AND sequence = %s",
+                    (CHAIN_ID, entry.sequence),
+                ).fetchone()
+                is None
+            )
+
+        assert chain.get_head().sequence == head.sequence
+        assert chain.append(LedgerEntryType.INTENT_SUBMITTED, payload).sequence == entry.sequence
+        assert chain.validate()
+
     def test_runtime_normal_append_and_matching_head_advance(self, runtime_ledger_pool):
         chain = TestAppendOnlyTriggers._seeded(runtime_ledger_pool)
         entry = chain.append(LedgerEntryType.DECISION_MADE, {"intent_id": "i-1"})
@@ -425,6 +453,13 @@ class TestRestrictedRuntimeLedger:
             conn.execute("UPDATE ledger_chains SET description = 'allowed metadata edit'")
         assert chain.validate() is True
         assert chain.status().signatures_verified is True
+
+
+def test_startup_migrations_accept_separate_roles_on_the_same_schema(separated_ledger_roles):
+    from nomos.store.migrate import run_migrations
+
+    owner_dsn, runtime_dsn = separated_ledger_roles
+    assert run_migrations(owner_dsn, runtime_dsn=runtime_dsn) == []
 
 
 @pytest.mark.parametrize("previous_hash", ["sha256:unlinked", ""])
