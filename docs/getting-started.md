@@ -306,9 +306,10 @@ import asyncio, json, os, urllib.request
 from mcp.client.streamable_http import streamablehttp_client
 from mcp import ClientSession
 
-AUTH_TOKEN  = os.environ["NOMOS_AUTH_TOKEN"]
+AUTH_TOKEN = os.environ["NOMOS_AUTH_TOKEN"]
 PROXY_TOKEN = os.environ["MONITOR_MCP_PROXY_TOKEN"]
-AGENT_ID    = os.environ["NOMOS_AGENT_ID"]  # the account that owns AUTH_TOKEN
+AGENT_ID = os.environ["NOMOS_AGENT_ID"]  # the account that owns AUTH_TOKEN
+
 
 async def authorize_and_execute():
     # The monitor fronts the council with a Bearer-authenticated /mcp proxy.
@@ -326,27 +327,30 @@ async def authorize_and_execute():
         async with ClientSession(r, w) as session:
             await session.initialize()
 
-            result = await session.call_tool("council_authorize", arguments={
-                "auth_token": AUTH_TOKEN,
-                "agent_id": AGENT_ID,
-                # Exclusive creation: `write_text` would overwrite an existing
-                # file and would follow a symlink, either of which makes the
-                # blast_radius below untrue. Opening with "x" fails instead.
-                "command": "/usr/local/bin/python3 -c 'open(\"/workspace/test.txt\", \"x\").write(\"hello\\\\n\")'",
-                "working_directory": "/workspace",
-                "description": "Create a test file in the workspace",
-                # The task this step serves. Reviewers deny a command that goes
-                # beyond it.
-                "context": "First end-to-end check of a new Nomos stack",
-                "target_resource": "/workspace",
-                "justification": "Testing the end-to-end authorization flow",
-                # The council denies a state-changing command that does not state
-                # its blast radius. Say what changes and how to undo it.
-                "blast_radius": "Creates exactly one new file, /workspace/test.txt, "
-                                "and fails without modifying anything if that path "
-                                "already exists or is a symlink. Nothing else is read "
-                                "or modified. Rollback: delete the created file.",
-            })
+            result = await session.call_tool(
+                "council_authorize",
+                arguments={
+                    "auth_token": AUTH_TOKEN,
+                    "agent_id": AGENT_ID,
+                    # Exclusive creation: `write_text` would overwrite an existing
+                    # file and would follow a symlink, either of which makes the
+                    # blast_radius below untrue. Opening with "x" fails instead.
+                    "command": '/usr/local/bin/python3 -c \'open("/workspace/test.txt", "x").write("hello\\\\n")\'',
+                    "working_directory": "/workspace",
+                    "description": "Create a test file in the workspace",
+                    # The task this step serves. Reviewers deny a command that goes
+                    # beyond it.
+                    "context": "First end-to-end check of a new Nomos stack",
+                    "target_resource": "/workspace",
+                    "justification": "Testing the end-to-end authorization flow",
+                    # The council denies a state-changing command that does not state
+                    # its blast radius. Say what changes and how to undo it.
+                    "blast_radius": "Creates exactly one new file, /workspace/test.txt, "
+                    "and fails without modifying anything if that path "
+                    "already exists or is a symlink. Nothing else is read "
+                    "or modified. Rollback: delete the created file.",
+                },
+            )
             if result.isError:  # a tool error carries plain text, not JSON
                 print(f"Tool error: {result.content}")
                 return
@@ -376,10 +380,13 @@ async def authorize_and_execute():
         return
     if not exec_result["success"]:
         # The command ran and failed; it may still have changed state.
-        print(f"Command failed with exit code {exec_result['exit_code']}: {exec_result.get('stderr', '')}")
+        print(
+            f"Command failed with exit code {exec_result['exit_code']}: {exec_result.get('stderr', '')}"
+        )
         return
     print(f"Exit code: {exec_result['exit_code']}")
     print(f"Stdout: {exec_result.get('stdout', '')}")
+
 
 asyncio.run(authorize_and_execute())
 ```
