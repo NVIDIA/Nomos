@@ -3,9 +3,12 @@
 
 import pytest
 
+from nomos.level_1.policy import paths
 from nomos.level_1.policy.paths import (
+    PathNormalizationLimitError,
     normalized_glob_references,
     normalized_path_references,
+    opa_path_references,
     references_sensitive_path,
 )
 
@@ -142,8 +145,12 @@ def test_brace_alternatives_expand_before_matching() -> None:
     assert references_sensitive_path("/bin/ls {/,x}etc/shadow")
     assert "/etc/shadow" in normalized_path_references("/bin/ls {x,/etc/shadow}")
     literals = normalized_path_references("/bin/echo /tmp/a{b,c}")
-    assert literals == ["/bin/echo", "/tmp/ab", "/tmp/ac"]
-    assert normalized_glob_references("/bin/ls /tmp/{a,b}*") == ["/tmp/a*", "/tmp/b*"]
+    assert literals == ["/bin/echo", "/tmp/ab", "/tmp/ac", "/tmp/a{b,c}"]
+    assert normalized_glob_references("/bin/ls /tmp/{a,b}*") == [
+        "/tmp/a*",
+        "/tmp/b*",
+        "/tmp/{a,b}*",
+    ]
 
 
 def test_glob_references_are_absolute_and_separate_from_literals() -> None:
@@ -291,3 +298,53 @@ def test_baseless_glob_is_available_for_name_matching() -> None:
     assert not references_sensitive_path(
         "reports/archive.v1/*.json", sensitive_paths={"/reports/archive.v1"}
     )
+
+
+def test_preserves_literal_brace_directory_alongside_expansions() -> None:
+    original = "/workspace/reports/{draft,final}"
+    command = f"/bin/ls {original}/summary.txt"
+
+    legacy, literals, _ = opa_path_references(command)
+
+    assert f"{original}/summary.txt" in legacy
+    assert f"{original}/summary.txt" in literals
+    assert "/workspace/reports/final/summary.txt" in literals
+    assert references_sensitive_path(command, sensitive_paths={original})
+
+
+def test_opa_projections_share_a_budget_for_repeated_base_paths(monkeypatch) -> None:
+    monkeypatch.setattr(paths, "_MAX_PATH_WORK_CHARS", 100)
+    command = "/bin/ls alpha.txt beta.txt"
+    cwd = "/workspace/reports"
+
+    assert "/workspace/reports/alpha.txt" in normalized_path_references(
+        command, working_directory=cwd
+    )
+    with pytest.raises(PathNormalizationLimitError):
+        opa_path_references(command, working_directory=cwd)
+
+
+def test_reference_budget_counts_repeated_values_before_deduplication(monkeypatch) -> None:
+    monkeypatch.setattr(paths, "_MAX_PATH_REFERENCES", 3)
+    command = "/bin/ls reports.txt reports.txt reports.txt"
+
+    with pytest.raises(PathNormalizationLimitError):
+        opa_path_references(command)
+    assert references_sensitive_path(command, sensitive_paths={"/workspace/reports"})
+
+
+def test_input_budget_counts_path_metadata_as_well_as_command(monkeypatch) -> None:
+    monkeypatch.setattr(paths, "_MAX_PATH_INPUT_CHARS", 21)
+    command = "/bin/ls report.txt"
+
+    assert normalized_path_references(command)
+    with pytest.raises(PathNormalizationLimitError):
+        opa_path_references(command, working_directory="/workspace")
+
+
+def test_brace_expansion_counts_against_reference_work_budget(monkeypatch) -> None:
+    monkeypatch.setattr(paths, "_MAX_PATH_WORK_CHARS", 43)
+
+    assert normalized_path_references("/bin/ls /reports/summary.txt")
+    with pytest.raises(PathNormalizationLimitError):
+        normalized_path_references("/bin/ls /reports/{draft,final}.txt")

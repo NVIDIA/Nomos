@@ -19,9 +19,10 @@ Glob grammar
     first by iterating over innermost comma groups, including nested groups
     and products of multiple groups. An alternative with no remaining
     metacharacter is a literal reference. Each word is bounded to 64 enumerated
-    alternatives, checked before allocating the expanded list. Overflow is
-    represented by ``/*`` and matches every nonempty protected set, including
-    name-only sets. This can conservatively deny benign oversized groups and
+    alternatives, checked before allocating the expanded list. The original
+    word is also checked because some shells treat braces as ordinary text.
+    Overflow is represented by ``/*`` and matches every nonempty protected
+    set, including name-only sets. This can conservatively deny oversized groups and
     broad ``/*`` patterns even when ordinary globbing would exclude dotfiles.
 
 Relative globs
@@ -39,6 +40,8 @@ Classification and limits
     as ``{1..9}`` are not evaluated. Unsupported forms carry no guarantee of
     safe execution. Conservative prefix matching can also deny bounded globs
     that would not reach a protected path on a particular filesystem.
+    A shared request budget bounds source text, brace expansion, and both
+    OPA projections, including the base path prepended to each reference.
 """
 
 from __future__ import annotations
@@ -64,10 +67,37 @@ _GLOB_MATCH_CHARS = "*?["
 _SHELL_CONTROL_CHARS = "();<>|&"
 _LEADING_SLASHES = re.compile(r"^/{2,}")
 _MAX_BRACE_ALTERNATIVES = 64
+_MAX_PATH_INPUT_CHARS = 64 * 1024
+_MAX_PATH_WORK_CHARS = 256 * 1024
+_MAX_PATH_REFERENCES = 1024
 # Stands in for a brace pattern with more alternatives than the policy will
 # enumerate. Both Python and Rego treat it as uncertainty for every protected
 # path/name, including dotfiles that ordinary shell ``*`` would exclude.
 _UNBOUNDED_GLOB = "/*"
+
+
+class PathNormalizationLimitError(ValueError):
+    """An intent's path references cannot be reviewed within the safety budget."""
+
+
+class _PathBudget:
+    def __init__(self, command: str, working_directory: str, target_resource: str):
+        if len(command) + len(working_directory) + len(target_resource) > _MAX_PATH_INPUT_CHARS:
+            raise PathNormalizationLimitError("Path normalization input exceeds its limit")
+        self._remaining_work = _MAX_PATH_WORK_CHARS
+        self._remaining_refs = _MAX_PATH_REFERENCES
+
+    def spend(self, chars: int) -> None:
+        self._remaining_work -= chars
+        if self._remaining_work < 0:
+            raise PathNormalizationLimitError("Path normalization work exceeds its limit")
+
+    def reference(self, value: str, base: str = "") -> None:
+        # Charge each attempt, even when normalization or deduplication shrinks the output.
+        self._remaining_refs -= 1
+        if self._remaining_refs < 0:
+            raise PathNormalizationLimitError("Path reference count exceeds its limit")
+        self.spend(len(value) + (len(base) + 1 if base and not value.startswith("/") else 0))
 
 
 def normalized_path_references(
@@ -100,15 +130,15 @@ def normalized_glob_references(
     return sorted(globs)
 
 
-def legacy_normalized_path_references(
+def _legacy_normalized_path_references(
     command: str,
-    *,
-    working_directory: str = "",
-    target_resource: str = "",
+    working_directory: str,
+    target_resource: str,
+    budget: _PathBudget,
 ) -> list[str]:
     """Project path-like words for OPA policies that predate glob classification."""
-    cwd = _normalize_path(working_directory)
-    refs = {ref for ref in (cwd, _normalize_path(target_resource)) if ref}
+    cwd, target = _normalize_metadata(working_directory, target_resource, budget)
+    refs = {ref for ref in (cwd, target) if ref}
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -118,22 +148,23 @@ def legacy_normalized_path_references(
         words = command.split()
     for word in words:
         candidate = word.strip(_SHELL_WORD_EDGE_CHARS)
-        if _looks_path_like(candidate) and (ref := _normalize_path(candidate, cwd=cwd)):
-            refs.add(ref)
+        if _looks_path_like(candidate):
+            budget.reference(candidate, cwd if cwd.startswith("/") else "")
+            if ref := _normalize_path(candidate, cwd=cwd):
+                refs.add(ref)
     return sorted(refs)
 
 
-def normalized_references(
-    command: str,
-    *,
-    working_directory: str = "",
-    target_resource: str = "",
-) -> tuple[list[str], list[str]]:
-    """Extract sorted literal and glob references in one scan."""
+def opa_path_references(
+    command: str, *, working_directory: str = "", target_resource: str = ""
+) -> tuple[list[str], list[str], list[str]]:
+    """Return the legacy, literal and glob OPA projections under one budget."""
+    budget = _PathBudget(command, working_directory, target_resource)
     literals, globs = _extract_references(
-        command, working_directory=working_directory, target_resource=target_resource
+        command, working_directory=working_directory, target_resource=target_resource, budget=budget
     )
-    return sorted(literals), sorted(globs)
+    legacy = _legacy_normalized_path_references(command, working_directory, target_resource, budget)
+    return legacy, sorted(literals), sorted(globs)
 
 
 def references_sensitive_path(
@@ -143,10 +174,16 @@ def references_sensitive_path(
     target_resource: str = "",
     sensitive_paths: set[str] | frozenset[str] = SENSITIVE_PATHS,
 ) -> bool:
-    """Return True when command metadata references a sensitive path."""
-    literals, globs = _extract_references(
-        command, working_directory=working_directory, target_resource=target_resource
-    )
+    """Return True when command metadata might reference a sensitive path."""
+    if not sensitive_paths:
+        return False
+    try:
+        literals, globs = _extract_references(
+            command, working_directory=working_directory, target_resource=target_resource
+        )
+    except PathNormalizationLimitError:
+        # The Chairman cannot rule out protected-path access after an incomplete scan.
+        return True
     if any(_literal_matches(ref, s) for ref in literals for s in sensitive_paths):
         return True
     return any(_glob_matches(ref, s) for ref in globs for s in sensitive_paths)
@@ -157,15 +194,13 @@ def _extract_references(
     *,
     working_directory: str,
     target_resource: str,
+    budget: _PathBudget | None = None,
 ) -> tuple[set[str], set[str]]:
-    literals: set[str] = set()
+    if budget is None:
+        budget = _PathBudget(command, working_directory, target_resource)
+    cwd, target = _normalize_metadata(working_directory, target_resource, budget)
+    literals = {ref for ref in (cwd, target) if ref}
     globs: set[str] = set()
-    cwd = _normalize_path(working_directory)
-    target = _normalize_path(target_resource)
-
-    for normalized in (cwd, target):
-        if normalized:
-            literals.add(normalized)
 
     if cwd.startswith("/"):
         glob_base = cwd
@@ -180,17 +215,31 @@ def _extract_references(
         candidate = word[start:end]
         if not candidate:
             continue
-        for alternative, active_syntax in _expand_braces(candidate, syntax[start:end]):
-            if not alternative:
-                continue
+        original = (candidate, syntax[start:end])
+        alternatives = _expand_braces(*original, budget=budget)
+        if alternatives != [original]:
+            # A shell that leaves braces literal can still access the original path.
+            alternatives.append(original)
+        for alternative, active_syntax in alternatives:
             if _has_glob_chars(active_syntax):
+                budget.reference(alternative, glob_base)
                 globs.add(_resolve_glob(alternative, glob_base))
             elif _looks_path_like(alternative):
+                budget.reference(alternative, cwd if cwd.startswith("/") else "")
                 normalized = _normalize_path(alternative, cwd=cwd)
                 if normalized:
                     literals.add(normalized)
 
     return literals, globs
+
+
+def _normalize_metadata(
+    working_directory: str, target_resource: str, budget: _PathBudget
+) -> tuple[str, str]:
+    for value in (working_directory, target_resource):
+        if value:
+            budget.reference(value)
+    return _normalize_path(working_directory), _normalize_path(target_resource)
 
 
 def _classified_tokens(command: str) -> list[tuple[str, str]]:
@@ -276,7 +325,9 @@ def _first_brace_group(syntax: str) -> tuple[int, int, int] | None:
     return None
 
 
-def _expand_braces(word: str, syntax: str) -> list[tuple[str, str]]:
+def _expand_braces(
+    word: str, syntax: str, *, budget: _PathBudget | None = None
+) -> list[tuple[str, str]]:
     """Expand active comma groups while retaining per-character syntax."""
     if "{" not in syntax:
         return [(word, syntax)]
@@ -287,6 +338,8 @@ def _expand_braces(word: str, syntax: str) -> list[tuple[str, str]]:
         for item, active in results:
             if len(expanded) == _MAX_BRACE_ALTERNATIVES:
                 return [(_UNBOUNDED_GLOB, _UNBOUNDED_GLOB)]
+            if budget is not None:
+                budget.spend(len(active))
             match = _first_brace_group(active)
             if match is None:
                 expanded.append((item, active))
@@ -298,6 +351,8 @@ def _expand_braces(word: str, syntax: str) -> list[tuple[str, str]]:
             left = start + 1
             for right in range(left, end + 1):
                 if active[right] == "," or right == end:
+                    if budget is not None:
+                        budget.spend(len(item) - (end - start + 1) + (right - left))
                     expanded.append(
                         (
                             item[:start] + item[left:right] + item[end + 1 :],

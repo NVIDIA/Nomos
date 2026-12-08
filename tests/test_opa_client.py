@@ -162,6 +162,7 @@ def test_build_intent_filter_input_preserves_legacy_unexpanded_reference():
     assert shaped["normalized_glob_refs"] == [
         "/workspace/reports/draft/*.json",
         "/workspace/reports/final/*.json",
+        pattern,
     ]
 
 
