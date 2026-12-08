@@ -8,22 +8,21 @@ SPDX-License-Identifier: Apache-2.0
 ## Summary
 
 This plugin puts an application's tool calls under the oversight of a
-[Nomos](https://github.com/NVIDIA/Nomos) council. It works with any
-application that sends model calls through Relay's `llm.execute` and tool
-calls through `tools.execute`. The application does not need any Nomos code.
+[Nomos](https://github.com/NVIDIA/Nomos) council. Hermes and LangChain use the default direct mode
+for model calls through Relay's `llm.execute` and tool calls through `tools.execute`.
+Claude Code and Codex have **experimental Linux profiles, disabled by default**. These CLIs dispatch
+their own tools. Their native hooks ask a separate broker to authorize a call and record its result.
 
-The plugin runs as a separate Python program next to Relay, called a worker.
-For each tool that the operator marks as guarded, it does four things:
+In direct mode, the plugin runs as a separate Python program next to Relay, called a worker.
+For each guarded tool:
 
 1. It makes the model write a short statement of intent (an "intent") before
    it can call the tool.
 2. It asks the council to approve that intent.
-3. If the council approves, it runs the call through the configured executor.
-   If not, it returns the council's full answer as the tool result.
-4. If the operator gives it a signing key, it stores every answer as signed
-   evidence, in the worker's memory. A later call can cite that evidence, so
-   the council sees what really happened before. Without a key it keeps no
-   evidence at all.
+3. On approval, it verifies the writ, then resumes the application's tool or sends the call to the
+   configured Executor. On denial it returns the Council's response to the application.
+4. With a signing key, the worker keeps citable results in memory. On a later call, the model can
+   select earlier receipts to send to the Council as certified evidence.
 
 **Load and enable.** The bundled `relay-plugin.toml` registers
 `nomos.council`. The manifest starts disabled. Register it, write its

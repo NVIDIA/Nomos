@@ -3,6 +3,9 @@
 
 # Configuring the Codex tool inventory
 
+The Codex CLI profile is experimental and disabled by default. This inventory applies to an
+operator-enabled cooperative session. [Profile setup and limits](native-governance-integrator.md)
+
 For a Codex 0.166.0 MCP tool, use its fully qualified identity in the tool
 binding and Relay policy. For example, a Responses namespace named
 `mcp__markers` containing the function `marker` binds to

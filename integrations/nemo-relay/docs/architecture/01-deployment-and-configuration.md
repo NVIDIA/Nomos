@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 
 [← Architecture index](README.md)
 
-The operator deploys three things; the application deploys nothing.
+Direct mode uses the three components below. The experimental Claude Code and Codex profiles also require a separately supervised broker and native hooks. [Native deployment](../native-governance-integrator.md)
 
 | What | Where |
 |---|---|

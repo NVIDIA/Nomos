@@ -38,7 +38,7 @@ flowchart TB
 These tiers exercise direct mode. Native module tests cover the cooperative adapters,
 broker and Relay hooks. Native readiness also requires operator-run canaries, native
 path-conformance evidence and live Council acceptance of the observer key.
-See [native test setup](../native-testing.md) and [native readiness requirements](../native-governance-integrator.md).
+The [native test report](../native-testing.md#container-evaluation-with-relay-0112) covers both pinned CLIs against a mock Council. The [live native trials](../native-testing.md#hosted-claude-with-a-real-council) cover Claude Code. [Native readiness requirements](../native-governance-integrator.md)
 
 | Also | |
 |---|---|

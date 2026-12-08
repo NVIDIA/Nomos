@@ -177,10 +177,11 @@ handler or send the call to a trusted executor. [Direct workflow and evidence](i
 
 [![Relay holds tool dispatch until Nomos verifies the Council writ.](integrations/nemo-relay/docs/figures/direct-workflow.svg)](integrations/nemo-relay/docs/figures/direct-lifecycle.svg)
 
-**Wrapped mode for Claude Code and Codex.** The CLI owns tool dispatch. Its pre-tool hook asks the
-Nomos broker for authorization. On approval, the broker verifies the writ and the hook claims a
-single-use permit. The post-tool hook reports what the CLI observed. A missing report leaves the
-outcome unknown. Both profiles are experimental and disabled by default. [Wrapped workflow and hook limits](integrations/nemo-relay/README.md#native-cli-mode-for-claude-code-and-codex)
+**Experimental wrapped mode for Claude Code and Codex.** Both Linux profiles are disabled by default.
+The CLI owns tool dispatch. For a guarded call, its pre-tool hook asks the Nomos broker for approval,
+then claims a single-use permit after the broker verifies the writ. The post-tool hook reports what
+the CLI observed. With evidence enabled, the model can cite that signed observation on a later call.
+A missing post-tool report leaves the outcome unknown. [Wrapped workflow and hook limits](integrations/nemo-relay/README.md#native-cli-mode-for-claude-code-and-codex)
 
 [![The CLI asks the broker before dispatch and reports the result afterward.](integrations/nemo-relay/docs/figures/native-workflow.svg)](integrations/nemo-relay/docs/figures/wrapped-lifecycle.svg)
 

@@ -37,7 +37,8 @@ then governed by Nomos, with no application code changes:
    Conversations must never share evidence, the user request sent to the Council, or session state. Where the
    plugin cannot tell which conversation a call belongs to, it refuses rather than guesses.
 
-This design describes direct mode. The optional cooperative native route has a dedicated worker and broker.
+This design describes direct mode. Claude Code and Codex have experimental native profiles,
+disabled by default. Each uses a dedicated worker and a broker that owns permits and signed observations.
 The worker binds the evidence policy at request open. A claimed tool's post-hook can publish a receipt ID
 after the broker certifies the observation. A later catalog lookup filters transcript-visible IDs to eligible
 records from that session. Authorization revalidates the model's explicit selections before submitting them.

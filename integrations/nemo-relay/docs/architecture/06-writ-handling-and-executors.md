@@ -199,8 +199,8 @@ Reason: Denied by OPA policy: Shell commands must invoke executables by absolute
 Guidance: Use absolute executable paths for every shell command segment.
 ```
 
-Pinned by `test_live_guarded_local_tool_gets_a_real_council_decision`. Plugin 0.5 no longer sends that rendering;
-it requires the paired Nomos structured-operation change and a new live contract run ([limits](10-limits-and-open-items.md)).
+Current plugin releases send a structured v2 tool call. The deployed Council must accept this contract.
+The [end-to-end evidence tests](../../tests/test_e2e_evidence.py) exercise the installed worker with Nomos's own writ and evidence code.
 
 ## Claims
 

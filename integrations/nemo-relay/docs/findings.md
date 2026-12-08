@@ -5,13 +5,15 @@ SPDX-License-Identifier: Apache-2.0
 
 # Findings: Relay and Nomos behaviour the plugin depends on
 
-What building and testing the plugin surfaced that the Relay and Nomos documentation does not cover. Each entry
-names the test that pins it. Entries pinned by the live, agent-driven tier are pinned in the integration test bed.
+Findings from plugin tests and live integration trials. Dated entries identify the versions and
+execution paths for which the behavior was observed.
 
 | Area | Finding | Date |
 |---|---|---|
+| Wrapped Claude Code | [Receipt verification and the live Council deadline](#receipt-verification-and-the-live-council-deadline-2026-12-08) | 2026-12-08 |
+| Wrapped CLIs | [Receipt discovery in the pinned clients](#wrapped-clis-can-carry-citable-observation-ids-across-tool-calls-2026-12-03) | 2026-12-03 |
 | Relay | [R13 (new): Relay's codecs cannot patch back more than one edited tool per request](#r13-new-relays-codecs-cannot-patch-back-more-than-one-edited-tool-per-request) | — |
-| Nomos | [Plugin-signed evidence is not yet certifiable to Nomos](#plugin-signed-evidence-is-not-yet-certifiable-to-nomos) | — |
+| Nomos | [The Council can verify plugin observations signed by a registered executor](#the-council-can-verify-plugin-observations-signed-by-a-registered-executor) | 2026-10-30 |
 | Nomos | [Certified evidence needs the Executor's key in the durable trust store](#certified-evidence-needs-the-executors-key-in-the-durable-trust-store) | — |
 | Nomos | [The Executor has its own tool whitelist: approved does not mean executed](#the-executor-has-its-own-tool-whitelist-approved-does-not-mean-executed) | — |
 | Nomos | [Standalone worker baseline: credentials, evidence and harness boundaries](#standalone-worker-baseline-credentials-evidence-and-harness-boundaries-2026-10-06) | 2026-10-06 |
@@ -69,35 +71,21 @@ requires 0.11, so the workarounds above are no longer needed.
 **Pinned by:** `tests/test_installed_worker.py::test_relay_codec_carries_two_edited_tools_in_one_request` (the installed
 worker on the real host; on 0.10 the same request failed at encode).
 
-## Plugin-signed evidence is not yet certifiable to Nomos
+## The Council can verify plugin observations signed by a registered executor
 
-*Superseded 2026-10-30 (unreleased, #28, #29, #34):* no Nomos change was needed. Nomos certifies an
-`ExecutionResult` from any registered, enabled trusted executor, so the plugin signs its own items as Nomos
-`ExecutionResult`s with `signing_key`, under the executor id `nomos-relay-plugin:<fp16>`, and the operator registers
-that key with the Council. With a `signing_key`, local tool results, Council denials and Council errors carry a
-certified copy that a citation sends in `certified_evidence`; nothing is sent as asserted `evidence`, and refusals
-and unknown outcomes are not cited. What still holds: a plugin certificate is the plugin's observation, not an
-Executor run, and a later writ is not bound to it (Nomos's intent hash covers neither certified evidence nor
-`context`).
+Nomos validates a signed `ExecutionResult` from a registered, enabled trusted executor.
+An operator can register the plugin's observer public key under the executor ID derived from
+that key. The plugin signs its observations and submits selected envelopes in
+`certified_evidence`. In the wrapped workflow, a signed observation identifies the hook's
+report of a particular tool call and claim. The Council reviews a later proposed action
+separately. The writ's intent hash covers the proposed operation and omits the certified
+evidence and advisory context. [Writ factory](../../../nomos/auth/writ_factory.py)
 
-**Pinned by:** `tests/test_local_results.py::test_a_cited_certified_local_result_goes_to_the_council_as_certified_evidence`,
-`tests/test_council_decisions.py::test_a_cited_denial_goes_to_the_council_as_certified_evidence` and
-`::test_nothing_is_ever_sent_as_asserted_evidence`, and, on the installed worker against Nomos's own check,
-`tests/test_e2e_evidence.py::test_a_cited_denial_is_certified_and_passes_nomos_validation` and
-`::test_a_cited_denial_from_an_unregistered_key_closes_the_gate`.
-
-The original finding:
-
-Nomos's `certified_evidence` accepts only Executor `ExecutionResult`s. It validates the Executor signature and the
-durable writ record. Records the plugin signs for in-process tools are therefore sent as free-text `evidence`
-(asserted), with the evidence id, output digest and key fingerprint. Accepting plugin-signed records would need a Nomos
-change: a trusted plugin key and a writ-bound record type.
-
-*Worked around (2026-10-30):* Nomos certifies any `ExecutionResult` signed by a registered trusted executor, and does
-not look up a writ for it. The plugin now signs its local results, Council decisions and (opt-in) tool definitions as
-`ExecutionResult`s under its own executor id, so once the operator registers the plugin's key every citation is
-certified and nothing goes as asserted `evidence` ([DESIGN](../DESIGN.md#certified-council-decisions)). A Nomos
-evidence type for the plugin's observations, separate from executor evidence, remains the real fix (limit 2).
+The direct integration also supports certified local tool results and Council decisions.
+Tests cover citing a local result, citing a denial, and the Council rejecting a signature
+from an unregistered executor. [Local result tests](../tests/test_local_results.py) ·
+[Council decision tests](../tests/test_council_decisions.py) ·
+[Installed-worker evidence tests](../tests/test_e2e_evidence.py)
 
 ## Certified evidence needs the Executor's key in the durable trust store
 
@@ -308,11 +296,27 @@ The accepted domain keeps the existing `nomos-json-v1` bytes and digest format.
 
 ## Wrapped CLIs can carry citable observation IDs across tool calls (2026-12-03)
 
-Claude Code 2.1.318 and Codex CLI 0.166.0 both delivered a post-hook receipt ID to the next
-model request in the [container evaluation](native-testing.md#receipt-discovery-and-selection).
+The experimental Claude Code 2.1.318 and Codex CLI 0.166.0 adapters both delivered a post-hook
+receipt ID to the next model request in a scripted-provider and mock-Council evaluation.
 This lets the model choose a prior observation without reading broker state. The hook publishes
 an opaque ID. The broker supplies the original signed result after validating the selection.
 When observer trust was unverified, the hook returned no ID and the Council received no citation.
 
 **Pinned by** the [wrapped receipt workflow test](../tests/test_wrapped_receipt_workflow.py) and the
 [Claude](../tests/test_native_claude.py) and [Codex](../tests/test_native_codex.py) adapter tests.
+
+## Receipt verification and the live Council deadline (2026-12-08)
+
+In hosted Claude Code 2.1.318 trials with Relay 0.11.2 and a real Council, five completed ledger
+reviews contained certified observations matching the submitted writ IDs and signed output
+digests. Three approved a read and two denied an edit. The signature allowed the Council to
+verify what the registered observer reported. Each proposed action still required its own decision.
+
+The native broker's default Council deadline is 10 seconds. The native RPC client limits its
+entire call to at most 15 seconds. In an isolated trial, the read reached approval and its
+terminal hook produced a certified observation. Claude selected that receipt on its edit.
+The broker timed out before it obtained a writ, so the edit did not execute. The ledger later
+recorded the denial. An uncited read also crossed the deadline in a separate trial, so the
+measurements do not isolate evidence verification as the cause of the latency.
+[Real Council trial results](native-testing.md#hosted-claude-with-a-real-council) ·
+[Broker deadlines](../nemo_relay_nomos/native_contracts.py) · [RPC ceiling](../nemo_relay_nomos/native_rpc.py)

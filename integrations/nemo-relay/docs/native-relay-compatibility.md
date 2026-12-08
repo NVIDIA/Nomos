@@ -3,6 +3,9 @@
 
 # Relay 0.11.2 compatibility build for native Responses streaming
 
+The experimental Codex CLI profile uses OpenAI Responses. Its streaming path requires this patch.
+Claude Code uses Anthropic Messages. Both profiles are disabled by default.
+
 The native response hook buffers frames through end of stream before releasing them. Stock Relay
 0.11.2 consults its downstream collector for the terminal event before that collector can see the
 buffered frames. Apply the production patch to the Rust core and build the gateway CLI against it.

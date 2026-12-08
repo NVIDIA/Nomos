@@ -8,7 +8,8 @@ SPDX-License-Identifier: Apache-2.0
 
 These pages trace the default direct-mode path through the **Nomos plugin** (`nomos.council`) using
 recorded calls and the code that handles them. Here H3 receives the actual `tools.execute` call.
-In native CLI mode the worker captures the model’s proposal at H2 and the CLI’s hooks consult the broker
+Claude Code and Codex have experimental native CLI profiles, disabled by default. When enabled,
+the worker captures the model’s proposal at H2 and the CLI’s hooks consult the broker
 when the CLI dispatches. See the [two workflow diagrams and harness coverage](../../README.md#direct-mode-for-hermes-and-langchain)
 and the [native operator guide](../native-governance-integrator.md).
 

@@ -31,6 +31,21 @@ shows what each pinned CLI reported when an approved tool failed.
 
 The [native deployment diagram](../README.md#native-cli-deployment) shows the processes and their connections.
 
+Configure the broker with an agent account authorized for the target Council. Nomos checks
+`tool:write` for structured tool calls, including a read performed through a native tool.
+For certified evidence, register the broker's Ed25519 **public** key in that deployment's trusted
+executor registry. Set `OBSERVER_EXECUTOR_ID` to `nomos-relay-plugin:` followed by the first 16
+hex digits of the SHA-256 of the raw 32-byte public key. From the Nomos checkout, using the
+deployment's account-store settings, run:
+
+```sh
+python scripts/agent_accounts.py trusted-executor register "$OBSERVER_EXECUTOR_ID" \
+  --public-key-file "$OBSERVER_PUBLIC_KEY_FILE"
+```
+
+Keep the signing seed on the broker. Registering the public key lets the Council verify a signed
+observation when a later request cites it.
+
 Use a short absolute Unix socket path (up to 100 UTF-8 bytes). Its parent must be owned by the
 process UID with mode `0700`, and the socket must have mode `0600`. Protected JSON records and
 credentials must be regular files owned by that UID with mode `0400` or `0600`. Keep them under
@@ -84,6 +99,16 @@ The client file must specify the same socket and credential file as the worker s
 binding-evidence record identifies the reviewed SDK, gateway and configuration plus the complete,
 stream and adverse canary evidence and security acceptance. The worker writes the registration
 record only after the SDK registrations return.
+
+## Council authorization deadline
+
+The broker waits up to 10 seconds by default for authorization. A native hook's broker RPC has a
+separate 15-second default. Increasing `connection.timeout_s` leaves both limits in place.
+If the Council deadline expires before approval, the broker returns `council_unavailable` and
+issues no permit. In the pinned Claude trials the pre-hook stopped the invocation. The Council
+may still record a decision after the client stops waiting. Use the ledger to check that decision.
+If a permit was already claimed and the post-hook goes missing, reconcile the tool's actual
+effects before starting a fresh session. [Claude trials with a real Council](native-testing.md#hosted-claude-with-a-real-council)
 
 ## Claude Bash persisted output
 
@@ -192,6 +217,10 @@ result exceeds the output, result or citation limit, its receipt has no evidence
 terminal outcome can still release its session. An interrupted or unknown outcome keeps it blocked.
 
 ### How the model discovers and cites observations
+
+The operator gives Claude an ordinary task. The broker sends the operator's words to the Council as
+unsigned request context. The model selects signed tool observations on later calls without the
+operator having to name a receipt.
 
 Deploy the worker, broker and hook adapters from the same plugin build. With
 `relay_policy.evidence_enabled` enabled, the broker can return a receipt ID for a terminal success

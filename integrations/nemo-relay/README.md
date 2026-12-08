@@ -11,7 +11,7 @@ The plugin has two ways to apply that decision. **Who dispatches the tool?** If 
 Relay’s `tools.execute`, use direct mode. If a coding CLI receives the model response through Relay
 and runs its own tools, Nomos needs a native adapter for that CLI and version.
 
-Hermes and LangChain use direct mode. Select a CLI profile when the CLI owns tool dispatch. [Harness defaults](#choose-a-harness) · [Copyable TOML sections](nemo_relay_nomos/harnesses.example.toml)
+Hermes and LangChain use direct mode with no harness-specific settings. **Claude Code and Codex support is experimental, Linux-only and disabled by default.** [Harness defaults](#choose-a-harness) · [Copyable TOML sections](nemo_relay_nomos/harnesses.example.toml)
 
 ## Direct mode for Hermes and LangChain
 
@@ -37,17 +37,19 @@ H3 returns the outcome through the original tool call. LangChain wraps it in a c
 ## Native CLI mode for Claude Code and Codex
 
 **The Claude Code and Codex profiles are experimental and disabled by default.**
-These CLIs send model traffic through the Relay gateway and dispatch their own tools. H1 binds the
-model request to the native session. The response hook (H2) captures each guarded proposal, including
-its provider call ID, before releasing the sanitized response to the CLI. This works for complete
-and streamed responses. Capturing a proposal records what the model asked for. Authorization happens
-when the CLI is about to act.
+These CLIs send model traffic through the Relay gateway and dispatch their own tools. Before the
+provider sees the request, H1 adds intent fields to each guarded tool schema and gives the model
+a session-bound turn token. With evidence enabled, it also lists eligible receipts visible in the
+transcript. The model supplies its intent and chooses any citations in the tool call. H2 captures
+the proposal and provider call ID, then strips the Nomos fields before releasing the complete or
+streamed response to the CLI. Authorization happens when the CLI is about to act.
 
 [![Wrapped CLI workflow showing capture before release, the pre-tool claim, the post-tool observation and the missing-report path.](docs/figures/wrapped-lifecycle.svg)](docs/figures/wrapped-lifecycle.svg)
 
 For example, when Claude Code is about to run `Bash`, its pre-tool hook presents the actual invocation
 to the broker. The broker matches the session, call ID, tool and arguments, asks the Council, verifies
-the writ, and issues a permit the hook must claim once. A denial or Council error produces no permit.
+the writ, and issues a permit the hook must claim once. On denial, Claude receives bounded feedback,
+including Council guidance when available. A revised proposal needs its own authorization.
 After a successful claim, Claude dispatches the tool. Its post-hook reports what the CLI observed.
 With evidence enabled and an accepted observer key, the hook returns a receipt ID for a citable
 success or failure. On a later turn, the model can select visible receipts through `nomos.evidence`.
@@ -113,11 +115,11 @@ Codex’s model traffic at that worker alone leaves Codex in control of local to
 The two native adapters share the broker and authorization workflow. Coverage depends on the CLI delivering
 the hooks for the selected tools. Codex can continue if a hook crashes or times out. When an approved
 Codex call has no post-hook observation, its result remains unknown and the broker blocks further
-governed work in that session. A direct-mode test against a live Council and Executor exercises H3 and
-the Executor receipt. Native
-coverage also requires checking that a denial stops dispatch and that the CLI reports successful and
-failed tool runs to the broker.
-[Container evaluation by harness](docs/native-testing.md#container-evaluation-with-relay-0112) · [Native setup](docs/native-governance-integrator.md) · [Codex streaming patch](docs/native-relay-compatibility.md)
+governed work in that session. In the live Council trials, Claude cited signed reads on later calls.
+Twelve of 26 authorization requests exceeded the broker's 10-second deadline. No proposed edit or
+deletion ran in those trials. The two-harness container tests also exercised successful and failed
+tool execution with a mock Council.
+[Claude trials with a real Council](docs/native-testing.md#hosted-claude-with-a-real-council) · [Container evaluation by harness](docs/native-testing.md#container-evaluation-with-relay-0112) · [Native setup](docs/native-governance-integrator.md) · [Codex streaming patch](docs/native-relay-compatibility.md)
 
 ## How it works
 
@@ -291,7 +293,7 @@ The legacy `native` table remains supported for dedicated CLI workers.
 | `connection.agent_id`, `connection.council_id` | required | The agent's Nomos identity; never taken from the model |
 | `connection.auth_token`, `connection.proxy_token` | `""` | Nomos agent token; Monitor proxy bearer token. **Use file references.** |
 | `connection.working_directory` | `/workspace` | Directory the Council authorizes |
-| `connection.timeout_s` | `180` | Per request to the Council or Executor |
+| `connection.timeout_s` | `180` | HTTP/client deadline for a Council or Executor request. Native authorization also has a [separate broker deadline](docs/native-governance-integrator.md#council-authorization-deadline). |
 | `connection.allow_insecure_http` | `false` | Required for `http://` to a non-loopback Council or Executor (tokens and evidence would travel in clear) |
 | `session.id` | `activation-<random>` | A label for this activation's store. Evidence is held in memory and lasts as long as the worker. |
 | `signing_key` | none | The plugin's Ed25519 seed (64 hex), normally a `{"file": …}` reference. Evidence is kept only with one: if omitted, no record or tool list is stored, the model is offered no catalog and no `evidence` field, `tool_definitions` is ignored, and `validate()` warns. The Executor's results are still verified before they are returned. With one, the key also certifies each local result and Council decision it stores, which is how they are cited: **register it with the Council as a trusted executor** (`nomos-relay-plugin:<fp16>`), or the Council refuses calls that cite them. |
