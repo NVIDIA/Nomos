@@ -117,7 +117,9 @@ credentials. Secret key names are configurable under `assurance.secretKeys`.
 Create a separate raw ledger Secret and set `ledgerAccess.existingSecret`
 before upgrading an enabled Assurance deployment. The reader uses this new
 credential when calling Council and the observer continues using `sourceToken`
-when calling the bridge. Roll Council and the reader with the same value.
+when calling the bridge. Council, the Assurance reader, and any enabled
+service-mode Monitor configured with `monitor.ledgerSource=api` use the same
+raw-ledger Secret.
 Store trusted keys in a versioned ConfigMap with key `trusted-keys.json`.
 For ETHOS, use another versioned ConfigMap containing `ethos.json` and the
 referenced Markdown files. ConfigMaps must fit Kubernetes size limits; do not
@@ -135,6 +137,15 @@ helm upgrade --install nomos deploy/kubernetes/nomos -n nomos \
   -f /absolute/path/existing-deployment-values.yaml \
   -f deploy/assurance/helm-values.yaml
 ```
+
+For an in-place rotation, update the Secret in one maintenance window and
+restart the Council, Assurance reader, and any enabled service-mode Monitor
+Deployments that read it into their environments. An unchanged Helm upgrade
+does not refresh existing containers. For rollback, restore the Secret and
+roll the same consumers together. After their rollouts complete, verify that
+the Assurance checkpoint advances from an expected signed ledger entry and
+that direct Monitor readers return an authenticated ledger page without a
+reader authentication error.
 
 Replace placeholder identities in the example values before installation. Set
 `images.assurance` to the image you built and made available to the cluster
