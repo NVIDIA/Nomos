@@ -22,18 +22,21 @@ from monitor.server.ledger_api import (
     load_ledger_page_from_api,
 )
 from monitor.server.proxy import _extract_tool_payload_from_json, extract_decision_summary
-from nomos.grpc.mcp_client import StreamableHttpMCPClient
+from nomos.grpc.mcp_client import MCPResponseError, StreamableHttpMCPClient
 from nomos_runtime import ClientTLSConfig
 
 
 class _LoopbackMCPServer:
     """Minimal HTTP/1.1 keep-alive MCP server for connection-pooling tests."""
 
-    def __init__(self, *, sse: bool = False) -> None:
+    def __init__(self, *, sse: bool = False, session_id: str = "") -> None:
         server_ref = self
         self.connections = 0
+        self.client_addresses: list[tuple[str, int]] = []
         self.requests: list[tuple[str, str, dict[str, str], dict[str, Any]]] = []
+        self.deletes: list[tuple[str, dict[str, str]]] = []
         self._sse = sse
+        self._session_id = session_id
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -42,7 +45,16 @@ class _LoopbackMCPServer:
                 super().setup()
                 server_ref.connections += 1
 
+            def do_DELETE(self) -> None:
+                server_ref.client_addresses.append(self.client_address)
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                server_ref.deletes.append((self.path, headers))
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             def do_POST(self) -> None:
+                server_ref.client_addresses.append(self.client_address)
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length)
                 rpc = json.loads(raw.decode("utf-8"))
@@ -103,6 +115,8 @@ class _LoopbackMCPServer:
                     content_type = "application/json"
 
                 self.send_response(200)
+                if method == "initialize" and server_ref._session_id:
+                    self.send_header("mcp-session-id", server_ref._session_id)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(wire)))
                 self.end_headers()
@@ -509,7 +523,7 @@ async def test_ledger_api_mcp_errors_fail_closed():
 
 
 @pytest.mark.asyncio
-async def test_streamable_http_mcp_client_reuses_pooled_client_and_closes(
+async def test_streamable_http_mcp_client_reuses_single_tcp_connection_over_8_calls(
     loopback_mcp, monkeypatch
 ):
     created_clients: list[httpx.AsyncClient] = []
@@ -531,22 +545,19 @@ async def test_streamable_http_mcp_client_reuses_pooled_client_and_closes(
         headers={"X-Council-Source": "grpc"},
     )
     try:
-        r1 = await client.call_tool("council_authorize", {"seq": 1})
+        results = []
+        for i in range(8):
+            results.append(await client.call_tool("council_authorize", {"seq": i}))
         pooled = client._http_client
         assert pooled is not None
         assert len(created_clients) == 1
         assert pooled is created_clients[0]
         assert not pooled.is_closed
 
-        r2 = await client.call_tool("council_authorize", {"seq": 2})
-        assert client._http_client is pooled
-        assert len(created_clients) == 1
-        assert not pooled.is_closed
-
         # Concurrent calls also share the same pooled AsyncClient without closing it.
-        r3, r4 = await asyncio.gather(
-            client.call_tool("council_check_status", {"seq": 3}),
-            client.call_tool("council_get_public_key", {"seq": 4}),
+        r_a, r_b = await asyncio.gather(
+            client.call_tool("council_check_status", {"seq": 8}),
+            client.call_tool("council_get_public_key", {"seq": 9}),
         )
         assert client._http_client is pooled
         assert len(created_clients) == 1
@@ -556,27 +567,19 @@ async def test_streamable_http_mcp_client_reuses_pooled_client_and_closes(
 
     assert client._http_client is None
     assert pooled.is_closed
-    assert [r1.data["echo"]["seq"], r2.data["echo"]["seq"]] == [1, 2]
-    assert [r3.data["echo"]["seq"], r4.data["echo"]["seq"]] == [3, 4]
-    # Keep-alive pool reuses sockets across call_tool() boundaries (far fewer than 16 requests).
-    assert loopback_mcp.connections < len(loopback_mcp.requests)
+    assert [r.data["echo"]["seq"] for r in results] == list(range(8))
+    assert [r_a.data["echo"]["seq"], r_b.data["echo"]["seq"]] == [8, 9]
+    # 10 calls * 3 POSTs = 30 POSTs; first 8 sequential calls (24 POSTs) used ONE peer port.
+    assert len(loopback_mcp.requests) == 30
+    assert len(set(loopback_mcp.client_addresses[:24])) == 1
+    assert loopback_mcp.deletes == []
     assert all(req[2].get("x-council-source") == "grpc" for req in loopback_mcp.requests)
 
 
 @pytest.mark.asyncio
-async def test_streamable_http_mcp_client_sequential_single_tcp_connection(loopback_mcp):
-    async with StreamableHttpMCPClient(loopback_mcp.url) as client:
-        for i in range(4):
-            res = await client.call_tool("council_get_public_key", {"i": i})
-            assert res.data["echo"]["i"] == i
-    # 4 calls = 16 HTTP requests; only 1 socket per MCP 202 notification reset (not per request),
-    # proving the keep-alive socket stays open across session boundaries.
-    assert len(loopback_mcp.requests) == 16
-    assert loopback_mcp.connections == 5
-
-
-@pytest.mark.asyncio
-async def test_demo_council_client_reuses_pooled_client_and_closes(loopback_mcp, monkeypatch):
+async def test_demo_council_client_reuses_single_tcp_connection_over_8_calls(
+    loopback_mcp, monkeypatch
+):
     monkeypatch.delenv("NOMOS_DEPLOY_PROFILE", raising=False)
     created_clients: list[httpx.AsyncClient] = []
     real_factory = ClientTLSConfig.mcp_http_client_factory
@@ -593,7 +596,9 @@ async def test_demo_council_client_reuses_pooled_client_and_closes(loopback_mcp,
 
     monkeypatch.setattr(ClientTLSConfig, "mcp_http_client_factory", tracked_factory)
     async with CouncilClient(loopback_mcp.url, proxy_token="demo-secret") as client:
-        key_res = await client.get_public_key()
+        for _ in range(8):
+            res = await client.get_public_key()
+            assert res["tool"] == "council_get_public_key"
         pooled = client._http_client
         assert pooled is not None
         assert len(created_clients) == 1
@@ -610,9 +615,129 @@ async def test_demo_council_client_reuses_pooled_client_and_closes(loopback_mcp,
 
     assert client._http_client is None
     assert pooled.is_closed
-    assert key_res["tool"] == "council_get_public_key"
     assert auth_res["tool"] == "council_authorize"
     assert writ_res["tool"] == "council_check_writ_status"
-    assert loopback_mcp.connections < len(loopback_mcp.requests)
+    assert len(loopback_mcp.requests) == 30
+    assert len(set(loopback_mcp.client_addresses[:24])) == 1
+    assert loopback_mcp.deletes == []
     assert all(req[2].get("x-council-source") == "demo" for req in loopback_mcp.requests)
     assert all(req[2].get("authorization") == "Bearer demo-secret" for req in loopback_mcp.requests)
+
+
+@pytest.mark.asyncio
+async def test_mcp_clients_support_sse_and_stateful_session_delete(clear_proxies):
+    srv = _LoopbackMCPServer(sse=True, session_id="sess-42")
+    try:
+        async with StreamableHttpMCPClient(srv.url) as grpc_client:
+            res = await grpc_client.call_tool("council_get_public_key", {"x": 1})
+        async with CouncilClient(srv.url) as demo_client:
+            demo_res = await demo_client.get_public_key()
+    finally:
+        srv.close()
+
+    assert res.data["echo"] == {"x": 1}
+    assert demo_res["tool"] == "council_get_public_key"
+    assert len(srv.deletes) == 2
+    assert all(headers.get("mcp-session-id") == "sess-42" for _, headers in srv.deletes)
+    assert len(set(srv.client_addresses)) == 2  # 1 socket per client instance
+
+
+@pytest.mark.asyncio
+async def test_mcp_clients_fail_closed_on_jsonrpc_and_http_errors(monkeypatch):
+    monkeypatch.delenv("NOMOS_DEPLOY_PROFILE", raising=False)
+
+    def rpc_error_handler(request: httpx.Request) -> httpx.Response:
+        rpc = json.loads(request.content)
+        if rpc["method"] == "initialize":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": rpc["id"],
+                    "result": {"protocolVersion": "2025-03-26"},
+                },
+            )
+        if rpc["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        return httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": rpc["id"], "error": {"code": -32000, "message": "boom"}},
+        )
+
+    async with StreamableHttpMCPClient("http://council:9901/mcp") as grpc_client:
+        grpc_client._http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(rpc_error_handler)
+        )
+        grpc_client._http_client_loop = asyncio.get_running_loop()
+        with pytest.raises(MCPResponseError, match="MCP JSON-RPC error"):
+            await grpc_client.call_tool("council_authorize", {})
+
+    async with CouncilClient("http://council:9901/mcp") as demo_client:
+        demo_client._http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _req: httpx.Response(502))
+        )
+        demo_client._http_client_loop = asyncio.get_running_loop()
+        with pytest.raises(RuntimeError, match="MCP council_get_public_key failed"):
+            await demo_client.get_public_key()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raise_on_wait", [False, True])
+async def test_grpc_serve_closes_mcp_client_on_shutdown(monkeypatch, raise_on_wait):
+    import nomos.grpc.server as grpc_server
+
+    for name in list(grpc_server.os.environ):
+        if name.startswith(("COUNCIL_MCP_TLS_", "COUNCIL_GRPC_TLS_")):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+
+    closed = []
+
+    class FakeClient:
+        async def call_tool(self, tool_name, arguments):
+            raise NotImplementedError
+
+        async def aclose(self):
+            closed.append(True)
+
+    class FakeServer:
+        def add_insecure_port(self, target):
+            return 9904
+
+        async def start(self):
+            return None
+
+        async def wait_for_termination(self):
+            if raise_on_wait:
+                raise RuntimeError("terminated with error")
+
+    monkeypatch.setattr("nomos.grpc.server.grpc.aio.server", FakeServer)
+    monkeypatch.setattr("nomos.grpc.server.StreamableHttpMCPClient", lambda *a, **kw: FakeClient())
+    monkeypatch.setattr(
+        "nomos.grpc.server.council_pb2_grpc.add_CouncilProxyServicer_to_server",
+        lambda servicer, server: None,
+    )
+
+    if raise_on_wait:
+        with pytest.raises(RuntimeError, match="terminated with error"):
+            await grpc_server.serve(mcp_url="http://council:9901/mcp", host="127.0.0.1", port=9904)
+    else:
+        await grpc_server.serve(mcp_url="http://council:9901/mcp", host="127.0.0.1", port=9904)
+
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_demo_main_lifespan_closes_council_client_on_shutdown(monkeypatch):
+    import demo.server.main as demo_main
+
+    closed = []
+
+    async def fake_aclose():
+        closed.append(True)
+
+    monkeypatch.setattr(demo_main.council, "aclose", fake_aclose)
+    async with demo_main.app.router.lifespan_context(demo_main.app):
+        assert closed == []
+
+    assert closed == [True]

@@ -75,7 +75,7 @@ class ToolSpec:
     description: str
     input_model: type[BaseModel]
     handler: ToolHandler
-    is_workflow: bool = False
+    is_workflow: bool = True
     require_explicit: bool = False
     uses_runtime: bool = True
 
@@ -389,8 +389,24 @@ def _public_input_schema(model: type[BaseModel]) -> dict[str, Any]:
     return schema
 
 
+_CACHED_DEFAULT_TOOLS: tuple[types.Tool, ...] | None = None
+
+
 def list_tool_metadata(specs: Sequence[ToolSpec] = TOOL_SPECS) -> list[types.Tool]:
     """Return MCP Tool definitions preserving legacy inputSchema and wrapped outputSchema."""
+    global _CACHED_DEFAULT_TOOLS
+    if specs is TOOL_SPECS:
+        if _CACHED_DEFAULT_TOOLS is None:
+            _CACHED_DEFAULT_TOOLS = tuple(
+                types.Tool(
+                    name=spec.name,
+                    description=spec.description,
+                    inputSchema=_public_input_schema(spec.input_model),
+                    outputSchema=_WRAPPED_RESULT_OUTPUT_SCHEMA,
+                )
+                for spec in TOOL_SPECS
+            )
+        return list(_CACHED_DEFAULT_TOOLS)
     return [
         types.Tool(
             name=spec.name,

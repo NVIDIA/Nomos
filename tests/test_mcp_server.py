@@ -354,7 +354,11 @@ def test_tool_specs_and_metadata_count_and_schemas() -> None:
     tools = list_tool_metadata()
     assert len(TOOL_SPECS) == 18
     assert len(tools) == 18
-    assert [spec.name for spec in TOOL_SPECS if spec.is_workflow] == ["council_propose_intent"]
+    assert all(spec.is_workflow for spec in TOOL_SPECS)
+    # Static metadata is cached lazily across repeated list_tools() / debug calls.
+    tools_again = list_tool_metadata()
+    assert tools_again == tools
+    assert tools_again[0] is tools[0]
     by_name = {tool.name: tool for tool in tools}
     auth_schema = by_name["council_authorize"].inputSchema
     assert "oneOf" not in auth_schema
