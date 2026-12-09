@@ -9,8 +9,11 @@ import ast
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SERVICE_DIR = REPO_ROOT / "nomos" / "service"
-MCP_SERVER_DIR = REPO_ROOT / "nomos" / "mcp_server"
+NOMOS_DIR = REPO_ROOT / "nomos"
+SERVICE_DIR = NOMOS_DIR / "service"
+MCP_SERVER_DIR = NOMOS_DIR / "mcp_server"
+_LEGACY_NAT_PACKAGE = ".".join(("nomos", "nat"))
+_LEGACY_NAT_DIR = NOMOS_DIR / "nat"
 
 MODULE_LEVELS: dict[str, int] = {
     # Level 5: Transport-neutral service contracts & pure helpers
@@ -40,11 +43,16 @@ MODULE_LEVELS: dict[str, int] = {
     "nomos.mcp_server.__main__": 12,
 }
 
-FORBIDDEN_IN_SERVICE: frozenset[str] = frozenset(
+FORBIDDEN_NAT_IMPORTS: frozenset[str] = frozenset(
     {
         "nat",
         "nvidia_nat",
-        "nomos.nat",
+        _LEGACY_NAT_PACKAGE,
+    }
+)
+
+FORBIDDEN_IN_SERVICE: frozenset[str] = FORBIDDEN_NAT_IMPORTS | frozenset(
+    {
         "mcp",
         "starlette",
         "uvicorn",
@@ -119,14 +127,48 @@ def _package_files(package_dir: Path) -> list[Path]:
     return sorted(p for p in package_dir.rglob("*.py") if "__pycache__" not in p.parts)
 
 
-def _service_forbidden_violations(
-    mod_name: str, source: str, *, is_init: bool = False
+def _forbidden_violations(
+    mod_name: str,
+    source: str,
+    *,
+    forbidden: frozenset[str],
+    is_init: bool = False,
 ) -> list[str]:
     return [
         f"{mod_name} -> {target}"
         for target in _extract_imported_modules(mod_name, source, is_init=is_init)
-        if _is_forbidden(target, FORBIDDEN_IN_SERVICE)
+        if _is_forbidden(target, forbidden)
     ]
+
+
+def _service_forbidden_violations(
+    mod_name: str, source: str, *, is_init: bool = False
+) -> list[str]:
+    return _forbidden_violations(
+        mod_name,
+        source,
+        forbidden=FORBIDDEN_IN_SERVICE,
+        is_init=is_init,
+    )
+
+
+def test_nomos_packages_have_no_nat_imports() -> None:
+    assert not _LEGACY_NAT_DIR.exists(), "legacy nomos/nat/ directory must be removed"
+    files = _package_files(NOMOS_DIR)
+    assert _package_files(SERVICE_DIR), "nomos/service/ must contain Python modules"
+    assert _package_files(MCP_SERVER_DIR), "nomos/mcp_server/ must contain Python modules"
+    violations: list[str] = []
+    for path in files:
+        mod_name = _module_name(path)
+        violations.extend(
+            _forbidden_violations(
+                mod_name,
+                path.read_text(encoding="utf-8"),
+                forbidden=FORBIDDEN_NAT_IMPORTS,
+                is_init=path.name == "__init__.py",
+            )
+        )
+    assert not violations, f"Forbidden NAT imports in nomos/: {violations}"
 
 
 def test_service_package_exists_and_has_no_forbidden_imports() -> None:
@@ -145,13 +187,13 @@ def test_service_package_exists_and_has_no_forbidden_imports() -> None:
     assert not violations, f"Forbidden imports in nomos/service/: {violations}"
 
 
-def test_architecture_gate_catches_nomos_nat_and_init_relative_imports() -> None:
-    # Self-test: nomos.nat must be rejected inside nomos/service/.
+def test_architecture_gate_catches_legacy_nat_and_init_relative_imports() -> None:
+    # Self-test: legacy NAT package imports must be rejected inside nomos/service/.
     assert _service_forbidden_violations(
-        "nomos.service.council_service", "from nomos.nat import functions"
+        "nomos.service.council_service", f"from {_LEGACY_NAT_PACKAGE} import functions"
     )
     assert _service_forbidden_violations(
-        "nomos.service.council_service", "import nomos.nat.registry"
+        "nomos.service.council_service", f"import {_LEGACY_NAT_PACKAGE}.registry"
     )
     # Self-test: __init__.py relative `.sibling` resolves inside nomos.service, not nomos.
     targets = _extract_imported_modules(

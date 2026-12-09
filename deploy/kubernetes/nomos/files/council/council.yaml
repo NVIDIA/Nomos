@@ -7,11 +7,11 @@
 # This file configures the Security Council deployment:
 #   - LLM backends for council member agents
 #   - Council members with individual priorities
-#   - NAT/MCP server settings
+#   - MCP server settings
 #
 # Usage:
-#   Standalone:  python -m nomos.nat.run --config configs/council.yaml
-#   Via NAT MCP: nat mcp serve --config_file configs/council_nat_workflow.yaml
+#   Standalone:  python -m nomos.service.cli --config configs/council.yaml
+#   MCP server:  python -m nomos.mcp_server --config configs/council.yaml
 # ─────────────────────────────────────────────────────────────
 
 council_id: "council-prod"
@@ -488,9 +488,9 @@ chairman:
     - threshold: "quorum" or "unanimous"
     - risk_level: "low", "medium", "high", or "critical"
 
-# ── NAT/MCP Settings ───────────────────────────────────────
+# ── MCP Server Settings ────────────────────────────────────
 
-nat:
+server:
   host: "0.0.0.0"
   port: 9901
   transport: "streamable-http"

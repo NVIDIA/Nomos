@@ -13,7 +13,7 @@ see the proto for the exact list.
 
 ## MCP Tools Reference
 
-The council exposes eighteen MCP tools via NVIDIA NeMo Agent Toolkit:
+The council exposes eighteen MCP tools via `nomos.mcp_server` (Streamable-HTTP):
 authorization/status operations, explicit v1/v2 aliases for authorize and
 propose, signed-ledger reads, and first-class dynamic council management tools.
 Connect with any MCP client:

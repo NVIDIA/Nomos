@@ -31,11 +31,10 @@ from monitor.server.ledger import (
     _entry_from_raw,
     _entry_matches,
 )
-from monitor.server.proxy import _extract_mcp_result_payload, _iter_sse_json_events
+from nomos_runtime.mcp_http import call_mcp_tool_http, extract_mcp_result_payload
 
 logger = logging.getLogger(__name__)
 
-_MCP_PROTOCOL_VERSION = "2025-03-26"
 _MCP_REQUEST_TIMEOUT = 10.0
 _MCP_FALLBACK_URLS: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
 
@@ -73,25 +72,6 @@ def _decode_debug_tool_response(tool: str, response: httpx.Response) -> dict[str
     return result
 
 
-def _extract_rpc_result(response: httpx.Response, *, request_id: int) -> dict[str, Any]:
-    content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    if content_type == "text/event-stream":
-        messages = _iter_sse_json_events(response.content)
-    else:
-        parsed = json.loads(response.content)
-        messages = [parsed] if isinstance(parsed, dict) else []
-
-    for message in messages:
-        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-            raise ValueError("invalid MCP response")
-        if type(message.get("id")) is int and message["id"] == request_id:
-            rpc_result = message.get("result")
-            if "error" in message or not isinstance(rpc_result, dict):
-                raise ValueError("unsuccessful MCP response")
-            return rpc_result
-    raise ValueError("missing MCP response")
-
-
 async def _call_mcp_tool(
     client: httpx.AsyncClient,
     mcp_url: str,
@@ -100,73 +80,19 @@ async def _call_mcp_tool(
     auth_headers: dict[str, str],
 ) -> dict[str, Any]:
     """Invoke a council tool over Streamable HTTP MCP JSON-RPC."""
-    init_headers = {
-        **auth_headers,
-        "Accept": "application/json, text/event-stream",
-        "Content-Type": "application/json",
-        "MCP-Protocol-Version": _MCP_PROTOCOL_VERSION,
-    }
-    init_resp = await client.post(
+    rpc_result = await call_mcp_tool_http(
+        client,
         mcp_url,
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": _MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "nomos-monitor-ledger", "version": "1"},
-            },
-        },
-        headers=init_headers,
+        tool,
+        payload,
+        headers=auth_headers,
+        client_name="nomos-monitor-ledger",
+        client_version="1",
         timeout=_MCP_REQUEST_TIMEOUT,
     )
-    init_resp.raise_for_status()
-    init_result = _extract_rpc_result(init_resp, request_id=1)
-    negotiated_version = str(init_result.get("protocolVersion") or _MCP_PROTOCOL_VERSION)
-    session_id = init_resp.headers.get("mcp-session-id", "").strip()
-
-    session_headers = {
-        **auth_headers,
-        "Accept": "application/json, text/event-stream",
-        "Content-Type": "application/json",
-        "MCP-Protocol-Version": negotiated_version,
-    }
-    if session_id:
-        session_headers["Mcp-Session-Id"] = session_id
-
-    try:
-        notif_resp = await client.post(
-            mcp_url,
-            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
-            headers=session_headers,
-            timeout=_MCP_REQUEST_TIMEOUT,
-        )
-        notif_resp.raise_for_status()
-
-        call_resp = await client.post(
-            mcp_url,
-            json={
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": tool, "arguments": payload},
-            },
-            headers=session_headers,
-            timeout=_MCP_REQUEST_TIMEOUT,
-        )
-        call_resp.raise_for_status()
-    finally:
-        if session_id:
-            try:
-                await client.delete(mcp_url, headers=session_headers, timeout=2.0)
-            except httpx.HTTPError:
-                logger.debug("MCP session cleanup ignored error", exc_info=True)
-
-    rpc_result = _extract_rpc_result(call_resp, request_id=2)
     if rpc_result.get("isError"):
         raise ValueError(f"{tool} returned MCP error")
-    decoded = _extract_mcp_result_payload(rpc_result)
+    decoded = extract_mcp_result_payload(rpc_result)
     if decoded is None:
         raise ValueError(f"unexpected {tool} response shape")
     return decoded

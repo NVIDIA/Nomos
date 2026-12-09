@@ -5,12 +5,16 @@ import json
 
 import pytest
 import yaml
+from mcp import types
+from mcp.server.lowlevel import Server
 
 from nomos.config import council_catalog_store as catalog_store
 from nomos.config.council_catalog_store import CouncilCatalogStore, CouncilCatalogStoreError
 from nomos.config.settings import load_council_catalog
-from nomos.nat.functions import CouncilCreateInput, CouncilListInput, ProposeIntentInput
-from nomos.nat.registry import CouncilRegistry
+from nomos.mcp_server.tools import register_server_handlers
+from nomos.service.management import authorize_management_call
+from nomos.service.registry import CouncilRegistry
+from nomos.service.schemas import ProposeIntentInput
 
 
 def _minimal_profile(council_id: str = "template-council") -> dict:
@@ -107,36 +111,34 @@ def test_catalog_store_updates_council_from_profile_mapping(tmp_path, monkeypatc
     assert catalog.get("customer-git").enabled is False
 
 
-async def _call_registered_tool(registration, config, input_data):
-    async with registration(config, None) as tool:
-        return json.loads(await tool(input_data))
+async def _call_registered_tool(server: Server, name: str, arguments: dict) -> dict:
+    handler = server.request_handlers[types.CallToolRequest]
+    req = types.CallToolRequest(params=types.CallToolRequestParams(name=name, arguments=arguments))
+    result = await handler(req)
+    assert not result.root.isError, result.root.content[0].text
+    return json.loads(result.root.content[0].text)
 
 
 @pytest.mark.asyncio
 async def test_dynamic_council_mcp_management_tools_list_and_create(tmp_path, monkeypatch):
-    pytest.importorskip("nat")
-    from nomos.nat import plugin
-
     store = _write_store(tmp_path, monkeypatch)
+    server = Server("test-dynamic-councils")
+    register_server_handlers(server, config_file=str(store.catalog_path))
 
-    listing = await _call_registered_tool(
-        plugin.council_list_councils,
-        plugin.CouncilListConfig(council_config_file=str(store.catalog_path)),
-        CouncilListInput(),
-    )
+    listing = await _call_registered_tool(server, "council_list_councils", {})
 
     assert listing["success"] is True
     assert listing["default_council_id"] == "council-a"
     assert [c["council_id"] for c in listing["councils"]] == ["council-a"]
 
     blocked = await _call_registered_tool(
-        plugin.council_create_council,
-        plugin.CouncilCreateConfig(council_config_file=str(store.catalog_path)),
-        CouncilCreateInput(
-            council_id="customer-git",
-            management_token="wrong",
-            template="test-template",
-        ),
+        server,
+        "council_create_council",
+        {
+            "council_id": "customer-git",
+            "management_token": "wrong",
+            "template": "test-template",
+        },
     )
 
     assert blocked["success"] is False
@@ -144,28 +146,28 @@ async def test_dynamic_council_mcp_management_tools_list_and_create(tmp_path, mo
 
     monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", "secret-token")
     bad_token = await _call_registered_tool(
-        plugin.council_create_council,
-        plugin.CouncilCreateConfig(council_config_file=str(store.catalog_path)),
-        CouncilCreateInput(
-            council_id="customer-git",
-            management_token="wrong",
-            template="test-template",
-        ),
+        server,
+        "council_create_council",
+        {
+            "council_id": "customer-git",
+            "management_token": "wrong",
+            "template": "test-template",
+        },
     )
 
     assert bad_token["success"] is False
     assert "Invalid or missing" in bad_token["error"]
 
     created = await _call_registered_tool(
-        plugin.council_create_council,
-        plugin.CouncilCreateConfig(council_config_file=str(store.catalog_path)),
-        CouncilCreateInput(
-            council_id="customer-git",
-            management_token="secret-token",
-            template="test-template",
-            description="Customer git workflow council",
-            enabled=True,
-        ),
+        server,
+        "council_create_council",
+        {
+            "council_id": "customer-git",
+            "management_token": "secret-token",
+            "template": "test-template",
+            "description": "Customer git workflow council",
+            "enabled": True,
+        },
     )
 
     assert created["success"] is True
@@ -232,18 +234,13 @@ async def test_registry_rejects_disabled_council(tmp_path, monkeypatch):
 
 
 def test_management_mutations_disabled_in_postgres_mode(monkeypatch):
-    pytest.importorskip("nat", reason="nvidia-nat not installed")
-    from nomos.nat.plugin import _management_token_error
-
     monkeypatch.setenv("COUNCIL_STORAGE_MODE", "postgres")
-    error = _management_token_error(object(), "any-token", mutating=True)
+    error = authorize_management_call("any-token", mutating=True)
     assert "disabled in postgres storage mode" in error
     # reads stay available
-    assert _management_token_error(object(), "", mutating=False) == ""
+    assert authorize_management_call("", mutating=False) == ""
 
     monkeypatch.setenv("COUNCIL_STORAGE_MODE", "redis")
     monkeypatch.delenv("COUNCIL_MANAGEMENT_TOKEN", raising=False)
     monkeypatch.delenv("NOMOS_COUNCIL_MANAGEMENT_TOKEN", raising=False)
-    assert "management token is not configured" in _management_token_error(
-        object(), "", mutating=True
-    )
+    assert "management token is not configured" in authorize_management_call("", mutating=True)
