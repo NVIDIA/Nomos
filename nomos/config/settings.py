@@ -1475,6 +1475,26 @@ class CouncilSettings(BaseModel):
         """Backward-compatible alias for ``server``."""
         return self.server
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_server_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        present = []
+        for key in _SERVER_CONFIG_KEYS:
+            if key not in data:
+                continue
+            val = data[key]
+            if val is None:
+                continue
+            if not isinstance(val, (dict, MCPServerConfig)):
+                raise ValueError(f"council {key!r} must be a mapping when provided")
+            present.append((key, val))
+        if len(present) > 1:
+            keys = ", ".join(key for key, _ in present)
+            raise ValueError(f"council cannot define multiple server config sections: {keys}")
+        return data
+
     @field_validator("allow_uncertified_evidence", mode="before")
     @classmethod
     def resolve_allow_uncertified_evidence_env_var(cls, value: Any) -> Any:

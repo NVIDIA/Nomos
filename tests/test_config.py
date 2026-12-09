@@ -1029,3 +1029,41 @@ def test_redis_hostname_verification_env_fallback(monkeypatch, value):
     )
     assert config.tls is False
     assert config.tls_verify_hostname is (value != "false")
+
+
+@pytest.mark.parametrize("pair", [("server", "nat"), ("server", "mcp"), ("mcp", "nat")])
+def test_conflicting_server_config_aliases_rejected_consistently(tmp_path, pair):
+    k1, k2 = pair
+    payload = {
+        "council_id": "council-a",
+        "require_auth": False,
+        "llm_backends": {},
+        "members": [],
+        k1: {"port": 9902},
+        k2: {"port": 9903},
+    }
+    # 1. Direct CouncilSettings construction
+    with pytest.raises(ValidationError, match="multiple server config sections"):
+        CouncilSettings.model_validate(payload)
+
+    # 2. Single-council load_council_catalog
+    single_path = tmp_path / "single.yaml"
+    single_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    with pytest.raises(ValidationError, match="multiple server config sections"):
+        load_council_catalog(str(single_path))
+
+    # 3. Multi-council load_council_catalog (catalog-level & council-level)
+    multi_path = tmp_path / "multi.yaml"
+    multi_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                k1: {"port": 9902},
+                k2: {"port": 9903},
+                "councils": {"council-a": {"require_auth": False}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="multiple server config sections"):
+        load_council_catalog(str(multi_path))

@@ -44,6 +44,7 @@ FORBIDDEN_IN_SERVICE: frozenset[str] = frozenset(
     {
         "nat",
         "nvidia_nat",
+        "nomos.nat",
         "mcp",
         "starlette",
         "uvicorn",
@@ -60,7 +61,9 @@ def _module_name(path: Path) -> str:
     return ".".join(parts)
 
 
-def _resolve_import_from(current_module: str, node: ast.ImportFrom) -> list[str]:
+def _resolve_import_from(
+    current_module: str, node: ast.ImportFrom, *, is_init: bool = False
+) -> list[str]:
     if node.level == 0:
         base = node.module or ""
         targets = [base] if base else []
@@ -70,13 +73,14 @@ def _resolve_import_from(current_module: str, node: ast.ImportFrom) -> list[str]
             targets.append(f"{base}.{alias.name}" if base else alias.name)
         return targets
 
-    # Relative import: strip `node.level` segments from package/module path.
+    # Relative import: for __init__.py, current_module IS the package itself, so
+    # level=1 (`.sibling`) keeps all pkg_parts; for regular modules, level=1 strips
+    # the module leaf to reach its enclosing package.
     pkg_parts = current_module.split(".")
-    # If current_module is a module (not __init__), package is parent.
-    # Both service/*.py and mcp_server/*.py are non-__init__ modules when checked below.
-    if node.level > len(pkg_parts):
+    strip = node.level - 1 if is_init else node.level
+    if strip > len(pkg_parts) or (not is_init and node.level > len(pkg_parts)):
         return []
-    anchor = pkg_parts[: len(pkg_parts) - node.level]
+    anchor = pkg_parts[: len(pkg_parts) - strip]
     if node.module:
         anchor = [*anchor, *node.module.split(".")]
     base = ".".join(anchor)
@@ -88,7 +92,9 @@ def _resolve_import_from(current_module: str, node: ast.ImportFrom) -> list[str]
     return targets
 
 
-def _extract_imported_modules(current_module: str, source: str) -> list[str]:
+def _extract_imported_modules(
+    current_module: str, source: str, *, is_init: bool = False
+) -> list[str]:
     tree = ast.parse(source, filename=current_module)
     imported: list[str] = []
     for node in ast.walk(tree):
@@ -96,7 +102,7 @@ def _extract_imported_modules(current_module: str, source: str) -> list[str]:
             for alias in node.names:
                 imported.append(alias.name)
         elif isinstance(node, ast.ImportFrom):
-            imported.extend(_resolve_import_from(current_module, node))
+            imported.extend(_resolve_import_from(current_module, node, is_init=is_init))
     return imported
 
 
@@ -113,16 +119,46 @@ def _package_files(package_dir: Path) -> list[Path]:
     return sorted(p for p in package_dir.rglob("*.py") if "__pycache__" not in p.parts)
 
 
+def _service_forbidden_violations(
+    mod_name: str, source: str, *, is_init: bool = False
+) -> list[str]:
+    return [
+        f"{mod_name} -> {target}"
+        for target in _extract_imported_modules(mod_name, source, is_init=is_init)
+        if _is_forbidden(target, FORBIDDEN_IN_SERVICE)
+    ]
+
+
 def test_service_package_exists_and_has_no_forbidden_imports() -> None:
     files = _package_files(SERVICE_DIR)
     assert files, "nomos/service/ must contain Python modules"
     violations: list[str] = []
     for path in files:
         mod_name = _module_name(path)
-        for target in _extract_imported_modules(mod_name, path.read_text(encoding="utf-8")):
-            if _is_forbidden(target, FORBIDDEN_IN_SERVICE):
-                violations.append(f"{mod_name} -> {target}")
+        violations.extend(
+            _service_forbidden_violations(
+                mod_name,
+                path.read_text(encoding="utf-8"),
+                is_init=path.name == "__init__.py",
+            )
+        )
     assert not violations, f"Forbidden imports in nomos/service/: {violations}"
+
+
+def test_architecture_gate_catches_nomos_nat_and_init_relative_imports() -> None:
+    # Self-test: nomos.nat must be rejected inside nomos/service/.
+    assert _service_forbidden_violations(
+        "nomos.service.council_service", "from nomos.nat import functions"
+    )
+    assert _service_forbidden_violations(
+        "nomos.service.council_service", "import nomos.nat.registry"
+    )
+    # Self-test: __init__.py relative `.sibling` resolves inside nomos.service, not nomos.
+    targets = _extract_imported_modules(
+        "nomos.service", "from .schemas import AuthorizeInput", is_init=True
+    )
+    assert "nomos.service.schemas" in targets
+    assert "nomos.schemas" not in targets
 
 
 def test_lakos_levelization_strict_dag() -> None:
@@ -134,7 +170,9 @@ def test_lakos_levelization_strict_dag() -> None:
         mod_name = _module_name(path)
         if path.name == "__init__.py":
             # Package __init__.py files must not create hidden upward/lateral dependencies.
-            for target in _extract_imported_modules(mod_name, path.read_text(encoding="utf-8")):
+            for target in _extract_imported_modules(
+                mod_name, path.read_text(encoding="utf-8"), is_init=True
+            ):
                 if target in MODULE_LEVELS or target.startswith(
                     ("nomos.service.", "nomos.mcp_server.")
                 ):

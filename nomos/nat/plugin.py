@@ -533,12 +533,16 @@ async def council_list_councils(config: CouncilListConfig, builder: Builder):
         if auth_error:
             return _management_error(auth_error)
         try:
-            catalog = store.load_catalog()
-            return CouncilManagementOutput(
-                success=True,
-                default_council_id=catalog.default_council_id,
-                councils=store.list_councils(),
-            ).model_dump_json()
+
+            def _load_list() -> str:
+                catalog = store.load_catalog()
+                return CouncilManagementOutput(
+                    success=True,
+                    default_council_id=catalog.default_council_id,
+                    councils=store.list_councils(catalog=catalog),
+                ).model_dump_json()
+
+            return str(await _read_in_thread(_load_list))
         except CouncilCatalogStoreError as exc:
             return _management_error(str(exc))
 
@@ -568,7 +572,7 @@ async def council_show_council(config: CouncilShowConfig, builder: Builder):
                 success=True,
                 default_council_id=catalog.default_council_id,
                 council_id=input_data.council_id,
-                council=store.show_council(input_data.council_id),
+                council=store.show_council(input_data.council_id, catalog=catalog),
             ).model_dump_json()
         except CouncilCatalogStoreError as exc:
             return _management_error(str(exc), council_id=input_data.council_id)
@@ -700,7 +704,7 @@ async def council_validate_catalog(config: CouncilValidateConfig, builder: Build
             return CouncilManagementOutput(
                 success=True,
                 default_council_id=catalog.default_council_id,
-                councils=store.list_councils(),
+                councils=store.list_councils(catalog=catalog),
             ).model_dump_json()
         except (CouncilCatalogStoreError, ValueError) as exc:
             return _management_error(str(exc))

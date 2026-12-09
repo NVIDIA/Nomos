@@ -55,14 +55,13 @@ def _entry_stat(path: Path) -> StatEntry:
 
 
 def _extract_ref_paths(path: Path, raw: Any) -> tuple[Path, ...]:
-    """Return sorted referenced profile paths as unresolved abspaths when possible."""
+    """Return sorted referenced profile paths matching load_council_catalog resolution."""
     if not isinstance(raw, dict):
         return ()
     councils = raw.get("councils")
     if not isinstance(councils, dict):
         return ()
-    unresolved_parent = Path(os.path.abspath(path)).parent
-    resolved_parent = path.resolve().parent
+    base_dir = path.resolve().parent
     refs: dict[str, Path] = {}
     for entry in councils.values():
         if not isinstance(entry, dict):
@@ -73,15 +72,8 @@ def _extract_ref_paths(path: Path, raw: Any) -> tuple[Path, ...]:
         ref = Path(config_file)
         if ref.is_absolute():
             refs[config_file] = Path(os.path.abspath(ref))
-        elif unresolved_parent == resolved_parent:
-            refs[config_file] = Path(os.path.abspath(unresolved_parent / ref))
         else:
-            candidate_unresolved = Path(os.path.abspath(unresolved_parent / ref))
-            refs[config_file] = (
-                candidate_unresolved
-                if candidate_unresolved.exists()
-                else Path(os.path.abspath(resolved_parent / ref))
-            )
+            refs[config_file] = Path(os.path.abspath(base_dir / ref))
     return tuple(ref_path for _, ref_path in sorted(refs.items()))
 
 

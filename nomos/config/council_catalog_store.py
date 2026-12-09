@@ -264,31 +264,35 @@ class CouncilCatalogStore:
         """Validate the catalog and all referenced council profiles."""
         return self.load_catalog()
 
-    def list_councils(self) -> list[dict[str, Any]]:
-        catalog = self.load_catalog()
+    def list_councils(
+        self, *, catalog: CouncilCatalogSettings | None = None
+    ) -> list[dict[str, Any]]:
+        loaded = catalog if catalog is not None else self.load_catalog()
         return [
             {
                 "council_id": council_id,
-                "default": council_id == catalog.default_council_id,
+                "default": council_id == loaded.default_council_id,
                 "enabled": settings.enabled,
                 "opa_policy_id": settings.opa.policy_id,
                 "members": [member.id for member in settings.members],
                 "ledger_path": settings.ledger_path,
                 "metadata": settings.metadata,
             }
-            for council_id, settings in sorted(catalog.councils.items())
+            for council_id, settings in sorted(loaded.councils.items())
         ]
 
-    def show_council(self, council_id: str) -> dict[str, Any]:
+    def show_council(
+        self, council_id: str, *, catalog: CouncilCatalogSettings | None = None
+    ) -> dict[str, Any]:
         council_id = self.validate_council_id(council_id)
-        catalog = self.load_catalog()
+        loaded = catalog if catalog is not None else self.load_catalog()
         try:
-            settings = catalog.get(council_id)
+            settings = loaded.get(council_id)
         except KeyError as exc:
             raise CouncilCatalogStoreError(f"unknown council {council_id!r}") from exc
         return {
             "council_id": council_id,
-            "default": council_id == catalog.default_council_id,
+            "default": council_id == loaded.default_council_id,
             "enabled": settings.enabled,
             "opa_policy_id": settings.opa.policy_id,
             "members": [member.model_dump() for member in settings.members],

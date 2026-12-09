@@ -175,17 +175,16 @@ async def verify_certified_evidence_batch(
             )
 
     tasks = [asyncio.create_task(_check(item)) for item in results]
-    try:
-        errors = await asyncio.gather(*tasks)
-    except BaseException as exc:
-        cancellation: asyncio.CancelledError | None = (
-            exc if isinstance(exc, asyncio.CancelledError) else None
-        )
-        for task in tasks:
+
+    async def _cancel_and_drain(remaining: list[asyncio.Task[str]]) -> None:
+        if not remaining:
+            return
+        cancellation: asyncio.CancelledError | None = None
+        for task in remaining:
             if not task.done():
                 task.cancel()
         while True:
-            pending = [t for t in tasks if not t.done()]
+            pending = [t for t in remaining if not t.done()]
             if not pending:
                 break
             try:
@@ -194,17 +193,31 @@ async def verify_certified_evidence_batch(
             except asyncio.CancelledError as cancel_exc:
                 if cancellation is None:
                     cancellation = cancel_exc
+        # Consume any finished sibling exceptions so Python does not emit
+        # "Task exception was never retrieved" when an earlier index stopped first.
+        for task in remaining:
+            if task.done() and not task.cancelled():
+                task.exception()
         if cancellation is not None:
             raise cancellation from None
-        raise
 
     certified_summaries: list[dict[str, Any]] = []
     certified_rendered: list[str] = []
-    for result, error in zip(results, errors, strict=True):
+    for idx, (result, task) in enumerate(zip(results, tasks, strict=True)):
+        try:
+            error = await task
+        except BaseException as exc:
+            await _cancel_and_drain(tasks[idx + 1 :])
+            if isinstance(exc, asyncio.CancelledError):
+                raise exc from None
+            raise
+
         if error:
+            await _cancel_and_drain(tasks[idx + 1 :])
             return certified_summaries, certified_rendered, error
         evidence = result.evidence
         if evidence is None:
+            await _cancel_and_drain(tasks[idx + 1 :])
             return (
                 certified_summaries,
                 certified_rendered,

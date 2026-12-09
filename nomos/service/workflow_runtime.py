@@ -131,23 +131,25 @@ class WorkflowRuntime:
     async def _run_lane(self, key: str) -> None:
         try:
             while key in self._pending:
-                snapshot = self._pending.pop(key)
-                try:
-                    async with self._write_gate:
+                async with self._write_gate:
+                    snapshot = self._pending.pop(key, None)
+                    if snapshot is None:
+                        break
+                    try:
                         saved = await drain(
                             asyncio.get_running_loop().run_in_executor(
                                 self._write_executor, self._write, snapshot
                             )
                         )
-                except Exception:
-                    logger.warning("workflow snapshot persistence failed")
-                    saved = False
-                self._attempted[key] = snapshot.logical_version
-                if saved:
-                    self._durable[key] = snapshot.logical_version
-                event = self._events.get(key)
-                if event is not None:
-                    event.set()
+                    except Exception:
+                        logger.warning("workflow snapshot persistence failed")
+                        saved = False
+                    self._attempted[key] = snapshot.logical_version
+                    if saved:
+                        self._durable[key] = snapshot.logical_version
+                    event = self._events.get(key)
+                    if event is not None:
+                        event.set()
         finally:
             self._lanes.pop(key, None)
             if key not in self._pending:

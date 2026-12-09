@@ -212,6 +212,9 @@ async def test_perf1_same_size_rewrite_with_preserved_mtime_detected_via_ctime(
     )
     assert len(v1_text.encode("utf-8")) == len(v2_text.encode("utf-8"))
     catalog_path.write_text(v1_text, encoding="utf-8")
+    base_sec = int(os.stat(catalog_path).st_mtime)
+    base_ns = base_sec * 1_000_000_000
+    os.utime(catalog_path, ns=(base_ns, base_ns))
     st_before = os.stat(catalog_path)
 
     reg = CouncilRegistry(load_council_catalog(str(catalog_path)), catalog_path)
@@ -219,19 +222,19 @@ async def test_perf1_same_size_rewrite_with_preserved_mtime_detected_via_ctime(
         svc1 = await reg.get("council-a")
         assert svc1._settings.metadata["tag"] == "aaaa"
 
-        # Rewrite in-place with identical size and explicitly restore atime/mtime.
+        # Rewrite in-place with identical size and restore exact whole-second mtime.
         catalog_path.write_text(v2_text, encoding="utf-8")
-        os.utime(catalog_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+        os.utime(catalog_path, ns=(base_ns, base_ns))
         st_after = os.stat(catalog_path)
         assert st_after.st_size == st_before.st_size
         assert st_after.st_mtime_ns == st_before.st_mtime_ns
         assert st_after.st_ctime_ns >= st_before.st_ctime_ns
 
-        # Wait/advance if filesystem ctime granularity collided (extremely rare on ext4/tmpfs).
+        # Wait/advance if filesystem ctime granularity collided.
         if st_after.st_ctime_ns == st_before.st_ctime_ns:
             await asyncio.sleep(0.01)
             catalog_path.write_text(v2_text, encoding="utf-8")
-            os.utime(catalog_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            os.utime(catalog_path, ns=(base_ns, base_ns))
 
         assert await reg.reload_if_changed() is True
         svc2 = await reg.get("council-a")
@@ -832,3 +835,241 @@ async def test_perf1_mid_reload_stat_drift_retries_and_fails_closed(
     assert calls_fail == 3
     assert registry._catalog.get("council-a").metadata == {"tag": "v3"}
     await registry.aclose()
+
+
+@pytest.mark.asyncio
+async def test_perf1_symlinked_catalog_watches_resolved_profile_dir(tmp_path: Path) -> None:
+    release_dir = tmp_path / "release"
+    release_dir.mkdir()
+    real_profile = release_dir / "profile.yaml"
+    prof = _minimal_council_dict(metadata={"version": "older"})
+    prof["council_id"] = "council-a"
+    real_profile.write_text(yaml.safe_dump(prof), encoding="utf-8")
+
+    real_catalog = release_dir / "catalog.yaml"
+    real_catalog.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "councils": {"council-a": {"config_file": "profile.yaml"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Unrelated sibling profile next to the symlink must NOT shadow release/profile.yaml.
+    distractor_profile = tmp_path / "profile.yaml"
+    distractor = _minimal_council_dict(metadata={"version": "distractor"})
+    distractor["council_id"] = "council-a"
+    distractor_profile.write_text(yaml.safe_dump(distractor), encoding="utf-8")
+
+    symlink_catalog = tmp_path / "catalog.yaml"
+    os.symlink(real_catalog, symlink_catalog)
+
+    reg = await get_registry(str(symlink_catalog))
+    try:
+        async with reg.request_scope():
+            svc1 = await reg.get("council-a")
+            assert svc1._settings.metadata["version"] == "older"
+
+            updated = _minimal_council_dict(metadata={"version": "newer"})
+            updated["council_id"] = "council-a"
+            real_profile.write_text(yaml.safe_dump(updated), encoding="utf-8")
+
+            assert await reg.reload_if_changed() is True
+            svc2 = await reg.get("council-a")
+            assert svc2._settings.metadata["version"] == "newer"
+    finally:
+        await reg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_perf5_saturated_worker_coalesces_pending_snapshots_before_pop() -> None:
+    class _SatStore:
+        def __init__(self):
+            self.a_entered = threading.Event()
+            self.a_release = threading.Event()
+            self.written: list[tuple[str, int]] = []
+            self._lock = threading.Lock()
+
+        def upsert_snapshot(self, snapshot: WorkflowSnapshot) -> bool:
+            if snapshot.intent_id == "A":
+                self.a_entered.set()
+                assert self.a_release.wait(3.0)
+            with self._lock:
+                self.written.append((snapshot.intent_id, snapshot.logical_version))
+            return True
+
+        def get_workflow(self, intent_id: str):
+            return None
+
+    store = _SatStore()
+    runtime = WorkflowRuntime(store, capacity=4, read_workers=1, write_workers=1)
+    try:
+        runtime.enqueue(_snapshot("A", 1))
+        while not store.a_entered.is_set():
+            await asyncio.sleep(0.001)
+
+        runtime.enqueue(_snapshot("B", 1))
+        await asyncio.sleep(0.01)  # B's lane reaches _write_gate before popping
+        runtime.enqueue(_snapshot("B", 2))
+        runtime.enqueue(_snapshot("B", 3))
+
+        store.a_release.set()
+        assert await runtime.flush("A", 1) is True
+        assert await runtime.flush("B", 3) is True
+        assert store.written == [("A", 1), ("B", 3)]
+    finally:
+        store.a_release.set()
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_perf5_multi_worker_cancelled_reads_retain_slots_until_drain() -> None:
+    class _MultiGateStore:
+        def __init__(self):
+            self.entered = 0
+            self.all_entered = threading.Event()
+            self.release = threading.Event()
+            self._lock = threading.Lock()
+
+        def get_workflow(self, intent_id: str):
+            with self._lock:
+                self.entered += 1
+                if self.entered == 4:
+                    self.all_entered.set()
+            assert self.release.wait(3.0)
+            return {"intent_id": intent_id}
+
+    store = _MultiGateStore()
+    runtime = WorkflowRuntime(store, capacity=8, read_workers=4, write_workers=1)
+    tasks = [asyncio.create_task(runtime.read("get_workflow", f"k-{i}")) for i in range(4)]
+    while not store.all_entered.is_set():
+        await asyncio.sleep(0.001)
+
+    for task in tasks:
+        task.cancel()
+    await asyncio.sleep(0.01)
+
+    # 5th read cannot acquire a slot while the 4 cancelled reads are draining workers.
+    fifth_done = False
+
+    async def fifth():
+        nonlocal fifth_done
+        res = await runtime.read("get_workflow", "k-4")
+        fifth_done = True
+        return res
+
+    fifth_task = asyncio.create_task(fifth())
+    closing = asyncio.create_task(runtime.aclose())
+    await asyncio.sleep(0.02)
+    assert not fifth_done
+    assert not closing.done()
+
+    store.release.set()
+    for task in tasks:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    with pytest.raises(RuntimeError, match="closed"):
+        await fifth_task
+    await closing
+
+
+@pytest.mark.asyncio
+async def test_perf6_input_order_error_beats_later_faster_exception() -> None:
+    ident_ok = load_or_create_executor_identity()
+    ident_disabled = load_or_create_executor_identity()
+    ident_exc = load_or_create_executor_identity()
+
+    items = [
+        _signed_result(ident_ok, writ_id="w-0"),
+        _signed_result(ident_disabled, writ_id="w-1"),
+        _signed_result(ident_exc, writ_id="w-2"),
+    ]
+    pub_ok = items[0].evidence.public_key_hex
+    pub_dis = items[1].evidence.public_key_hex
+
+    class _OrderedRaceStore:
+        async def get_trusted_executor(self, fingerprint: str):
+            if fingerprint == ident_ok.key_fingerprint:
+                return {"enabled": "1", "public_key_hex": pub_ok}
+            if fingerprint == ident_disabled.key_fingerprint:
+                await asyncio.sleep(0.05)
+                return {"enabled": "0", "public_key_hex": pub_dis}
+            raise RuntimeError("transient faster store error at index 2")
+
+    store = _OrderedRaceStore()
+    summaries, rendered, error = await verify_certified_evidence_batch(
+        items,
+        agent_id="agent-1",
+        council_id="test-council",
+        durable_getter=lambda: store,  # type: ignore[arg-type, return-value]
+        max_concurrency=3,
+    )
+    assert len(summaries) == 1
+    assert len(rendered) == 1
+    assert summaries[0]["writ_id"] == "w-0"
+    assert "disabled" in error
+
+
+@pytest.mark.asyncio
+async def test_perf6_earlier_error_cancels_and_drains_slow_later_item_promptly() -> None:
+    ident_disabled = load_or_create_executor_identity()
+    ident_slow = load_or_create_executor_identity()
+
+    items = [
+        _signed_result(ident_disabled, writ_id="w-0"),
+        _signed_result(ident_slow, writ_id="w-1"),
+    ]
+    pub_dis = items[0].evidence.public_key_hex
+    slow_cleaned = asyncio.Event()
+
+    class _SlowSiblingStore:
+        async def get_trusted_executor(self, fingerprint: str):
+            if fingerprint == ident_disabled.key_fingerprint:
+                return {"enabled": "0", "public_key_hex": pub_dis}
+            try:
+                await asyncio.sleep(30.0)
+            finally:
+                slow_cleaned.set()
+            return None
+
+    store = _SlowSiblingStore()
+    summaries, rendered, error = await asyncio.wait_for(
+        verify_certified_evidence_batch(
+            items,
+            agent_id="agent-1",
+            council_id="test-council",
+            durable_getter=lambda: store,  # type: ignore[arg-type, return-value]
+            max_concurrency=2,
+        ),
+        timeout=1.0,
+    )
+    assert summaries == []
+    assert rendered == []
+    assert "disabled" in error
+    assert slow_cleaned.is_set()
+
+
+def test_management_list_councils_uses_single_catalog_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nomos.service.management import CatalogManagementService
+    from nomos.service.schemas import CouncilListInput
+
+    catalog_path, _ = _write_catalog_with_profile(tmp_path, tag="snap-1")
+    svc = CatalogManagementService(str(catalog_path))
+    load_calls = 0
+    real_load = type(svc._store).load_catalog
+
+    def counted_load(self):
+        nonlocal load_calls
+        load_calls += 1
+        return real_load(self)
+
+    monkeypatch.setattr(type(svc._store), "load_catalog", counted_load)
+    out = svc.list_councils(CouncilListInput())
+    assert out.success is True
+    assert out.default_council_id == "council-a"
+    assert len(out.councils) == 1
+    assert load_calls == 1

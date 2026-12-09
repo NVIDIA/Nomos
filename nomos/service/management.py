@@ -107,7 +107,7 @@ class CatalogManagementService:
             return CouncilManagementOutput(
                 success=True,
                 default_council_id=catalog.default_council_id,
-                councils=self._store.list_councils(),
+                councils=self._store.list_councils(catalog=catalog),
             )
         except CouncilCatalogStoreError as exc:
             return _management_error(str(exc))
@@ -122,7 +122,7 @@ class CatalogManagementService:
                 success=True,
                 default_council_id=catalog.default_council_id,
                 council_id=input_data.council_id,
-                council=self._store.show_council(input_data.council_id),
+                council=self._store.show_council(input_data.council_id, catalog=catalog),
             )
         except CouncilCatalogStoreError as exc:
             return _management_error(str(exc), council_id=input_data.council_id)
@@ -190,7 +190,7 @@ class CatalogManagementService:
             return CouncilManagementOutput(
                 success=True,
                 default_council_id=catalog.default_council_id,
-                councils=self._store.list_councils(),
+                councils=self._store.list_councils(catalog=catalog),
             )
         except (CouncilCatalogStoreError, ValueError) as exc:
             return _management_error(str(exc))

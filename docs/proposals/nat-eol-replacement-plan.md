@@ -272,7 +272,9 @@ flowchart TD
 | Tool result payload | `content=[TextContent(type="text", text="<json>")]`, no `structuredContent` | Identical via `lowlevel.Server` returning `[TextContent(...)]` | **100% Parity** |
 | `assurance/council_source.py` | Rejects any response with `mcp-session-id`; asserts `2025-03-26` | `stateless=True` emits no `mcp-session-id` | **100% Parity** |
 | `monitor/server/proxy.py` | Streams SSE frames on `/mcp`, probes `GET /debug/tools/list` | Preserved via `json_response=False` + `debug_routes.py` | **100% Parity** |
-| `monitor/server/ledger_api.py` | Calls `POST /debug/tools/call/council_ledger_page` (broken in `service` mode!) | Wave 2 updates `ledger_api.py` to speak `/mcp` JSON-RPC for Council while keeping `/debug/tools/call/*` for `assurance-reader` | **Fixed Gap** |
+| `POST /debug/tools/call/{tool}` | NAT 1.9.0 already returns `404` on `/debug/tools/call/council_list_councils` / mutating tools (`monitor/server/ledger_api.py` calling it against Council in `service` mode was a pre-existing client/Council mismatch) | Wave 2 updates `ledger_api.py` to speak `/mcp` JSON-RPC for Council while keeping `/debug/tools/call/*` for `assurance-reader` bridges | **Fixed Gap** |
+| `GET /debug/tools/list` | Returns `{count, server_name, tools:[name, description, is_workflow]}`; `?name=<tool>` adds schema; `?name=missing` returns `404` | Identical compatibility route in `nomos/mcp_server/debug_routes.py` | **100% Parity** |
+| `GET /debug/memory/stats` | Exposed by NAT debug frontend | Intentionally retired (not used by any consumer, probe, or test) | **Retired** |
 | `executors/docker/main.py` | Primary `POST /mcp` (`council_get_public_key`), fallback `/debug/tools/call/...` | Primary `/mcp` succeeds directly | **100% Parity** |
 | `nomos/grpc/mcp_client.py` & `demo/server/council.py` | Fresh `streamablehttp_client` per call, parses `content[0].text` | Pooled persistent `httpx.AsyncClient` HTTP/1.1 keep-alive (eliminating per-call TCP/mTLS handshakes) | **100% Parity + Faster** |
 
@@ -314,11 +316,11 @@ Folding six targeted concurrency/latency upgrades directly into `nomos/service/`
    - **Target:** `StrictJsonRpcMiddleware` on `POST /mcp` runs `strict_json_loads(body)` (`nomos/strict_json.py`) on raw HTTP body bytes before `StreamableHTTPServerTransport` parses JSON, returning HTTP `400` JSON-RPC parse error (`"Parse error: duplicate JSON object member"`) without echoing key names.
    - **Replay invariant:** The middleware's `replay_receive` must yield `{"type": "http.request", "body": body, "more_body": False}` **once** and delegate subsequent `await receive()` calls to the underlying ASGI `receive` channel so `EventSourceResponse` and `DeliveryASGI.observed_receive` still receive `http.disconnect` on client abort. Never buffer `GET` or `DELETE` requests.
 3. **Request Body & Slowloris DoS Bounds (`BodySizeLimitMiddleware`):**
-   - **Today:** `deploy/nginx/council-mtls.conf:12` sets `client_max_body_size 0`, leaving body buffering unbounded if reached directly.
-   - **Target:** `BodySizeLimitMiddleware` enforces `COUNCIL_MAX_REQUEST_BYTES` (default `16 MiB`, sized above `packaged_files` + `certified_evidence` bounds) on `Content-Length` and streaming chunk totals (fail-closed HTTP `413`), paired with Uvicorn `limit_concurrency`, `backlog`, and `timeout_keep_alive` bounds.
-4. **Elimination of NAT's Unauthenticated `/debug/tools/call/*` Surface:**
-   - **Today:** `nat mcp serve` exposes `/debug/tools/call/{tool}`, requiring reliance on network segmentation to prevent unauthenticated access to mutating tools.
-   - **Target:** Native server exposes **only** `/mcp`, `GET /healthz`, and read-only metadata `GET /debug/tools/list` (`server_header=False` on Uvicorn). No `/debug/tools/call/*` endpoint exists on Council.
+   - **Today:** `deploy/nginx/council-mtls.conf:12` sets `client_max_body_size 0` (note `PackagedFile.content_base64` has no schema byte maximum), leaving body buffering unbounded if reached directly.
+   - **Target:** `BodySizeLimitMiddleware` enforces `COUNCIL_MAX_REQUEST_BYTES` (default `16 MiB` -> HTTP `413`, document operator tuning) on `Content-Length` and streaming chunk totals AND wraps the body-receive loop with `COUNCIL_BODY_READ_TIMEOUT_SECONDS` (default `30.0s` -> HTTP `408`) via `anyio.fail_after`, paired with Uvicorn `limit_concurrency`, `backlog`, and `timeout_keep_alive` bounds.
+4. **Explicit HTTP Surface (`debug_routes.py`):**
+   - **Today:** NAT 1.9.0 already returns `404` for `POST /debug/tools/call/council_list_councils`, and `monitor/server/ledger_api.py` calling `/debug/tools/call/council_ledger_page` against Council in `service` mode was a pre-existing client mismatch; NAT also exposes `GET /debug/memory/stats`.
+   - **Target:** Native server exposes **only** `/mcp`, `GET /healthz`, and read-only `GET /debug/tools/list` (`{count, server_name, tools:[name, description, is_workflow]}`, plus `?name=<tool>` schema & `?name=missing` `404`), with `server_header=False` on Uvicorn. `GET /debug/memory/stats` is intentionally retired, and Wave 2 updates `monitor/server/ledger_api.py` to use `/mcp` against Council.
 5. **Transport Security & `Host` Validation (`TransportSecuritySettings`):**
    - **Today:** `deploy/nginx/council-mtls.conf:34` rewrites `Host: 127.0.0.1:9901` specifically for NAT/FastMCP's loopback DNS-rebinding middleware.
    - **Target:** Pass `TransportSecuritySettings` explicitly into `StreamableHTTPSessionManager(..., security_settings=...)`:
