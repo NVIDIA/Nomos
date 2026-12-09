@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import time
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -19,6 +20,7 @@ from nomos.level_1.ledger.entry import LedgerEntryType
 from scripts.assurance_live_council_tests import (
     Config,
     check_observer,
+    load_config,
     run,
     validate_receipt,
     validate_writ,
@@ -47,7 +49,44 @@ def fixture():
     return config, council, executor
 
 
-def signed_writ(config, council, command="/usr/bin/false", writ_id="writ-test"):
+@pytest.mark.parametrize("target_host", [None, "node-a", "", "NODE-A"])
+def test_load_config_only_accepts_canonical_destination_ids(fixture, tmp_path, target_host):
+    config, _, _ = fixture
+    env_file = tmp_path / "probe.env"
+    fields = {
+        "NOMOS_MCP_URL": config.mcp_url,
+        "NOMOS_EXECUTOR_URL": config.executor_url,
+        "NOMOS_AGENT_ID": config.agent_id,
+        "NOMOS_AUTH_TOKEN": config.auth_token,
+        "MONITOR_MCP_PROXY_TOKEN": config.proxy_token,
+        "NOMOS_COUNCIL_ID": config.council_id,
+    }
+    if target_host is not None:
+        fields["NOMOS_TARGET_HOST"] = target_host
+    env_file.write_text("".join(f"{key}={value}\n" for key, value in fields.items()))
+    trust_file = tmp_path / "trust.json"
+    trust_file.write_text(
+        json.dumps(
+            {
+                "trust": {
+                    "valid_until": time.time() + 300,
+                    "council_public_key_hex": config.council_key_hex,
+                    "executors": config.executor_keys,
+                }
+            }
+        )
+    )
+
+    if target_host in {None, "node-a"}:
+        assert load_config(env_file, trust_file).target_host == target_host
+    else:
+        with pytest.raises(ValueError, match="NOMOS_TARGET_HOST must be a canonical"):
+            load_config(env_file, trust_file)
+
+
+def signed_writ(
+    config, council, command="/usr/bin/false", writ_id="writ-test", *, target_host=None
+):
     writ = WritOfExecution(
         writ_id=writ_id,
         intent_hash="intent-hash",
@@ -58,6 +97,7 @@ def signed_writ(config, council, command="/usr/bin/false", writ_id="writ-test"):
         expires_at=time.time() + 300,
         nonce="01" * 32,
         council_id=config.council_id,
+        **({"writ_version": 3, "target_host": target_host} if target_host is not None else {}),
     )
     writ.signature = Signer(council).sign(writ.canonical_bytes()).signature_bytes.hex()
     return writ, base64.b64encode(writ.model_dump_json().encode()).decode()
@@ -237,8 +277,15 @@ async def test_observer_requires_both_real_findings_bound_to_new_review_sequence
 
 
 @pytest.mark.asyncio
-async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_readback(fixture):
+@pytest.mark.parametrize(
+    "target_host,signed_host",
+    [(None, None), ("node-a", "node-a"), ("node-a", None), ("node-a", "node-b"), (None, "node-a")],
+)
+async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_readback(
+    fixture, target_host, signed_host
+):
     config, council, executor = fixture
+    config = replace(config, target_host=target_host)
     chain = LedgerChain(signer=Signer(council), chain_id="ledger-council-test")
     chain.initialize("test")
     executed = []
@@ -254,6 +301,7 @@ async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_read
             assert request.url.path == "/execute"
             writ = WritOfExecution.model_validate_json(base64.b64decode(data["writ"]))
             executed.append(writ.command)
+            assert writ.target_host == target_host
             code = 0 if writ.command == "/usr/bin/true" else 1
             receipt = certify_execution_result(
                 data["writ"],
@@ -319,7 +367,11 @@ async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_read
                         "state": "denied" if denied else "approved",
                     }
                 else:
-                    writ, encoded = signed_writ(config, council, args["command"], f"writ-{reviews}")
+                    assert args.get("target_host") == target_host
+                    assert ("target_host" in args) == (target_host is not None)
+                    writ, encoded = signed_writ(
+                        config, council, args["command"], f"writ-{reviews}", target_host=signed_host
+                    )
                     body = {
                         "status": "approved",
                         "writ": encoded,
@@ -334,6 +386,11 @@ async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_read
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
         report = await run(config, "test-run", client=client)
+    if signed_host != target_host:
+        assert report["passed"] is False
+        assert report["error_type"] == "ValueError"
+        assert executed == []
+        return
     assert report["passed"] is True
     assert report["synthetic"] is False
     assert executed == ["/usr/bin/true", "/usr/bin/false"]

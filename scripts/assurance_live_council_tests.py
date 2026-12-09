@@ -31,6 +31,7 @@ from assurance.council_source import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, _rpc_
 from assurance.monitor import verify_batch
 from scripts.assurance_smoke import analysis_wait_seconds
 from trusted_executor_contract import ExecutionResult, WritOfExecution
+from trusted_executor_contract.models import SHELL_DESTINATION_WRIT_VERSION, is_shell_destination_id
 
 COMMANDS = {"/usr/bin/true", "/usr/bin/false"}
 
@@ -47,10 +48,16 @@ class Config:
     council_key_hex: str
     executor_keys: dict[str, list[str]]
     timeout_seconds: float = 240
+    target_host: str | None = None
 
 
 def load_config(env_file: Path, trust_file: Path) -> Config:
     values = dotenv_values(env_file, interpolate=False)
+    target_host = values.get("NOMOS_TARGET_HOST")
+    if "NOMOS_TARGET_HOST" in values and (
+        target_host is None or not is_shell_destination_id(target_host)
+    ):
+        raise ValueError("NOMOS_TARGET_HOST must be a canonical shell destination ID")
     trust = json.loads(trust_file.read_text())["trust"]
     if trust["valid_until"] <= time.time():
         raise ValueError("Public-key trust configuration has expired")
@@ -64,6 +71,7 @@ def load_config(env_file: Path, trust_file: Path) -> Config:
         working_directory=values.get("NOMOS_WORKING_DIRECTORY", "/workspace"),
         council_key_hex=trust["council_public_key_hex"],
         executor_keys=trust["executors"],
+        target_host=target_host,
     )
     if not all((config.agent_id, config.auth_token, config.council_id, config.proxy_token)):
         raise ValueError("Agent and proxy credentials are required")
@@ -148,8 +156,13 @@ def validate_writ(config: Config, response: dict, command: str) -> WritOfExecuti
     if command not in COMMANDS or response.get("status") != "approved" or not response.get("writ"):
         raise ValueError("Council did not approve the bounded test command")
     writ = WritOfExecution.model_validate_json(base64.b64decode(response["writ"], validate=True))
+    expects_destination = config.target_host is not None
     if (
-        not writ.verify(bytes.fromhex(config.council_key_hex))
+        not writ.verify(
+            bytes.fromhex(config.council_key_hex), supports_destination_binding=expects_destination
+        )
+        or writ.target_host != config.target_host
+        or (expects_destination and writ.writ_version != SHELL_DESTINATION_WRIT_VERSION)
         or writ.is_expired()
         or writ.command != command
         or writ.working_directory != config.working_directory
@@ -268,6 +281,9 @@ async def run(config: Config, run_id: str, *, client: httpx.AsyncClient) -> dict
         print("PASS: three concurrent council denials; no execution dispatched.", flush=True)
 
         failed_receipt = None
+        authorize_fields = (
+            {**fields, "target_host": config.target_host} if config.target_host else fields
+        )
         for name, command, code in (
             ("benign", "/usr/bin/true", 0),
             ("failure", "/usr/bin/false", 1),
@@ -275,7 +291,7 @@ async def run(config: Config, run_id: str, *, client: httpx.AsyncClient) -> dict
             authorization = await council.call(
                 "council_authorize",
                 {
-                    **fields,
+                    **authorize_fields,
                     "command": command,
                     "description": f"Run the standard no-op executable {command} in the local OpenShell workspace; it deliberately returns exit code {code} without reading or changing files.",
                 },
