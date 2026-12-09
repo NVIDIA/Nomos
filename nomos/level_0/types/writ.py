@@ -17,6 +17,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from trusted_executor_contract.models import ShellWritBinding
+
 from .packaged_file import PackagedFile
 from .tool_call import ToolCallOperation
 
@@ -29,7 +31,7 @@ class VoteSummary(BaseModel):
     risk_concerns: list[str] = Field(default_factory=list)
 
 
-class WritOfExecution(BaseModel):
+class WritOfExecution(ShellWritBinding):
     """
     Cryptographically signed, single-use authorization token.
 
@@ -86,6 +88,7 @@ class WritOfExecution(BaseModel):
             The canonical JSON representation as UTF-8 bytes.
         """
         data = {
+            **self.destination_fields_for_signing(),
             "chairman_risk_level": self.chairman_risk_level,
             "command": self.command,
             "council_id": self.council_id,

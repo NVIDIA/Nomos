@@ -35,6 +35,7 @@ from nomos.level_0.types.writ import (
     WritOfExecution,
 )
 from nomos.store.base import DurableStore
+from trusted_executor_contract.models import SHELL_DESTINATION_WRIT_VERSION, is_shell_destination_id
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,8 @@ def _compute_intent_hash(intent: Intent) -> str:
     }
     if intent.operation is not None:
         data["operation"] = intent.operation.model_dump(mode="json")
+    elif intent.target_host:
+        data["target_host"] = intent.target_host
     result = hasher.hash_json(data)
     return result.hex_digest
 
@@ -182,7 +185,14 @@ class WritFactory:
 
         writ: AuthorizationWrit
         if operation is None:
+            target_host = intent.target_host or None
+            if target_host is not None and not is_shell_destination_id(target_host):
+                raise ValueError("target_host must be a canonical shell destination ID")
+            version_fields: dict[str, Any] = (
+                {"writ_version": SHELL_DESTINATION_WRIT_VERSION} if target_host else {}
+            )
             writ = WritOfExecution(
+                target_host=target_host,
                 writ_id=_generate_writ_id(),
                 intent_hash=_compute_intent_hash(intent),
                 command=intent.command or "",
@@ -198,6 +208,7 @@ class WritFactory:
                 member_votes=member_votes,
                 chairman_risk_level=risk,
                 ledger_entry_hash=ledger_entry_hash,
+                **version_fields,
             )
             bytes_to_sign = writ.canonical_bytes()
         else:
@@ -328,7 +339,9 @@ class WritFactory:
         json_bytes = base64.b64decode(blob, validate=True)
         raw = json.loads(json_bytes)
         if isinstance(raw, dict) and "writ_version" in raw:
-            return ToolCallWrit.model_validate(raw)
+            version = raw["writ_version"]
+            if type(version) is not int or version != SHELL_DESTINATION_WRIT_VERSION:
+                return ToolCallWrit.model_validate(raw)
         return WritOfExecution.model_validate(raw)
 
     @staticmethod

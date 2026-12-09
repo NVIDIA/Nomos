@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import yaml
 
 import executors.openshell.main as openshell_main
 from executors.openshell.client import OpenShellClient
@@ -133,28 +134,64 @@ def _writ(**overrides) -> WritOfExecution:
     return WritOfExecution(**data)
 
 
-def test_openshell_config_loads_backend_section(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "",
+        "http://",
+        "not-an-http-endpoint",
+        "http://node:invalid",
+        "http://node?q=1",
+        "http://node?",
+        "http://%20",
+        "http://bad\\host",
+    ],
+)
+def test_openshell_requires_a_valid_endpoint_for_host_binding(endpoint):
+    enforcer = OpenShellEnforcer(
+        public_key=b"k" * 32,
+        nonce_store=None,
+        config=OpenShellExecutorConfig(
+            destination_id="node-a", require_target_host=True, openshell_endpoint=endpoint
+        ),
+    )
+
+    writ = _writ(writ_version=3, target_host="node-a")
+    assert enforcer._check_destination(writ) == (
+        "Executor has no valid trusted shell destination identity"
+    )
+
+
+def test_openshell_config_loads_backend_section(tmp_path, monkeypatch, mocker):
     config = tmp_path / "executor-openshell.yaml"
     config.write_text(
         "executor:\n"
         "  listen_port: 9906\n"
+        "  destination_id: node-a\n"
         "openshell:\n"
         "  endpoint: http://openshell.test:8080\n"
         "  request_timeout: 12\n"
     )
     monkeypatch.setenv("EXECUTOR_CONFIG", str(config))
+    read_yaml = mocker.spy(yaml, "safe_load")
 
     loaded = OpenShellExecutorConfig.load()
 
     assert loaded.listen_port == 9906
+    assert loaded.destination_id == "node-a"
     assert loaded.openshell_endpoint == "http://openshell.test:8080"
     assert loaded.openshell_request_timeout == 12
+    read_yaml.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_openshell_client_posts_command_payload(openshell_backend):
+@pytest.mark.parametrize("direct", [False, True])
+async def test_openshell_client_posts_command_payload(openshell_backend, monkeypatch, direct):
     endpoint, handler = openshell_backend
-    client = OpenShellClient(endpoint, request_timeout=5)
+    if direct:
+        monkeypatch.setattr(urllib.request, "getproxies", lambda: {"http": "http://127.0.0.1:1"})
+        monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: False)
+    client = OpenShellClient(endpoint, request_timeout=5, direct=direct)
 
     result = await client.execute(
         command="echo hello",

@@ -28,13 +28,14 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY nomos/ ./nomos/
 COPY nomos_runtime/ ./nomos_runtime/
+COPY trusted_executor_contract/ ./trusted_executor_contract/
 COPY agent_signup/ ./agent_signup/
 
 # TLS entrypoint generates a self-signed cert on first start; bind-mount
 # over /app/certs to substitute an externally-managed cert.
 COPY deploy/tls-entrypoint.sh /app/tls-entrypoint.sh
 
-RUN chmod -R a+rX ./nomos ./nomos_runtime ./agent_signup && \
+RUN chmod -R a+rX ./nomos ./nomos_runtime ./trusted_executor_contract ./agent_signup && \
     chmod 0755 /app/tls-entrypoint.sh && \
     mkdir -p /app/certs && \
     groupadd --gid 10001 signup && \

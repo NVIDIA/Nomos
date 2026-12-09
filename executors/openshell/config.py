@@ -5,8 +5,7 @@
 
 import os
 from dataclasses import dataclass
-
-import yaml
+from typing import Self
 
 from executors.docker.config import ExecutorConfig
 from executors.docker.config_schema import ExecutorYamlConfig
@@ -20,26 +19,19 @@ class OpenShellExecutorConfig(ExecutorConfig):
     openshell_request_timeout: int = 30
 
     @classmethod
-    def load(cls) -> "OpenShellExecutorConfig":
-        base = ExecutorConfig.load()
-        endpoint = os.environ.get("OPENSHELL_ENDPOINT", "")
-        request_timeout = int(os.environ.get("OPENSHELL_REQUEST_TIMEOUT", "30"))
+    def from_env(cls) -> Self:
+        config = super().from_env()
+        config.openshell_endpoint = os.environ.get("OPENSHELL_ENDPOINT", "")
+        config.openshell_request_timeout = int(os.environ.get("OPENSHELL_REQUEST_TIMEOUT", "30"))
+        return config
 
-        config_path = os.environ.get("EXECUTOR_CONFIG", "")
-        if config_path:
-            with open(os.path.expanduser(config_path)) as f:
-                raw = yaml.safe_load(f) or {}
-            validated = ExecutorYamlConfig.model_validate(raw)
-            endpoint = endpoint or validated.openshell.endpoint
-            request_timeout = int(
-                os.environ.get(
-                    "OPENSHELL_REQUEST_TIMEOUT",
-                    str(validated.openshell.request_timeout),
-                )
-            )
-
-        return cls(
-            **base.__dict__,
-            openshell_endpoint=endpoint,
-            openshell_request_timeout=request_timeout,
+    @classmethod
+    def _from_validated_yaml(cls, validated: ExecutorYamlConfig, config_path: str) -> Self:
+        config = super()._from_validated_yaml(validated, config_path)
+        config.openshell_endpoint = (
+            os.environ.get("OPENSHELL_ENDPOINT") or validated.openshell.endpoint
         )
+        config.openshell_request_timeout = int(
+            os.environ.get("OPENSHELL_REQUEST_TIMEOUT", str(validated.openshell.request_timeout))
+        )
+        return config

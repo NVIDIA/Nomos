@@ -475,7 +475,7 @@ def test_structured_request_context_is_preserved_in_intent_and_review():
     assert context in _format_intent_for_review(intent)
 
 
-@pytest.mark.parametrize("version", [1, "2", 2.0, True, None, 3])
+@pytest.mark.parametrize("version", [1, "2", 2.0, True, None, "3", 3.0, 4])
 def test_deserialize_does_not_downgrade_versioned_shell_envelopes(version):
     import base64
     import json

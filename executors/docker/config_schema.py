@@ -29,6 +29,12 @@ class ExecutorSection(BaseModel):
         default="",
         description="Optional path where the executor writes its raw public key bytes.",
     )
+    destination_id: str = Field(
+        default="", description="Deployment-assigned ID of the local host or OpenShell sandbox."
+    )
+    require_target_host: bool = Field(
+        default=False, description="Require a signed destination on every shell writ."
+    )
     passthrough_env: list[str] = Field(default_factory=list)
     injected_env: dict[str, str] = Field(
         default_factory=dict,

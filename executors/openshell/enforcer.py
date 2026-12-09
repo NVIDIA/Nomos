@@ -28,7 +28,10 @@ class OpenShellEnforcer(WritEnforcer):
         self._openshell = OpenShellClient(
             config.openshell_endpoint,
             config.openshell_request_timeout,
+            direct=bool(config.destination_id),
         )
+        if not self._openshell.has_destination_endpoint:
+            self._destination_id = ""
 
     def _unpack_packaged_files(self, writ: WritOfExecution) -> ExecutionResult | None:
         """OpenShell receives packaged files directly, so do not write them locally."""
