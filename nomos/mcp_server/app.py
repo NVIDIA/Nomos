@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from functools import partial
+from typing import Any
 
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -29,6 +31,7 @@ from nomos.mcp_server.delivery_trace import (
 from nomos.mcp_server.security import (
     BodySizeLimitMiddleware,
     StrictJsonRpcMiddleware,
+    _resolve_max_request_bytes,
     build_transport_security_settings,
     install_credential_redaction,
 )
@@ -58,6 +61,28 @@ class StreamableHTTPASGIApp:
         await self.session_manager.handle_request(scope, receive, send)
 
 
+_SESSION_MANAGER_ACCEPTS_BODY_LIMIT = (
+    "max_request_body_size" in inspect.signature(StreamableHTTPSessionManager.__init__).parameters
+)
+
+
+def _build_session_manager(
+    server: Server,
+    *,
+    security_settings: Any,
+    max_request_bytes: int | None = None,
+) -> StreamableHTTPSessionManager:
+    kwargs: dict[str, Any] = {
+        "app": server,
+        "stateless": True,
+        "json_response": False,
+        "security_settings": security_settings,
+    }
+    if _SESSION_MANAGER_ACCEPTS_BODY_LIMIT:
+        kwargs["max_request_body_size"] = _resolve_max_request_bytes(max_request_bytes)
+    return StreamableHTTPSessionManager(**kwargs)
+
+
 def create_mcp_server(
     config_file: str | None = None,
     *,
@@ -66,6 +91,7 @@ def create_mcp_server(
     enable_debate: bool = False,
     max_debate_rounds: int = 1,
     max_concurrency: int | None = None,
+    max_request_bytes: int | None = None,
     allowed_hosts: Sequence[str] = (),
     allowed_origins: Sequence[str] = (),
     delivery_sink: DeliverySink | None = None,
@@ -90,11 +116,10 @@ def create_mcp_server(
         allowed_hosts=allowed_hosts,
         allowed_origins=allowed_origins,
     )
-    session_manager = StreamableHTTPSessionManager(
-        app=server,
-        stateless=True,
-        json_response=False,
+    session_manager = _build_session_manager(
+        server,
         security_settings=security_settings,
+        max_request_bytes=max_request_bytes,
     )
     return server, session_manager
 
@@ -126,6 +151,7 @@ def create_asgi_app(
             enable_debate=enable_debate,
             max_debate_rounds=max_debate_rounds,
             max_concurrency=max_concurrency,
+            max_request_bytes=max_request_bytes,
             allowed_hosts=allowed_hosts,
             allowed_origins=allowed_origins,
             delivery_sink=active_sink,
@@ -142,11 +168,10 @@ def create_asgi_app(
         async def lifespan(_app: Starlette) -> AsyncIterator[None]:
             nonlocal session_manager_started
             if session_manager_started:
-                asgi_endpoint.session_manager = StreamableHTTPSessionManager(
-                    app=server,
-                    stateless=True,
-                    json_response=False,
+                asgi_endpoint.session_manager = _build_session_manager(
+                    server,
                     security_settings=security_settings,
+                    max_request_bytes=max_request_bytes,
                 )
             session_manager_started = True
             registry = await get_registry(

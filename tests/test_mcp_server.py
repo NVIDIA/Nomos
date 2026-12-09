@@ -614,3 +614,44 @@ def test_resolve_config_file_and_cli_main_wires_uvicorn(monkeypatch, tmp_path) -
     assert cfg.server_header is False
     assert cfg.loop == "auto"
     assert cfg.http == "auto"
+
+
+def test_child_logger_redaction_clears_secrets_and_tracebacks(caplog) -> None:
+    security.install_credential_redaction()
+    with caplog.at_level(logging.WARNING):
+        for name in ("nomos.mcp_server.tools", "nomos.service.council_service"):
+            try:
+                raise RuntimeError("boom auth_token=CANARY-TRACEBACK")
+            except RuntimeError:
+                logging.getLogger(name).exception(
+                    "Failed call auth_token=CANARY-CHILD-SECRET"  # pragma: allowlist secret
+                )
+    assert "CANARY-CHILD-SECRET" not in caplog.text
+    assert "CANARY-TRACEBACK" not in caplog.text
+    for rec in caplog.records:
+        if rec.name in {"nomos.mcp_server.tools", "nomos.service.council_service"}:
+            assert rec.exc_info is None
+
+
+def test_resolve_tls_fails_closed_on_partial_listener_env(monkeypatch) -> None:
+    from nomos.mcp_server import main as mcp_main
+    from nomos_runtime import TLSConfigurationError
+
+    monkeypatch.delenv("COUNCIL_LISTENER_TLS_ENABLED", raising=False)
+    monkeypatch.setenv("COUNCIL_LISTENER_TLS_CERT_FILE", "/tmp/cert.pem")
+    with pytest.raises(TLSConfigurationError):
+        mcp_main._resolve_tls("")
+
+
+def test_create_mcp_server_forwards_max_request_body_size(tmp_path) -> None:
+    import inspect
+
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    catalog = _write_catalog(tmp_path)
+    _, manager = create_mcp_server(catalog, host="127.0.0.1", max_request_bytes=123456)
+    if (
+        "max_request_body_size"
+        in inspect.signature(StreamableHTTPSessionManager.__init__).parameters
+    ):
+        assert manager.max_request_body_size == 123456  # type: ignore[attr-defined]

@@ -1153,3 +1153,68 @@ async def test_perf1_get_registry_bootstrap_rollback_aba_does_not_skew_stat_and_
     finally:
         await reg.aclose()
         _registries.pop(key, None)
+
+
+@pytest.mark.asyncio
+async def test_perf1_reload_if_changed_retries_transient_oserror_during_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """reload_if_changed retries transient OSError when a rotated ConfigMap dir vanishes."""
+    import nomos.service.registry as registry_module
+
+    dir_a = tmp_path / "data_a"
+    dir_b = tmp_path / "data_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "catalog.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "shared": _minimal_council_dict(metadata={"tag": "v1"}),
+                "councils": {"council-a": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (dir_b / "catalog.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "shared": _minimal_council_dict(metadata={"tag": "v2"}),
+                "councils": {"council-a": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mount_link = tmp_path / "..data"
+    mount_link.symlink_to(dir_a, target_is_directory=True)
+    catalog_link = tmp_path / "catalog.yaml"
+    catalog_link.symlink_to(mount_link / "catalog.yaml")
+
+    reg = CouncilRegistry(load_council_catalog(str(catalog_link)), catalog_link)
+    try:
+        tmp_link = tmp_path / "..data.tmp"
+        tmp_link.symlink_to(dir_b, target_is_directory=True)
+        os.replace(tmp_link, mount_link)
+
+        real_load = registry_module._default_load_council_catalog
+        calls = 0
+
+        def transient_load(path: str):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise FileNotFoundError("simulated vanished ConfigMap dir")
+            return real_load(path)
+
+        monkeypatch.setattr(registry_module, "load_council_catalog", transient_load)
+        monkeypatch.setattr(registry_module, "_default_load_council_catalog", transient_load)
+
+        async with reg.request_scope():
+            assert await reg.reload_if_changed() is True
+            svc = await reg.get("council-a")
+            assert svc._settings.metadata["tag"] == "v2"
+            assert calls == 2
+    finally:
+        await reg.aclose()

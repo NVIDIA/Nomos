@@ -221,12 +221,27 @@ class RedactCredentials(logging.Filter):
         return True
 
 
+_REDACT_ROOT_NAMES = frozenset({"mcp", "sse_starlette", "starlette", "uvicorn", "nomos"})
+_RECORD_REDACTOR = RedactCredentials()
+
+
 def install_credential_redaction() -> None:
-    """Attach RedactCredentials idempotently to MCP, HTTP, and Nomos loggers."""
+    """Attach RedactCredentials idempotently to MCP, HTTP, Nomos loggers and child records."""
     for name in _REDACTED_LOGGERS:
         target = logging.getLogger(name)
         if not any(isinstance(f, RedactCredentials) for f in target.filters):
             target.addFilter(RedactCredentials())
+    current_factory = logging.getLogRecordFactory()
+    if not getattr(current_factory, "_nomos_credential_redacting_factory", False):
+
+        def _redacting_record_factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+            record = current_factory(*args, **kwargs)
+            if record.name.split(".", 1)[0] in _REDACT_ROOT_NAMES:
+                _RECORD_REDACTOR.filter(record)
+            return record
+
+        _redacting_record_factory._nomos_credential_redacting_factory = True  # type: ignore[attr-defined]
+        logging.setLogRecordFactory(_redacting_record_factory)
 
 
 def build_transport_security_settings(

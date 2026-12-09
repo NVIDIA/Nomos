@@ -244,3 +244,37 @@ def test_management_mutations_disabled_in_postgres_mode(monkeypatch):
     monkeypatch.delenv("COUNCIL_MANAGEMENT_TOKEN", raising=False)
     monkeypatch.delenv("NOMOS_COUNCIL_MANAGEMENT_TOKEN", raising=False)
     assert "management token is not configured" in authorize_management_call("", mutating=True)
+
+
+def test_catalog_store_rejects_dot_ids_and_preflight_blocks_disk_writes(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    before_catalog = store.catalog_path.read_text(encoding="utf-8")
+
+    for bad_id in ("bad.id", "..", ".hidden"):
+        with pytest.raises(CouncilCatalogStoreError, match="council_id"):
+            store.create_council(bad_id, template="test-template")
+
+    # Under alpha profile, insecure bind/empty TLS or missing secret must fail BEFORE disk write.
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
+    bad_profile = _minimal_profile("council-alpha")
+    bad_profile["server"] = {"host": "0.0.0.0", "port": 9901}  # noqa: S104
+    with pytest.raises(CouncilCatalogStoreError):
+        store.update_council_profile("council-alpha", bad_profile)
+
+    assert not (store.profile_dir / "council-alpha.yaml").exists()
+    assert store.catalog_path.read_text(encoding="utf-8") == before_catalog
+
+
+def test_catalog_store_serializes_concurrent_mutations(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = _write_store(tmp_path, monkeypatch)
+    ids = [f"concurrent-{i}" for i in range(6)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(store.create_council, cid, template="test-template") for cid in ids]
+        for fut in futures:
+            fut.result()
+
+    loaded = load_council_catalog(str(store.catalog_path))
+    for cid in ids:
+        assert cid in loaded.councils

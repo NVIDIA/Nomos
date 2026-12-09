@@ -94,6 +94,16 @@ def _load_server_defaults(config_file: str) -> MCPServerConfig:
     return catalog.get(catalog.default_council_id).server
 
 
+_TLS_ENV_SUFFIXES = (
+    "_TLS_ENABLED",
+    "_TLS_CERT_FILE",
+    "_TLS_KEY_FILE",
+    "_TLS_CLIENT_CA_FILE",
+    "_TLS_REQUIRE_CLIENT_CERT",
+    "_TLS_MINIMUM_VERSION",
+)
+
+
 def _resolve_tls(tls_prefix: str) -> ServerTLSConfig | None:
     prefix = tls_prefix.strip()
     if prefix:
@@ -104,7 +114,7 @@ def _resolve_tls(tls_prefix: str) -> ServerTLSConfig | None:
             strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
         )
         return tls
-    if os.environ.get("COUNCIL_LISTENER_TLS_ENABLED", "").strip():
+    if any(os.environ.get(f"COUNCIL_LISTENER{suffix}", "").strip() for suffix in _TLS_ENV_SUFFIXES):
         tls = ServerTLSConfig.from_env("COUNCIL_LISTENER")
         require_strict_listener(
             tls,

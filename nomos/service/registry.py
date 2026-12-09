@@ -389,17 +389,13 @@ class CouncilRegistry:
         self,
     ) -> tuple[StatSignature, tuple[Path, ...], str, CouncilCatalogSettings | None]:
         assert self._catalog_path is not None
-        path = self._catalog_path
-        for _ in range(3):
-            stat_sig, ref_paths, fingerprint = _read_candidate_state(path, strict_yaml=True)
-            if fingerprint == self._fingerprint:
-                if _stat_signature(path, ref_paths) == stat_sig:
-                    return stat_sig, ref_paths, fingerprint, None
-                continue
-            catalog = load_council_catalog(str(path))
-            if _stat_signature(path, ref_paths) == stat_sig:
-                return stat_sig, ref_paths, fingerprint, catalog
-        raise RuntimeError("Catalog changed concurrently during reload")
+        stat_sig, ref_paths, fingerprint, catalog = _read_pinned_catalog_snapshot(
+            self._catalog_path,
+            strict_yaml=True,
+            current_fingerprint=self._fingerprint,
+        )
+        assert stat_sig is not None
+        return stat_sig, ref_paths, fingerprint, catalog
 
     async def reload_if_changed(self) -> bool:
         """Reload the catalog when stat metadata and content changed."""
@@ -555,32 +551,67 @@ def _get_registry_lock() -> asyncio.Lock:
     return _registry_lock
 
 
-def _load_initial_catalog_state(
+def _read_pinned_catalog_snapshot(
     path: Path,
-) -> tuple[CouncilCatalogSettings, StatSignature | None, tuple[Path, ...], str]:
-    """Load initial catalog and matching stat/fingerprint without A->B->A symlink skew."""
+    *,
+    strict_yaml: bool,
+    current_fingerprint: str | None = None,
+) -> tuple[StatSignature | None, tuple[Path, ...], str, CouncilCatalogSettings | None]:
+    """Pin symlink target and retry transient OSError across ConfigMap rotations."""
     if load_council_catalog is not _default_load_council_catalog:
-        stat_sig, ref_paths, fingerprint = _read_candidate_state(path)
-        return load_council_catalog(str(path)), stat_sig, ref_paths, fingerprint
+        if current_fingerprint is None:
+            stat_sig, ref_paths, fingerprint = _read_candidate_state(path, strict_yaml=strict_yaml)
+            return stat_sig, ref_paths, fingerprint, load_council_catalog(str(path))
+        for _ in range(3):
+            stat_sig, ref_paths, fingerprint = _read_candidate_state(path, strict_yaml=strict_yaml)
+            if fingerprint == current_fingerprint:
+                if _stat_signature(path, ref_paths) == stat_sig:
+                    return stat_sig, ref_paths, fingerprint, None
+                continue
+            catalog = load_council_catalog(str(path))
+            if _stat_signature(path, ref_paths) == stat_sig:
+                return stat_sig, ref_paths, fingerprint, catalog
+        raise RuntimeError("Catalog changed concurrently during reload")
 
-    catalog: CouncilCatalogSettings | None = None
+    last_catalog: CouncilCatalogSettings | None = None
     for attempt in range(3):
         cat_stat = _entry_stat(path)
         pinned = Path(cat_stat[1]) if cat_stat[2] and cat_stat[1] else path
         try:
-            stat_sig, ref_paths, fingerprint = _read_candidate_state(path, read_path=pinned)
+            stat_sig, ref_paths, fingerprint = _read_candidate_state(
+                path,
+                strict_yaml=strict_yaml,
+                read_path=pinned,
+            )
+            if current_fingerprint is not None and fingerprint == current_fingerprint:
+                if stat_sig[0] == cat_stat and _stat_signature(path, ref_paths) == stat_sig:
+                    return stat_sig, ref_paths, fingerprint, None
+                continue
             catalog = load_council_catalog(str(pinned))
+            last_catalog = catalog
         except OSError:
             if attempt == 2:
                 raise
             continue
         if stat_sig[0] == cat_stat and _stat_signature(path, ref_paths) == stat_sig:
-            return catalog, stat_sig, ref_paths, fingerprint
+            return stat_sig, ref_paths, fingerprint, catalog
 
-    # The symlink kept moving across all attempts; keep the consistent catalog we
-    # loaded from `pinned`, but leave stat_signature=None so the next request reloads.
+    if current_fingerprint is None and last_catalog is not None:
+        return None, (), "", last_catalog
+    raise RuntimeError("Catalog changed concurrently during reload")
+
+
+def _load_initial_catalog_state(
+    path: Path,
+) -> tuple[CouncilCatalogSettings, StatSignature | None, tuple[Path, ...], str]:
+    """Load initial catalog and matching stat/fingerprint without A->B->A symlink skew."""
+    stat_sig, ref_paths, fingerprint, catalog = _read_pinned_catalog_snapshot(
+        path,
+        strict_yaml=False,
+        current_fingerprint=None,
+    )
     assert catalog is not None
-    return catalog, None, (), ""
+    return catalog, stat_sig, ref_paths, fingerprint
 
 
 async def get_registry(
