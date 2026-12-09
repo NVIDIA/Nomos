@@ -129,9 +129,10 @@ the same structured path. With this catalog, `limit: 6`, a string limit, a
 different table, or an extra argument fails validation before OPA, reviewers,
 or writ minting. The response has status `error`, no writ, and an
 `Invalid tool call:` error. Satisfying the schema only permits the request to
-continue through the existing authorization gates. If the check itself runs out
-of time or resolver capacity, the error is `Tool catalog unavailable:` with
-`retryable: true`, and the same request may succeed later.
+continue through the existing authorization gates. If resolver admission times
+out or a schema worker cannot start, the error is `Tool catalog unavailable:`
+with `retryable: true`. A worker that reports a validation timeout or failure
+returns through the `Invalid tool call:` path.
 
 `council_propose_intent` remains advisory shell/general review. It receives
 trusted available-tool definitions but does not accept a structured invocation
@@ -144,6 +145,32 @@ packaged-file review, receive the operator definitions as trusted system context
 Live arguments and requester claims remain untrusted review input. Approved
 writs retain the existing exact tool-name, subject, and canonical argument-digest
 binding. Changing a tool name, subject, or argument requires fresh authorization.
+
+## Use the catalog with Relay
+
+For a Relay application with bespoke tools, configure the Council catalog and
+enable Relay's tool-definition evidence if reviewers need to see what the model
+was offered. Each source answers a different question.
+
+| Source | What it tells the Council |
+| --- | --- |
+| Council tool catalog | Which exact tool names and argument values the operator allows to proceed to authorization review. |
+| Relay tool-definition evidence | Which definitions the harness offered to the model for its turn, as observed by Relay. |
+
+Set Relay's `tool_definitions` to `"called"` for the selected definition or
+`"all"` for the full offered list. With a Relay signing key registered as a
+trusted executor, the Council can verify the observation as certified evidence.
+Without a signing key, Relay supplies the observation as unsigned context. The
+signature certifies the observation within Relay's scope. The Council still
+applies its own catalog and authorization checks. See
+[Relay's observed tool definitions](../../integrations/nemo-relay/DESIGN.md#observed-tool-definitions).
+
+A difference can be intentional. The application might offer any positive
+integer for `limit`, while the warehouse Council limits it to five. The
+Council validates the actual arguments against its own schema. Reviewers can
+use the Relay evidence to investigate drift. The authorization path does not
+automatically compare the observed definition with the catalog or reject solely
+because the observation reports that the tool was absent from the offered list.
 
 ## Schema rules and limits
 
