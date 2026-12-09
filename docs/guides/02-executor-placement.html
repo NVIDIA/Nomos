@@ -402,7 +402,7 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
   <div class="grid two" id="detail-fleet" style="display:none">
     <div class="card">
       <h3>Situation 2 — Fleet of machines</h3>
-      <p><strong>Mental model:</strong> one agent oversees N machines. Each machine runs its own executor; the agent picks which executor receives each writ based on the intent's <code>target_host</code> or equivalent field.</p>
+      <p><strong>Mental model:</strong> one agent oversees N machines. Each machine runs its own executor. The agent routes each writ using the intent's <code>target_host</code>, and the executor checks that the signed destination matches the one it serves.</p>
       <p><strong>Why per-host?</strong> Two reasons. (1) The blast radius of a compromised executor is bounded to its own host. (2) The writ's <code>working_directory</code> means something different on each host — letting one executor act on multiple machines would erase that meaning.</p>
       <p><strong>Concrete shape:</strong> each host runs the same executor image with a distinct identity key. The agent keeps a registry: hostname → executor URL.</p>
       <p><strong>Do not give each host its own <code>key_prefix</code>.</strong> The prefix scopes the trusted-executor registration key as well as the nonce keys, so a per-host prefix writes the registration where the council does not look — certified evidence from that executor is then never recognised. Share the council's prefix; nonces are already unique per writ. Do not reach for a per-host Redis as the isolation mechanism either &mdash; see the nonce-store note below.</p>
@@ -411,11 +411,10 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
       <h3>What you actually have to set up</h3>
       <ul>
         <li>One executor per host with a distinct <code>identity_private_key_path</code> on each.</li>
-        <li><strong>One shared nonce store across every executor</strong>, with the same <code>key_prefix</code> as the council. A separate Redis per host does not work: a writ carries <code>target_agent_id</code> but no target executor, and each executor claims the nonce with <code>SET NX</code> in <em>its own</em> Redis — so one captured writ would be claimable once on every host, which is exactly the replay the nonce exists to prevent.</li>
-        <li>An addressing scheme the agent can use — DNS, service discovery, a config file mapping <code>host-a → https://exec-a.internal:9906</code>.</li>
-        <li>The intent should carry enough information (<code>target_host</code>, <code>target_environment</code>) for the council to reject mis-targeted writs before they reach the wrong executor.</li>
+        <li><strong>One shared nonce store across every executor</strong>, with the same <code>key_prefix</code> as the council. This preserves single-use enforcement across replicas and during migration from unbound writs.</li>
+        <li>An agent-side routing table mapping each destination ID to its executor URL, for example <code>host-a → https://exec-a.internal:9906</code>.</li>
+        <li>Fleet executors configured with <code>executor.destination_id</code> and <code>executor.require_target_host: true</code>. Requests carry that ID in <code>target_host</code>.</li>
       </ul>
-      <p style="margin-top:8px"><strong>Watch out:</strong> a writ is currently bound to a target agent, not a target executor. Until that changes, harden by giving each executor a distinct council subkey, or by validating <code>working_directory</code> against the executor's allowed roots.</p>
     </div>
   </div>
 
@@ -437,6 +436,19 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
       </ul>
       <p style="margin-top:8px">You write this executor yourself. The HTTP contract and a working FastAPI skeleton are in <a href="./03-agent-integration.html#bring-your-own-executor" style="color:var(--app);text-decoration:none;border-bottom:1px dashed rgba(159,226,74,.4)">Guide 3 §B</a>.</p>
     </div>
+  </div>
+
+  <div class="section-head" id="shell-host-binding">
+    <h2>Shell Writ destination binding</h2>
+  </div>
+  <div class="card sec">
+    <p>Set the destination identity in the executor YAML loaded through <code>EXECUTOR_CONFIG</code>.</p>
+    <pre><code>executor:
+  destination_id: host-a
+  require_target_host: true</code></pre>
+    <p>Assign each execution destination a unique stable ID. Docker uses the identity of its local execution destination. For OpenShell, the ID names the sandbox served by the deployment-configured <code>openshell.endpoint</code> or <code>OPENSHELL_ENDPOINT</code>. The endpoint must be dedicated to that destination, and the deployment must control its routing and authenticate it across network trust boundaries. Both executors take the ID from deployment configuration. Request headers, caller metadata, and command text have no role in that comparison.</p>
+    <p>After verifying the Council signature and expiry, both executors compare the signed v3 <code>target_host</code> to the configured ID. A missing or invalid required binding, an unverifiable local ID, or a mismatch returns <code>verification_stage: destination</code> before the executor claims the nonce, writes attachments, or dispatches the command.</p>
+    <p>Upgrade executors before clients request host-bound authorization. Older verifiers reject the v3 signature. The compatibility default <code>require_target_host: false</code> permits unversioned shell Writs and still checks every host-bound v3 Writ. Enable <code>require_target_host: true</code> once clients send destination IDs. Any outstanding unversioned Writ is then rejected and must be reauthorized with the destination ID.</p>
   </div>
 
   <!-- ─── The three decisions ──────────────────────────────────── -->

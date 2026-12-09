@@ -25,8 +25,11 @@ class OpenShellEnforcer(WritEnforcer):
     ):
         super().__init__(public_key, nonce_store, config, additional_keys)
         self._openshell_config = config
+        endpoint = config.openshell_endpoint.rstrip("/")
+        if not endpoint:
+            self._destination_id = ""
         self._openshell = OpenShellClient(
-            config.openshell_endpoint,
+            endpoint,
             config.openshell_request_timeout,
         )
 

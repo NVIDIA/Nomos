@@ -64,6 +64,10 @@ class ExecutorConfig:
     # Logging
     log_level: str = "INFO"
 
+    # Deployment-provided shell execution destination and rollout policy
+    destination_id: str = ""
+    require_target_host: bool = False
+
     @classmethod
     def from_env(cls) -> "ExecutorConfig":
         """Load config from environment variables (legacy / fallback).
@@ -234,6 +238,8 @@ class ExecutorConfig:
                 "EXECUTOR_PUBLIC_KEY_EXPORT_PATH",
                 validated.executor.identity_public_key_path,
             ),
+            destination_id=validated.executor.destination_id,
+            require_target_host=validated.executor.require_target_host,
             allowed_working_directories=allowed_dirs,
             max_command_timeout=validated.executor.max_command_timeout,
             log_level=os.environ.get(

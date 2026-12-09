@@ -65,8 +65,22 @@ as requester assertions. OPA receives the target fields and a
 `has_rollback_plan` flag. The flag is true whenever the requester supplies a
 plan object, including one with `strategy: none`. Rollback feasibility remains
 unverified. These fields follow normal Intent and audit retention, so keep
-secrets out of the values. Executor routing and signed writs retain their
-existing contracts. Structured tool calls cannot carry these shell fields.
+secrets out of the values. Structured tool calls cannot carry these shell fields.
+
+For a host-bound shell authorization, submit the exact deployment ID in
+`target_host`. An ID is 1–255 lowercase ASCII characters and starts and ends
+with a letter or digit. Interior characters may also include `.`, `_`, and
+`-`. Council validates the ID before review and uses that exact value for OPA,
+the intent digest, and the signed Writ. IDs are opaque and case-sensitive.
+Council performs no DNS lookup, alias expansion, or normalization.
+
+A host-bound shell Writ includes the integer `writ_version: 3` and the approved
+`target_host` in its signed JSON. This applies to full Council review and both
+fast paths. A request that omits `target_host` or supplies an empty string
+receives an unversioned shell Writ, with the same signature and digest format
+as earlier releases. `target_environment`, cluster fields, and rollback data
+remain review context. See the [executor placement guide](../guides/02-executor-placement.html#shell-host-binding)
+for deployment identity and rollout settings.
 
 Application-owned tools use a structured request instead of pretending the
 tool call is a shell command. Nomos validates and snapshots `arguments`, derives

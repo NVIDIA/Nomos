@@ -841,13 +841,14 @@ class TestServiceFastPath:
     @pytest.mark.asyncio
     async def test_eligible_read_mints_without_the_council(self, tmp_path, monkeypatch):
         service, reviewed = _service(tmp_path, monkeypatch, vector=_vector(), fast_path=True)
-        result = await service.authorize(_request())
+        result = await service.authorize(_request(target_host="staging.node-1"))
 
         assert result.status == "approved", result.error
         assert reviewed == []
         assert result.chairman.threshold == "fast_path"
         writ = WritFactory.deserialize_writ(result.writ)
         assert writ.threshold_used == "fast_path"
+        assert (writ.writ_version, writ.target_host) == (3, "staging.node-1")
         assert writ.member_votes == []
         assert writ.verify(service._active_signer().public_key_bytes())
 
@@ -1027,13 +1028,16 @@ class TestServiceMutationFastPath:
             fast_path=True,
             mutation_fast_path=True,
         )
-        result = await service.authorize(_request(command="/usr/bin/mkdir /workspace/out"))
+        result = await service.authorize(
+            _request(command="/usr/bin/mkdir /workspace/out", target_host="staging.node-1")
+        )
 
         assert result.status == "approved", result.error
         assert reviewed == []
         assert result.chairman.threshold == "fast_path_mutation"
         writ = WritFactory.deserialize_writ(result.writ)
         assert writ.threshold_used == "fast_path_mutation"
+        assert (writ.writ_version, writ.target_host) == (3, "staging.node-1")
         assert writ.verify(service._active_signer().public_key_bytes())
         attestation = _review_record(service)["attestation"]
         assert attestation["fast_path"]["approved"] is False

@@ -15,7 +15,7 @@ import pytest
 
 from executors.common import certify_execution_result, load_or_create_executor_identity
 from nomos.auth.authenticator import AgentIdentity
-from nomos.auth.writ_factory import _compute_intent_hash
+from nomos.auth.writ_factory import WritFactory, _compute_intent_hash
 from nomos.config.settings import (
     CouncilMemberConfig,
     CouncilSettings,
@@ -1082,6 +1082,11 @@ class TestCouncilServiceWithAgents:
         )
 
         assert result.status == "approved", result.error
+        writ = WritFactory.deserialize_writ(result.writ)
+        approved_host = target.get("target_host")
+        assert writ.target_host == approved_host
+        assert writ.writ_version == (3 if approved_host else None)
+        assert writ.verify(service._active_signer().public_key_bytes())
         opa_intent = service._opa_client.evaluate.await_args.args[0]["intent"]
         assert opa_intent["command_type"] == "shell"
         assert opa_intent["shell_command_words"] == ["/bin/echo"]

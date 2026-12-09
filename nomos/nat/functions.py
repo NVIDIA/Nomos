@@ -131,6 +131,7 @@ from nomos_runtime import (
     strict_transport_profile,
 )
 from trusted_executor_contract import ExecutionEvidence, ExecutionResult
+from trusted_executor_contract.models import is_shell_destination_id
 
 logger = logging.getLogger(__name__)
 
@@ -720,7 +721,7 @@ class AuthorizeInput(DuplicateSafeJsonModel):
     description: str = Field(default="", description="What the agent wants to do")
     target_resource: str = Field(default="", description="The resource to act upon")
     target_host: str = Field(
-        default="", max_length=255, description="Requester-declared shell host"
+        default="", max_length=255, description="Canonical deployment ID for shell execution"
     )
     target_environment: TargetEnvironment | None = Field(
         default=None, description="Requester-declared shell environment tier"
@@ -759,6 +760,13 @@ class AuthorizeInput(DuplicateSafeJsonModel):
         max_length=5,
         description="Files to review and package into the execution writ",
     )
+
+    @field_validator("target_host")
+    @classmethod
+    def validate_target_host(cls, host: str) -> str:
+        if host and not is_shell_destination_id(host):
+            raise ValueError("target_host must be a canonical shell destination ID")
+        return host
 
     @field_validator("rollback_plan")
     @classmethod
