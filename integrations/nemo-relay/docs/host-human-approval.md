@@ -96,8 +96,7 @@ avoids imposing a second, incompatible cross-language hashing format.
 ## Execution and replay behavior
 
 For a valid trusted assertion, the plugin skips model-intent and native
-request-origin correlation, then asks the authenticated Council service to
-The worker constructs a short-lived, exact-operation attestation and calls
+request-origin correlation. The worker constructs a short-lived, exact-operation attestation and calls
 `council_authorize(host_approval=...)`. It does **not** set `policy_only`:
 inspection remains separate and never grants execution authority. Council must
 find `host_approval:attest` on the authenticated account in addition to its
@@ -112,8 +111,10 @@ escalation or additional policy conditions. No Council member votes are invented
 
 Only an `approved` response with a valid signed structured Writ can proceed. The
 worker compares its signed `authorization_basis` with the exact assertion it
-sent, including account, approval ID, operation and runtime digest, and uses the
-normal recipient/Council, runtime, expiry, signature and nonce checks. A bare
+sent, including account, approval ID and operation. The full normalized runtime
+context is signed as a separate Writ payload field and must match the context
+held for execution before the worker claims its nonce or dispatches. The normal
+recipient/Council, expiry, signature and nonce checks also apply. A bare
 `policy_allowed`, `requires_human_approval`, missing Writ or ordinary Writ without
 the matching basis stops execution. Older services cannot silently downgrade
 this path.

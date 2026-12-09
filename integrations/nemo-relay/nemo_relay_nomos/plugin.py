@@ -501,7 +501,6 @@ class NomosPlugin(WorkerPlugin):
                 "source": s.host_approval.source,
                 "approval_id": identity,
                 "operation": structured.operation,
-                "runtime_context_sha256": sha256_hex(canonical(runtime)) if runtime is not None else None,
                 "attested_at": requested_at,
                 "expires_at": min(requested_at + 60, s.trust.valid_until),
             }

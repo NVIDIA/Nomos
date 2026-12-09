@@ -29,6 +29,16 @@ names the test that pins it. Entries pinned by the live, agent-driven tier are p
 | Nomos | [This deployment accepts uncertified evidence](#this-deployment-accepts-uncertified-evidence-2026-10-13) | 2026-10-13 |
 | identity | [Structured tool authorization needs a trusted subject boundary](#structured-tool-authorization-needs-a-trusted-subject-boundary-2026-10-13) | 2026-10-13 |
 
+## Host-approved grants bind the full runtime context
+
+The worker sends normalized runtime facts in `tool_call.runtime_context`.
+Council signs the full admitted context as a Writ payload field. The worker
+must reject a different, missing or unexpected signed context before claiming
+the Writ nonce or invoking the business callback, even if the signature is valid.
+`test_host_approved_grant_runtime_must_match_held_context` in
+[`tests/test_host_approval.py`](../tests/test_host_approval.py) pins that boundary.
+The separate local approval journal fingerprint continues to include runtime.
+
 ## Relay 1.0 worker installation and approval transport (2026-11-19)
 
 The previous `grpc-v1` manifest and Relay 0.11 range are rejected by Relay 1.0

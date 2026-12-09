@@ -12,7 +12,9 @@ accepts an explicitly trusted host assertion for exact local operations. It
 requires a verified Council-signed Writ before downstream middleware. Council
 authenticates the attesting account, requires `host_approval:attest` and rechecks
 current policy. The execution-context transport comes from Relay #1826; the
-matching core and worker versions are required.
+matching core and worker versions are required. When runtime facts are supplied,
+the Writ signs the full normalized context and the worker must compare it with
+the context held for execution before nonce consumption or dispatch.
 
 The contract the implementation and the QA suite are both held to. **must**, **never** and **always** mark a
 promise, and every promise has a test. Code: [`nemo_relay_nomos/`](nemo_relay_nomos/).

@@ -79,6 +79,7 @@ async def test_host_approval_needs_neither_model_intent_nor_a_native_origin(setu
     assert len(council.host_approval_calls) == 1
     assert "policy_only" not in council.host_approval_calls[0]
     assert "host_approval" in council.host_approval_calls[0]
+    assert "runtime_context_sha256" not in council.host_approval_calls[0]["host_approval"]
     assert council.host_approval_calls[0]["tool_call"]["arguments"] == ARGS
     assert result.result["status"] == "executed"
     assert result.result["execution_status"] == "executed"
@@ -506,7 +507,7 @@ async def test_obsolete_decision_is_rejected_regardless_of_value(setup, decision
         "approval_id",
         "operation",
         "worker",
-        "runtime_digest",
+        "unexpected_basis_field",
         "missing_basis",
         "expired",
     ],
@@ -537,8 +538,8 @@ async def test_invalid_host_approved_grant_never_dispatches(setup, change):
                 payload["operation"]["arguments_sha256"] = "f" * 64
             elif change == "worker":
                 basis["authenticated_agent_id"] = "other-worker"
-            elif change == "runtime_digest":
-                basis["runtime_context_sha256"] = "a" * 64
+            elif change == "unexpected_basis_field":
+                basis["unexpected_field"] = True
             elif change == "missing_basis":
                 payload.pop("authorization_basis")
             else:
@@ -594,3 +595,64 @@ async def test_first_host_approval_loads_council_key_before_consuming_approval(s
     calls = len(council.key_calls)
     await plugin.h3(context(assertion=proof(approval_id="another-approval")), Next())
     assert len(council.key_calls) == calls
+
+
+@pytest.mark.parametrize(
+    "change", ["missing", "unexpected", "cwd", "logical_root", "execution_root", "source"]
+)
+async def test_host_approved_grant_runtime_must_match_held_context(setup, monkeypatch, change):
+    """Even a valid Council signature cannot authorize different runtime facts."""
+    from support import COUNCIL_KEY
+
+    from nemo_relay_nomos.wire import canonical
+
+    runtime = {
+        "working_directory": "/Users/example/project",
+        "workspace_mappings": [
+            {"logical_root": "/workspace/project", "execution_root": "/Users/example/project"}
+        ],
+    }
+    plugin, council, _, _ = setup(config=config(runtime_context={"source": SOURCE, "tools": [TOOL]}))
+    ctx = context()
+    if change != "unexpected":
+        ctx.execution_context["data"]["runtime_context"] = {
+            "version": 1,
+            "source": SOURCE,
+            "tool_name": TOOL,
+            "tool_call_id": ctx.tool_call_id,
+            "arguments": deepcopy(ARGS),
+            "runtime": deepcopy(runtime),
+        }
+    original = council.authorize
+
+    async def altered(**fields):
+        assert "runtime_context_sha256" not in fields["host_approval"]
+        decision = await original(**fields)
+        envelope = json.loads(base64.b64decode(decision["writ"]))
+        payload = json.loads(base64.b64decode(envelope["payload_base64"]))
+        if change == "missing":
+            payload.pop("runtime_context")
+        elif change == "unexpected":
+            payload["runtime_context"] = {"version": 1, "source": SOURCE, "runtime": runtime}
+        elif change == "cwd":
+            payload["runtime_context"]["runtime"]["working_directory"] = "/another-project"
+        elif change == "source":
+            payload["runtime_context"]["source"] = "another.application"
+        else:
+            payload["runtime_context"]["runtime"]["workspace_mappings"][0][change] = "/another-project"
+        encoded = canonical(payload)
+        envelope["payload_base64"] = base64.b64encode(encoded).decode()
+        envelope["signature"] = COUNCIL_KEY.sign(encoded).hex()
+        decision["writ"] = base64.b64encode(canonical(envelope)).decode()
+        return decision
+
+    def unexpected_claim(*args, **kwargs):
+        pytest.fail("a mismatched runtime must be rejected before claiming the Writ nonce")
+
+    council.authorize = altered
+    monkeypatch.setattr(plugin.store, "claim_writ", unexpected_claim)
+    nxt = Next()
+    outcome = await plugin.h3(ctx, nxt)
+    assert outcome.result["status"] == "writ_runtime_context_mismatch"
+    assert outcome.result["execution_status"] == "not_executed"
+    assert not nxt.calls

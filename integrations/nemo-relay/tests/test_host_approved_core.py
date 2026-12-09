@@ -74,11 +74,15 @@ async def test_actual_signed_grant_is_required_for_continuation(
             llm_backends={},
             council_key_path=str(tmp_path / "keys"),
             opa={"enabled": True},
-            runtime_context={"trusted_hosts": [{"agent_id": "agent", "source": SOURCE, "tools": [TOOL]}]},
         )
     )
     identity = AgentIdentity(
-        "agent", "Worker", {"tool:write"} | ({"host_approval:attest"} if permitted else set()), {"council"}
+        "agent",
+        "Worker",
+        {"tool:write"}
+        | ({"host_approval:attest"} if permitted else set())
+        | ({"runtime_context:attest"} if runtime else set()),
+        {"council"},
     )
     monkeypatch.setattr(service, "_resolve_pre_intent_agent", AsyncMock(return_value=(identity, None)))
     service._durable_store = DurableClaims()
