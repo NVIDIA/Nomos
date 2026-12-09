@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import weakref
 from typing import Any
 
 import httpx
@@ -30,8 +31,145 @@ from monitor.server.ledger import (
     _entry_from_raw,
     _entry_matches,
 )
+from monitor.server.proxy import _extract_mcp_result_payload, _iter_sse_json_events
 
 logger = logging.getLogger(__name__)
+
+_MCP_PROTOCOL_VERSION = "2025-03-26"
+_MCP_REQUEST_TIMEOUT = 10.0
+_MCP_FALLBACK_URLS: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
+
+
+def _is_mcp_fallback(client: Any, base_url: str) -> bool:
+    try:
+        urls = _MCP_FALLBACK_URLS.get(client)
+    except TypeError:
+        return False
+    return bool(urls and base_url in urls)
+
+
+def _remember_mcp_fallback(client: Any, base_url: str) -> None:
+    try:
+        urls = _MCP_FALLBACK_URLS.get(client)
+        if urls is None:
+            urls = set()
+            _MCP_FALLBACK_URLS[client] = urls
+        urls.add(base_url)
+    except TypeError:
+        return
+
+
+def _decode_debug_tool_response(tool: str, response: httpx.Response) -> dict[str, Any]:
+    body = response.json()
+    if isinstance(body, str):
+        body = json.loads(body)
+    if not isinstance(body, dict):
+        raise ValueError(f"unexpected {tool} response shape")
+    result = body.get("result", body)
+    if isinstance(result, str):
+        result = json.loads(result)
+    if not isinstance(result, dict):
+        raise ValueError(f"unexpected {tool} response shape")
+    return result
+
+
+def _extract_rpc_result(response: httpx.Response, *, request_id: int) -> dict[str, Any]:
+    content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type == "text/event-stream":
+        messages = _iter_sse_json_events(response.content)
+    else:
+        parsed = json.loads(response.content)
+        messages = [parsed] if isinstance(parsed, dict) else []
+
+    for message in messages:
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            raise ValueError("invalid MCP response")
+        if type(message.get("id")) is int and message["id"] == request_id:
+            rpc_result = message.get("result")
+            if "error" in message or not isinstance(rpc_result, dict):
+                raise ValueError("unsuccessful MCP response")
+            return rpc_result
+    raise ValueError("missing MCP response")
+
+
+async def _call_mcp_tool(
+    client: httpx.AsyncClient,
+    mcp_url: str,
+    tool: str,
+    payload: dict[str, Any],
+    auth_headers: dict[str, str],
+) -> dict[str, Any]:
+    """Invoke a council tool over Streamable HTTP MCP JSON-RPC."""
+    init_headers = {
+        **auth_headers,
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": _MCP_PROTOCOL_VERSION,
+    }
+    init_resp = await client.post(
+        mcp_url,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": _MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "nomos-monitor-ledger", "version": "1"},
+            },
+        },
+        headers=init_headers,
+        timeout=_MCP_REQUEST_TIMEOUT,
+    )
+    init_resp.raise_for_status()
+    init_result = _extract_rpc_result(init_resp, request_id=1)
+    negotiated_version = str(init_result.get("protocolVersion") or _MCP_PROTOCOL_VERSION)
+    session_id = init_resp.headers.get("mcp-session-id", "").strip()
+
+    session_headers = {
+        **auth_headers,
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": negotiated_version,
+    }
+    if session_id:
+        session_headers["Mcp-Session-Id"] = session_id
+
+    try:
+        notif_resp = await client.post(
+            mcp_url,
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            headers=session_headers,
+            timeout=_MCP_REQUEST_TIMEOUT,
+        )
+        notif_resp.raise_for_status()
+
+        call_resp = await client.post(
+            mcp_url,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": payload},
+            },
+            headers=session_headers,
+            timeout=_MCP_REQUEST_TIMEOUT,
+        )
+        call_resp.raise_for_status()
+    finally:
+        if session_id:
+            try:
+                await client.delete(mcp_url, headers=session_headers, timeout=2.0)
+            except httpx.HTTPError:
+                logger.debug("MCP session cleanup ignored error", exc_info=True)
+
+    rpc_result = _extract_rpc_result(call_resp, request_id=2)
+    if rpc_result.get("isError"):
+        raise ValueError(f"{tool} returned MCP error")
+    decoded = _extract_mcp_result_payload(rpc_result)
+    if decoded is None:
+        raise ValueError(f"unexpected {tool} response shape")
+    return decoded
 
 
 async def _call_tool(
@@ -40,23 +178,26 @@ async def _call_tool(
     tool: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """Invoke a council tool via the NAT debug endpoint and decode its result."""
-    url = f"{api_url.rstrip('/')}/debug/tools/call/{tool}"
-    # A read-only MCP bridge can provide this HTTP contract when the NAT
-    # frontend exposes tools only over MCP. Never reuse management credentials.
+    """Invoke a council tool via debug HTTP or Streamable HTTP `/mcp`."""
+    base_url = api_url.rstrip("/")
+    # A read-only MCP bridge can provide the /debug HTTP contract while
+    # service-mode councils expose /mcp directly. Never reuse management credentials.
     token = os.environ.get("MONITOR_LEDGER_API_TOKEN", "")
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    response = await client.post(url, json=payload, headers=headers, timeout=10.0)
+    auth_headers = {"Authorization": f"Bearer {token}"} if token else {}
+    protocol = os.environ.get("MONITOR_LEDGER_API_PROTOCOL", "").strip().lower()
+
+    if base_url.endswith("/mcp"):
+        return await _call_mcp_tool(client, base_url, tool, payload, auth_headers)
+    if protocol == "mcp" or _is_mcp_fallback(client, base_url):
+        return await _call_mcp_tool(client, f"{base_url}/mcp", tool, payload, auth_headers)
+
+    url = f"{base_url}/debug/tools/call/{tool}"
+    response = await client.post(url, json=payload, headers=auth_headers, timeout=10.0)
+    if response.status_code == 404:
+        _remember_mcp_fallback(client, base_url)
+        return await _call_mcp_tool(client, f"{base_url}/mcp", tool, payload, auth_headers)
     response.raise_for_status()
-    body = response.json()
-    if isinstance(body, str):
-        body = json.loads(body)
-    result = body.get("result", body)
-    if isinstance(result, str):
-        result = json.loads(result)
-    if not isinstance(result, dict):
-        raise ValueError(f"unexpected {tool} response shape")
-    return result
+    return _decode_debug_tool_response(tool, response)
 
 
 def _views_from_page(raw_entries: list[dict[str, Any]], chain_id: str) -> list[LedgerEntryView]:

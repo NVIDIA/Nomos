@@ -299,25 +299,44 @@ def _is_propose_tool(tool: str) -> bool:
     }
 
 
+def _extract_mcp_result_payload(result: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract a tool payload dict from an MCP CallToolResult object."""
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict) and structured:
+        # FastMCP / NAT 1.9 wraps scalar `-> str` tool outputs as {"result": "<JSON>"}.
+        if set(structured.keys()) == {"result"}:
+            inner = structured["result"]
+            if isinstance(inner, dict):
+                return inner
+            if isinstance(inner, str) and inner:
+                decoded = _json_loads(inner.encode("utf-8"))
+                if isinstance(decoded, dict):
+                    return decoded
+        else:
+            return structured
+
+    content = result.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            text = block.get("text")
+            if not isinstance(text, str) or not text:
+                continue
+            payload = _json_loads(text.encode("utf-8"))
+            if isinstance(payload, dict):
+                return payload
+    return None
+
+
 def _extract_tool_payload_from_json(parsed: dict[str, Any]) -> dict[str, Any] | None:
     """Extract a tool payload from a decoded JSON-RPC object or raw payload."""
     # NAT/MCP streamable HTTP response shape.
     result = parsed.get("result")
     if isinstance(result, dict):
-        structured = result.get("structuredContent")
-        if isinstance(structured, dict):
-            return structured
-        content = result.get("content")
-        if isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                text = block.get("text")
-                if not isinstance(text, str) or not text:
-                    continue
-                payload = _json_loads(text.encode("utf-8"))
-                if isinstance(payload, dict):
-                    return payload
+        payload = _extract_mcp_result_payload(result)
+        if payload is not None:
+            return payload
 
     # Useful for unit tests and debug endpoints that return the tool payload
     # directly instead of wrapping it in JSON-RPC content.

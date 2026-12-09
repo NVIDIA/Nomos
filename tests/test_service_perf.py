@@ -1073,3 +1073,83 @@ def test_management_list_councils_uses_single_catalog_snapshot(
     assert out.default_council_id == "council-a"
     assert len(out.councils) == 1
     assert load_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_perf1_get_registry_bootstrap_rollback_aba_does_not_skew_stat_and_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A->B->A symlink swap during get_registry must not pair catalog A/B with skewed stat."""
+    import nomos.service.registry as registry_module
+    from nomos.service.registry import _registries, get_registry
+
+    dir_a = tmp_path / "data_a"
+    dir_b = tmp_path / "data_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "catalog.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "shared": _minimal_council_dict(metadata={"tag": "version-a"}),
+                "councils": {"council-a": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (dir_b / "catalog.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "shared": _minimal_council_dict(metadata={"tag": "version-b"}),
+                "councils": {"council-a": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mount_link = tmp_path / "..data"
+    mount_link.symlink_to(dir_a, target_is_directory=True)
+    catalog_link = tmp_path / "catalog.yaml"
+    catalog_link.symlink_to(mount_link / "catalog.yaml")
+
+    real_read_state = registry_module._read_candidate_state
+    real_default_load = registry_module._default_load_council_catalog
+    swapped = False
+
+    def swap_during_initial_read(
+        path: Path, *, strict_yaml: bool = False, read_path: Path | None = None
+    ):
+        nonlocal swapped
+        result = real_read_state(path, strict_yaml=strict_yaml, read_path=read_path)
+        if not swapped:
+            swapped = True
+            # Move ..data -> B before catalog loads, while leaving caller's pinned path on A.
+            tmp_link = tmp_path / "..data.tmp"
+            tmp_link.symlink_to(dir_b, target_is_directory=True)
+            os.replace(tmp_link, mount_link)
+        return result
+
+    monkeypatch.setattr(registry_module, "_read_candidate_state", swap_during_initial_read)
+    monkeypatch.setattr(registry_module, "_default_load_council_catalog", real_default_load)
+
+    key = Path(os.path.abspath(catalog_link))
+    _registries.pop(key, None)
+    reg = await get_registry(str(catalog_link))
+    try:
+        async with reg.request_scope():
+            # Roll back ..data -> A or stay on ..data -> B: either way, reload_if_changed + get
+            # must always reflect the actual live symlink target (never mismatched A vs B).
+            await reg.reload_if_changed()
+            svc_b = await reg.get("council-a")
+            assert svc_b._settings.metadata["tag"] == "version-b"
+
+            tmp_link = tmp_path / "..data.tmp"
+            tmp_link.symlink_to(dir_a, target_is_directory=True)
+            os.replace(tmp_link, mount_link)
+            await reg.reload_if_changed()
+            svc_a = await reg.get("council-a")
+            assert svc_a._settings.metadata["tag"] == "version-a"
+    finally:
+        await reg.aclose()
+        _registries.pop(key, None)
