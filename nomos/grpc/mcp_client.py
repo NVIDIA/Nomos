@@ -78,7 +78,7 @@ class StreamableHttpMCPClient:
 
 
 def parse_mcp_tool_result(result: Any) -> MCPToolResult:
-    """Parse the JSON text body used by NAT/MCP council tools."""
+    """Parse the JSON text body used by MCP council tools."""
     try:
         text = result.content[0].text  # type: ignore[attr-defined]
     except (AttributeError, IndexError) as exc:

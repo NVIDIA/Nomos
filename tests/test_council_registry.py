@@ -5,8 +5,8 @@ import pytest
 import yaml
 
 from nomos.config.settings import load_council_catalog
-from nomos.nat.functions import AuthorizeInput, ProposeIntentInput
-from nomos.nat.registry import CouncilRegistry
+from nomos.service.registry import CouncilRegistry
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
 
 def _write_catalog(tmp_path):

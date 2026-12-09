@@ -12,12 +12,9 @@ It registers council functions so they appear in `nat mcp serve`.
 """
 
 import asyncio
-import hmac
 import logging
-import os
 from contextlib import aclosing
 from functools import wraps
-from pathlib import Path
 
 from nat.builder.builder import Builder
 from nat.cli.register_workflow import register_function
@@ -239,10 +236,11 @@ def _get_lock() -> asyncio.Lock:
 
 async def _get_registry(config_file: str):
     """Lazy-init the CouncilRegistry for a config file."""
-    from nomos.nat.registry import get_registry
+    from nomos.nat.delivery_trace import observe_authorize_output
+    from nomos.service.registry import get_registry
 
     async with _get_lock():
-        return await get_registry(config_file)
+        return await get_registry(config_file, on_authorize_output=observe_authorize_output)
 
 
 def _registry_lifecycle(factory=None, *, runtime=True):
@@ -252,7 +250,7 @@ def _registry_lifecycle(factory=None, *, runtime=True):
 
     @wraps(factory)
     async def managed(config, builder):
-        from nomos.nat.registry import request_scope
+        from nomos.service.registry import request_scope
 
         # Catalog-management tools do not need a runtime registry. In particular,
         # validation/repair must remain callable for an invalid catalog.
@@ -278,7 +276,7 @@ def _registry_lifecycle(factory=None, *, runtime=True):
 
 async def _read_in_thread(function, *args):
     """Keep a request lease until the actual read finishes, even on cancellation."""
-    from nomos.nat.workflow_runtime import drain
+    from nomos.service.workflow_runtime import drain
 
     # drain re-raises the caller's own cancellation, so a deadline scope that
     # issued it still ends as a timeout.
@@ -287,16 +285,9 @@ async def _read_in_thread(function, *args):
 
 def _store_for_config(config_file: str):
     """Build a file-backed dynamic council store for this NAT config."""
-    from nomos.config.council_catalog_store import CouncilCatalogStore
-    from nomos.config.settings import _resolve_env_reference
+    from nomos.service.management import store_for_config
 
-    catalog_path = Path(str(_resolve_env_reference(config_file, default=config_file))).resolve()
-    profile_dir = Path(
-        os.environ.get("COUNCIL_DYNAMIC_PROFILE_DIR")
-        or os.environ.get("NOMOS_COUNCIL_PROFILE_DIR")
-        or str(catalog_path.parent / "councils")
-    )
-    return CouncilCatalogStore(catalog_path=catalog_path, profile_dir=profile_dir)
+    return store_for_config(config_file)
 
 
 def _management_token_error(
@@ -306,37 +297,20 @@ def _management_token_error(
     mutating: bool,
 ) -> str:
     """Return an error when a management call is not authorized."""
-    if mutating and os.environ.get("COUNCIL_STORAGE_MODE", "redis").strip().lower() == "postgres":
-        # Profile mutations write replica-local YAML files; with multiple
-        # council replicas they would silently diverge. Until a shared
-        # (PostgreSQL-backed) catalog store lands, postgres mode supports the
-        # static read-only catalog only.
-        return (
-            "dynamic council management is disabled in postgres storage mode: "
-            "profile mutations write replica-local files and would diverge "
-            "across council replicas; manage the static catalog instead"
-        )
+    from nomos.service.management import authorize_management_call
+
     allow_unauthenticated_read = bool(getattr(config, "allow_unauthenticated_read", True))
     management_token_env = str(getattr(config, "management_token_env", "COUNCIL_MANAGEMENT_TOKEN"))
-
-    if not mutating and allow_unauthenticated_read:
-        return ""
-
-    expected = os.environ.get(management_token_env) or os.environ.get(
-        "NOMOS_COUNCIL_MANAGEMENT_TOKEN"
+    return authorize_management_call(
+        provided_token,
+        mutating=mutating,
+        management_token_env=management_token_env,
+        allow_unauthenticated_read=allow_unauthenticated_read,
     )
-    if not expected:
-        return (
-            f"Council management token is not configured; set {management_token_env} "
-            "or NOMOS_COUNCIL_MANAGEMENT_TOKEN"
-        )
-    if not provided_token or not hmac.compare_digest(provided_token, expected):
-        return "Invalid or missing council management token"
-    return ""
 
 
 def _management_error(error: str, *, council_id: str = "") -> str:
-    from nomos.nat.functions import CouncilManagementOutput
+    from nomos.service.schemas import CouncilManagementOutput
 
     return CouncilManagementOutput(
         success=False,

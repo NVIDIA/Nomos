@@ -1,0 +1,834 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit and concurrency tests for Wave 1 performance upgrades (Perf #1, #5, #6)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+import queue
+import shutil
+import threading
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from executors.common import certify_execution_result, load_or_create_executor_identity
+from nomos.config.settings import CouncilSettings, load_council_catalog
+from nomos.level_0.types.workflow_snapshot import WorkflowSnapshot
+from nomos.service import registry as registry_module
+from nomos.service.council_service import CouncilService
+from nomos.service.evidence import verify_certified_evidence_batch
+from nomos.service.registry import CouncilRegistry, get_registry
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
+from nomos.service.workflow_runtime import WorkflowRuntime
+from trusted_executor_contract import ExecutionResult, WritOfExecution
+
+# ── Shared Helpers ──────────────────────────────────────────────────────────
+
+
+def _minimal_council_dict(*, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "require_auth": False,
+        "require_council_membership": True,
+        "llm_backends": {},
+        "members": [],
+        "opa": {"enabled": False},
+        "council_key_path": "",
+        "ledger_path": "",
+        "redis": {"host": ""},
+        "telemetry": {"enabled": False, "redis_enabled": False},
+    }
+    if metadata is not None:
+        data["metadata"] = metadata
+    return data
+
+
+def _write_catalog_with_profile(tmp_path: Path, *, tag: str = "init") -> tuple[Path, Path]:
+    profile_dir = tmp_path / "councils"
+    profile_dir.mkdir(exist_ok=True)
+    profile_path = profile_dir / "council-a.yaml"
+    profile = _minimal_council_dict(metadata={"tag": tag})
+    profile["council_id"] = "council-a"
+    profile_path.write_text(yaml.safe_dump(profile), encoding="utf-8")
+
+    catalog_path = tmp_path / "catalog.yaml"
+    catalog_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "councils": {
+                    "council-a": {"config_file": "councils/council-a.yaml"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return catalog_path, profile_path
+
+
+def _snapshot(intent_id: str, version: int, state: str = "approved") -> WorkflowSnapshot:
+    return WorkflowSnapshot.capture(
+        intent_id=intent_id,
+        data={"state": state, "version": version},
+        logical_version=version,
+        state=state,
+        is_terminal=state in {"approved", "denied", "expired"},
+        expires_at=None,
+        retire_after=datetime.now(UTC) + timedelta(seconds=300),
+    )
+
+
+def _signed_result(
+    identity,
+    *,
+    council_id: str = "test-council",
+    agent_id: str = "agent-1",
+    writ_id: str = "writ-1",
+    stdout: str = "ok\n",
+) -> ExecutionResult:
+    writ = WritOfExecution(
+        writ_id=writ_id,
+        intent_hash="ab" * 32,
+        command="echo ok",
+        working_directory="/workspace",
+        target_agent_id=agent_id,
+        issued_at=1.0,
+        expires_at=9999999999.0,
+        max_executions=1,
+        nonce="cd" * 32,
+        council_id=council_id,
+        threshold_used="unanimous",
+        chairman_risk_level="low",
+    )
+    writ_blob = base64.b64encode(writ.model_dump_json().encode()).decode()
+    result = ExecutionResult(
+        executor_id=f"openshell:{identity.key_fingerprint[:16]}",
+        writ_id=writ_id,
+        success=True,
+        exit_code=0,
+        stdout=stdout,
+        stderr="",
+        duration_seconds=0.01,
+        verification_stage="passed",
+    )
+    return certify_execution_result(
+        writ_blob,
+        result,
+        identity,
+        request_id=f"req-{writ_id}",
+        command_shell=False,
+        command_argv=["echo", "ok"],
+    )
+
+
+# ── Perf #1: Stat-gated CouncilRegistry reload ──────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_perf1_unchanged_steady_state_skips_lock_and_yaml_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog_path, _ = _write_catalog_with_profile(tmp_path)
+    monkeypatch.setattr(registry_module, "_registries", {})
+    reg = await get_registry(str(catalog_path))
+
+    fingerprint_calls = 0
+    load_calls = 0
+    lock_acquires = 0
+
+    def spy_fp(path: Path) -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return ""
+
+    def spy_load(path: str):
+        nonlocal load_calls
+        load_calls += 1
+        return load_council_catalog(path)
+
+    orig_acquire = reg._reload_lock.acquire
+
+    async def spy_acquire():
+        nonlocal lock_acquires
+        lock_acquires += 1
+        return await orig_acquire()
+
+    monkeypatch.setattr(registry_module, "_catalog_fingerprint", spy_fp)
+    monkeypatch.setattr(registry_module, "load_council_catalog", spy_load)
+    monkeypatch.setattr(reg._reload_lock, "acquire", spy_acquire)
+
+    async with reg.request_scope():
+        for _ in range(5):
+            assert await reg.reload_if_changed() is False
+            svc = await reg.get("council-a")
+            assert svc.council_id == "council-a"
+            await reg.service_for_propose(
+                ProposeIntentInput(
+                    agent_id="agent-1",
+                    description="Read workspace contents for diagnostics",
+                    target_resource="/workspace",
+                    justification="Verify steady state",
+                )
+            )
+            await reg.service_for_authorize(
+                AuthorizeInput(
+                    agent_id="agent-1",
+                    command="pwd",
+                    working_directory="/workspace",
+                )
+            )
+
+    assert fingerprint_calls == 0
+    assert load_calls == 0
+    assert lock_acquires == 0
+    await reg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_perf1_same_size_rewrite_with_preserved_mtime_detected_via_ctime(
+    tmp_path: Path,
+) -> None:
+    catalog_path = tmp_path / "catalog.yaml"
+    # Pad values so both versions have identical byte lengths.
+    v1_text = yaml.safe_dump(
+        {
+            "default_council_id": "council-a",
+            "shared": _minimal_council_dict(metadata={"tag": "aaaa"}),
+            "councils": {"council-a": {}},
+        }
+    )
+    v2_text = yaml.safe_dump(
+        {
+            "default_council_id": "council-a",
+            "shared": _minimal_council_dict(metadata={"tag": "bbbb"}),
+            "councils": {"council-a": {}},
+        }
+    )
+    assert len(v1_text.encode("utf-8")) == len(v2_text.encode("utf-8"))
+    catalog_path.write_text(v1_text, encoding="utf-8")
+    st_before = os.stat(catalog_path)
+
+    reg = CouncilRegistry(load_council_catalog(str(catalog_path)), catalog_path)
+    async with reg.request_scope():
+        svc1 = await reg.get("council-a")
+        assert svc1._settings.metadata["tag"] == "aaaa"
+
+        # Rewrite in-place with identical size and explicitly restore atime/mtime.
+        catalog_path.write_text(v2_text, encoding="utf-8")
+        os.utime(catalog_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+        st_after = os.stat(catalog_path)
+        assert st_after.st_size == st_before.st_size
+        assert st_after.st_mtime_ns == st_before.st_mtime_ns
+        assert st_after.st_ctime_ns >= st_before.st_ctime_ns
+
+        # Wait/advance if filesystem ctime granularity collided (extremely rare on ext4/tmpfs).
+        if st_after.st_ctime_ns == st_before.st_ctime_ns:
+            await asyncio.sleep(0.01)
+            catalog_path.write_text(v2_text, encoding="utf-8")
+            os.utime(catalog_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+
+        assert await reg.reload_if_changed() is True
+        svc2 = await reg.get("council-a")
+        assert svc2 is not svc1
+        assert svc2._settings.metadata["tag"] == "bbbb"
+
+    await reg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_perf1_referenced_profile_edit_detected_without_touching_catalog(
+    tmp_path: Path,
+) -> None:
+    catalog_path, profile_path = _write_catalog_with_profile(tmp_path, tag="v1")
+    reg = CouncilRegistry(load_council_catalog(str(catalog_path)), catalog_path)
+
+    async with reg.request_scope():
+        svc1 = await reg.get("council-a")
+        assert svc1._settings.metadata["tag"] == "v1"
+        assert await reg.reload_if_changed() is False
+
+        profile = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+        profile["metadata"]["tag"] = "v2-direct-profile-edit"
+        profile_path.write_text(yaml.safe_dump(profile), encoding="utf-8")
+
+        assert await reg.reload_if_changed() is True
+        svc2 = await reg.get("council-a")
+        assert svc2 is not svc1
+        assert svc2._settings.metadata["tag"] == "v2-direct-profile-edit"
+
+    await reg.aclose()
+
+
+def _mount_configmap(root: Path, files: dict[str, str], version: str) -> Path:
+    directory = root / f"..{version}"
+    directory.mkdir()
+    for name, content in files.items():
+        (directory / name).write_text(content, encoding="utf-8")
+    staged = root / "..data_tmp"
+    os.symlink(directory.name, staged)
+    previous = os.readlink(root / "..data") if (root / "..data").is_symlink() else None
+    os.replace(staged, root / "..data")
+    for name in files:
+        link = root / name
+        if not link.is_symlink():
+            os.symlink(f"..data/{name}", link)
+    if previous:
+        shutil.rmtree(root / previous)
+    return root / "catalog.yaml"
+
+
+@pytest.mark.asyncio
+async def test_perf1_identical_configmap_remount_updates_stat_and_returns_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "cm"
+    root.mkdir()
+    catalog_text = yaml.safe_dump(
+        {
+            "default_council_id": "council-a",
+            "shared": _minimal_council_dict(metadata={"tag": "same"}),
+            "councils": {"council-a": {}},
+        }
+    )
+    catalog_path = _mount_configmap(root, {"catalog.yaml": catalog_text}, "v1")
+    monkeypatch.setattr(registry_module, "_registries", {})
+    reg = await get_registry(str(catalog_path))
+
+    async with reg.request_scope():
+        svc1 = await reg.get("council-a")
+        gen_before = reg._generation
+        sig_before = reg._stat_signature
+
+        _mount_configmap(root, {"catalog.yaml": catalog_text}, "v2")
+        assert await reg.reload_if_changed() is False
+        assert reg._generation == gen_before
+        assert reg._stat_signature != sig_before
+        assert await reg.get("council-a") is svc1
+
+        # Subsequent call is lock-free / load-free again.
+        load_calls = 0
+
+        def fail_if_loaded(_path: str):
+            nonlocal load_calls
+            load_calls += 1
+            raise AssertionError("load_council_catalog should not run on unchanged remount")
+
+        monkeypatch.setattr(registry_module, "load_council_catalog", fail_if_loaded)
+        assert await reg.reload_if_changed() is False
+        assert load_calls == 0
+
+    await reg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_perf1_mid_swap_invalid_yaml_preserves_prior_snapshot_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    catalog_path, _ = _write_catalog_with_profile(tmp_path, tag="good")
+    reg = CouncilRegistry(load_council_catalog(str(catalog_path)), catalog_path)
+
+    async with reg.request_scope():
+        svc_good = await reg.get("council-a")
+        gen_good = reg._generation
+        good_text = catalog_path.read_text(encoding="utf-8")
+
+        catalog_path.write_text("councils: [broken", encoding="utf-8")
+        with pytest.raises(yaml.YAMLError):
+            await reg.get("council-a")
+
+        assert reg._generation == gen_good
+        assert reg._services["council-a"] is svc_good
+        assert not reg._retired
+
+        catalog_path.write_text(good_text, encoding="utf-8")
+        assert await reg.get("council-a") is svc_good
+
+    await reg.aclose()
+
+
+# ── Perf #5: WorkflowRuntime concurrent reads & per-intent write lanes ──────
+
+
+class _BarrierStore:
+    def __init__(self, parties: int):
+        self.barrier = threading.Barrier(parties, timeout=3.0)
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.versions_by_intent: dict[str, list[int]] = {}
+        self.active_by_intent: dict[str, int] = {}
+        self.overlap_detected = False
+        self._lock = threading.Lock()
+
+    def get_workflow(self, intent_id: str):
+        self.barrier.wait()
+        return self.rows.get(intent_id)
+
+    def upsert_snapshot(self, snapshot: WorkflowSnapshot) -> bool:
+        with self._lock:
+            cur = self.active_by_intent.get(snapshot.intent_id, 0)
+            if cur > 0:
+                self.overlap_detected = True
+            self.active_by_intent[snapshot.intent_id] = cur + 1
+        try:
+            self.barrier.wait()
+            with self._lock:
+                self.versions_by_intent.setdefault(snapshot.intent_id, []).append(
+                    snapshot.logical_version
+                )
+                self.rows[snapshot.intent_id] = snapshot.data()
+            return True
+        finally:
+            with self._lock:
+                self.active_by_intent[snapshot.intent_id] -= 1
+
+
+@pytest.mark.asyncio
+async def test_perf5_invalid_worker_counts_rejected() -> None:
+    with pytest.raises(ValueError, match="read_workers"):
+        WorkflowRuntime(None, capacity=4, read_workers=0)
+    with pytest.raises(ValueError, match="write_workers"):
+        WorkflowRuntime(None, capacity=4, write_workers=0)
+
+
+@pytest.mark.asyncio
+async def test_perf5_concurrent_reads_across_read_workers() -> None:
+    store = _BarrierStore(parties=4)
+    runtime = WorkflowRuntime(store, capacity=8, read_workers=4, write_workers=2)
+    try:
+        results = await asyncio.gather(
+            *(runtime.read("get_workflow", f"intent-{idx}") for idx in range(4))
+        )
+        assert results == [None, None, None, None]
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_perf5_concurrent_writes_across_distinct_intents() -> None:
+    store = _BarrierStore(parties=4)
+    runtime = WorkflowRuntime(store, capacity=8, read_workers=2, write_workers=4)
+    try:
+        for idx in range(4):
+            runtime.enqueue(_snapshot(f"intent-{idx}", 1))
+        flushed = await asyncio.gather(*(runtime.flush(f"intent-{idx}", 1) for idx in range(4)))
+        assert flushed == [True, True, True, True]
+        assert not store.overlap_detected
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_perf5_strict_ordering_and_coalescing_per_same_intent_id() -> None:
+    class _OrderedStore:
+        def __init__(self):
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.versions: list[int] = []
+            self.in_flight = 0
+            self.overlap = False
+            self._lock = threading.Lock()
+
+        def upsert_snapshot(self, snapshot: WorkflowSnapshot) -> bool:
+            with self._lock:
+                if self.in_flight > 0:
+                    self.overlap = True
+                self.in_flight += 1
+            try:
+                if snapshot.logical_version == 1:
+                    self.entered.set()
+                    assert self.release.wait(3.0)
+                with self._lock:
+                    self.versions.append(snapshot.logical_version)
+                return True
+            finally:
+                with self._lock:
+                    self.in_flight -= 1
+
+        def get_workflow(self, intent_id: str):
+            return None
+
+    store = _OrderedStore()
+    runtime = WorkflowRuntime(store, capacity=4, read_workers=2, write_workers=4)
+    try:
+        runtime.enqueue(_snapshot("same-intent", 1))
+        while not store.entered.is_set():
+            await asyncio.sleep(0.001)
+
+        # Versions 2 and 3 must coalesce to 4 while v1 is executing; never run concurrently.
+        runtime.enqueue(_snapshot("same-intent", 2))
+        runtime.enqueue(_snapshot("same-intent", 3))
+        runtime.enqueue(_snapshot("same-intent", 4))
+        await asyncio.sleep(0.01)
+        assert store.versions == []
+        assert not store.overlap
+
+        store.release.set()
+        assert await runtime.flush("same-intent", 4) is True
+        assert store.versions == [1, 4]
+        assert not store.overlap
+    finally:
+        store.release.set()
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_perf5_cancelled_read_retains_gate_slot_until_worker_exits() -> None:
+    class _BlockingReadStore:
+        def __init__(self):
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def get_workflow(self, intent_id: str):
+            self.entered.set()
+            assert self.release.wait(3.0)
+            return {"intent_id": intent_id}
+
+    store = _BlockingReadStore()
+    runtime = WorkflowRuntime(store, capacity=4, read_workers=1, write_workers=1)
+    cancelled_read = asyncio.create_task(runtime.read("get_workflow", "intent-a"))
+    while not store.entered.is_set():
+        await asyncio.sleep(0.001)
+
+    cancelled_read.cancel()
+    await asyncio.sleep(0.01)
+    assert not cancelled_read.done()
+
+    # Second read cannot enter worker while cancelled_read is still draining its gate slot.
+    entered_second = False
+
+    async def second_read():
+        nonlocal entered_second
+        res = await runtime.read("get_workflow", "intent-b")
+        entered_second = True
+        return res
+
+    second = asyncio.create_task(second_read())
+    closing = asyncio.create_task(runtime.aclose())
+    await asyncio.sleep(0.02)
+    assert not entered_second
+    assert not closing.done()
+
+    store.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled_read
+    with pytest.raises(RuntimeError, match="closed"):
+        await second
+    await closing
+    assert runtime._read_executor._shutdown
+
+
+@pytest.mark.asyncio
+async def test_perf5_shared_4_slot_pool_contention_with_ledger_executor() -> None:
+    # Simulate a 4-connection Postgres pool shared between WorkflowRuntime and _ledger_executor.
+    pool: queue.Queue[int] = queue.Queue(maxsize=4)
+    for conn_id in range(4):
+        pool.put(conn_id)
+
+    barrier = threading.Barrier(4, timeout=3.0)
+
+    class _PooledWorkflowStore:
+        def get_workflow(self, intent_id: str):
+            conn = pool.get(timeout=0.5)
+            try:
+                barrier.wait()
+                return {"intent_id": intent_id, "conn": conn}
+            finally:
+                pool.put(conn)
+
+        def upsert_snapshot(self, snapshot: WorkflowSnapshot) -> bool:
+            conn = pool.get(timeout=0.5)
+            try:
+                barrier.wait()
+                return True
+            finally:
+                pool.put(conn)
+
+    # Mirror CouncilService's postgres budget: max(2, 4 - 1) = 3 -> read=2, write=1.
+    budget = max(2, 4 - 1)
+    read_workers = max(1, (budget + 1) // 2)
+    write_workers = max(1, budget // 2)
+    assert read_workers == 2
+    assert write_workers == 1
+
+    runtime = WorkflowRuntime(
+        _PooledWorkflowStore(),
+        capacity=8,
+        read_workers=read_workers,
+        write_workers=write_workers,
+    )
+    svc = CouncilService(CouncilSettings(**_minimal_council_dict()))
+    try:
+
+        def ledger_append() -> int:
+            conn = pool.get(timeout=0.5)
+            try:
+                barrier.wait()
+                return conn
+            finally:
+                pool.put(conn)
+
+        loop = asyncio.get_running_loop()
+        runtime.enqueue(_snapshot("w-1", 1))
+        r1 = runtime.read("get_workflow", "r-1")
+        r2 = runtime.read("get_workflow", "r-2")
+        w1 = runtime.flush("w-1", 1)
+        l1 = loop.run_in_executor(svc._ledger_executor, ledger_append)
+
+        res_r1, res_r2, res_w1, res_l1 = await asyncio.gather(r1, r2, w1, l1)
+        assert res_r1 is not None and res_r2 is not None
+        assert res_w1 is True
+        assert isinstance(res_l1, int)
+    finally:
+        await runtime.aclose()
+        await svc.aclose()
+
+
+def test_perf5_council_service_postgres_worker_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = CouncilSettings(
+        **{
+            **_minimal_council_dict(),
+            "storage": {
+                "mode": "postgres",
+                "dsn": "postgresql://user:pass@localhost:5432/nomos",  # pragma: allowlist secret
+                "run_migrations_on_startup": False,
+                "ledger_pool_min_size": 1,
+                "ledger_pool_max_size": 4,
+            },
+        }
+    )
+    monkeypatch.setattr(CouncilService, "_build_postgres_ledger_storage", lambda self, cid: None)
+    monkeypatch.setattr(CouncilService, "_build_workflow_store", lambda self: None)
+    svc = CouncilService(settings)
+    try:
+        assert svc._workflow_runtime._read_workers == 2
+        assert svc._workflow_runtime._write_workers == 1
+        assert (
+            svc._workflow_runtime._read_workers + svc._workflow_runtime._write_workers
+            <= settings.storage.ledger_pool_max_size - 1
+        )
+    finally:
+        asyncio.run(svc.aclose())
+
+
+# ── Perf #6: Bounded concurrent certified evidence checks ───────────────────
+
+
+@pytest.mark.asyncio
+async def test_perf6_bounded_concurrency_and_order() -> None:
+    identity = load_or_create_executor_identity()
+    results = [_signed_result(identity, writ_id=f"writ-{i}", stdout=f"out-{i}\n") for i in range(8)]
+
+    in_flight = 0
+    max_seen = 0
+
+    class _Store:
+        async def get_trusted_executor(self, fingerprint: str):
+            nonlocal in_flight, max_seen
+            in_flight += 1
+            max_seen = max(max_seen, in_flight)
+            try:
+                await asyncio.sleep(0.02)
+                return {
+                    "executor_id": f"openshell:{identity.key_fingerprint[:16]}",
+                    "public_key_hex": identity.public_key_hex,
+                    "key_fingerprint": identity.key_fingerprint,
+                    "enabled": "1",
+                }
+            finally:
+                in_flight -= 1
+
+    store = _Store()
+    summaries, rendered, error = await verify_certified_evidence_batch(
+        results,
+        agent_id="agent-1",
+        council_id="test-council",
+        durable_getter=lambda: store,  # type: ignore[arg-type, return-value]
+        max_concurrency=3,
+    )
+    assert error == ""
+    assert max_seen == 3
+    assert [s["writ_id"] for s in summaries] == [f"writ-{i}" for i in range(8)]
+    assert len(rendered) == 8
+
+
+@pytest.mark.asyncio
+async def test_perf6_deterministic_accepted_prefix_and_first_input_order_error() -> None:
+    id_ok = load_or_create_executor_identity()
+    id_bad1 = load_or_create_executor_identity()
+    id_bad3 = load_or_create_executor_identity()
+
+    items = [
+        _signed_result(id_ok, writ_id="writ-0"),
+        _signed_result(id_bad1, writ_id="writ-1"),
+        _signed_result(id_ok, writ_id="writ-2"),
+        _signed_result(id_bad3, writ_id="writ-3"),
+    ]
+
+    class _Store:
+        async def get_trusted_executor(self, fingerprint: str):
+            # Make item 3 fail immediately, while items 0 & 1 finish later.
+            if fingerprint == id_bad3.key_fingerprint:
+                await asyncio.sleep(0.001)
+                return {"enabled": "0", "public_key_hex": id_bad3.public_key_hex}
+            if fingerprint == id_bad1.key_fingerprint:
+                await asyncio.sleep(0.03)
+                return None  # unregistered
+            await asyncio.sleep(0.04)
+            return {"enabled": "1", "public_key_hex": id_ok.public_key_hex}
+
+    store = _Store()
+    summaries, rendered, error = await verify_certified_evidence_batch(
+        items,
+        agent_id="agent-1",
+        council_id="test-council",
+        durable_getter=lambda: store,  # type: ignore[arg-type, return-value]
+        max_concurrency=4,
+    )
+    assert f"not registered: {id_bad1.key_fingerprint}" in error
+    assert [s["writ_id"] for s in summaries] == ["writ-0"]
+    assert len(rendered) == 1
+
+
+@pytest.mark.asyncio
+async def test_perf6_cancels_and_drains_siblings_on_exception_and_cancellation() -> None:
+    identity = load_or_create_executor_identity()
+    items = [_signed_result(identity, writ_id=f"writ-{i}") for i in range(4)]
+
+    # 1) Sibling exception cancels and drains remaining siblings before raising.
+    entered_exc = 0
+    cleaned_exc = 0
+    all_entered = asyncio.Event()
+
+    class _ExceptionStore:
+        async def get_trusted_executor(self, fingerprint: str):
+            nonlocal entered_exc, cleaned_exc
+            idx = entered_exc
+            entered_exc += 1
+            if entered_exc == 4:
+                all_entered.set()
+            try:
+                if idx == 0:
+                    await all_entered.wait()
+                    raise RuntimeError("redis failure")
+                await asyncio.Event().wait()
+            finally:
+                cleaned_exc += 1
+
+    store_exc = _ExceptionStore()
+    with pytest.raises(RuntimeError, match="redis failure"):
+        await verify_certified_evidence_batch(
+            items,
+            agent_id="agent-1",
+            council_id="test-council",
+            durable_getter=lambda: store_exc,  # type: ignore[arg-type, return-value]
+            max_concurrency=4,
+        )
+    assert cleaned_exc == 4
+
+    # 2) Caller cancellation cancels and drains all siblings before raising CancelledError.
+    entered_cancel = 0
+    cleaned_cancel = 0
+    started = asyncio.Event()
+
+    class _CancelStore:
+        async def get_trusted_executor(self, fingerprint: str):
+            nonlocal entered_cancel, cleaned_cancel
+            entered_cancel += 1
+            if entered_cancel == 4:
+                started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned_cancel += 1
+
+    store_cancel = _CancelStore()
+    batch_task = asyncio.create_task(
+        verify_certified_evidence_batch(
+            items,
+            agent_id="agent-1",
+            council_id="test-council",
+            durable_getter=lambda: store_cancel,  # type: ignore[arg-type, return-value]
+            max_concurrency=4,
+        )
+    )
+    await started.wait()
+    batch_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await batch_task
+    assert cleaned_cancel == 4
+
+
+@pytest.mark.asyncio
+async def test_perf6_missing_durable_store_fails_closed() -> None:
+    identity = load_or_create_executor_identity()
+    items = [_signed_result(identity, writ_id="writ-0")]
+    summaries, rendered, error = await verify_certified_evidence_batch(
+        items,
+        agent_id="agent-1",
+        council_id="test-council",
+        durable_getter=lambda: None,
+        max_concurrency=4,
+    )
+    assert summaries == []
+    assert rendered == []
+    assert "Redis is unavailable" in error
+
+
+@pytest.mark.asyncio
+async def test_perf1_mid_reload_stat_drift_retries_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog_path, profile_path = _write_catalog_with_profile(tmp_path, tag="v1")
+    registry = await get_registry(str(catalog_path))
+    monkeypatch.setattr(registry_module, "_registries", {})
+
+    # First drift resolves cleanly on retry; persistent drift fails closed.
+    profile_v2 = _minimal_council_dict(metadata={"tag": "v2"})
+    profile_v2["council_id"] = "council-a"
+    profile_path.write_text(yaml.safe_dump(profile_v2), encoding="utf-8")
+
+    real_load = registry_module.load_council_catalog
+    calls = 0
+
+    def drifting_load(path_str: str):
+        nonlocal calls
+        calls += 1
+        result = real_load(path_str)
+        if calls == 1:
+            # Mutate profile between _read_candidate_state and post-load stat recheck.
+            profile_v3 = _minimal_council_dict(metadata={"tag": "v3"})
+            profile_v3["council_id"] = "council-a"
+            profile_path.write_text(yaml.safe_dump(profile_v3), encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(registry_module, "load_council_catalog", drifting_load)
+    assert await registry.reload_if_changed() is True
+    assert calls == 2
+    assert registry._catalog.get("council-a").metadata == {"tag": "v3"}
+
+    # Persistent drift across all 3 attempts raises RuntimeError and preserves v3 snapshot.
+    profile_v4 = _minimal_council_dict(metadata={"tag": "v4"})
+    profile_v4["council_id"] = "council-a"
+    profile_path.write_text(yaml.safe_dump(profile_v4), encoding="utf-8")
+    calls_fail = 0
+
+    def always_drifting_load(path_str: str):
+        nonlocal calls_fail
+        calls_fail += 1
+        result = real_load(path_str)
+        profile_next = _minimal_council_dict(metadata={"tag": f"drift-{calls_fail}"})
+        profile_next["council_id"] = "council-a"
+        profile_path.write_text(yaml.safe_dump(profile_next), encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(registry_module, "load_council_catalog", always_drifting_load)
+    with pytest.raises(RuntimeError, match="concurrently during reload"):
+        await registry.reload_if_changed()
+    assert calls_fail == 3
+    assert registry._catalog.get("council-a").metadata == {"tag": "v3"}
+    await registry.aclose()

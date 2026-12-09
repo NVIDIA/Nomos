@@ -22,8 +22,8 @@ import pytest
 
 from nomos.config.settings import CouncilSettings, OPAConfig, SigningConfig
 from nomos.crypto.signer_provider import VaultSignerError, VaultTransitSigner
-from nomos.nat.functions import CouncilTelemetryPublisher
 from nomos.opa.client import OPAEvaluationError, OPAHttpClient
+from nomos.service.telemetry import CouncilTelemetryPublisher
 from nomos_runtime import ServerTLSConfig
 from scripts.generate_dev_mtls_pki import generate
 

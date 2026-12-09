@@ -26,7 +26,8 @@ from nomos.llm.council_agent import (
     CouncilMemberAgent,
     IntentEvaluation,
 )
-from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
 
 class FakeMember:
