@@ -281,6 +281,12 @@ def test_alpha_profile_runtime_package_is_in_service_images() -> None:
         assert "./nomos_runtime" in contents
 
 
+def test_agent_signup_image_packages_the_shared_writ_contract() -> None:
+    dockerfile = (ROOT / "deploy" / "Dockerfile.agent-signup").read_text()
+
+    assert "COPY trusted_executor_contract/ ./trusted_executor_contract/" in dockerfile
+
+
 def test_compose_sentinel_override_defines_redis_quorum() -> None:
     compose = _compose_sentinel()
     services = compose["services"]

@@ -3,6 +3,8 @@
 
 """Shell Writ destination checks at both executor dispatch boundaries."""
 
+import base64
+import json
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -20,6 +22,7 @@ from nomos.level_0.crypto.signing import KeyPair
 from nomos.level_0.types.writ import WritOfExecution
 from nomos.nat.functions import AuthorizeInput
 from trusted_executor_contract import ExecutionContext, validate_agent_binding
+from trusted_executor_contract import WritOfExecution as ExecutorWrit
 
 
 @pytest.mark.parametrize("host", ["NODE-A", "node-a\n", " node-a", "https://node-a", "-node-a"])
@@ -89,8 +92,8 @@ async def test_shell_destination_gates_dispatch(
         issued_at=now - 1,
         expires_at=now + 60,
         nonce="nonce",
-        writ_version=version,
         target_host=host,
+        **({"writ_version": version} if version is not None else {}),
     )
     context = ExecutionContext(headers={"X-Target-Host": host or "node-a"})
     blob = WritFactory.serialize_writ(writ.sign(key.private_key))
@@ -109,3 +112,38 @@ async def test_shell_destination_gates_dispatch(
         assert not result.success
         dispatch.assert_not_called()
         nonce_store.claim_nonce.assert_not_awaited()
+
+
+@pytest.mark.parametrize("version", [None, "3", 3.0, 4])
+@pytest.mark.asyncio
+async def test_executor_contract_rejects_an_explicit_unsupported_version(version):
+    raw = {
+        "writ_id": "writ-test",
+        "intent_hash": "intent-test",
+        "command": "echo hello",
+        "target_agent_id": "agent",
+        "issued_at": 1.0,
+        "expires_at": 2.0,
+        "nonce": "nonce",
+        "writ_version": version,
+    }
+    with pytest.raises(ValidationError, match="shell writ_version must be integer 3"):
+        ExecutorWrit.model_validate(raw)
+    blob = base64.b64encode(json.dumps(raw).encode()).decode()
+    nonce_store = SimpleNamespace(claim_nonce=AsyncMock())
+    enforcer = WritEnforcer(b"k" * 32, nonce_store, ExecutorConfig())
+
+    binding_error = validate_agent_binding(blob, "agent")
+    assert binding_error is not None
+    assert binding_error.verification_stage == "destination"
+    assert await enforcer.execute_writ(blob) == binding_error
+    nonce_store.claim_nonce.assert_not_awaited()
+
+
+def test_executor_contract_schema_allows_omitting_writ_version():
+    schema = ExecutorWrit.model_json_schema()
+
+    assert "writ_version" not in schema["required"]
+    version = schema["properties"]["writ_version"]
+    assert version["type"] == "integer"
+    assert version["const"] == 3

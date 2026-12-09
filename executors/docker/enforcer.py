@@ -29,7 +29,11 @@ import shlex
 import subprocess
 import time
 
-from trusted_executor_contract.models import SHELL_DESTINATION_WRIT_VERSION, is_shell_destination_id
+from trusted_executor_contract.models import (
+    SHELL_DESTINATION_WRIT_VERSION,
+    build_destination_parse_error,
+    is_shell_destination_id,
+)
 
 from .config import ExecutorConfig
 from .models import ExecutionContext, ExecutionResult, WritOfExecution
@@ -109,10 +113,10 @@ class WritEnforcer:
         """
         resolved = self._resolve_public_key(writ)
         if resolved is not None:
-            return writ.verify(resolved)
+            return writ.verify(resolved, supports_destination_binding=True)
         # Try all keys
         for key_bytes in self._keys.values():
-            if writ.verify(key_bytes):
+            if writ.verify(key_bytes, supports_destination_binding=True):
                 return True
         return False
 
@@ -159,6 +163,8 @@ class WritEnforcer:
             json_bytes = base64.b64decode(serialized_writ)
             writ = WritOfExecution.model_validate_json(json_bytes)
         except Exception as e:
+            if destination_error := build_destination_parse_error(e):
+                return destination_error
             return ExecutionResult(
                 error=f"Deserialization failed: {e}",
                 verification_stage="deserialize",

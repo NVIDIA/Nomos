@@ -18,16 +18,18 @@ import json
 import posixpath
 import re
 import time
-from typing import Any, Final, Literal, Protocol, runtime_checkable
+from typing import Annotated, Any, Final, Literal, Protocol, runtime_checkable
 
 from pydantic import (
     BaseModel,
     Field,
     SerializerFunctionWrapHandler,
+    ValidationError,
     field_validator,
     model_serializer,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 CONTRACT_VERSION = "v1"
 
@@ -52,15 +54,15 @@ def is_shell_destination_id(value: str) -> bool:
 class ShellWritBinding(BaseModel):
     """Version and destination fields shared by shell Writ signers and verifiers."""
 
-    writ_version: Literal[3] | None = None
+    writ_version: Literal[3] | Annotated[None, SkipJsonSchema()] = Field(
+        default_factory=lambda: None
+    )
     target_host: str | None = None
 
     @field_validator("writ_version", mode="before")
     @classmethod
     def validate_writ_version(cls, value: object) -> object:
-        if value is not None and (
-            type(value) is not int or value != SHELL_DESTINATION_WRIT_VERSION
-        ):
+        if type(value) is not int or value != SHELL_DESTINATION_WRIT_VERSION:
             raise ValueError("shell writ_version must be integer 3")
         return value
 
@@ -197,11 +199,21 @@ class WritOfExecution(ShellWritBinding):
         }
         return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
-    def verify(self, public_key_bytes: bytes) -> bool:
-        """Verify the writ's Ed25519 signature."""
+    def verify(
+        self, public_key_bytes: bytes, *, supports_destination_binding: bool = False
+    ) -> bool:
+        """Verify the signature for a supported shell Writ format.
+
+        Executors must opt in only if they check the signed destination against
+        trusted deployment identity before dispatch.
+        """
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+        if not supports_destination_binding and (
+            self.writ_version is not None or self.target_host is not None
+        ):
+            return False
         if not self.signature:
             return False
 
@@ -415,6 +427,19 @@ def build_agent_binding_error(error: str, writ_id: str = "") -> ExecutionResult:
     )
 
 
+def build_destination_parse_error(error: Exception) -> ExecutionResult | None:
+    """Classify malformed shell binding fields before an executor can use them."""
+    if isinstance(error, ValidationError) and any(
+        item["loc"] in {("writ_version",), ("target_host",)}
+        for item in error.errors(include_input=False)
+    ):
+        return ExecutionResult(
+            error="Malformed or unsupported shell destination binding",
+            verification_stage="destination",
+        )
+    return None
+
+
 def validate_agent_binding(writ_blob: str, caller_agent_id: str) -> ExecutionResult | None:
     """Validate caller agent identity matches writ.target_agent_id."""
     if not caller_agent_id:
@@ -424,6 +449,8 @@ def validate_agent_binding(writ_blob: str, caller_agent_id: str) -> ExecutionRes
         json_bytes = base64.b64decode(writ_blob)
         writ = WritOfExecution.model_validate_json(json_bytes)
     except Exception as e:
+        if destination_error := build_destination_parse_error(e):
+            return destination_error
         return build_agent_binding_error(f"Invalid writ payload for agent binding check: {e}")
 
     if caller_agent_id != writ.target_agent_id:

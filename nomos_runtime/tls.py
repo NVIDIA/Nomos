@@ -402,9 +402,12 @@ def urlopen_no_redirect(
     *,
     timeout: float,
     context: ssl.SSLContext | None = None,
+    use_environment_proxy: bool = True,
 ) -> Any:
     """Open a URL while refusing redirects that could leak sensitive headers."""
     handlers: list[Any] = [_RejectRedirects()]
+    if not use_environment_proxy:
+        handlers.append(urllib.request.ProxyHandler({}))
     if context is not None:
         handlers.append(urllib.request.HTTPSHandler(context=context))
     opener = urllib.request.build_opener(*handlers)

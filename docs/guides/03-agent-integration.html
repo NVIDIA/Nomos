@@ -396,6 +396,7 @@ MCP_PROXY_TOKEN   = os.environ[<span class="str">"MONITOR_MCP_PROXY_TOKEN"</span
           <li><strong>agent_binding</strong> · caller matches <code>target_agent_id</code></li>
           <li><strong>signature</strong> · Ed25519 verify vs pinned council pub key</li>
           <li><strong>temporal</strong> · now ∈ [issued_at, expires_at]</li>
+          <li><strong>destination</strong> · for v3, match the signed destination to the deployment identity before claiming the nonce. Executors that support only unversioned Writs reject v3.</li>
           <li><strong>nonce</strong> · atomic SET NX EX in a shared store</li>
           <li><strong>attachment</strong> · sha256 of each packaged file matches the writ field</li>
           <li><strong>command</strong> · your own local policy</li>
@@ -404,6 +405,7 @@ MCP_PROXY_TOKEN   = os.environ[<span class="str">"MONITOR_MCP_PROXY_TOKEN"</span
     </div>
 
     <div class="section-head"><h2 style="font-size:18px">B.3 — FastAPI skeleton</h2><span class="lab">verify · run · sign evidence</span></div>
+    <p>This skeleton supports unversioned Writs. To add v3 support, follow the <a href="./02-executor-placement.html#shell-host-binding">destination binding contract</a> before passing <code>supports_destination_binding=True</code> to <code>WritOfExecution.verify()</code>.</p>
 <pre class="code"><button class="copy" data-copy>copy</button><span class="cm">"""Minimum-viable custom executor.
 Translates a writ's `command` into a managed-service API call.
 Replace `execute_business_logic` with your real implementation."""</span>
@@ -616,7 +618,7 @@ curl -s https://my-exec.example.com\
       <h3>The two rules that keep this safe</h3>
       <ul>
         <li><strong>The agent never bypasses the council.</strong> Direct calls to the executor without a valid writ should never originate from agent code.</li>
-        <li><strong>The executor never trusts a writ it can't verify.</strong> All six verification stages, every time. The council signature is the entire authorization.</li>
+        <li><strong>The executor never trusts a writ it can't verify.</strong> Apply every relevant verification stage before dispatching the command.</li>
       </ul>
     </div>
     <div class="card">

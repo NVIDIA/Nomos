@@ -188,8 +188,10 @@ class WritFactory:
             target_host = intent.target_host or None
             if target_host is not None and not is_shell_destination_id(target_host):
                 raise ValueError("target_host must be a canonical shell destination ID")
+            version_fields: dict[str, Any] = (
+                {"writ_version": SHELL_DESTINATION_WRIT_VERSION} if target_host else {}
+            )
             writ = WritOfExecution(
-                writ_version=SHELL_DESTINATION_WRIT_VERSION if target_host else None,
                 target_host=target_host,
                 writ_id=_generate_writ_id(),
                 intent_hash=_compute_intent_hash(intent),
@@ -206,6 +208,7 @@ class WritFactory:
                 member_votes=member_votes,
                 chairman_risk_level=risk,
                 ledger_entry_hash=ledger_entry_hash,
+                **version_fields,
             )
             bytes_to_sign = writ.canonical_bytes()
         else:

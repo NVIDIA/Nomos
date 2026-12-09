@@ -59,9 +59,11 @@ class TestMintWrit:
         assert raw["target_host"] == "staging.node-1"
         assert raw["writ_version"] == 3
         assert writ.intent_hash != _compute_intent_hash(other)
-        assert WritOfExecution.model_validate(raw).verify(kp.public_key)
+        executor_writ = WritOfExecution.model_validate(raw)
+        assert not executor_writ.verify(kp.public_key)
+        assert executor_writ.verify(kp.public_key, supports_destination_binding=True)
         assert not WritOfExecution.model_validate({**raw, "target_host": other.target_host}).verify(
-            kp.public_key
+            kp.public_key, supports_destination_binding=True
         )
         raw.pop("target_host")
         raw.pop("writ_version")

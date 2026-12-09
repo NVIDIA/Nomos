@@ -15,6 +15,10 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Self
+
+if TYPE_CHECKING:
+    from .config_schema import ExecutorYamlConfig
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -69,7 +73,7 @@ class ExecutorConfig:
     require_target_host: bool = False
 
     @classmethod
-    def from_env(cls) -> "ExecutorConfig":
+    def from_env(cls) -> Self:
         """Load config from environment variables (legacy / fallback).
 
         WARNING: env-only mode applies only EXECUTOR_ALLOWED_DIRS and the
@@ -114,7 +118,7 @@ class ExecutorConfig:
         )
 
     @classmethod
-    def from_yaml(cls, path: str) -> "ExecutorConfig":
+    def from_yaml(cls, path: str) -> Self:
         """Load config from a YAML file with Pydantic validation.
 
         All security policy comes from the YAML file — no hardcoded defaults.
@@ -145,6 +149,10 @@ class ExecutorConfig:
         except ValidationError as e:
             raise ValueError(f"Invalid executor config at {config_path}:\n{e}") from e
 
+        return cls._from_validated_yaml(validated, config_path)
+
+    @classmethod
+    def _from_validated_yaml(cls, validated: "ExecutorYamlConfig", config_path: str) -> Self:
         _validate_unimplemented_fields(validated, config_path)
 
         # Blocked patterns: YAML only, no hardcoded defaults
@@ -255,7 +263,7 @@ class ExecutorConfig:
         )
 
     @classmethod
-    def load(cls) -> "ExecutorConfig":
+    def load(cls) -> Self:
         """Load config: YAML if EXECUTOR_CONFIG is set, else env vars.
 
         Env-only mode (no EXECUTOR_CONFIG) applies only EXECUTOR_ALLOWED_DIRS and
