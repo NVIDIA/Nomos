@@ -20,7 +20,7 @@ SPDX-License-Identifier: Apache-2.0
 > unchanged.
 >
 > **Paths:** the audit was run in the integration test bed, where the package lived under `plugins/nomos-plugin/`; in
-> this repository that directory is the root. Files it names outside that directory (`src/nri/…`, `scripts/lib.sh`)
+> this checkout the package is under `integrations/nemo-relay/`. Files it names outside that directory (`src/nri/…`, `scripts/lib.sh`)
 > belong to the test bed.
 
 - **Date:** 2026-10-12
@@ -387,7 +387,8 @@ I could not construct a trigger for these with the material in scope.
   phrase its next attempt to get past the Council. The plugin's owners should confirm this is intended, or record it as
   an accepted risk.
 - **OQ7: What do older `mcp` versions do with redirects?** The locked `mcp` 1.30.0 follows redirects only within
-  the origin, which is good. `pyproject.toml` allows `mcp>=1.9`. I did not check whether older releases in that range
+  the origin. At the time of this audit, `pyproject.toml` allowed `mcp>=1.9`. The plugin now requires
+  `mcp>=1.10,<2` for MCP resource links. I did not check whether older releases in the audited range
   followed cross-origin redirects; if they did, a 307 would forward the POST body, which contains `auth_token`. F12's
   hash-pinned install would close this.
 - **OQ8: Are tool-execution annotations ever shown to the model?** The annotation carries the authorized `command`,

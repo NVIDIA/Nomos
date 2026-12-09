@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: NeMo Relay source paths
+
+# A path filter on the final diff would miss directories added and later removed.
+"on": pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  source-paths:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          sparse-checkout: .github/workflows
+          persist-credentials: false
+      - name: Check every proposed commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          commits=$(git rev-list "$BASE_SHA..$HEAD_SHA")
+          for commit in $commits; do
+            paths=$(git ls-tree --name-only "$commit" -- integrations/nemo-relay/architect integrations/nemo-relay/design)
+            if [ -n "$paths" ]; then
+              printf 'Commit %s includes a directory excluded from the plugin source:\n%s\n' "$commit" "$paths" >&2
+              exit 1
+            fi
+          done
