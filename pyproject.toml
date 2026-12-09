@@ -25,7 +25,7 @@ classifiers = [
 ]
 dependencies = [
     # Shared HTTP/MCP dependency: TLS hostname validation fix (CVE-2026-63374).
-    "anyio>=4.14.2",
+    "anyio>=4.16.0",
     "cryptography>=50.0.0",
     "pydantic>=2.0.0",
     "pydantic-settings>=2.15.0",

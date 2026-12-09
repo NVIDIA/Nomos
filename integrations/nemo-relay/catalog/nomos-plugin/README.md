@@ -8,31 +8,37 @@ SPDX-License-Identifier: Apache-2.0
 ## Summary
 
 This plugin puts an application's tool calls under the oversight of a
-[Nomos](https://github.com/NVIDIA/Nomos) council. It works with any
-application that sends model calls through Relay's `llm.execute` and tool
-calls through `tools.execute`. The application does not need any Nomos code.
+[Nomos](https://github.com/NVIDIA/Nomos) council. Hermes and LangChain use the default direct mode
+for model calls through Relay's `llm.execute` and tool calls through `tools.execute`.
+Claude Code and Codex have **experimental Linux profiles, disabled by default**. These CLIs dispatch
+their own tools. Their native hooks ask a separate broker to authorize a call and record its result.
 
-The plugin runs as a separate Python program next to Relay, called a worker.
-For each tool that the operator marks as guarded, it does four things:
+In direct mode, the plugin runs as a separate Python program next to Relay, called a worker.
+For each guarded tool:
 
 1. It makes the model write a short statement of intent (an "intent") before
    it can call the tool.
 2. It asks the council to approve that intent.
-3. If the council approves, it runs the call through the configured executor.
-   If not, it returns the council's full answer as the tool result.
-4. If the operator gives it a signing key, it stores every answer as signed
-   evidence, in the worker's memory. A later call can cite that evidence, so
-   the council sees what really happened before. Without a key it keeps no
-   evidence at all.
+3. On approval, it verifies the writ, then resumes the application's tool or sends the call to the
+   configured Executor. On denial it returns the Council's response to the application.
+4. With a signing key, the worker keeps citable results in memory. On a later call, the model can
+   select earlier receipts to send to the Council as certified evidence.
 
 **Load and enable.** The bundled `relay-plugin.toml` registers
 `nomos.council`. The manifest starts disabled. Register it, write its
 configuration in `plugins.toml`, then enable it:
 
 ```sh
-nemo-relay plugins add --user ./nomos-plugin/relay-plugin.toml
+# Run in the root of the extracted bundle.
+nemo-relay plugins add --user ./relay-plugin.toml
 nemo-relay plugins enable nomos.council
 ```
+
+Hermes and LangChain share the default direct mode. Enable the plugin in the Relay config loaded by
+Hermes or by LangChain’s `NemoRelayMiddleware`. The shipped `nemo_relay_nomos/harnesses.example.toml`
+guards all routed application tools and runs approved calls in the application. The Codex and Claude
+Code profiles are experimental and disabled by default. Each requires cooperative mode and a reviewed
+tool inventory.
 
 The configuration names the council and executor, the agent's identity, the
 guarded tools, the public keys the plugin trusts, and (optionally) the key the
@@ -45,17 +51,22 @@ points at them. Bundles are not signed, so set the plugin's policy to
 for every field and a complete example.
 
 **Distributed artifacts.** A release has one `.tar.gz` archive for each
-supported platform (Linux x86_64, Linux ARM64 and macOS ARM64), each with a
+direct-mode catalog target (Linux x86_64, Linux ARM64 and macOS ARM64), each with a
 `.sha256` checksum and a `.json` build record. The archive holds the Python
 package, its locked dependency list, the runtime manifest, the configuration
-schema, license notices and Python dependency attributions.
+schema, license notices and Python dependency attributions. The experimental native CLI
+route requires Linux, separate broker configuration and operator readiness checks. Bundles include
+the native operator guide at `docs/native-governance-integrator.md` and the gateway patches in
+`patches/`. [Native operator guide](https://github.com/NVIDIA/Nomos/blob/main/integrations/nemo-relay/docs/native-governance-integrator.md)
 
 ## Build and test
 
-This folder builds and releases the plugin. Its code lives in the source
-repository named in `release.toml`, which also pins the exact commit.
+This directory supplies the entry for the NeMo Relay Plugins catalog. Before publishing, set
+`source.sha` in `release.toml` to the public Nomos commit to package. The all-zero value in
+a development checkout is a placeholder.
 
-From this repository's root:
+Run the following command from the catalog repository after adding this entry. To build and
+test directly in a Nomos checkout, run `make test` in `integrations/nemo-relay`.
 
 ```sh
 uv run --locked python -m scripts.plugins run nomos-plugin

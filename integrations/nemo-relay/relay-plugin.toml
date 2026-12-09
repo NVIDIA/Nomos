@@ -8,7 +8,7 @@ id = "nomos.council"
 kind = "worker"
 
 [compat]
-relay = ">=0.11.0,<0.12"
+relay = ">=0.11.2,<0.12"
 worker_protocol = "grpc-v1"
 
 [defaults]
@@ -25,7 +25,7 @@ manifest_root = "."
 artifact = "nemo_relay_nomos/worker.py"
 
 [integrity]
-sha256 = "sha256:55a3196f49690b3ba17d8e975043b47d7b0c39a0111c2e06211dd97675618e5d"
+sha256 = "sha256:a5cd9b2074fc478d705b5495a8592cb6761597b0760d072e1454e0f0fe3a498c"
 
 [load]
 runtime = "python"

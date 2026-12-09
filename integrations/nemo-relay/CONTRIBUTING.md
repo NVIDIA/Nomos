@@ -29,3 +29,10 @@ hooks leave it to this one.
 - **No secrets in the repository.** Tests use generated test keys; operator configs for the live tier stay outside
   the checkout (`NOMOS_TEST_LIVE_CONFIG`).
 - Every source and documentation file carries the SPDX header (the `plugin-conventions` hook checks it).
+
+## Native governance checks
+
+Run `make native-gates` from this directory to check the native module dependencies and state declarations.
+Run `make test-native-modules` to exercise each module separately with its 90% combined statement and branch
+coverage floor. The full suite and its coverage checks run with `make test`. Native fixtures use a private
+directory and generated credentials. See [native test setup](docs/native-testing.md).
