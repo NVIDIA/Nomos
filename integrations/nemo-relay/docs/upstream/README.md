@@ -5,13 +5,14 @@ SPDX-License-Identifier: Apache-2.0
 
 # Proposed upstream patches (not applied)
 
-The [bundle manifest](../../relay-plugin.toml) accepts unmodified Relay hosts in the range
+The [bundle manifest](../../relay-plugin.toml) accepts Relay hosts in the range
 `>=0.11.2,<0.12`. The [Python package](../../pyproject.toml) pins the worker SDK to
-`nemo-relay-plugin==0.11.2`. The tests also use the 0.11.2 host bindings and CLI.
+`nemo-relay-plugin==0.11.2`. The tests use the 0.11.2 host bindings and CLI.
+Direct mode works with the stock host. See the [LangChain error-status patch](../langchain-relay-compatibility.md)
+for provider error flags and the [native Responses compatibility build](../native-relay-compatibility.md)
+for native streaming.
 
-The patches below were written against Relay 0.10.0 and the test bed's
-Nomos (`vendor/nomos` @ `54bf5ed`); they record upstream fixes for limitations the plugin worked around then. Each
-one:
+The archived Relay 0.10 codec patch:
 
 - applies cleanly to the named upstream commit (`git apply --check`);
 - was verified in a scratch `git worktree` of the upstream repository, never in a checked-in copy;
@@ -57,12 +58,14 @@ test result: ok. 600 passed; 0 failed; 0 ignored; 0 measured; 1324 filtered out
   test codec::openai_chat::tests::chat_several_tools_edited_in_place_keep_their_own_provider_fields ... ok
 ```
 
-## Reproducing the verification
+## Reproducing the Relay 0.10 verification
 
-```bash
-git clone https://github.com/NVIDIA/NeMo-Relay.git /tmp/nemo-relay
-git -C /tmp/nemo-relay worktree add --detach /tmp/relay-fix 0.10.0
-git -C /tmp/relay-fix apply "$PWD/docs/upstream/relay-codec-align-tools-by-name.patch"
-(cd /tmp/relay-fix && cargo test -p nemo-relay --lib codec::)
-git -C /tmp/nemo-relay worktree remove /tmp/relay-fix
+From the Nomos integration directory, set `RELAY_SOURCE` to an unused path for a new checkout.
+
+```sh
+: "${RELAY_SOURCE:?Set RELAY_SOURCE to an unused absolute path}"
+git clone --branch 0.10.0 --depth 1 https://github.com/NVIDIA/NeMo-Relay.git "$RELAY_SOURCE"
+git -C "$RELAY_SOURCE" apply --check "$PWD/docs/upstream/relay-codec-align-tools-by-name.patch"
+git -C "$RELAY_SOURCE" apply "$PWD/docs/upstream/relay-codec-align-tools-by-name.patch"
+(cd "$RELAY_SOURCE" && cargo test -p nemo-relay --lib codec::)
 ```

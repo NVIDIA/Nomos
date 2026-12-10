@@ -12,7 +12,8 @@ from __future__ import annotations
 import os
 import stat
 from collections.abc import Mapping
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 MAX_FILE_BYTES = 65536
 _SHAPES = (
@@ -98,3 +99,34 @@ def _from_file(path: Any, field: str) -> str:
     except UnicodeDecodeError:
         raise ConfigReferenceError(field, f"file reference {path} is not UTF-8") from None
     return text[:-1] if text.endswith("\n") else text
+
+
+@dataclass(frozen=True)
+class ExcludedToolOffer:
+    """Owned exact provider offer identity; exclusion never grants execution."""
+
+    api: Literal["openai_responses"]
+    name: str
+    definition_sha256: str
+
+
+def checked_excluded_offers(value: Any) -> tuple[ExcludedToolOffer, ...]:
+    """Validate the bounded owned collection without assigning it authority."""
+    if type(value) not in (list, tuple) or len(value) > 16:
+        raise ValueError("invalid excluded offers")
+    names: set[str] = set()
+    for item in value:
+        if (
+            type(item) is not ExcludedToolOffer
+            or item.api != "openai_responses"
+            or type(item.name) is not str
+            or not item.name.strip()
+            or len(item.name.encode("utf-8")) > 256
+            or item.name in names
+            or type(item.definition_sha256) is not str
+            or len(item.definition_sha256) != 64
+            or any(c not in "0123456789abcdef" for c in item.definition_sha256)
+        ):
+            raise ValueError("invalid excluded offers")
+        names.add(item.name)
+    return tuple(value)
