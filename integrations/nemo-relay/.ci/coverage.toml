@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Measured statement + branch counts before native support, for the files below.
+covered = 1862
+total = 2019
+files = [
+  "nemo_relay_nomos/__init__.py",
+  "nemo_relay_nomos/llm_request.py",
+  "nemo_relay_nomos/nomos_client.py",
+  "nemo_relay_nomos/plugin.py",
+  "nemo_relay_nomos/records.py",
+  "nemo_relay_nomos/repository.py",
+  "nemo_relay_nomos/settings.py",
+  "nemo_relay_nomos/signing.py",
+  "nemo_relay_nomos/tool_call.py",
+  "nemo_relay_nomos/values.py",
+  "nemo_relay_nomos/verify.py",
+  "nemo_relay_nomos/wire.py",
+  "nemo_relay_nomos/worker.py",
+  "nemo_relay_nomos/writs.py",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["nemo_relay_nomos"]
+
+[tool.coverage.report]
+# Minimum branch-inclusive coverage for the offline suite.
+fail_under = 90
+show_missing = true
+skip_covered = true
+exclude_also = ['if __name__ == "__main__":']

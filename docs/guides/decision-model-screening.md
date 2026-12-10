@@ -214,7 +214,7 @@ Approved replay:
   application validates the saved approval and final operation
     → policy_only rechecks OPA and effective-deny screening questions
     → hard denial: stop
-    → checks pass: policy_allowed; application may continue its verified replay
+    → checks pass: return the current policy result
 ```
 
 The replay model request includes **only** rules whose effective action is
@@ -222,7 +222,10 @@ The replay model request includes **only** rules whose effective action is
 repeat HITL questions or the full catalog, and sends no model request if there
 are no effective-deny rules. A human-approved replay therefore does not create
 another installation or workspace approval loop. `policy_allowed` grants no
-Council writ or independent execution authority. OPA can still report its
+Council Writ or independent execution authority. Before dispatch, follow the
+application's configured authorization path. The
+[OPA replay guide](opa-human-approval.md#recheck-current-policy-after-the-person-approves)
+describes signed and host-owned replay. OPA can still report its
 existing `requires_human_approval` rule on inspection; an integration that has
 verified approval for the exact operation treats that requirement as satisfied,
 not as a request to create another card. A current denial or screening error

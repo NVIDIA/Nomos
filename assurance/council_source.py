@@ -214,8 +214,6 @@ def create_app(
             KeyError,
             TypeError,
         ) as exc:
-            # A TLS 1.3 client-certificate alert can surface during a read as
-            # raw SSLError rather than an HTTPX transport exception.
             # Errors may contain private upstream payloads, URLs, or credentials.
             raise HTTPException(502, "Council ledger read failed") from exc
 
