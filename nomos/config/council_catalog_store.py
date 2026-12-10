@@ -29,7 +29,7 @@ from nomos.config.settings import (
 )
 from nomos_runtime import DeploymentPreflightError
 
-COUNCIL_ID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]|\.(?=[A-Za-z0-9_-]))*$")
+COUNCIL_ID_RE = re.compile(r"^[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.(?=[A-Za-z0-9_-]))*$")
 DEFAULT_CATALOG_PATH = "configs/local_council_catalog.yaml"
 DEFAULT_DYNAMIC_LEDGER_DIR = "/app/ledger"
 
@@ -86,8 +86,9 @@ class CouncilCatalogStore:
     def validate_council_id(self, council_id: str) -> str:
         if not COUNCIL_ID_RE.fullmatch(council_id):
             raise CouncilCatalogStoreError(
-                "council_id must start with a letter or number, contain only letters, "
-                "numbers, hyphen, underscore, or single non-trailing dots, and never use '..'"
+                "council_id must start with a letter, number, hyphen, or underscore, "
+                "contain only letters, numbers, hyphen, underscore, or single non-trailing "
+                "dots, and never use '..'"
             )
         return council_id
 
@@ -191,6 +192,7 @@ class CouncilCatalogStore:
         raw_catalog: dict[str, Any] | None = None,
         council_id: str | None = None,
         entry_overrides: dict[str, Any] | None = None,
+        run_preflight: bool = True,
     ) -> CouncilSettings:
         try:
             if raw_catalog is not None:
@@ -200,9 +202,11 @@ class CouncilCatalogStore:
                     effective_id,
                     profile,
                     entry_overrides=entry_overrides,
+                    run_preflight=run_preflight,
                 )
             settings = CouncilSettings.model_validate(profile)
-            validate_council_deployment_preflight(settings)
+            if run_preflight:
+                validate_council_deployment_preflight(settings)
             return settings
         except DeploymentPreflightError as exc:
             raise CouncilCatalogStoreError(str(exc)) from exc
@@ -362,7 +366,14 @@ class CouncilCatalogStore:
                 raw_catalog=raw_catalog,
                 council_id=council_id,
                 entry_overrides=entry_overrides or None,
+                run_preflight=enabled,
             )
+            if settings.enabled != enabled:
+                raise CouncilCatalogStoreError(
+                    f"cannot set enabled={enabled} for council {council_id!r}: "
+                    f"catalog entry in {self.catalog_path} overrides enabled={settings.enabled!r}; "
+                    "update the catalog entry directly"
+                )
             self._atomic_write_yaml(profile_ref, profile)
             return settings
 

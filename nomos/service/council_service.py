@@ -2558,7 +2558,7 @@ class CouncilService:
             )
         if self._on_authorize_output is not None:
             try:
-                self._on_authorize_output(result)
+                self._on_authorize_output(result.model_copy(deep=True))
             except Exception as exc:
                 logger.warning(
                     "Authorize output observer failed for decision_id=%s: %s",

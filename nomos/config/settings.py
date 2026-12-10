@@ -1749,8 +1749,9 @@ def resolve_catalog_council_settings(
     profile: dict[str, Any],
     *,
     entry_overrides: dict[str, Any] | None = None,
+    run_preflight: bool = True,
 ) -> CouncilSettings:
-    """Resolve and preflight-check a council profile within a multi-council catalog."""
+    """Resolve and optionally preflight-check a council profile within a multi-council catalog."""
     server_config = _extract_server_section(raw_catalog, where="catalog-level")
 
     shared = raw_catalog.get("shared", {})
@@ -1762,13 +1763,31 @@ def resolve_catalog_council_settings(
     _normalize_server_section_in_place(normalized_shared, where="shared")
 
     candidate = copy.deepcopy(profile)
-    _normalize_server_section_in_place(candidate, where=f"council {council_id!r}")
+    candidate_has_null_server = any(
+        k in candidate and candidate[k] is None for k in _SERVER_CONFIG_KEYS
+    )
+    candidate_server = _normalize_server_section_in_place(
+        candidate, where=f"council {council_id!r}"
+    )
+    clear_server_from_shared = candidate_server is None and candidate_has_null_server
     if entry_overrides:
         overrides = copy.deepcopy(entry_overrides)
-        _normalize_server_section_in_place(overrides, where=f"council {council_id!r}")
+        overrides_has_null_server = any(
+            k in overrides and overrides[k] is None for k in _SERVER_CONFIG_KEYS
+        )
+        override_server = _normalize_server_section_in_place(
+            overrides, where=f"council {council_id!r}"
+        )
+        if override_server is None and overrides_has_null_server:
+            candidate.pop("server", None)
+            clear_server_from_shared = True
+        elif override_server is not None:
+            clear_server_from_shared = False
         candidate = _deep_merge(candidate, overrides)
 
     candidate = _normalize_catalog_council_runtime(candidate, server_config=server_config)
+    if clear_server_from_shared and server_config is None:
+        normalized_shared.pop("server", None)
     resolved = _deep_merge(normalized_shared, candidate)
     resolved["council_id"] = resolved.get("council_id") or council_id
     if resolved["council_id"] != council_id:
@@ -1776,7 +1795,8 @@ def resolve_catalog_council_settings(
             f"council map key {council_id!r} does not match council_id {resolved['council_id']!r}"
         )
     settings = CouncilSettings.model_validate(resolved)
-    validate_council_deployment_preflight(settings)
+    if run_preflight:
+        validate_council_deployment_preflight(settings)
     return settings
 
 

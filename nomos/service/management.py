@@ -26,12 +26,13 @@ _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
 def _resolve_allow_unauthenticated_read(override: bool | None) -> bool:
+    raw = os.environ.get(MANAGEMENT_ALLOW_UNAUTHENTICATED_READ_ENV, "").strip().lower()
+    env_allowed = True if not raw else raw in _TRUE_VALUES
+    if not env_allowed:
+        return False
     if override is not None:
         return bool(override)
-    raw = os.environ.get(MANAGEMENT_ALLOW_UNAUTHENTICATED_READ_ENV, "").strip().lower()
-    if not raw:
-        return True
-    return raw in _TRUE_VALUES
+    return True
 
 
 def store_for_config(config_file: str) -> CouncilCatalogStore:

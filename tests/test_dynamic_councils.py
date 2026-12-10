@@ -317,6 +317,89 @@ def test_catalog_store_preflight_resolves_catalog_server_override_in_alpha(tmp_p
     assert disabled.enabled is False
     assert disabled.server.host == "127.0.0.1"
 
+    enabled = store.set_enabled("council-a", True)
+    assert enabled.enabled is True
+    assert enabled.server.host == "127.0.0.1"
+
+
+def test_catalog_store_disable_without_alpha_secrets_and_rejects_override_conflict(
+    tmp_path, monkeypatch
+):
+    """Disable skips live secret preflight in Alpha but rejects catalog enabled overrides."""
+    catalog_path = tmp_path / "catalog.yaml"
+    template_path = tmp_path / "template.yaml"
+    profile = _minimal_profile("council-a")
+    profile["enabled"] = True
+    template_path.write_text(yaml.safe_dump(profile), encoding="utf-8")
+    catalog_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "councils": {"council-a": {"config_file": "template.yaml"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = CouncilCatalogStore(catalog_path=catalog_path, profile_dir=tmp_path / "councils")
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
+    monkeypatch.delenv("NOMOS_ALPHA_ALLOW_PUBLIC_BIND", raising=False)
+
+    # Disabling works even without runtime Redis secrets in the operator shell,
+    # whereas re-enabling still requires preflight secrets.
+    disabled = store.set_enabled("council-a", False)
+    assert disabled.enabled is False
+    with pytest.raises(CouncilCatalogStoreError, match=r"redis\.password is required"):
+        store.set_enabled("council-a", True)
+
+    # Conflicting catalog-level `enabled: true` must fail before modifying the profile file.
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+    catalog_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "councils": {"council-a": {"config_file": "template.yaml", "enabled": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    before_profile = template_path.read_text(encoding="utf-8")
+    with pytest.raises(CouncilCatalogStoreError, match="overrides enabled=True"):
+        store.set_enabled("council-a", False)
+    assert template_path.read_text(encoding="utf-8") == before_profile
+
+
+def test_catalog_store_preserves_safe_legacy_leading_underscore_and_hyphen_ids(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("COUNCIL_STORAGE_MODE", "redis")
+    catalog_path = tmp_path / "catalog.yaml"
+    legacy_profile_path = tmp_path / "councils" / "_ops.yaml"
+    legacy_profile_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_profile = _minimal_profile("_ops")
+    legacy_profile["enabled"] = True
+    legacy_profile_path.write_text(yaml.safe_dump(legacy_profile), encoding="utf-8")
+    catalog_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "_ops",
+                "councils": {"_ops": {"config_file": "councils/_ops.yaml"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = CouncilCatalogStore(catalog_path=catalog_path, profile_dir=legacy_profile_path.parent)
+    assert [c["council_id"] for c in store.list_councils()] == ["_ops"]
+    assert store.show_council("_ops")["enabled"] is True
+    assert store.set_enabled("_ops", False).enabled is False
+    assert store.show_council("_ops")["enabled"] is False
+
+    monkeypatch.setitem(
+        catalog_store.TEMPLATE_CONFIGS,
+        "test-template",
+        str(legacy_profile_path),
+    )
+    assert store.create_council("-hyphen-id", template="test-template").council_id == "-hyphen-id"
+
 
 @pytest.mark.asyncio
 async def test_management_read_auth_controlled_by_config_and_env(tmp_path, monkeypatch):
@@ -349,7 +432,7 @@ async def test_management_read_auth_controlled_by_config_and_env(tmp_path, monke
     monkeypatch.setenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", "maybe")
     assert authorize_management_call("", mutating=False) != ""
 
-    # Explicit server option overrides env true.
+    # Explicit server option overrides env true, while env false stays authoritative.
     monkeypatch.setenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", "true")
     strict_server = Server("test-mgmt-read-explicit")
     register_server_handlers(
@@ -360,6 +443,9 @@ async def test_management_read_auth_controlled_by_config_and_env(tmp_path, monke
     denied_explicit = await _call_registered_tool(strict_server, "council_list_councils", {})
     assert denied_explicit["success"] is False
     assert "Invalid or missing council management token" in denied_explicit["error"]
+
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", "false")
+    assert authorize_management_call("", mutating=False, allow_unauthenticated_read=True) != ""
 
 
 def test_catalog_store_serializes_concurrent_mutations(tmp_path, monkeypatch):
@@ -392,3 +478,61 @@ def test_catalog_store_mutation_lock_preserves_group_rw_under_umask(tmp_path, mo
 
     assert lock_path.exists()
     assert lock_path.stat().st_mode & 0o777 == 0o660
+
+
+def test_catalog_store_mutation_lock_failure_paths(tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setenv("COUNCIL_STORAGE_MODE", "redis")
+    store = _write_store(tmp_path, monkeypatch)
+
+    # 1. PermissionError from os.fchmod on an existing lockfile owned by another UID is tolerated.
+    def deny_fchmod(fd: int, mode: int) -> None:
+        raise PermissionError("operation not permitted")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(catalog_store.os, "fchmod", deny_fchmod)
+        assert store.create_council("fchmod-ignored", template="test-template").council_id == (
+            "fchmod-ignored"
+        )
+
+    # 2. Failure in os.fdopen closes the opened fd and leaves subsequent mutations functional.
+    sub_dir = tmp_path / "sub"
+    sub_dir.mkdir()
+    store = _write_store(sub_dir, monkeypatch)
+    real_open = os.open
+    real_fdopen = os.fdopen
+    real_close = os.close
+    lock_fd: list[int] = []
+    closed_fds: list[int] = []
+    inject_failure = True
+
+    def tracked_open(path, flags, mode=0o777, *args, **kwargs):
+        fd = real_open(path, flags, mode, *args, **kwargs)
+        if str(path).endswith(".lock"):
+            lock_fd.append(fd)
+        return fd
+
+    def fail_fdopen(fd, *args, **kwargs):
+        nonlocal inject_failure
+        if inject_failure and fd in lock_fd:
+            inject_failure = False
+            raise OSError("simulated fdopen failure")
+        return real_fdopen(fd, *args, **kwargs)
+
+    def tracked_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(catalog_store.os, "open", tracked_open)
+    monkeypatch.setattr(catalog_store.os, "fdopen", fail_fdopen)
+    monkeypatch.setattr(catalog_store.os, "close", tracked_close)
+
+    with pytest.raises(OSError, match="simulated fdopen failure"):
+        store.create_council("fdopen-fails", template="test-template")
+
+    assert lock_fd and lock_fd[0] in closed_fds
+    assert (
+        store.create_council("fdopen-recovers", template="test-template").council_id
+        == "fdopen-recovers"
+    )

@@ -1280,7 +1280,9 @@ async def test_authorize_observer_failure_does_not_hide_writ_or_log_secret(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def boom_observer(output: AuthorizeOutput) -> None:
-        raise RuntimeError(f"observer leaked writ={output.writ}")
+        writ = output.writ
+        output.writ = None
+        raise RuntimeError(f"observer leaked writ={writ}")
 
     settings = CouncilSettings.model_validate(
         {"council_id": "council-a", **_minimal_council_dict()}

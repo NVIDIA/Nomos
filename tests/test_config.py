@@ -1109,3 +1109,59 @@ def test_single_council_null_server_alias_falls_back_to_nat(tmp_path) -> None:
     loaded = load_council_catalog(str(single_path))
     assert loaded.get("council-null-alias").server.host == "127.0.0.1"
     assert loaded.get("council-null-alias").server.port == 9905
+
+
+def test_catalog_entry_nat_null_resets_profile_server_while_sibling_null_ignored(tmp_path) -> None:
+    """`nat: null` in a referenced catalog entry resets profile server before catalog server."""
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(
+        yaml.safe_dump(
+            {
+                "council_id": "council-a",
+                "require_auth": False,
+                "llm_backends": {},
+                "members": [],
+                "server": {"port": 9905},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reset_catalog = tmp_path / "catalog-reset.yaml"
+    reset_catalog.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "nat": {"host": "127.0.0.1"},
+                "councils": {
+                    "council-a": {
+                        "config_file": "profile.yaml",
+                        "nat": None,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_reset = load_council_catalog(str(reset_catalog))
+    assert loaded_reset.get("council-a").server.host == "127.0.0.1"
+    assert loaded_reset.get("council-a").server.port == 9901
+
+    sibling_catalog = tmp_path / "catalog-sibling-null.yaml"
+    sibling_catalog.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "councils": {
+                    "council-a": {
+                        "config_file": "profile.yaml",
+                        "server": None,
+                        "nat": {"port": 9902},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_sibling = load_council_catalog(str(sibling_catalog))
+    assert loaded_sibling.get("council-a").server.port == 9902
