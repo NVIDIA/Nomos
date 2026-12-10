@@ -1067,3 +1067,45 @@ def test_conflicting_server_config_aliases_rejected_consistently(tmp_path, pair)
     )
     with pytest.raises(ValueError, match="multiple server config sections"):
         load_council_catalog(str(multi_path))
+
+    # 4. Multi-council load_council_catalog with conflict inside a council entry only
+    council_level_path = tmp_path / "multi-council-entry.yaml"
+    council_level_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "councils": {
+                    "council-a": {
+                        "require_auth": False,
+                        k1: {"port": 9902},
+                        k2: {"port": 9903},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="multiple server config sections"):
+        load_council_catalog(str(council_level_path))
+
+
+def test_single_council_null_server_alias_falls_back_to_nat(tmp_path) -> None:
+    """Explicit null `server:` must not shadow populated legacy `nat:` config."""
+    raw = {
+        "council_id": "council-null-alias",
+        "require_auth": False,
+        "llm_backends": {},
+        "members": [],
+        "server": None,
+        "nat": {"host": "127.0.0.1", "port": 9905},
+    }
+    direct = CouncilSettings.model_validate(raw)
+    assert direct.server.host == "127.0.0.1"
+    assert direct.server.port == 9905
+    assert raw["server"] is None
+
+    single_path = tmp_path / "single-null-server.yaml"
+    single_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    loaded = load_council_catalog(str(single_path))
+    assert loaded.get("council-null-alias").server.host == "127.0.0.1"
+    assert loaded.get("council-null-alias").server.port == 9905

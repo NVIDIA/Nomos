@@ -95,6 +95,7 @@ def create_mcp_server(
     allowed_hosts: Sequence[str] = (),
     allowed_origins: Sequence[str] = (),
     delivery_sink: DeliverySink | None = None,
+    allow_unauthenticated_read: bool | None = None,
 ) -> tuple[Server, StreamableHTTPSessionManager]:
     """Create a low-level MCP Server and stateless StreamableHTTPSessionManager."""
     install_credential_redaction()
@@ -107,6 +108,7 @@ def create_mcp_server(
         max_debate_rounds=max_debate_rounds,
         max_concurrency=max_concurrency,
         on_authorize_output=observe_authorize_output if delivery_sink is not None else None,
+        allow_unauthenticated_read=allow_unauthenticated_read,
     )
     if delivery_sink is not None:
         install_handler_observers(server)
@@ -138,6 +140,7 @@ def create_asgi_app(
     allowed_hosts: Sequence[str] = (),
     allowed_origins: Sequence[str] = (),
     delivery_sink: DeliverySink | None = None,
+    allow_unauthenticated_read: bool | None = None,
 ) -> ASGIApp:
     """Build the full Starlette + ASGI security middleware stack for Nomos Council."""
     del port  # Listener bind port is applied by Uvicorn; kept for signature parity.
@@ -155,6 +158,7 @@ def create_asgi_app(
             allowed_hosts=allowed_hosts,
             allowed_origins=allowed_origins,
             delivery_sink=active_sink,
+            allow_unauthenticated_read=allow_unauthenticated_read,
         )
         security_settings = build_transport_security_settings(
             host,

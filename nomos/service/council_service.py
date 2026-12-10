@@ -2557,7 +2557,14 @@ class CouncilService:
                 code_review=result.code_review,
             )
         if self._on_authorize_output is not None:
-            self._on_authorize_output(result)
+            try:
+                self._on_authorize_output(result)
+            except Exception as exc:
+                logger.warning(
+                    "Authorize output observer failed for decision_id=%s: %s",
+                    result.decision_id,
+                    type(exc).__name__,
+                )
         return result
 
     async def _propose_intent(

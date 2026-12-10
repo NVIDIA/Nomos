@@ -62,6 +62,7 @@ class _ToolContext:
     enable_debate: bool
     max_debate_rounds: int
     on_authorize_output: Callable[[AuthorizeOutput], None] | None
+    allow_unauthenticated_read: bool | None = None
 
 
 ToolHandler = Callable[[_ToolContext, Any, "ToolSpec", CouncilRegistry | None], Awaitable[str]]
@@ -247,7 +248,10 @@ def _make_management_handler(method_name: str) -> ToolHandler:
         registry: CouncilRegistry | None,
     ) -> str:
         def _run() -> str:
-            mgmt = CatalogManagementService(ctx.config_file)
+            mgmt = CatalogManagementService(
+                ctx.config_file,
+                allow_unauthenticated_read=ctx.allow_unauthenticated_read,
+            )
             method = getattr(mgmt, method_name)
             return str(method(input_data).model_dump_json())
 
@@ -426,6 +430,7 @@ def register_server_handlers(
     max_debate_rounds: int = 1,
     max_concurrency: int | None = None,
     on_authorize_output: Callable[[AuthorizeOutput], None] | None = None,
+    allow_unauthenticated_read: bool | None = None,
 ) -> None:
     """Register list_tools and call_tool handlers on a lowlevel MCP Server."""
     ctx = _ToolContext(
@@ -433,6 +438,7 @@ def register_server_handlers(
         enable_debate=enable_debate,
         max_debate_rounds=max_debate_rounds,
         on_authorize_output=on_authorize_output,
+        allow_unauthenticated_read=allow_unauthenticated_read,
     )
     effective_limit = (
         workflow_max_concurrency() if max_concurrency is None else max(0, max_concurrency)

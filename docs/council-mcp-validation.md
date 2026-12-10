@@ -353,7 +353,7 @@ OpenShell executor:
 | Symptom | Most Likely Cause | Next Check |
 |---|---|---|
 | `/healthz` returns 503 | Monitor cannot reach upstream council. | Council logs and `MONITOR_UPSTREAM` value. |
-| MCP initializes but no tools appear | Council MCP server startup failed. | Council logs and `configs/local_council_catalog.yaml`. |
+| MCP initializes but no tools appear | Client connected to the wrong MCP endpoint or proxy route (`nomos.mcp_server` exposes static tool metadata; catalog/config errors fail server startup before MCP initialization). | Check the target MCP endpoint URL, proxy routing, and raw `tools/list` response. |
 | Live MCP tests skip, `NOMOS_MCP_LIVE_URL` unset | The live-test target is not configured. | Set `NOMOS_MCP_LIVE_URL` to the deployment's MCP URL (section 2). No credential action changes this. |
 | Live MCP tests skip, `NOMOS_AUTH_TOKEN` unset | No agent credential is loaded. | Restore the protected credential, or provision/reuse `VALIDATION_IDENTITY=1`; rotate only when invalidating the selected identity is intentional. |
 | Deploy stops with `Could not reach the account store` | Redis was unreachable, so the credential could not be verified either way. | Retry once Redis is reachable. **Do not rotate** — the token is unverified, not known-bad, and rotating would invalidate a credential that may still be good. |

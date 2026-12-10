@@ -24,11 +24,12 @@ from nomos.config.settings import (
     CouncilCatalogSettings,
     CouncilSettings,
     load_council_catalog,
+    resolve_catalog_council_settings,
     validate_council_deployment_preflight,
 )
 from nomos_runtime import DeploymentPreflightError
 
-COUNCIL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+COUNCIL_ID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]|\.(?=[A-Za-z0-9_-]))*$")
 DEFAULT_CATALOG_PATH = "configs/local_council_catalog.yaml"
 DEFAULT_DYNAMIC_LEDGER_DIR = "/app/ledger"
 
@@ -85,8 +86,8 @@ class CouncilCatalogStore:
     def validate_council_id(self, council_id: str) -> str:
         if not COUNCIL_ID_RE.fullmatch(council_id):
             raise CouncilCatalogStoreError(
-                "council_id must start with a letter or number and contain only "
-                "letters, numbers, hyphen, or underscore"
+                "council_id must start with a letter or number, contain only letters, "
+                "numbers, hyphen, underscore, or single non-trailing dots, and never use '..'"
             )
         return council_id
 
@@ -170,13 +171,28 @@ class CouncilCatalogStore:
             return ""
         return str(Path(ledger_dir) / f"{council_id}-ledger.jsonl")
 
-    def _validate_profile_before_write(self, profile: dict[str, Any]) -> CouncilSettings:
-        settings = CouncilSettings.model_validate(profile)
+    def _validate_profile_before_write(
+        self,
+        profile: dict[str, Any],
+        *,
+        raw_catalog: dict[str, Any] | None = None,
+        council_id: str | None = None,
+        entry_overrides: dict[str, Any] | None = None,
+    ) -> CouncilSettings:
         try:
+            if raw_catalog is not None:
+                effective_id = council_id or str(profile.get("council_id") or "")
+                return resolve_catalog_council_settings(
+                    raw_catalog,
+                    effective_id,
+                    profile,
+                    entry_overrides=entry_overrides,
+                )
+            settings = CouncilSettings.model_validate(profile)
             validate_council_deployment_preflight(settings)
+            return settings
         except DeploymentPreflightError as exc:
             raise CouncilCatalogStoreError(str(exc)) from exc
-        return settings
 
     def create_council(
         self,
@@ -212,8 +228,12 @@ class CouncilCatalogStore:
             )
             profile["metadata"] = metadata
 
-            # Validate schema + deployment preflight before writing anything visible.
-            settings = self._validate_profile_before_write(profile)
+            # Validate schema + deployment preflight against resolved catalog settings before write.
+            settings = self._validate_profile_before_write(
+                profile,
+                raw_catalog=raw_catalog,
+                council_id=council_id,
+            )
             profile_path = self.profile_path(council_id)
             self._atomic_write_yaml(profile_path, profile)
 
@@ -270,7 +290,11 @@ class CouncilCatalogStore:
             metadata.update(metadata_updates)
         profile["metadata"] = metadata
 
-        settings = self._validate_profile_before_write(profile)
+        settings = self._validate_profile_before_write(
+            profile,
+            raw_catalog=raw_catalog,
+            council_id=council_id,
+        )
         profile_path = self.profile_path(council_id)
         self._atomic_write_yaml(profile_path, profile)
         raw_catalog["councils"][council_id] = {
@@ -319,7 +343,13 @@ class CouncilCatalogStore:
             if not isinstance(profile, dict):
                 raise CouncilCatalogStoreError(f"profile {profile_ref} must contain a mapping")
             profile["enabled"] = enabled
-            settings = self._validate_profile_before_write(profile)
+            entry_overrides = {k: v for k, v in entry.items() if k != "config_file"}
+            settings = self._validate_profile_before_write(
+                profile,
+                raw_catalog=raw_catalog,
+                council_id=council_id,
+                entry_overrides=entry_overrides or None,
+            )
             self._atomic_write_yaml(profile_ref, profile)
             return settings
 

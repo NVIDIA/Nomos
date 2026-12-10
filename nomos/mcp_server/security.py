@@ -251,10 +251,16 @@ def build_transport_security_settings(
     allowed_origins: Sequence[str] = (),
 ) -> TransportSecuritySettings:
     """Build DNS-rebinding protection settings matching loopback vs wildcard bind."""
-    normalized_host = host.strip()
+    normalized_host = host.strip().lower()
     hosts = [h for h in allowed_hosts if h]
     origins = [o for o in allowed_origins if o]
-    is_loopback = normalized_host in {"127.0.0.1", "localhost", "::1"}
+    is_loopback = normalized_host in {"127.0.0.1", "localhost", "::1", "[::1]"}
+    if not is_loopback and not hosts and origins:
+        raise ValueError(
+            "allowed_origins requires non-empty allowed_hosts when binding to a "
+            "non-loopback host; DNS-rebinding protection cannot enforce allowed_origins "
+            "without allowed_hosts"
+        )
     if is_loopback or hosts:
         default_origins = (
             ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"] if is_loopback else []

@@ -28,6 +28,7 @@ def _minimal_profile(council_id: str = "template-council") -> dict:
         "council_key_path": "",
         "ledger_path": "",
         "redis": {"host": ""},
+        "storage": {"mode": "redis"},
     }
 
 
@@ -121,6 +122,10 @@ async def _call_registered_tool(server: Server, name: str, arguments: dict) -> d
 
 @pytest.mark.asyncio
 async def test_dynamic_council_mcp_management_tools_list_and_create(tmp_path, monkeypatch):
+    monkeypatch.setenv("COUNCIL_STORAGE_MODE", "redis")
+    monkeypatch.delenv("COUNCIL_MANAGEMENT_TOKEN", raising=False)
+    monkeypatch.delenv("NOMOS_COUNCIL_MANAGEMENT_TOKEN", raising=False)
+    monkeypatch.delenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", raising=False)
     store = _write_store(tmp_path, monkeypatch)
     server = Server("test-dynamic-councils")
     register_server_handlers(server, config_file=str(store.catalog_path))
@@ -247,22 +252,114 @@ def test_management_mutations_disabled_in_postgres_mode(monkeypatch):
 
 
 def test_catalog_store_rejects_dot_ids_and_preflight_blocks_disk_writes(tmp_path, monkeypatch):
+    monkeypatch.setenv("COUNCIL_STORAGE_MODE", "redis")
     store = _write_store(tmp_path, monkeypatch)
-    before_catalog = store.catalog_path.read_text(encoding="utf-8")
 
-    for bad_id in ("bad.id", "..", ".hidden"):
+    for bad_id in ("..", ".hidden", "a..b", "trailing."):
         with pytest.raises(CouncilCatalogStoreError, match="council_id"):
             store.create_council(bad_id, template="test-template")
 
-    # Under alpha profile, insecure bind/empty TLS or missing secret must fail BEFORE disk write.
+    dotted = store.create_council("team.ops", template="test-template", enabled=False)
+    assert dotted.council_id == "team.ops"
+    assert store.show_council("team.ops")["enabled"] is False
+    toggled = store.set_enabled("team.ops", True)
+    assert toggled.enabled is True
+    assert store.set_enabled("team.ops", False).enabled is False
+
+    before_catalog = store.catalog_path.read_text(encoding="utf-8")
+
+    # Under alpha profile with valid secrets, public bind must fail BEFORE disk write.
     monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
+    monkeypatch.delenv("NOMOS_ALPHA_ALLOW_PUBLIC_BIND", raising=False)
     bad_profile = _minimal_profile("council-alpha")
+    bad_profile["redis"] = {
+        "host": "redis.internal",
+        "password": "alpha-strong-redis-password",  # pragma: allowlist secret
+        "account_integrity_key": "alpha-strong-integrity-key",  # pragma: allowlist secret
+    }
     bad_profile["server"] = {"host": "0.0.0.0", "port": 9901}  # noqa: S104
-    with pytest.raises(CouncilCatalogStoreError):
+    with pytest.raises(CouncilCatalogStoreError, match=r"nat\.host must not bind publicly"):
         store.update_council_profile("council-alpha", bad_profile)
 
     assert not (store.profile_dir / "council-alpha.yaml").exists()
     assert store.catalog_path.read_text(encoding="utf-8") == before_catalog
+
+
+def test_catalog_store_preflight_resolves_catalog_server_override_in_alpha(tmp_path, monkeypatch):
+    """Catalog-level server.host=127.0.0.1 overrides profile server.host=0.0.0.0 on disable."""
+    catalog_path = tmp_path / "catalog.yaml"
+    template_path = tmp_path / "template.yaml"
+    profile = _minimal_profile("council-a")
+    profile["redis"] = {
+        "host": "redis.internal",
+        "password": "alpha-strong-redis-password",  # pragma: allowlist secret
+        "account_integrity_key": "alpha-strong-integrity-key",  # pragma: allowlist secret
+    }
+    profile["server"] = {"host": "0.0.0.0", "port": 9901}  # noqa: S104
+    template_path.write_text(yaml.safe_dump(profile))
+    catalog_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "server": {"host": "127.0.0.1", "port": 9901},
+                "councils": {"council-a": {"config_file": "template.yaml"}},
+            }
+        )
+    )
+    store = CouncilCatalogStore(catalog_path=catalog_path, profile_dir=tmp_path / "councils")
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
+    monkeypatch.delenv("NOMOS_ALPHA_ALLOW_PUBLIC_BIND", raising=False)
+
+    loaded = load_council_catalog(str(catalog_path))
+    assert loaded.get("council-a").server.host == "127.0.0.1"
+
+    disabled = store.set_enabled("council-a", False)
+    assert disabled.enabled is False
+    assert disabled.server.host == "127.0.0.1"
+
+
+@pytest.mark.asyncio
+async def test_management_read_auth_controlled_by_config_and_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("COUNCIL_STORAGE_MODE", "redis")
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", "mgmt-secret-token")  # pragma: allowlist secret
+    store = _write_store(tmp_path, monkeypatch)
+
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", "false")
+    server = Server("test-mgmt-read-env")
+    register_server_handlers(server, config_file=str(store.catalog_path))
+
+    for tool_name, args in (
+        ("council_list_councils", {}),
+        ("council_show_council", {"council_id": "council-a"}),
+        ("council_validate_catalog", {}),
+    ):
+        denied = await _call_registered_tool(server, tool_name, args)
+        assert denied["success"] is False
+        assert "Invalid or missing council management token" in denied["error"]
+
+        allowed = await _call_registered_tool(
+            server,
+            tool_name,
+            {**args, "management_token": "mgmt-secret-token"},
+        )
+        assert allowed["success"] is True
+
+    # Invalid non-boolean env value must fail closed for unauthenticated reads.
+    assert authorize_management_call("", mutating=False) != ""
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", "maybe")
+    assert authorize_management_call("", mutating=False) != ""
+
+    # Explicit server option overrides env true.
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", "true")
+    strict_server = Server("test-mgmt-read-explicit")
+    register_server_handlers(
+        strict_server,
+        config_file=str(store.catalog_path),
+        allow_unauthenticated_read=False,
+    )
+    denied_explicit = await _call_registered_tool(strict_server, "council_list_councils", {})
+    assert denied_explicit["success"] is False
+    assert "Invalid or missing council management token" in denied_explicit["error"]
 
 
 def test_catalog_store_serializes_concurrent_mutations(tmp_path, monkeypatch):

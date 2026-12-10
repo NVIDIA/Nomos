@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
 from collections.abc import Sequence
 from typing import Any
@@ -104,24 +105,37 @@ _TLS_ENV_SUFFIXES = (
 )
 
 
-def _resolve_tls(tls_prefix: str) -> ServerTLSConfig | None:
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    if normalized.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _resolve_tls(tls_prefix: str, *, host: str = "127.0.0.1") -> ServerTLSConfig | None:
     prefix = tls_prefix.strip()
+    strict = strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE"))
     if prefix:
         tls = ServerTLSConfig.from_env(prefix)
-        require_strict_listener(
-            tls,
-            label=prefix,
-            strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
-        )
+        require_strict_listener(tls, label=prefix, strict=strict)
         return tls
     if any(os.environ.get(f"COUNCIL_LISTENER{suffix}", "").strip() for suffix in _TLS_ENV_SUFFIXES):
         tls = ServerTLSConfig.from_env("COUNCIL_LISTENER")
-        require_strict_listener(
-            tls,
-            label="COUNCIL_LISTENER",
-            strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
-        )
+        require_strict_listener(tls, label="COUNCIL_LISTENER", strict=strict)
         return tls
+    if strict and not _is_loopback_host(host):
+        # Preserve loopback listeners behind an mTLS sidecar; fail closed when
+        # a strict profile exposes a non-loopback listener without listener TLS.
+        require_strict_listener(
+            ServerTLSConfig(),
+            label="COUNCIL_LISTENER",
+            strict=True,
+        )
     return None
 
 
@@ -186,7 +200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else server_cfg.body_read_timeout_seconds
     )
 
-    tls = _resolve_tls(args.tls_prefix)
+    tls = _resolve_tls(args.tls_prefix, host=host)
     app = create_asgi_app(
         resolved_config,
         host=host,
@@ -199,6 +213,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         body_read_timeout_seconds=body_read_timeout_seconds,
         allowed_hosts=server_cfg.allowed_hosts,
         allowed_origins=server_cfg.allowed_origins,
+        allow_unauthenticated_read=server_cfg.allow_unauthenticated_management_read,
     )
     config = build_uvicorn_config(
         app,

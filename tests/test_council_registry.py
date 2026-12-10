@@ -24,6 +24,7 @@ def _write_catalog(tmp_path):
                     "council_key_path": "",
                     "ledger_path": "",
                     "redis": {"host": ""},
+                    "storage": {"mode": "redis"},
                 },
                 "councils": {
                     "council-a": {},

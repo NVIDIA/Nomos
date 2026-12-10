@@ -21,6 +21,18 @@ from nomos.service.schemas import (
     CouncilShowInput,
 )
 
+MANAGEMENT_ALLOW_UNAUTHENTICATED_READ_ENV = "COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ"
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _resolve_allow_unauthenticated_read(override: bool | None) -> bool:
+    if override is not None:
+        return bool(override)
+    raw = os.environ.get(MANAGEMENT_ALLOW_UNAUTHENTICATED_READ_ENV, "").strip().lower()
+    if not raw:
+        return True
+    return raw in _TRUE_VALUES
+
 
 def store_for_config(config_file: str) -> CouncilCatalogStore:
     """Build a file-backed dynamic council store for a catalog config path."""
@@ -38,7 +50,7 @@ def authorize_management_call(
     *,
     mutating: bool,
     management_token_env: str = "COUNCIL_MANAGEMENT_TOKEN",  # noqa: S107
-    allow_unauthenticated_read: bool = True,
+    allow_unauthenticated_read: bool | None = None,
 ) -> str:
     """Return an error string when a catalog management call is not authorized."""
     if mutating and os.environ.get("COUNCIL_STORAGE_MODE", "redis").strip().lower() == "postgres":
@@ -52,7 +64,7 @@ def authorize_management_call(
             "across council replicas; manage the static catalog instead"
         )
 
-    if not mutating and allow_unauthenticated_read:
+    if not mutating and _resolve_allow_unauthenticated_read(allow_unauthenticated_read):
         return ""
 
     expected = os.environ.get(management_token_env) or os.environ.get(
@@ -84,7 +96,7 @@ class CatalogManagementService:
         config_file: str,
         *,
         management_token_env: str = "COUNCIL_MANAGEMENT_TOKEN",  # noqa: S107
-        allow_unauthenticated_read: bool = True,
+        allow_unauthenticated_read: bool | None = None,
     ):
         self._store = store_for_config(config_file)
         self._management_token_env = management_token_env

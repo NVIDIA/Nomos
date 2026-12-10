@@ -95,7 +95,13 @@ def test_council_entrypoints_use_native_mcp_server() -> None:
     native_tokens = ("nomos.mcp_server", "nomos-mcp-server")
     dockerfile = (ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
     assert "--extra nat" not in dockerfile
-    assert any(token in dockerfile for token in native_tokens)
+    entrypoints = [
+        line.strip() for line in dockerfile.splitlines() if line.strip().startswith("ENTRYPOINT ")
+    ]
+    assert entrypoints, "deploy/Dockerfile must declare an ENTRYPOINT"
+    effective_entrypoint = entrypoints[-1]
+    assert any(token in effective_entrypoint for token in native_tokens)
+    assert "nomos.nat" not in effective_entrypoint and "nat " not in effective_entrypoint
 
     mtls_compose = (ROOT / "deploy" / "docker-compose.mtls.yml").read_text(encoding="utf-8")
     assert any(token in mtls_compose for token in native_tokens)

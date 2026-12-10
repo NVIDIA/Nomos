@@ -25,11 +25,19 @@ from nomos.service import registry as registry_module
 from nomos.service.council_service import CouncilService
 from nomos.service.evidence import verify_certified_evidence_batch
 from nomos.service.registry import CouncilRegistry, get_registry
-from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
+from nomos.service.schemas import AuthorizeInput, AuthorizeOutput, ProposeIntentInput
 from nomos.service.workflow_runtime import WorkflowRuntime
 from trusted_executor_contract import ExecutionResult, WritOfExecution
 
 # ── Shared Helpers ──────────────────────────────────────────────────────────
+
+
+async def _wait_thread_event(event: threading.Event, timeout: float = 3.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not event.is_set():
+        if asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError("Timed out waiting for worker event")
+        await asyncio.sleep(0.001)
 
 
 def _minimal_council_dict(*, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -42,6 +50,7 @@ def _minimal_council_dict(*, metadata: dict[str, Any] | None = None) -> dict[str
         "council_key_path": "",
         "ledger_path": "",
         "redis": {"host": ""},
+        "storage": {"mode": "redis"},
         "telemetry": {"enabled": False, "redis_enabled": False},
     }
     if metadata is not None:
@@ -459,8 +468,7 @@ async def test_perf5_strict_ordering_and_coalescing_per_same_intent_id() -> None
     runtime = WorkflowRuntime(store, capacity=4, read_workers=2, write_workers=4)
     try:
         runtime.enqueue(_snapshot("same-intent", 1))
-        while not store.entered.is_set():
-            await asyncio.sleep(0.001)
+        await _wait_thread_event(store.entered)
 
         # Versions 2 and 3 must coalesce to 4 while v1 is executing; never run concurrently.
         runtime.enqueue(_snapshot("same-intent", 2))
@@ -494,35 +502,47 @@ async def test_perf5_cancelled_read_retains_gate_slot_until_worker_exits() -> No
     store = _BlockingReadStore()
     runtime = WorkflowRuntime(store, capacity=4, read_workers=1, write_workers=1)
     cancelled_read = asyncio.create_task(runtime.read("get_workflow", "intent-a"))
-    while not store.entered.is_set():
-        await asyncio.sleep(0.001)
+    second: asyncio.Task[Any] | None = None
+    closing: asyncio.Task[None] | None = None
+    try:
+        await _wait_thread_event(store.entered)
 
-    cancelled_read.cancel()
-    await asyncio.sleep(0.01)
-    assert not cancelled_read.done()
+        cancelled_read.cancel()
+        await asyncio.sleep(0.01)
+        assert not cancelled_read.done()
 
-    # Second read cannot enter worker while cancelled_read is still draining its gate slot.
-    entered_second = False
+        # Second read cannot enter worker while cancelled_read is still draining its gate slot.
+        entered_second = False
 
-    async def second_read():
-        nonlocal entered_second
-        res = await runtime.read("get_workflow", "intent-b")
-        entered_second = True
-        return res
+        async def second_read():
+            nonlocal entered_second
+            res = await runtime.read("get_workflow", "intent-b")
+            entered_second = True
+            return res
 
-    second = asyncio.create_task(second_read())
-    closing = asyncio.create_task(runtime.aclose())
-    await asyncio.sleep(0.02)
-    assert not entered_second
-    assert not closing.done()
+        second = asyncio.create_task(second_read())
+        closing = asyncio.create_task(runtime.aclose())
+        await asyncio.sleep(0.02)
+        assert not entered_second
+        assert not closing.done()
 
-    store.release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await cancelled_read
-    with pytest.raises(RuntimeError, match="closed"):
-        await second
-    await closing
-    assert runtime._read_executor._shutdown
+        store.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled_read
+        with pytest.raises(RuntimeError, match="closed"):
+            await second
+        await closing
+        assert runtime._read_executor._shutdown
+    finally:
+        store.release.set()
+        for task in (cancelled_read, second, closing):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *(t for t in (cancelled_read, second, closing) if t is not None),
+            return_exceptions=True,
+        )
+        await runtime.aclose()
 
 
 @pytest.mark.asyncio
@@ -716,7 +736,7 @@ async def test_perf6_cancels_and_drains_siblings_on_exception_and_cancellation()
                 all_entered.set()
             try:
                 if idx == 0:
-                    await all_entered.wait()
+                    await asyncio.wait_for(all_entered.wait(), timeout=3.0)
                     raise RuntimeError("redis failure")
                 await asyncio.Event().wait()
             finally:
@@ -759,11 +779,16 @@ async def test_perf6_cancels_and_drains_siblings_on_exception_and_cancellation()
             max_concurrency=4,
         )
     )
-    await started.wait()
-    batch_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await batch_task
-    assert cleaned_cancel == 4
+    try:
+        await asyncio.wait_for(started.wait(), timeout=3.0)
+        batch_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await batch_task
+        assert cleaned_cancel == 4
+    finally:
+        if not batch_task.done():
+            batch_task.cancel()
+        await asyncio.gather(batch_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -907,8 +932,7 @@ async def test_perf5_saturated_worker_coalesces_pending_snapshots_before_pop() -
     runtime = WorkflowRuntime(store, capacity=4, read_workers=1, write_workers=1)
     try:
         runtime.enqueue(_snapshot("A", 1))
-        while not store.a_entered.is_set():
-            await asyncio.sleep(0.001)
+        await _wait_thread_event(store.a_entered)
 
         runtime.enqueue(_snapshot("B", 1))
         await asyncio.sleep(0.01)  # B's lane reaches _write_gate before popping
@@ -944,35 +968,47 @@ async def test_perf5_multi_worker_cancelled_reads_retain_slots_until_drain() -> 
     store = _MultiGateStore()
     runtime = WorkflowRuntime(store, capacity=8, read_workers=4, write_workers=1)
     tasks = [asyncio.create_task(runtime.read("get_workflow", f"k-{i}")) for i in range(4)]
-    while not store.all_entered.is_set():
-        await asyncio.sleep(0.001)
+    fifth_task: asyncio.Task[Any] | None = None
+    closing: asyncio.Task[None] | None = None
+    try:
+        await _wait_thread_event(store.all_entered)
 
-    for task in tasks:
-        task.cancel()
-    await asyncio.sleep(0.01)
+        for task in tasks:
+            task.cancel()
+        await asyncio.sleep(0.01)
 
-    # 5th read cannot acquire a slot while the 4 cancelled reads are draining workers.
-    fifth_done = False
+        # 5th read cannot acquire a slot while the 4 cancelled reads are draining workers.
+        fifth_done = False
 
-    async def fifth():
-        nonlocal fifth_done
-        res = await runtime.read("get_workflow", "k-4")
-        fifth_done = True
-        return res
+        async def fifth():
+            nonlocal fifth_done
+            res = await runtime.read("get_workflow", "k-4")
+            fifth_done = True
+            return res
 
-    fifth_task = asyncio.create_task(fifth())
-    closing = asyncio.create_task(runtime.aclose())
-    await asyncio.sleep(0.02)
-    assert not fifth_done
-    assert not closing.done()
+        fifth_task = asyncio.create_task(fifth())
+        closing = asyncio.create_task(runtime.aclose())
+        await asyncio.sleep(0.02)
+        assert not fifth_done
+        assert not closing.done()
 
-    store.release.set()
-    for task in tasks:
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    with pytest.raises(RuntimeError, match="closed"):
-        await fifth_task
-    await closing
+        store.release.set()
+        for task in tasks:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        with pytest.raises(RuntimeError, match="closed"):
+            await fifth_task
+        await closing
+    finally:
+        store.release.set()
+        for task in [*tasks, fifth_task, closing]:
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *(t for t in [*tasks, fifth_task, closing] if t is not None),
+            return_exceptions=True,
+        )
+        await runtime.aclose()
 
 
 @pytest.mark.asyncio
@@ -1115,18 +1151,23 @@ async def test_perf1_get_registry_bootstrap_rollback_aba_does_not_skew_stat_and_
 
     real_read_state = registry_module._read_candidate_state
     real_default_load = registry_module._default_load_council_catalog
-    swapped = False
+    calls = 0
 
     def swap_during_initial_read(
         path: Path, *, strict_yaml: bool = False, read_path: Path | None = None
     ):
-        nonlocal swapped
+        nonlocal calls
+        calls += 1
         result = real_read_state(path, strict_yaml=strict_yaml, read_path=read_path)
-        if not swapped:
-            swapped = True
-            # Move ..data -> B before catalog loads, while leaving caller's pinned path on A.
+        if calls == 1:
+            # Move ..data -> B before attempt 1 finishes.
             tmp_link = tmp_path / "..data.tmp"
             tmp_link.symlink_to(dir_b, target_is_directory=True)
+            os.replace(tmp_link, mount_link)
+        elif calls == 2:
+            # Roll back ..data -> A before the bootstrap retry completes.
+            tmp_link = tmp_path / "..data.tmp"
+            tmp_link.symlink_to(dir_a, target_is_directory=True)
             os.replace(tmp_link, mount_link)
         return result
 
@@ -1137,19 +1178,32 @@ async def test_perf1_get_registry_bootstrap_rollback_aba_does_not_skew_stat_and_
     _registries.pop(key, None)
     reg = await get_registry(str(catalog_link))
     try:
-        async with reg.request_scope():
-            # Roll back ..data -> A or stay on ..data -> B: either way, reload_if_changed + get
-            # must always reflect the actual live symlink target (never mismatched A vs B).
-            await reg.reload_if_changed()
-            svc_b = await reg.get("council-a")
-            assert svc_b._settings.metadata["tag"] == "version-b"
+        # Immediately after bootstrap (before any reload_if_changed), catalog, stat_signature,
+        # and fingerprint must describe the exact same snapshot.
+        assert reg._stat_signature is not None
+        paired_path = Path(reg._stat_signature[0][1])
+        paired_bytes = paired_path.read_bytes()
+        paired_tag = "version-a" if dir_a in paired_path.parents else "version-b"
+        assert reg._catalog.get("council-a").metadata["tag"] == paired_tag
+        assert reg._fingerprint == registry_module._fingerprint_from_raw(
+            catalog_link,
+            paired_bytes,
+            yaml.safe_load(paired_bytes),
+            (),
+            base_dir_override=paired_path.parent,
+        )
 
-            tmp_link = tmp_path / "..data.tmp"
-            tmp_link.symlink_to(dir_a, target_is_directory=True)
-            os.replace(tmp_link, mount_link)
+        async with reg.request_scope():
             await reg.reload_if_changed()
             svc_a = await reg.get("council-a")
             assert svc_a._settings.metadata["tag"] == "version-a"
+
+            tmp_link = tmp_path / "..data.tmp"
+            tmp_link.symlink_to(dir_b, target_is_directory=True)
+            os.replace(tmp_link, mount_link)
+            await reg.reload_if_changed()
+            svc_b = await reg.get("council-a")
+            assert svc_b._settings.metadata["tag"] == "version-b"
     finally:
         await reg.aclose()
         _registries.pop(key, None)
@@ -1218,3 +1272,255 @@ async def test_perf1_reload_if_changed_retries_transient_oserror_during_rotation
             assert calls == 2
     finally:
         await reg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_authorize_observer_failure_does_not_hide_writ_or_log_secret(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom_observer(output: AuthorizeOutput) -> None:
+        raise RuntimeError(f"observer leaked writ={output.writ}")
+
+    settings = CouncilSettings.model_validate(
+        {"council_id": "council-a", **_minimal_council_dict()}
+    )
+    service = CouncilService(settings, on_authorize_output=boom_observer)
+    expected = AuthorizeOutput(
+        api_version="v2",
+        council_id="council-a",
+        status="approved",
+        decision_id="dec-123",
+        writ="SECRET-WRIT-CANARY",
+    )
+
+    async def fake_authorize(
+        self: CouncilService,
+        input_data: AuthorizeInput,
+        enable_debate: bool = False,
+        max_debate_rounds: int = 1,
+    ) -> AuthorizeOutput:
+        return expected
+
+    monkeypatch.setattr(CouncilService, "_authorize", fake_authorize)
+    monkeypatch.setattr(
+        "nomos.auth.writ_factory.WritFactory.writ_expired",
+        staticmethod(lambda _writ: False),
+    )
+
+    try:
+        with caplog.at_level("WARNING"):
+            result = await service.authorize(
+                AuthorizeInput(
+                    api_version="v2",
+                    agent_id="agent-1",
+                    council_id="council-a",
+                    command="/bin/ls",
+                    justification="list directory contents safely",
+                    working_directory="/workspace",
+                )
+            )
+        assert result == expected
+        assert result.writ == "SECRET-WRIT-CANARY"
+        assert "SECRET-WRIT-CANARY" not in caplog.text
+        assert "dec-123" in caplog.text
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_registry_symlink_traversal_ref_path_watches_loaded_target_file(
+    tmp_path: Path,
+) -> None:
+    decoy_dir = tmp_path / "base"
+    real_b = tmp_path / "target_b"
+    real_c = tmp_path / "target_c"
+    (real_b / "sub").mkdir(parents=True)
+    (real_c / "sub").mkdir(parents=True)
+    decoy_dir.mkdir(parents=True)
+
+    # Decoy file matches abspath(base/link/../profile.yaml), whereas real OS traversal opens
+    # target_b/profile.yaml (and target_c/profile.yaml after repointing `link`).
+    (decoy_dir / "profile.yaml").write_text(
+        yaml.safe_dump(
+            {"council_id": "council-a", **_minimal_council_dict(metadata={"tag": "decoy"})}
+        ),
+        encoding="utf-8",
+    )
+    b_profile = real_b / "profile.yaml"
+    b_profile.write_text(
+        yaml.safe_dump(
+            {"council_id": "council-a", **_minimal_council_dict(metadata={"tag": "b1"})}
+        ),
+        encoding="utf-8",
+    )
+    c_profile = real_c / "profile.yaml"
+    c_profile.write_text(
+        yaml.safe_dump(
+            {"council_id": "council-a", **_minimal_council_dict(metadata={"tag": "c1"})}
+        ),
+        encoding="utf-8",
+    )
+
+    link = decoy_dir / "link"
+    link.symlink_to(real_b / "sub", target_is_directory=True)
+    catalog_path = decoy_dir / "catalog.yaml"
+    catalog_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "councils": {"council-a": {"config_file": "link/../profile.yaml"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reg = CouncilRegistry(load_council_catalog(str(catalog_path)), catalog_path)
+    try:
+        async with reg.request_scope():
+            svc = await reg.get("council-a")
+            assert svc._settings.metadata["tag"] == "b1"
+
+            # Edit the OS-traversed profile (target_b/profile.yaml) -> reload must notice.
+            b_profile.write_text(
+                yaml.safe_dump(
+                    {"council_id": "council-a", **_minimal_council_dict(metadata={"tag": "b2"})}
+                ),
+                encoding="utf-8",
+            )
+            assert await reg.reload_if_changed() is True
+            svc_b2 = await reg.get("council-a")
+            assert svc_b2._settings.metadata["tag"] == "b2"
+
+            # Repoint symlink -> target_c/sub -> reload must notice and load target_c/profile.yaml.
+            tmp_link = decoy_dir / "link.tmp"
+            tmp_link.symlink_to(real_c / "sub", target_is_directory=True)
+            os.replace(tmp_link, link)
+            assert await reg.reload_if_changed() is True
+            svc_c1 = await reg.get("council-a")
+            assert svc_c1._settings.metadata["tag"] == "c1"
+    finally:
+        await reg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_registry_reload_rechecks_closed_after_worker_await(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog_path = tmp_path / "catalog.yaml"
+    catalog_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "shared": _minimal_council_dict(metadata={"tag": "v1"}),
+                "councils": {"council-a": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = CouncilRegistry(load_council_catalog(str(catalog_path)), catalog_path)
+    catalog_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "shared": _minimal_council_dict(metadata={"tag": "v2"}),
+                "councils": {"council-a": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_loader = reg._load_candidate_snapshot
+
+    def blocking_loader():
+        entered.set()
+        assert release.wait(3.0)
+        return real_loader()
+
+    monkeypatch.setattr(reg, "_load_candidate_snapshot", blocking_loader)
+    reload_task = asyncio.create_task(reg.reload_if_changed())
+    try:
+        await _wait_thread_event(entered)
+        initial_generation = reg._generation
+        await reg.aclose()
+        release.set()
+        with pytest.raises(RuntimeError, match="closed"):
+            await reload_task
+        assert reg._closed is True
+        # aclose incremented generation once; stale reload must not mutate after close.
+        assert reg._generation == initial_generation + 1
+        assert reg._catalog.get("council-a").metadata["tag"] == "v1"
+    finally:
+        release.set()
+        if not reload_task.done():
+            reload_task.cancel()
+        await asyncio.gather(reload_task, return_exceptions=True)
+        await reg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_registry_late_trace_observer_applies_to_cached_services(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nomos.service.registry import _registries, get_registry
+
+    catalog_path, _ = _write_catalog_with_profile(tmp_path, tag="obs-1")
+    monkeypatch.setattr(registry_module, "_registries", {})
+    monkeypatch.setattr(
+        "nomos.auth.writ_factory.WritFactory.writ_expired",
+        staticmethod(lambda _writ: False),
+    )
+
+    async def _noop_init_stores(self: CouncilService) -> None:
+        return None
+
+    monkeypatch.setattr(CouncilService, "init_stores", _noop_init_stores)
+    observed: list[AuthorizeOutput] = []
+
+    reg1 = await get_registry(str(catalog_path))
+    try:
+        async with reg1.request_scope():
+            svc1 = await reg1.get("council-a")
+
+        reg2 = await get_registry(
+            str(catalog_path),
+            on_authorize_output=observed.append,
+        )
+        assert reg2 is reg1
+        expected = AuthorizeOutput(
+            api_version="v2",
+            council_id="council-a",
+            status="approved",
+            decision_id="dec-cached",
+            writ="writ-cached",
+        )
+
+        async def fake_authorize(
+            self: CouncilService,
+            input_data: AuthorizeInput,
+            enable_debate: bool = False,
+            max_debate_rounds: int = 1,
+        ) -> AuthorizeOutput:
+            return expected
+
+        monkeypatch.setattr(CouncilService, "_authorize", fake_authorize)
+
+        async with reg2.request_scope():
+            svc2 = await reg2.get("council-a")
+            assert svc2 is svc1
+            await svc2.authorize(
+                AuthorizeInput(
+                    api_version="v2",
+                    agent_id="agent-1",
+                    council_id="council-a",
+                    command="/bin/ls",
+                    justification="list workspace contents",
+                    working_directory="/workspace",
+                )
+            )
+        assert observed == [expected]
+    finally:
+        await reg1.aclose()
+        _registries.clear()

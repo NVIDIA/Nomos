@@ -39,20 +39,25 @@ StatEntry = tuple[str, str, bool, tuple[int, int, int, int, int] | None]
 StatSignature = tuple[StatEntry, ...]
 
 
+def _anchor_path(path: Path) -> Path:
+    """Make a path absolute without lexically collapsing '..' across symlinks."""
+    return path if path.is_absolute() else Path.cwd() / path
+
+
 def _entry_stat(path: Path) -> StatEntry:
     """Capture unresolved path, realpath, existence, and POSIX stat fields."""
-    abs_path = os.path.abspath(path)
+    unresolved = os.fspath(_anchor_path(path))
     try:
-        realpath = os.path.realpath(abs_path)
-        st = os.stat(abs_path)
+        realpath = os.path.realpath(unresolved)
+        st = os.stat(unresolved)
         return (
-            abs_path,
+            unresolved,
             realpath,
             True,
             (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size),
         )
     except OSError:
-        return (abs_path, "", False, None)
+        return (unresolved, "", False, None)
 
 
 def _extract_ref_paths(path: Path, raw: Any) -> tuple[Path, ...]:
@@ -72,9 +77,9 @@ def _extract_ref_paths(path: Path, raw: Any) -> tuple[Path, ...]:
             continue
         ref = Path(config_file)
         if ref.is_absolute():
-            refs[config_file] = Path(os.path.abspath(ref))
+            refs[config_file] = _anchor_path(ref)
         else:
-            refs[config_file] = Path(os.path.abspath(base_dir / ref))
+            refs[config_file] = _anchor_path(base_dir / ref)
     return tuple(ref_path for _, ref_path in sorted(refs.items()))
 
 
@@ -423,6 +428,8 @@ class CouncilRegistry:
             stat_sig, ref_paths, fingerprint, catalog = await asyncio.to_thread(
                 self._load_candidate_snapshot
             )
+            if self._closed:
+                raise RuntimeError("Council registry is closed")
             if catalog is None:
                 # Identical remount (stat/realpath changed, content identical):
                 # refresh stat signature only.
@@ -466,6 +473,20 @@ class CouncilRegistry:
         await self.reload_if_changed()
         return await self._get_current(council_id)
 
+    def set_authorize_observer(
+        self,
+        observer: Callable[[AuthorizeOutput], None] | None,
+    ) -> None:
+        if observer is not None and self._on_authorize_output is None:
+            self._on_authorize_output = observer
+            for service in (*self._services.values(), *self._initializing):
+                service._on_authorize_output = self._dispatch_authorize_output
+
+    def _dispatch_authorize_output(self, output: AuthorizeOutput) -> None:
+        observer = self._on_authorize_output
+        if observer is not None:
+            observer(output)
+
     async def _get_current(self, council_id: str) -> CouncilService:
         """Select after the caller's reload check, rechecking generations on awaits."""
         while True:
@@ -481,7 +502,7 @@ class CouncilRegistry:
                 if service is None:
                     service_kwargs: dict[str, Any] = {"limiter_pool": self._limiter_pool}
                     if self._on_authorize_output is not None:
-                        service_kwargs["on_authorize_output"] = self._on_authorize_output
+                        service_kwargs["on_authorize_output"] = self._dispatch_authorize_output
                     service = CouncilService(self._catalog.get(selected), **service_kwargs)
                     self._initializing.add(service)
                     try:
@@ -625,7 +646,7 @@ async def get_registry(
     # through a `..data` symlink that an update repoints before deleting the
     # directory it named; a path resolved once names that deleted directory
     # for the rest of the process's life. Each read resolves it afresh.
-    path = Path(os.path.abspath(config_file))
+    path = _anchor_path(Path(config_file))
     async with _get_registry_lock():
         if path not in _registries or _registries[path]._closed:
             catalog, stat_sig, ref_paths, fingerprint = _load_initial_catalog_state(path)
@@ -637,6 +658,6 @@ async def get_registry(
                 ref_paths=ref_paths,
                 on_authorize_output=on_authorize_output,
             )
-        elif on_authorize_output is not None and _registries[path]._on_authorize_output is None:
-            _registries[path]._on_authorize_output = on_authorize_output
+        else:
+            _registries[path].set_authorize_observer(on_authorize_output)
         return _registries[path]

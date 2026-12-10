@@ -45,8 +45,8 @@ def iter_sse_json_events(
         if isinstance(parsed, dict):
             events.append(parsed)
 
-    for raw_line in text.splitlines():
-        line = raw_line.rstrip("\r")
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    for line in normalized.split("\n"):
         if line == "":
             flush()
         elif line.startswith(":"):

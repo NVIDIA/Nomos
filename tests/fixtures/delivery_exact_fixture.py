@@ -44,6 +44,7 @@ def _write_catalog(directory: Path) -> str:
                     "council_key_path": "",
                     "ledger_path": "",
                     "redis": {"host": ""},
+                    "storage": {"mode": "redis"},
                 },
                 "councils": {"council-a": {}},
             }

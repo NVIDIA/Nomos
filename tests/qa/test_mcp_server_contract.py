@@ -21,8 +21,20 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from pydantic import ValidationError
 
+from nomos.service.council_service import CouncilService
 from nomos.service.registry import CouncilRegistry
-from nomos.service.schemas import AuthorizeInput
+from nomos.service.schemas import AuthorizeInput, AuthorizeOutput
+
+
+@pytest.fixture(autouse=True)
+def _stub_council_init_stores(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep QA in-process tests isolated from external Redis sockets."""
+
+    async def _noop_init_stores(self: CouncilService) -> None:
+        return None
+
+    monkeypatch.setattr(CouncilService, "init_stores", _noop_init_stores)
+
 
 WILDCARD_HOST = "0.0.0.0"  # noqa: S104
 
@@ -77,6 +89,8 @@ def _write_multi_council_catalog(tmp_path: Path, *, host: str = "127.0.0.1") -> 
             "opa": {"enabled": False},
             "system_one": {"enabled": False},
             "telemetry": {"enabled": False, "redis_enabled": False},
+            "redis": {"host": ""},
+            "storage": {"mode": "redis"},
             "llm_backends": {
                 "qa-llm": {
                     "provider": "openai",
@@ -112,6 +126,8 @@ async def _run_asgi_lifespan(app: Any) -> AsyncIterator[None]:
     startup_done = anyio.Event()
     shutdown_done = anyio.Event()
     shutdown_trigger = anyio.Event()
+    startup_acked = False
+    shutdown_acked = False
     lifespan_error: BaseException | None = None
     in_flight_messages: list[dict[str, Any]] = [{"type": "lifespan.startup"}]
 
@@ -122,16 +138,20 @@ async def _run_asgi_lifespan(app: Any) -> AsyncIterator[None]:
         return {"type": "lifespan.shutdown"}
 
     async def send(message: dict[str, Any]) -> None:
-        nonlocal lifespan_error
+        nonlocal lifespan_error, startup_acked, shutdown_acked
         msg_type = message["type"]
         if msg_type == "lifespan.startup.complete":
+            startup_acked = True
             startup_done.set()
         elif msg_type == "lifespan.startup.failed":
+            startup_acked = True
             lifespan_error = RuntimeError(message.get("message", "ASGI lifespan startup failed"))
             startup_done.set()
         elif msg_type == "lifespan.shutdown.complete":
+            shutdown_acked = True
             shutdown_done.set()
         elif msg_type == "lifespan.shutdown.failed":
+            shutdown_acked = True
             lifespan_error = RuntimeError(message.get("message", "ASGI lifespan shutdown failed"))
             shutdown_done.set()
 
@@ -141,19 +161,31 @@ async def _run_asgi_lifespan(app: Any) -> AsyncIterator[None]:
             await app({"type": "lifespan", "asgi": {"version": "3.0"}}, receive, send)
         except BaseException as exc:
             lifespan_error = exc
+        finally:
+            if lifespan_error is None:
+                if not startup_acked:
+                    lifespan_error = RuntimeError(
+                        "ASGI lifespan exited before startup acknowledgement"
+                    )
+                elif shutdown_trigger.is_set() and not shutdown_acked:
+                    lifespan_error = RuntimeError(
+                        "ASGI lifespan exited before shutdown acknowledgement"
+                    )
             startup_done.set()
             shutdown_done.set()
 
     async with anyio.create_task_group() as tg:
         tg.start_soon(_run)
-        await startup_done.wait()
+        with anyio.fail_after(5.0):
+            await startup_done.wait()
         if lifespan_error is not None:
             raise lifespan_error
         try:
             yield
         finally:
             shutdown_trigger.set()
-            await shutdown_done.wait()
+            with anyio.fail_after(5.0):
+                await shutdown_done.wait()
             if lifespan_error is not None:
                 raise lifespan_error
 
@@ -319,7 +351,10 @@ async def test_authorize_input_schema_matches_legacy_flat_contract(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_authorize_tool_call_with_omitted_api_version_infers_v2(tmp_path: Path) -> None:
+async def test_authorize_tool_call_with_omitted_api_version_infers_v2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from nomos.mcp_server.app import create_asgi_app
 
     tool_call_payload = {
@@ -346,10 +381,45 @@ async def test_authorize_tool_call_with_omitted_api_version_infers_v2(tmp_path: 
             }
         )
 
+    captured_inputs: list[AuthorizeInput] = []
+
+    async def stub_authorize(
+        self: CouncilService,
+        input_data: AuthorizeInput,
+        enable_debate: bool = False,
+        max_debate_rounds: int = 1,
+    ) -> AuthorizeOutput:
+        captured_inputs.append(input_data)
+        return AuthorizeOutput(
+            api_version=input_data.api_version,
+            council_id=input_data.council_id,
+            status="denied",
+            error="stubbed for contract check",
+        )
+
+    monkeypatch.setattr(CouncilService, "authorize", stub_authorize)
+
     catalog_path = _write_multi_council_catalog(tmp_path)
     app = create_asgi_app(config_file=str(catalog_path), host="127.0.0.1")
 
     async with _open_mcp_session(app) as (session, _):
+        # Omitted api_version with structured tool_call on a known council must
+        # forward api_version == "v2" across the service boundary.
+        res_known = await session.call_tool(
+            "council_authorize",
+            {
+                "agent_id": "agent-1",
+                "council_id": "council-alpha",
+                "tool_call": tool_call_payload,
+            },
+        )
+        known_payload = _assert_success_json_and_structured_content(res_known)
+        assert known_payload["api_version"] == "v2"
+        assert known_payload["council_id"] == "council-alpha"
+        assert len(captured_inputs) == 1
+        assert captured_inputs[0].api_version == "v2"
+        assert captured_inputs[0].council_id == "council-alpha"
+
         # Omitted api_version with structured tool_call must infer v2 in AuthorizeInput
         # and reach council lookup.
         res_default = await session.call_tool(
@@ -970,6 +1040,9 @@ async def test_max_concurrency_bounds_and_uncapped_execution(
 
     active = 0
     max_active = 0
+    expected_overlap = 2
+    target_reached = anyio.Event()
+    release = anyio.Event()
     original_request_scope = CouncilRegistry.request_scope
 
     @asynccontextmanager
@@ -977,8 +1050,10 @@ async def test_max_concurrency_bounds_and_uncapped_execution(
         nonlocal active, max_active
         active += 1
         max_active = max(max_active, active)
+        if active >= expected_overlap:
+            target_reached.set()
         try:
-            await anyio.sleep(0.05)
+            await release.wait()
             async with original_request_scope(self) as scope_val:
                 yield scope_val
         finally:
@@ -993,15 +1068,31 @@ async def test_max_concurrency_bounds_and_uncapped_execution(
         max_concurrency=2,
     )
 
-    async def _run_burst(app: Any, count: int) -> None:
-        async with _open_mcp_session(app) as (session, _):
-            async with anyio.create_task_group() as tg:
-                for _ in range(count):
-                    tg.start_soon(session.call_tool, "council_get_public_key", {})
+    async def _run_burst(app: Any, count: int, target_overlap: int) -> None:
+        nonlocal active, max_active, expected_overlap, target_reached, release
+        active = 0
+        max_active = 0
+        expected_overlap = target_overlap
+        target_reached = anyio.Event()
+        release = anyio.Event()
+        results: list[Any] = [None] * count
 
-    active = 0
-    max_active = 0
-    await _run_burst(capped_app, 5)
+        async def _call(idx: int, session: ClientSession) -> None:
+            results[idx] = await session.call_tool("council_get_public_key", {})
+
+        async with _open_mcp_session(app) as (session, _):
+            try:
+                async with anyio.create_task_group() as tg:
+                    for idx in range(count):
+                        tg.start_soon(_call, idx, session)
+                    with anyio.fail_after(5.0):
+                        await target_reached.wait()
+                    release.set()
+            finally:
+                release.set()
+        assert all(res is not None and res.isError is False for res in results)
+
+    await _run_burst(capped_app, 5, target_overlap=2)
     assert max_active == 2
 
     uncapped_app = create_asgi_app(
@@ -1009,9 +1100,7 @@ async def test_max_concurrency_bounds_and_uncapped_execution(
         host="127.0.0.1",
         max_concurrency=0,
     )
-    active = 0
-    max_active = 0
-    await _run_burst(uncapped_app, 5)
+    await _run_burst(uncapped_app, 5, target_overlap=5)
     assert max_active == 5
 
 

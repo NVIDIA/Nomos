@@ -758,7 +758,8 @@ Council OPA values:
 ## Application Config Flow
 
 The council MCP server (`python -m nomos.mcp_server` / `nomos-mcp-server`) loads
-its catalog from:
+the `--config` (or `--config-file`) CLI path when supplied, and otherwise falls
+back to:
 
 ```text
 ${COUNCIL_CATALOG_PATH:-configs/local_council_catalog.yaml}

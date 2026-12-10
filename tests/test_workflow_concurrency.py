@@ -103,9 +103,11 @@ async def test_per_tool_concurrency_cap_honors_env_and_explicit_override(
                 ClientSession(streams[0], streams[1]) as session,
             ):
                 await session.initialize()
-                await asyncio.gather(
+                results_1 = await asyncio.gather(
                     *(session.call_tool("council_list_councils", {}) for _ in range(4))
                 )
+    assert len(results_1) == 4
+    assert all(not r.isError for r in results_1)
     assert max_active <= 2
 
     # 2. Explicit max_concurrency=1 overrides the environment setting.
@@ -120,9 +122,11 @@ async def test_per_tool_concurrency_cap_honors_env_and_explicit_override(
                 ClientSession(streams[0], streams[1]) as session,
             ):
                 await session.initialize()
-                await asyncio.gather(
+                results_2 = await asyncio.gather(
                     *(session.call_tool("council_list_councils", {}) for _ in range(3))
                 )
+    assert len(results_2) == 3
+    assert all(not r.isError for r in results_2)
     assert max_active == 1
 
 

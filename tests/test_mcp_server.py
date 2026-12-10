@@ -43,6 +43,7 @@ def _write_catalog(tmp_path) -> str:
                     "council_key_path": "",
                     "ledger_path": "",
                     "redis": {"host": ""},
+                    "storage": {"mode": "redis"},
                 },
                 "councils": {
                     "council-a": {},
@@ -559,9 +560,11 @@ async def test_per_tool_concurrency_cap_and_lifespan_owner_drain(monkeypatch, tm
                 ClientSession(streams[0], streams[1]) as session,
             ):
                 await session.initialize()
-                await asyncio.gather(
+                results = await asyncio.gather(
                     *(session.call_tool("council_list_councils", {}) for _ in range(5))
                 )
+        assert len(results) == 5
+        assert all(not r.isError for r in results)
         assert max_active <= 2
 
     # Lifespan exit must have released and closed the registry.
@@ -655,3 +658,95 @@ def test_create_mcp_server_forwards_max_request_body_size(tmp_path) -> None:
         in inspect.signature(StreamableHTTPSessionManager.__init__).parameters
     ):
         assert manager.max_request_body_size == 123456  # type: ignore[attr-defined]
+
+
+def test_alpha_strict_listener_enforcement_on_non_loopback_host(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from nomos_runtime import TLSConfigurationError
+
+    alpha_catalog = tmp_path / "alpha-catalog.yaml"
+    alpha_catalog.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "server": {"host": "127.0.0.1", "port": 9901},
+                "shared": {
+                    "require_auth": False,
+                    "require_council_membership": True,
+                    "llm_backends": {},
+                    "members": [],
+                    "opa": {"enabled": False},
+                    "council_key_path": "",
+                    "ledger_path": "",
+                    "storage": {"mode": "redis"},
+                    "redis": {
+                        "host": "redis.internal",
+                        "password": "alpha-strong-redis-password",  # pragma: allowlist secret
+                        "account_integrity_key": (
+                            "alpha-strong-integrity-key"  # pragma: allowlist secret
+                        ),
+                    },
+                },
+                "councils": {"council-a": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
+    for suffix in mcp_main._TLS_ENV_SUFFIXES:
+        monkeypatch.delenv(f"COUNCIL_LISTENER{suffix}", raising=False)
+
+    # Loopback behind mTLS sidecar stays allowed without listener TLS.
+    assert mcp_main._resolve_tls("", host="127.0.0.1") is None
+
+    # Direct non-loopback listener without TLS must fail closed in Alpha.
+    with pytest.raises(TLSConfigurationError, match="verified client certificates"):
+        mcp_main._resolve_tls("", host="0.0.0.0")  # noqa: S104
+
+    with pytest.raises(TLSConfigurationError, match="verified client certificates"):
+        mcp_main.main(["--config", str(alpha_catalog), "--host", "0.0.0.0"])  # noqa: S104
+
+
+def test_transport_security_rejects_origin_only_allowlist_on_wildcard(tmp_path) -> None:
+    catalog = _write_catalog(tmp_path)
+    with pytest.raises(ValueError, match="allowed_origins requires non-empty allowed_hosts"):
+        security.build_transport_security_settings(
+            "0.0.0.0",  # noqa: S104
+            allowed_origins=("https://allowed.example",),
+        )
+
+    with pytest.raises(ValueError, match="allowed_origins requires non-empty allowed_hosts"):
+        create_asgi_app(
+            catalog,
+            host="0.0.0.0",  # noqa: S104
+            allowed_origins=("https://allowed.example",),
+        )
+
+    loopback = security.build_transport_security_settings(
+        "127.0.0.1",
+        allowed_origins=("https://allowed.example",),
+    )
+    assert loopback.enable_dns_rebinding_protection is True
+    assert loopback.allowed_origins == ["https://allowed.example"]
+
+
+def test_iter_sse_json_events_preserves_unicode_line_separators() -> None:
+    from nomos_runtime.mcp_http import extract_jsonrpc_result, iter_sse_json_events
+
+    text_with_seps = "before\u2028middle\u2029next\u0085after"
+    payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": {"content": [{"type": "text", "text": text_with_seps}]},
+        },
+        ensure_ascii=False,
+    )
+    body = f"event: message\r\ndata: {payload}\r\n\r\ndata: [DONE]\r".encode()
+    events = iter_sse_json_events(body)
+    assert len(events) == 1
+    assert events[0]["result"]["content"][0]["text"] == text_with_seps
+
+    extracted = extract_jsonrpc_result(body, "text/event-stream", request_id=7)
+    assert extracted["content"][0]["text"] == text_with_seps

@@ -307,6 +307,13 @@ class MCPServerConfig(BaseModel):
         default_factory=list,
         description="Explicit allowed HTTP Origin header values",
     )
+    allow_unauthenticated_management_read: bool | None = Field(
+        default=None,
+        description=(
+            "Allow unauthenticated council_list_councils/show_council/validate_catalog reads "
+            "(None falls back to COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ, default true)"
+        ),
+    )
 
     @field_validator("host", "transport", "server_name", mode="before")
     @classmethod
@@ -1481,11 +1488,13 @@ class CouncilSettings(BaseModel):
         if not isinstance(data, dict):
             return data
         present = []
+        null_keys = []
         for key in _SERVER_CONFIG_KEYS:
             if key not in data:
                 continue
             val = data[key]
             if val is None:
+                null_keys.append(key)
                 continue
             if not isinstance(val, (dict, MCPServerConfig)):
                 raise ValueError(f"council {key!r} must be a mapping when provided")
@@ -1493,6 +1502,13 @@ class CouncilSettings(BaseModel):
         if len(present) > 1:
             keys = ", ".join(key for key, _ in present)
             raise ValueError(f"council cannot define multiple server config sections: {keys}")
+        if null_keys:
+            # Strip explicit null aliases (e.g. `server: null` alongside `nat: ...`) on a copy so
+            # Pydantic's AliasChoices does not pick a None field ahead of a populated alias.
+            cleaned = dict(data)
+            for key in null_keys:
+                cleaned.pop(key, None)
+            return cleaned
         return data
 
     @field_validator("allow_uncertified_evidence", mode="before")
@@ -1727,6 +1743,43 @@ def _normalize_catalog_council_runtime(
     return normalized
 
 
+def resolve_catalog_council_settings(
+    raw_catalog: dict[str, Any],
+    council_id: str,
+    profile: dict[str, Any],
+    *,
+    entry_overrides: dict[str, Any] | None = None,
+) -> CouncilSettings:
+    """Resolve and preflight-check a council profile within a multi-council catalog."""
+    server_config = _extract_server_section(raw_catalog, where="catalog-level")
+
+    shared = raw_catalog.get("shared", {})
+    if shared is None:
+        shared = {}
+    if not isinstance(shared, dict):
+        raise ValueError("'shared' must be a mapping when provided")
+    normalized_shared = copy.deepcopy(shared)
+    _normalize_server_section_in_place(normalized_shared, where="shared")
+
+    candidate = copy.deepcopy(profile)
+    _normalize_server_section_in_place(candidate, where=f"council {council_id!r}")
+    if entry_overrides:
+        overrides = copy.deepcopy(entry_overrides)
+        _normalize_server_section_in_place(overrides, where=f"council {council_id!r}")
+        candidate = _deep_merge(candidate, overrides)
+
+    candidate = _normalize_catalog_council_runtime(candidate, server_config=server_config)
+    resolved = _deep_merge(normalized_shared, candidate)
+    resolved["council_id"] = resolved.get("council_id") or council_id
+    if resolved["council_id"] != council_id:
+        raise ValueError(
+            f"council map key {council_id!r} does not match council_id {resolved['council_id']!r}"
+        )
+    settings = CouncilSettings.model_validate(resolved)
+    validate_council_deployment_preflight(settings)
+    return settings
+
+
 def load_council_catalog(path: str) -> CouncilCatalogSettings:
     """Load one or more council definitions from YAML.
 
@@ -1756,7 +1809,7 @@ def load_council_catalog(path: str) -> CouncilCatalogSettings:
             councils={settings.council_id: settings},
         )
 
-    server_config = _extract_server_section(raw, where="catalog-level")
+    _extract_server_section(raw, where="catalog-level")
 
     councils_raw = raw.get("councils")
     if not isinstance(councils_raw, dict) or not councils_raw:
@@ -1767,8 +1820,6 @@ def load_council_catalog(path: str) -> CouncilCatalogSettings:
         shared = {}
     if not isinstance(shared, dict):
         raise ValueError("'shared' must be a mapping when provided")
-    normalized_shared = copy.deepcopy(shared)
-    _normalize_server_section_in_place(normalized_shared, where="shared")
 
     councils: dict[str, CouncilSettings] = {}
     for council_id, council_raw in councils_raw.items():
@@ -1786,23 +1837,15 @@ def load_council_catalog(path: str) -> CouncilCatalogSettings:
             if not ref_path.is_absolute():
                 ref_path = base_dir / ref_path
             referenced = _load_raw_config(str(ref_path))
-            _normalize_server_section_in_place(referenced, where=f"council {council_id!r}")
-            overrides = copy.deepcopy({k: v for k, v in council_raw.items() if k != "config_file"})
-            _normalize_server_section_in_place(overrides, where=f"council {council_id!r}")
-            council_raw = _deep_merge(referenced, overrides)
-        council_raw = _normalize_catalog_council_runtime(
-            council_raw,
-            server_config=server_config,
-        )
-        resolved = _deep_merge(normalized_shared, council_raw)
-        resolved["council_id"] = resolved.get("council_id") or council_id
-        if resolved["council_id"] != council_id:
-            raise ValueError(
-                f"council map key {council_id!r} does not match council_id "
-                f"{resolved['council_id']!r}"
+            overrides = {k: v for k, v in council_raw.items() if k != "config_file"}
+            settings = resolve_catalog_council_settings(
+                raw,
+                council_id,
+                referenced,
+                entry_overrides=overrides,
             )
-        settings = CouncilSettings.model_validate(resolved)
-        validate_council_deployment_preflight(settings)
+        else:
+            settings = resolve_catalog_council_settings(raw, council_id, council_raw)
         councils[council_id] = settings
 
     default_id = raw.get("default_council_id") or next(iter(councils))

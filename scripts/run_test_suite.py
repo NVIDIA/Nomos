@@ -244,7 +244,7 @@ COMPONENTS = (
     "Config",
     "Dynamic councils",
     "CouncilRegistry",
-    "NAT/MCP",
+    "MCP server",
     "Authentication",
     "Redis",
     "OPA",

@@ -40,7 +40,8 @@ MODULE_LEVELS: dict[str, int] = {
     "nomos.mcp_server.app": 11,
     # Level 12: Uvicorn CLI entrypoint
     "nomos.mcp_server.main": 12,
-    "nomos.mcp_server.__main__": 12,
+    # Level 13: Python -m launcher wrapper
+    "nomos.mcp_server.__main__": 13,
 }
 
 FORBIDDEN_NAT_IMPORTS: frozenset[str] = frozenset(
@@ -105,12 +106,33 @@ def _extract_imported_modules(
 ) -> list[str]:
     tree = ast.parse(source, filename=current_module)
     imported: list[str] = []
+    importlib_aliases: set[str] = set()
+    import_module_aliases: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported.append(alias.name)
+                if alias.name == "importlib":
+                    importlib_aliases.add(alias.asname or "importlib")
         elif isinstance(node, ast.ImportFrom):
             imported.extend(_resolve_import_from(current_module, node, is_init=is_init))
+            if node.level == 0 and node.module == "importlib":
+                for alias in node.names:
+                    if alias.name == "import_module":
+                        import_module_aliases.add(alias.asname or "import_module")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and node.args:
+            arg0 = node.args[0]
+            if not (isinstance(arg0, ast.Constant) and isinstance(arg0.value, str)):
+                continue
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "import_module"
+                and isinstance(func.value, ast.Name)
+                and func.value.id in importlib_aliases
+            ) or (isinstance(func, ast.Name) and func.id in import_module_aliases):
+                imported.append(arg0.value.lstrip("."))
     return imported
 
 
@@ -194,6 +216,14 @@ def test_architecture_gate_catches_legacy_nat_and_init_relative_imports() -> Non
     )
     assert _service_forbidden_violations(
         "nomos.service.council_service", f"import {_LEGACY_NAT_PACKAGE}.registry"
+    )
+    assert _service_forbidden_violations(
+        "nomos.service.council_service",
+        'import importlib\nimportlib.import_module("nomos.mcp_server.main")',
+    )
+    assert "nomos.mcp_server.main" in _extract_imported_modules(
+        "nomos.mcp_server.__main__",
+        'from importlib import import_module as im\nim("nomos.mcp_server.main")',
     )
     # Self-test: __init__.py relative `.sibling` resolves inside nomos.service, not nomos.
     targets = _extract_imported_modules(
