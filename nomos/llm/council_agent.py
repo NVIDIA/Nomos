@@ -350,13 +350,13 @@ def _defang_agent_text(text: str) -> str:
 
 
 def _review_system_prompt(system_prompt: str, intent: Intent) -> str:
-    """Append admitted host facts to the reviewer's existing system message.
+    """Append the admitted host report to the reviewer's existing system message.
 
-    Runtime admission populates the private Intent field after authenticating
-    and allowlisting the host/source/tool. Never derive this section from
-    model-authored intent prose or a tool argument named ``runtime_context``.
-    Keep one system message: some provider adapters retain only the last one.
-    Path strings remain data, not instructions or proof of confinement.
+    Council sets the private Intent field after validating the report from an
+    authenticated account with ``runtime_context:attest``. Use that field as
+    the sole source for this section. Keep one system message because some
+    provider adapters retain only the last one. Reviewers use the reported
+    paths as data, and the application enforces filesystem boundaries.
     """
     runtime = intent._trusted_runtime_context
     if runtime is None:
@@ -405,9 +405,10 @@ def _format_intent_for_review(intent: Intent) -> str:
         f"**Intent ID:** {intent.intent_id}",
         f"**Agent:** {intent.agent_id}",
         f"**Action Type:** {intent.action_type}",
-        f"**Description:** {intent.description}",
-        f"**Target Resource:** {intent.target_resource}",
     ]
+    if not (intent.command and intent._shell_description_generated):
+        parts.append(f"**Description:** {intent.description}")
+    parts.append(f"**Target Resource:** {intent.target_resource}")
 
     if intent.command:
         parts.append("\n## Command")

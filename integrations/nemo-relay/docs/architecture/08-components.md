@@ -72,7 +72,7 @@ flowchart BT
 
 ## The two hooks
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 203–221](../../nemo_relay_nomos/plugin.py#L203-L221)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 224–256](../../nemo_relay_nomos/plugin.py#L224-L256)
 
 ```python
 def register(self, context: Any, plugin_config: dict) -> None:
@@ -80,6 +80,20 @@ def register(self, context: Any, plugin_config: dict) -> None:
     if problems:
         raise ValueError(f"{problems[0].field}: {problems[0].message}")
     s = self.settings = Settings.from_config(plugin_config, environ=self.environ)
+    if s.native.enabled:
+        if self._native_adapter_factory is None:
+            raise ValueError("native adapter factory is required for dedicated native worker")
+        if self.store is not None or self._council is not None or self._executor is not None:
+            raise ValueError("native worker cannot share direct execution state")
+        self._native_adapter = self._native_adapter_factory(s)
+        registration = register_native_relay(context, self._native_adapter)
+        context.register_tool_execution_intercept(
+            "authorize-execution", self.h3, priority=EXECUTION_PRIORITY
+        )
+        context.register_scope_sanitize_end_guardrail("export-annotation", sanitize_exported_annotation)
+        if self._native_registration_callback is not None:
+            self._native_registration_callback(s, registration)
+        return
     owner = (s.connection.agent_id, s.connection.council_id, s.session.id)
     if self.store is None:
         self.store = EvidenceStore(owner, s.limits)
@@ -96,7 +110,7 @@ def register(self, context: Any, plugin_config: dict) -> None:
     context.register_scope_sanitize_end_guardrail("export-annotation", sanitize_exported_annotation)
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.h1` · lines 230–258](../../nemo_relay_nomos/plugin.py#L230-L258)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.h1` · lines 265–294](../../nemo_relay_nomos/plugin.py#L265-L294)
 
 ```python
 def h1(self, model_name: str, request: Any, annotated: Any) -> LlmRequestInterceptOutcome:
@@ -116,7 +130,7 @@ def h1(self, model_name: str, request: Any, annotated: Any) -> LlmRequestInterce
             request = {**request, "content": {**content, "tools": tools}}
         messages = content.get("messages") or []
     tokens, visible = transcript_ids(messages)
-    user_text = _latest_user_text(messages)
+    user_text, omissions = _latest_user_observation(messages)
     # The tools as the application offered them, before the nomos field was added.
     recorded = offered if self._tool_definitions_on else None
     turn = self.store.open_turn(
@@ -124,16 +138,19 @@ def h1(self, model_name: str, request: Any, annotated: Any) -> LlmRequestInterce
         user_text[:MAX_USER_TEXT],
         recorded,
         user_request_truncated=len(user_text) > MAX_USER_TEXT,
+        user_request_omissions=omissions,
     )
     entries = self._catalog(visible, turn) if self.evidence and self.settings.catalog.enabled else []
     request, annotated = append_message(request, annotated, render_message(turn.token, entries))
     return LlmRequestInterceptOutcome(request, annotated)
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.h3` · lines 285–317](../../nemo_relay_nomos/plugin.py#L285-L317)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.h3` · lines 321–355](../../nemo_relay_nomos/plugin.py#L321-L355)
 
 ```python
 async def h3(self, ctx: Any, next_: Any) -> ToolExecutionInterceptOutcome:
+    if self._native_adapter is not None:
+        return self._out(ctx, response("unsupported_native_path", execution="not_executed"))
     if not self.settings.guard.matches(ctx.tool_name):
         inner = await next_.call(ctx.args)
         return ToolExecutionInterceptOutcome(inner.result, annotation=inner.annotation)
@@ -165,12 +182,12 @@ async def h3(self, ctx: Any, next_: Any) -> ToolExecutionInterceptOutcome:
             None,
         )
     trace["timings_ms"]["total"] = (time.monotonic() - started) * 1000
-    return self._out(out, trace=trace, extra=extra)
+    return self._out(ctx, out, trace=trace, extra=extra)
 ```
 
 The guarded path, from the intent to the call's conversation:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 319–348](../../nemo_relay_nomos/plugin.py#L319-L348)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 357–386](../../nemo_relay_nomos/plugin.py#L357-L386)
 
 ```python
 async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
@@ -207,7 +224,7 @@ async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
 
 Then, within the conversation, from the journal to the writ handler:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 350–509](../../nemo_relay_nomos/plugin.py#L350-L509)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 388–572](../../nemo_relay_nomos/plugin.py#L388-L572)
 
 ```python
 async def _in_conversation(
@@ -271,18 +288,32 @@ async def _in_conversation(
         return self._finish_refusal(
             ctx, arguments, str(exc), "A cited evidence id cannot be used.", conversation
         ), None
-    context = f"tool={ctx.tool_name}; "
-    if self._tool_definitions_on:
-        # The certified definitions are those of the named turn, so it must be the one the call came from:
-        # one no later request has shown. An earlier token would certify a list this call was not offered.
+    # Each observation travels by one channel: certified evidence with a signing key, labeled unsigned context
+    # without one. A v2 operation names its tool; a v1 command does not, so context keeps the wrapper's name.
+    context = [f"tool={ctx.tool_name}"] if structured is None else []
+    if self.evidence:
+        # A superseded turn cannot certify an earlier request as the current host observation.
         if store.is_superseded(turn):
             message = TEACH_TURN.format(tool=ctx.tool_name)
             return self._finish_refusal(ctx, arguments, "unknown_turn", message, conversation), None
-        observed = self._tool_definitions(ctx, turn)
-        certified = [*certified, observed]
-        # Review metadata: the reviewers see which definitions the item covers. It does not bind the writ to them:
-        # Nomos's intent hash covers neither `context` nor certified evidence.
-        context += f"tool definitions stdout_sha256={observed['evidence']['payload']['result']['stdout_sha256']}; "
+        certified = [*certified, self._user_request(ctx, turn)]
+    if self._tool_definitions_on:
+        if self.evidence:
+            certified = [*certified, self._tool_definitions(ctx, turn)]
+        else:
+            observed = self._tool_definitions_observation(ctx, turn)
+            if len(observed) > MAX_UNSIGNED_TOOL_DEFINITIONS_CHARS:
+                observed = (
+                    observed[:MAX_UNSIGNED_TOOL_DEFINITIONS_CHARS]
+                    + f" [cut to {MAX_UNSIGNED_TOOL_DEFINITIONS_CHARS} characters; tools_sha256 covers the list]"
+                )
+            context.append(f"unsigned host observation, tool definitions: {observed}")
+    if not self.evidence:
+        # Last: the user's text may itself contain "; ".
+        context.append(
+            f"unsigned host observation, latest user request: {turn.user_request}"
+            + (" [user request truncated to 800 characters]" if turn.user_request_truncated else "")
+        )
     if store.denials(conversation) >= s.max_denials:
         message = "Too many consecutive council denials in this conversation; nothing was submitted."
         return self._finish_refusal(ctx, arguments, "denial_cap", message, conversation), None
@@ -295,10 +326,7 @@ async def _in_conversation(
         **{k: intent[k] for k in ("description", "justification", "target_resource", "blast_radius")},
         "evidence": [],  # nothing is asserted: every citation is certified
         "certified_evidence": certified,
-        "context": (
-            f"{context}latest user request: {turn.user_request}"
-            + (" [user request truncated to 800 characters]" if turn.user_request_truncated else "")
-        ),
+        "context": "; ".join(context),
     }
     if structured is None:
         fields = {
@@ -368,6 +396,20 @@ async def _in_conversation(
         store.mark_citations(ids, "accepted")
         store.set_denials(conversation, 0)
     out = {**result.response, "decision_id": decision.get("decision_id")}
+    framework = result.framework_result
+    if framework is not None:
+        # Cache only portable, bounded JSON. A call-local object belongs to the
+        # host codec instance that produced it. A retry still gets the receipt.
+        live = {**out, "_langchain_result": framework}
+        replay = {**out, "_langchain_result": None}
+        if (
+            framework["cache"]["replayable"]
+            and len(canonical(framework)) <= s.limits.max_result_bytes
+            and len(canonical(live)) + len(canonical(result.record)) <= s.limits.reserve_bytes
+        ):
+            replay = live
+        store.finish(conversation, call_id, replay, result.record)
+        return live, result.annotation
     store.finish(conversation, call_id, out, result.record)
     return out, result.annotation
 ```

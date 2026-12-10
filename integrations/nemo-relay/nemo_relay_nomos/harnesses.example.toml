@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Add these tables to the nomos.council entry in plugins.toml.
+# Shared policy: govern all application tools and run them locally after approval.
+[plugins.dynamic.config]
+tools = {}
+
+[plugins.dynamic.config.guard]
+include = ["*"]
+
+# Both Hermes and LangChain use direct dispatch. The following selector is optional
+# for direct-only configs. Select it explicitly when keeping the CLI sections below.
+[plugins.dynamic.config.harnesses]
+active = "direct"  # direct, codex, or claude
+
+# The Claude Code and Codex profiles are experimental. Choose one CLI above, change its mode
+# to "cooperative", and list the exact tools reviewed for that activation.
+# Both CLIs own dispatch. Codex can run a tool after a hook failure or omit a terminal report.
+[plugins.dynamic.config.harnesses.codex]
+mode = "disabled"
+supported_tools = []
+broker_socket = "/run/nomos/codex/broker.sock"
+broker_auth = { file = "/run/nomos/codex/relay-role" }
+activation_manifest = { file = "/run/nomos/codex/activation.json" }
+
+[plugins.dynamic.config.harnesses.claude]
+mode = "disabled"
+supported_tools = []
+broker_socket = "/run/nomos/claude/broker.sock"
+broker_auth = { file = "/run/nomos/claude/relay-role" }
+activation_manifest = { file = "/run/nomos/claude/activation.json" }

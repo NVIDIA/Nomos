@@ -509,22 +509,26 @@ same and OPA also receives `tool_arguments` and `shell_analysis` as shown in the
 `workspace_arguments` mappings additionally expose `workspace` for exactly mapped tools.
 Unbound tools do not acquire shell analysis or a mapped workspace.
 
-**When is `runtime_context` present?** The caller must supply it on the
-structured tool request, and Nomos must validate and admit it for the
-operator-configured authenticated agent/source/tool combination. Only that
-admitted snapshot is forwarded as `intent.runtime_context`, and only while
-forwarding is enabled. Missing context is omitted; enabling the flag or mapping
-a workspace does not synthesize runtime facts. Untrusted or invalid supplied
-context is rejected before OPA review rather than silently accepted. This
-admission is independent of the selected OPA profile. See the
+**When is `runtime_context` present?** An authenticated account with the
+operator-granted `runtime_context:attest` permission can supply it on
+structured requests for tools the account is otherwise authorized to use. The
+caller supplies the `source` label. Council checks the permission and
+validates the report before admitting it. OPA receives the admitted snapshot as
+`intent.runtime_context` only when argument forwarding is enabled. Requests
+that omit runtime context leave the field absent. Before OPA review, Council
+rejects invalid reports and reports from accounts without the permission.
+Admission is independent of the selected OPA profile. See the
 [trusted runtime-context guide](tool-runtime-context.md).
 
 Actual tool arguments remain untrusted request content, not trusted tool
 definitions or policy configuration. The opt-in does not authenticate their
 contents or require a tool catalog. Raw arguments are held for the current
 review and are not added to the durable Intent or tool-operation digest. An
-admitted runtime context is separately included in the signed structured Writ as
-an execution condition; protect the Writ's paths and mappings accordingly. See
+admitted runtime context becomes an execution condition in the signed
+structured Writ. The Nomos Relay worker checks that condition against the held
+call before dispatch. The application enforces the actual working directory and
+workspace boundaries during execution. Protect the Writ's paths and mappings.
+See
 [runtime binding and compatibility](tool-runtime-context.md#bind-the-reviewed-runtime-to-the-execution-grant).
 
 OPA can now see those arguments, so protect its transport, access and decision
