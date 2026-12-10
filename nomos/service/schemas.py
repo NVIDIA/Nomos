@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar, TypeVar
+from typing import Any, ClassVar, Literal, TypeVar
 
 from pydantic import (
     BaseModel,
@@ -27,6 +27,7 @@ from nomos.level_0.types.intent import (
     RollbackStrategy,
     TargetEnvironment,
 )
+from nomos.level_0.types.opa_evaluation import OPAEvaluationSummary
 from nomos.level_0.types.packaged_file import PackagedFile
 from nomos.llm.base import LLMExecution
 from nomos.strict_json import DuplicateSafeJsonModel
@@ -170,6 +171,9 @@ class _LoadSheddingOutput(BaseModel):
 class ProposeIntentOutput(_LoadSheddingOutput):
     """Output schema for propose_intent."""
 
+    opa_evaluation: OPAEvaluationSummary | None = Field(
+        default=None, description="OPA-stage diagnostics; null when no evaluation was recorded"
+    )
     api_version: str = API_VERSION_V1
     council_id: str = ""
     success: bool
@@ -449,19 +453,42 @@ _DENIAL_RETRY_GUIDANCE = (
 )
 
 
+class PolicyFeedback(BaseModel):
+    """Service-owned OPA attribution, never execution authority.
+
+    The configured policy identifier and reason let clients explain the outcome
+    without guessing its source from prose.
+    """
+
+    source: Literal["opa"]
+    reason: str
+    policy_id: str | None = None
+
+
 class AuthorizeOutput(_LoadSheddingOutput):
     """Output for council_authorize."""
 
+    opa_evaluation: OPAEvaluationSummary | None = Field(
+        default=None, description="OPA-stage diagnostics; null when no evaluation was recorded"
+    )
     api_version: str = API_VERSION_V1
     council_id: str = ""
-    status: str = Field(default="denied", description="'approved', 'denied', or 'error'")
+    status: Literal["approved", "denied", "error"] = Field(
+        default="denied", description="'approved', 'denied', or 'error'"
+    )
     writ: str | None = Field(
         default=None, description="Base64-encoded writ blob (only if approved)"
     )
     writ_id: str = Field(default="", description="Writ ID for status checking")
     decision_id: str = Field(default="", description="Intent/decision ID")
-    guidance: list[str] = Field(default_factory=list, description="Guidance from council on denial")
-    error: str = Field(default="", description="Error message if status is 'error'")
+    policy: PolicyFeedback | None = Field(
+        default=None, description="Informational attribution for a policy outcome"
+    )
+    guidance: list[str] = Field(
+        default_factory=list,
+        description="Council or policy guidance when authorization does not approve",
+    )
+    error: str = Field(default="", description="Reason for a denial or error")
     council_members: list[MemberVote] = Field(default_factory=list, description="Member votes")
     chairman: ChairmanInfo | None = Field(default=None, description="Chairman decision")
     code_review: MemberVote | None = Field(
@@ -481,7 +508,12 @@ class AuthorizeOutput(_LoadSheddingOutput):
         # Existing agents render guidance, not necessarily the output schema.
         # Put the protocol note first so bounded renderers retain it, without
         # replacing member/OPA advice or changing the authorization decision.
-        if self.status == "denied":
+        opa_blocked_without_verdict = (
+            self.opa_evaluation is not None
+            and self.opa_evaluation.state in {"error", "undefined"}
+            and self.opa_evaluation.effective_allow is False
+        )
+        if self.status == "denied" and not opa_blocked_without_verdict:
             self.guidance = [
                 _DENIAL_RETRY_GUIDANCE,
                 *[item for item in self.guidance if item != _DENIAL_RETRY_GUIDANCE],
