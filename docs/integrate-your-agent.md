@@ -75,14 +75,18 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
+
 async def nomos_action_adapter(session, action, receipts=()):  # 1. Intercept
-    reply = await session.call_tool("council_authorize", arguments={  # 2. Authorize
-        **action,
-        "agent_id": os.environ["NOMOS_AGENT_ID"],
-        "auth_token": os.environ["NOMOS_AUTH_TOKEN"],
-        "council_id": os.environ["NOMOS_COUNCIL_ID"],
-        "certified_evidence": list(receipts),  # 5. Receipts from earlier actions
-    })
+    reply = await session.call_tool(
+        "council_authorize",
+        arguments={  # 2. Authorize
+            **action,
+            "agent_id": os.environ["NOMOS_AGENT_ID"],
+            "auth_token": os.environ["NOMOS_AUTH_TOKEN"],
+            "council_id": os.environ["NOMOS_COUNCIL_ID"],
+            "certified_evidence": list(receipts),  # 5. Receipts from earlier actions
+        },
+    )
     if reply.isError:
         raise RuntimeError(reply.content)
     decision = json.loads(reply.content[0].text)
@@ -98,6 +102,7 @@ async def nomos_action_adapter(session, action, receipts=()):  # 1. Intercept
     result = response.json()  # 5. Keep the full signed result, unedited, even on failure
     return result  # caller checks success and verification_stage; failures may change state
 
+
 async def main():
     async with streamablehttp_client(
         os.environ["NOMOS_COUNCIL_URL"],
@@ -107,21 +112,25 @@ async def main():
     ) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            receipt = await nomos_action_adapter(session, {
-                "command": "/usr/bin/echo nomos-integration",
-                "working_directory": "/workspace",
-                "description": "Check the agent authorization and execution path",
-                "context": "Operator asked for an integration check; no earlier actions",
-                "target_resource": "/workspace",
-                "justification": "Verify this integration with a harmless output command",
-                "blast_radius": "Prints a fixed string; no files or services change",
-            })
+            receipt = await nomos_action_adapter(
+                session,
+                {
+                    "command": "/usr/bin/echo nomos-integration",
+                    "working_directory": "/workspace",
+                    "description": "Check the agent authorization and execution path",
+                    "context": "Operator asked for an integration check; no earlier actions",
+                    "target_resource": "/workspace",
+                    "justification": "Verify this integration with a harmless output command",
+                    "blast_radius": "Prints a fixed string; no files or services change",
+                },
+            )
             print(json.dumps(receipt, indent=2))
             # Check success and verification_stage before reporting completion.
             # A later action that relies on this output. A denial is not a
             # receipt; only a signed ExecutionResult, even a failed one, is:
             # if "denied" not in receipt:
             #     await nomos_action_adapter(session, next_action, receipts=[receipt])
+
 
 asyncio.run(main())
 ```
