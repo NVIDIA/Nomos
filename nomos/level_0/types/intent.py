@@ -17,6 +17,7 @@ from typing import Any
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from .attestation import AttestationVector
+from .opa_evaluation import OPAEvaluationSummary
 from .packaged_file import PackagedFile
 from .tool_call import ToolCallOperation, ToolCallRequest
 
@@ -163,6 +164,14 @@ class Intent(BaseModel):
     _tool_review_material: ToolCallRequest | None = PrivateAttr(default=None)
     # Shell authorization records fallback provenance for Council prompt rendering.
     _shell_description_generated: bool = PrivateAttr(default=False)
+    # Recorded only after the OPA stage returns. Retain diagnostics with this
+    # request for response/audit consistency, including cancellation cleanup;
+    # never serialize them as agent-supplied Intent or signed authority fields.
+    _opa_evaluation: OPAEvaluationSummary | None = PrivateAttr(default=None)
+    # Council derives this from the exact shell analysis sent to OPA. None
+    # means no analysis was available; False means it was incomplete. This is
+    # a routing condition, never an agent assertion or an execution grant.
+    _opa_shell_analysis_complete: bool | None = PrivateAttr(default=None)
     # Set only by the council service from its own system one call. The chairman and the
     # read-only fast path read it here, never from agent-reachable fields.
     _attestation: AttestationVector | None = PrivateAttr(default=None)

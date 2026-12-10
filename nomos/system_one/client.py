@@ -225,7 +225,7 @@ def _labelled_evidence(intent: Intent) -> list[dict[str, str]]:
     return certified + asserted
 
 
-# What the council reviews and a writ covers: System one judges these as written or not at all.
+# Live review fields are held unchanged; the Writ binds tool arguments by digest.
 _REVIEWED_FIELDS = ("command", "operation", "tool_arguments")
 
 
