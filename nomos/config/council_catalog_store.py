@@ -97,7 +97,20 @@ class CouncilCatalogStore:
         with thread_lock:
             self.catalog_dir.mkdir(parents=True, exist_ok=True)
             lock_path = self.catalog_dir / f".{self.catalog_path.name}.lock"
-            with lock_path.open("a+", encoding="utf-8") as lock_file:
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock_path, flags, 0o660)
+            try:
+                try:
+                    # Shared across operator/council UIDs via COUNCIL_CONFIG_GID; no world access.
+                    os.fchmod(fd, 0o660)  # nosec B103
+                except PermissionError:
+                    # Another UID in the shared config group may already own the lockfile.
+                    pass
+                lock_file = os.fdopen(fd, "a+", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with lock_file:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
                 try:
                     yield

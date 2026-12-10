@@ -375,3 +375,20 @@ def test_catalog_store_serializes_concurrent_mutations(tmp_path, monkeypatch):
     loaded = load_council_catalog(str(store.catalog_path))
     for cid in ids:
         assert cid in loaded.councils
+
+
+def test_catalog_store_mutation_lock_preserves_group_rw_under_umask(tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setenv("COUNCIL_STORAGE_MODE", "redis")
+    store = _write_store(tmp_path, monkeypatch)
+    lock_path = store.catalog_dir / f".{store.catalog_path.name}.lock"
+
+    previous_umask = os.umask(0o022)
+    try:
+        store.create_council("umask-test", template="test-template")
+    finally:
+        os.umask(previous_umask)
+
+    assert lock_path.exists()
+    assert lock_path.stat().st_mode & 0o777 == 0o660
