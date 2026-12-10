@@ -343,6 +343,8 @@ def test_catalog_store_disable_without_alpha_secrets_and_rejects_override_confli
     store = CouncilCatalogStore(catalog_path=catalog_path, profile_dir=tmp_path / "councils")
     monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
     monkeypatch.delenv("NOMOS_ALPHA_ALLOW_PUBLIC_BIND", raising=False)
+    monkeypatch.delenv("COUNCIL_REDIS_PASSWORD", raising=False)
+    monkeypatch.delenv("COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY", raising=False)
 
     # Disabling works even without runtime Redis secrets in the operator shell,
     # whereas re-enabling still requires preflight secrets.

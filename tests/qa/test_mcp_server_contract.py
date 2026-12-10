@@ -167,7 +167,7 @@ async def _run_asgi_lifespan(app: Any) -> AsyncIterator[None]:
                     lifespan_error = RuntimeError(
                         "ASGI lifespan exited before startup acknowledgement"
                     )
-                elif shutdown_trigger.is_set() and not shutdown_acked:
+                elif not shutdown_acked:
                     lifespan_error = RuntimeError(
                         "ASGI lifespan exited before shutdown acknowledgement"
                     )
@@ -1102,6 +1102,24 @@ async def test_max_concurrency_bounds_and_uncapped_execution(
     )
     await _run_burst(uncapped_app, 5, target_overlap=5)
     assert max_active == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_for_shutdown", [False, True], ids=["early-return", "after-trigger"])
+async def test_lifespan_rejects_exit_without_shutdown_acknowledgement(
+    wait_for_shutdown: bool,
+) -> None:
+    async def app(scope, receive, send):
+        assert await receive() == {"type": "lifespan.startup"}
+        await send({"type": "lifespan.startup.complete"})
+        if wait_for_shutdown:
+            assert await receive() == {"type": "lifespan.shutdown"}
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        async with _run_asgi_lifespan(app):
+            pass
+
+    assert exc_info.group_contains(RuntimeError, match="exited before shutdown acknowledgement")
 
 
 @pytest.mark.asyncio
