@@ -120,36 +120,53 @@ A valid Council account token is required even when `require_auth: false`
 allows ordinary development requests without authentication. Inspections are
 recorded under the account identified by that token, not a caller-supplied identity.
 It evaluates OPA and returns before decision-model screening, Council review
-or writ minting. The result is an inspection, never execution authorization:
+or Writ issuance. Each status describes the current policy check.
 
-| Current policy | Inspection `status` | Host-approved replay |
+| Current policy | Inspection `status` | What the application learns |
 | --- | --- | --- |
-| Allows | `policy_allowed` | May continue only with independently validated human approval. |
-| Requires a human | `requires_human_approval` | May continue only when that approval is independently validated for the exact operation. |
-| Prohibits | `denied` | Must stop, even if a person approved. |
-| Disabled, undefined or unhealthy OPA | `error` | Must stop; ordinary fail-open configuration does not waive this check. |
+| Allows | `policy_allowed` | The inspection passed. Dispatch still needs separate authorization for the exact operation. |
+| Requires a human | `requires_human_approval` | Policy requires human approval for the exact operation. The application must verify that the saved approval satisfies this requirement. |
+| Prohibits | `denied` | Policy blocks replay even after human approval. |
+| Disabled, undefined or unhealthy OPA | `error` | Current policy could not be confirmed. Stop replay even if ordinary authorization is configured to fail open. |
 
-An inspection never returns `approved` and never grants a writ. Reject an
+Standalone inspection provides a policy result and issues no Writ. Reject an
 unexpected `approved` response, including one from an older service that
-ignored `policy_only`. Do not treat it as a successful policy recheck.
-The integrating worker can call its continuation only after both the saved
-approval and current policy satisfy the checks above; an inspection result by
-itself is insufficient. Other middleware and host execution checks still apply.
+ignored `policy_only`.
 
-### Relay host-approval integration
+### Replay with a signed Council Writ
 
-The host-approval worker integration is separate in [PR #159](https://github.com/NVIDIA/Nomos/pull/159).
-It receives a host assertion through Relay's `execution_context.data.host_approval`
-and checks the configured trusted source, exact operation and replay protection.
-Relay transports application-owned data; it does not independently authenticate
-the approving person. The host remains responsible for verifying its approval
-record and revalidating the final operation before the effect occurs.
+1. The application authenticates the person and verifies the saved approval for
+   the exact operation. The Relay worker validates the host's assertion and
+   submits it in a separate `council_authorize` request with `host_approval`.
+2. Council rechecks policy as an execution authorization request
+   (`request.type: authorize`). If the authorization checks pass, Council
+   issues a signed Writ scoped to the exact operation.
+   [Writ issuance in PR #196](https://github.com/NVIDIA/Nomos/pull/196)
+3. The Relay worker verifies the Writ, including its signature, operation and
+   signed authorization basis, before dispatch. The Writ supplies the signed
+   execution grant. [Worker verification in PR #197](https://github.com/NVIDIA/Nomos/pull/197)
 
-The raw host-approval assertion is not forwarded to OPA by
-`opa.forward_tool_arguments`. That setting controls structured review inputs,
-including admitted runtime facts when available. The worker uses the assertion
-to select the policy-only replay path. No additional signed human approval or
-Council writ is issued on that path.
+For example, if a person approves deleting `note.txt`, a favorable inspection
+only reports current policy. In the signed flow, the worker still needs a
+valid Writ for that exact deletion before dispatch.
+
+### Transitional host-owned replay
+
+In the transitional worker path, the application authorizes replay through
+its own approval and execution controls. The worker receives the application's
+approval assertion through Relay's `execution_context.data.host_approval`,
+checks the configured trusted source, exact operation and replay protection,
+and uses standalone policy inspection as an additional check. The application
+verifies the saved approval and revalidates the final operation before
+execution. Council returns a policy result on this path.
+[Transitional worker integration in PR #159](https://github.com/NVIDIA/Nomos/pull/159)
+
+Both replay paths remain subject to the application's execution checks and
+any later middleware.
+
+`opa.forward_tool_arguments` forwards structured review inputs, including
+admitted runtime facts when available. The raw host-approval assertion stays
+outside OPA input.
 
 ## Audit and rollout
 
