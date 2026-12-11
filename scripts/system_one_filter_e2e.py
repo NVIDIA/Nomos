@@ -16,7 +16,7 @@ import sys
 from contextlib import AsyncExitStack
 from urllib.parse import urlsplit
 
-from council_test_helpers import proxy_headers
+from council_test_helpers import mcp_probe_headers
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
@@ -102,17 +102,14 @@ async def main(ledger_read_token: str) -> int:
     agent_bearer = os.environ.get("COUNCIL_MCP_AUTH_MODE") == "agent"
     intent = dict(INTENT)
     if agent_bearer:
-        headers = {"Authorization": f"Bearer {AUTH_TOKEN}"}
         intent.pop("auth_token", None)
-    else:
-        headers = proxy_headers(MCP_URL)
     print(
         f"endpoint={MCP_URL} agent={AGENT_ID} council={COUNCIL_ID} token={'set' if AUTH_TOKEN else 'MISSING'}"
     )
     client_factory = ClientTLSConfig().mcp_http_client_factory()
     async with streamablehttp_client(
         MCP_URL,
-        headers=headers,
+        headers=mcp_probe_headers(MCP_URL, agent_token=AUTH_TOKEN if agent_bearer else None),
         httpx_client_factory=client_factory,
     ) as (r, w, _):
         async with ClientSession(r, w) as session:
@@ -141,7 +138,7 @@ async def main(ledger_read_token: str) -> int:
                     read, write, _ = await stack.enter_async_context(
                         streamablehttp_client(
                             MCP_URL,
-                            headers={"Authorization": f"Bearer {ledger_read_token}"},
+                            headers=mcp_probe_headers(MCP_URL, agent_token=ledger_read_token),
                             httpx_client_factory=client_factory,
                         )
                     )

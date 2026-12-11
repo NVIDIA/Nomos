@@ -49,6 +49,16 @@ def proxy_headers(url: str | None = None) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def mcp_probe_headers(url: str, *, agent_token: str | None = None) -> dict[str, str]:
+    """Use the given agent token, or look up the shared token for the gateway."""
+    if agent_token is None:
+        return proxy_headers(url)
+    token = agent_token.strip()
+    if not token:
+        raise ValueError("Agent bearer authentication requires an agent account token")
+    return {"Authorization": f"Bearer {token}"}
+
+
 def runtime_agent_id(default_agent_id: str) -> str:
     """Return the configured agent id for live council probe scripts."""
     return os.environ.get("NOMOS_AGENT_ID", default_agent_id)

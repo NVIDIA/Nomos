@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared live-probe helpers under scripts/ -- the monitor /mcp proxy Bearer in particular."""
+"""Credential handling for MCP live probes."""
 
 from __future__ import annotations
 
+import ast
 import importlib.util
-import re
 from pathlib import Path
 
 import pytest
@@ -63,29 +63,36 @@ def test_proxy_headers_follows_the_configured_monitor_url(monkeypatch: pytest.Mo
     assert helpers.proxy_headers("http://localhost:9901/mcp") == {}
 
 
-def test_every_script_mcp_client_authenticates_to_the_proxy() -> None:
-    """Every live probe under scripts/ must send the proxy Bearer.
+def test_agent_mode_uses_the_selected_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "fixture-proxy")
+    url = helpers.MCP_URL
+    assert helpers.mcp_probe_headers(url) == helpers.proxy_headers(url)
+    assert helpers.mcp_probe_headers(url, agent_token="fixture-reader") == {
+        "Authorization": "Bearer fixture-reader"
+    }
+    with pytest.raises(ValueError, match="requires an agent account token"):
+        helpers.mcp_probe_headers(url, agent_token="")
 
-    The deploy scripts gate the monitor's /mcp proxy by default, so a bare
-    streamablehttp_client(...) fails with 401 before any product behaviour runs.
-    The pytest live suites and README were fixed one consumer at a time and
-    test_smoke.py was missed; this scan makes the next miss a unit-test failure.
-    """
+
+def test_every_script_mcp_client_uses_an_auth_header_helper() -> None:
+    """Live probes must select credentials before opening an MCP session."""
+    header_helpers = {"proxy_headers", "mcp_probe_headers"}
     bare: list[str] = []
     for script in sorted(SCRIPTS.rglob("*.py")):
-        text = script.read_text(encoding="utf-8")
-        for match in re.finditer(r"streamablehttp_client\(", text):
-            if "headers=proxy_headers(" not in _call_args(text, match.end()):
-                line = text.count("\n", 0, match.start()) + 1
-                bare.append(f"{script.relative_to(ROOT)}:{line}")
-    assert not bare, f"MCP client calls without headers=proxy_headers(...): {bare}"
-
-
-def _call_args(text: str, start: int) -> str:
-    """Return the argument text of the call whose opening paren precedes `start`."""
-    depth = 1
-    for index in range(start, len(text)):
-        depth += {"(": 1, ")": -1}.get(text[index], 0)
-        if depth == 0:
-            return text[start:index]
-    raise AssertionError("unbalanced call")
+        tree = ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "streamablehttp_client"
+            ):
+                continue
+            if not any(
+                arg.arg == "headers"
+                and isinstance(arg.value, ast.Call)
+                and isinstance(arg.value.func, ast.Name)
+                and arg.value.func.id in header_helpers
+                for arg in node.keywords
+            ):
+                bare.append(f"{script.relative_to(ROOT)}:{node.lineno}")
+    assert not bare, f"MCP client calls without an auth header helper: {bare}"
