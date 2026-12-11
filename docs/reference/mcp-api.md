@@ -163,6 +163,10 @@ The Council Service requires an authenticated account with an explicit
 to both ledger tools, including direct calls from inside the deployment.
 A worker's review permissions do not grant audit access.
 
+This example uses the tool argument for the reader credential in shared
+gateway mode. In [agent bearer mode](#per-agent-http-authentication), pass the
+same reader credential in the HTTP bearer header and omit `auth_token`.
+
 ```json
 {
   "name": "council_ledger_page",

@@ -11,7 +11,11 @@ Reachable via ingress (add the hosts to /etc/hosts pointing at 127.0.0.1):
 {{- end }}
 {{- end }}
 
-  council /mcp Bearer token = secret key MONITOR_MCP_PROXY_TOKEN
+{{- if eq .Values.councilGateway.authMode "agent" }}
+  Council Gateway /mcp Bearer token = each caller's Council Service account token
+{{- else }}
+  Council Gateway /mcp Bearer token = secret key MONITOR_MCP_PROXY_TOKEN
+{{- end }}
   agent-signup Basic auth   = secret keys NOMOS_SIGNUP_ADMIN_USER / _PASSWORD
 {{- else }}
 
