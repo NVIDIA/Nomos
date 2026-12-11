@@ -194,8 +194,8 @@ async def serve(
         async with httpx.AsyncClient(timeout=3.0, verify=verify) as http:
             response = await http.get(base + "/health")
             if response.status_code == 404:
-                response = await http.get(base + "/healthz")
-            if response.status_code == 404:
+                # Older Council Services expose only the tool-list probe.
+                # A Gateway's local /healthz does not check Council connectivity.
                 response = await http.get(base + "/debug/tools/list")
             response.raise_for_status()
 

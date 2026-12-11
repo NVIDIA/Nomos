@@ -267,6 +267,11 @@ class StatelessMCPWorker(MCPFrontEndPluginWorker):
                 service = await registry.get()
                 return await service.authenticate_agent(token) is not None
 
+        @mcp.custom_route("/health", methods=["GET"])
+        async def council_health(_request: Request) -> Response:
+            """Report that the Council HTTP process can serve requests."""
+            return Response(status_code=204)
+
         @mcp.custom_route("/internal/mcp/auth", methods=["GET"])
         async def gateway_auth(request: Request):
             return await check_agent_token(bearer_token(request.headers), authenticate)

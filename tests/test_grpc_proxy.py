@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import grpc
+import httpx
 import pytest
 import pytest_asyncio
 from google.protobuf.json_format import MessageToDict, ParseDict
@@ -88,11 +89,26 @@ async def test_serve_rejects_plaintext_before_client_or_server_setup(
 
 
 @pytest.mark.asyncio
-async def test_serve_configures_https_without_a_service_bearer(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("health_status", "debug_status", "expected_ok"),
+    [(204, 404, True), (502, 404, False), (404, 404, False), (404, 200, True)],
+)
+async def test_serve_probes_council_over_https_without_a_service_bearer(
+    monkeypatch: pytest.MonkeyPatch, health_status: int, debug_status: int, expected_ok: bool
 ) -> None:
     _isolate_transport_env(monkeypatch)
     captured: dict[str, object] = {}
+    paths: list[str] = []
+    async_client = httpx.AsyncClient
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.scheme == "https"
+        assert "Authorization" not in request.headers
+        path = request.url.path
+        paths.append(path)
+        return httpx.Response(
+            {"/health": health_status, "/healthz": 200, "/debug/tools/list": debug_status}[path]
+        )
 
     class FakeServer:
         def add_insecure_port(self, target):
@@ -111,15 +127,23 @@ async def test_serve_configures_https_without_a_service_bearer(
         captured["tls"] = tls
         return RecordingMCPClient()
 
+    servicers: list[CouncilGrpcProxy] = []
     monkeypatch.setattr("nomos.grpc.server.grpc.aio.server", FakeServer)
     monkeypatch.setattr("nomos.grpc.server.StreamableHttpMCPClient", fake_client)
     monkeypatch.setattr(
+        "nomos.grpc.server.httpx.AsyncClient",
+        lambda **kwargs: async_client(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    monkeypatch.setattr(
         "nomos.grpc.server.council_pb2_grpc.add_CouncilProxyServicer_to_server",
-        lambda servicer, server: None,
+        lambda servicer, server: servicers.append(servicer),
     )
 
     await serve(mcp_url="https://council:9901/mcp", host="127.0.0.1", port=9902)
+    response = await servicers[0].Health(council_pb2.HealthRequest(), None)
 
+    assert response.ok is expected_ok
+    assert paths == (["/health", "/debug/tools/list"] if health_status == 404 else ["/health"])
     assert captured["mcp_url"] == "https://council:9901/mcp"
     assert captured["headers"] == {
         "X-Council-Source": "grpc",

@@ -415,7 +415,7 @@ code_review:
     <div class="card">
       <h3>gRPC</h3>
       <p>The gRPC service exposes the same MCP tools as a binary protocol on port 9904. Use this for high-rate IDE/CI clients that don't want JSON-RPC overhead.</p>
-      <p style="margin-top:10px">The gRPC bridge uses the Council Gateway when it is enabled with plaintext transport. With mTLS, the bridge connects directly to the Council Service's mTLS endpoint.</p>
+      <p style="margin-top:10px">The gRPC bridge uses the Council Gateway when it is enabled with plaintext transport. With mTLS, the bridge connects directly to the Council Service's mTLS endpoint. The bridge's <code>Health</code> RPC checks the Council Service through <code>/health</code>. The Gateway forwards that request and uses its own <code>/healthz</code> endpoint for Gateway liveness.</p>
     </div>
     <div class="card">
       <h3>Same-cluster</h3>

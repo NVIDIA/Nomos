@@ -20,6 +20,19 @@ data:
             return 200 "ok\n";
         }
 
+        # The gRPC bridge uses this to check connectivity to the Council Service.
+        location = /health {
+            proxy_pass {{ ternary "https" "http" .Values.mtls.enabled }}://{{ include "nomos.fullname" . }}-council:{{ .Values.council.service.port }}/health;
+            {{- if .Values.mtls.enabled }}
+            proxy_ssl_trusted_certificate /run/nomos/tls/ca.crt;
+            proxy_ssl_certificate /run/nomos/tls/tls.crt;
+            proxy_ssl_certificate_key /run/nomos/tls/tls.key;
+            proxy_ssl_verify on;
+            proxy_ssl_server_name on;
+            proxy_ssl_name {{ include "nomos.fullname" . }}-council;
+            {{- end }}
+        }
+
         location = /__nomos_agent_auth {
             internal;
             proxy_pass {{ ternary "https" "http" .Values.mtls.enabled }}://{{ include "nomos.fullname" . }}-council:{{ .Values.council.service.port }}/internal/mcp/auth;

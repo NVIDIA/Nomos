@@ -18,6 +18,12 @@ server {
 
     location = /healthz { return 200 "ok\n"; }
 
+    # The gRPC bridge uses this to check connectivity to the Council Service.
+    location = /health {
+        proxy_pass ${MCP_UPSTREAM}/health;
+        include /etc/nginx/gateway-upstream/*.conf;
+    }
+
     location = /__nomos_agent_auth {
         internal;
         proxy_pass ${MCP_UPSTREAM}/internal/mcp/auth;

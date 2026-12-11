@@ -124,6 +124,7 @@ async def test_agent_header_reaches_the_nat_ledger_tools(monkeypatch, tmp_path):
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://localhost:8000"
             ) as client:
+                health = await client.get("/health")
                 bootstrap_key = await client.get("/internal/council-public-key")
                 missing = await client.get("/internal/mcp/auth")
                 old_bearer = await client.post(
@@ -134,6 +135,8 @@ async def test_agent_header_reaches_the_nat_ledger_tools(monkeypatch, tmp_path):
                 valid = await client.get(
                     "/internal/mcp/auth", headers={"Authorization": "Bearer ordinary-agent"}
                 )
+            assert health.status_code == 204
+            assert health.content == b""
             assert bootstrap_key.status_code == 200
             assert bootstrap_key.json() == {"public_key_hex": "ab" * 32}
             assert missing.status_code == 401
