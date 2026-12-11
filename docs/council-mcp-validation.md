@@ -180,16 +180,17 @@ export NOMOS_AUTH_TOKEN="$NOMOS_VALIDATION_AUTH_TOKEN"
 test -n "$NOMOS_AGENT_ID" && test -n "$NOMOS_AUTH_TOKEN"
 ```
 
-For a Kind deployment that uses only the Kubernetes Secret, do not source a
-local env file. Read the agent values from `nomos-secrets` and avoid echoing the
-token:
+For a Kind deployment that uses only the Kubernetes Secret, read credentials
+from `nomos-secrets`. Use the
+[Kind ingress hostname](../deploy/kubernetes/README.md#access).
 
 ```bash
-export NOMOS_MCP_LIVE_URL=http://127.0.0.1:9900/mcp
+export NOMOS_MCP_LIVE_URL=http://mcp.nomos.local/mcp
 export NOMOS_GRPC_SMOKE_ADDR=127.0.0.1:9904
 export NOMOS_EXECUTOR_URL=http://127.0.0.1:9907
 export NOMOS_AGENT_ID="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.NOMOS_AGENT_ID}' | base64 -d)"
 export NOMOS_AUTH_TOKEN="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.NOMOS_AUTH_TOKEN}' | base64 -d)"
+export MONITOR_MCP_PROXY_TOKEN="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.MONITOR_MCP_PROXY_TOKEN}' | base64 -d)"
 test -n "$NOMOS_AGENT_ID"
 test -n "$NOMOS_AUTH_TOKEN"
 ```
