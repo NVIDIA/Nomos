@@ -4,6 +4,7 @@
 """Transport-neutral Nomos council service."""
 
 import asyncio
+import functools
 import logging
 import os
 import time
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 
 import anyio
+from pydantic import BaseModel
 
 from nomos.auth.authenticator import AgentAuthenticator, AgentIdentity
 from nomos.auth.permissions import PermissionScope, categorize_intent
@@ -117,11 +119,7 @@ from nomos.service.schemas import (
     WritStatusInput,
     WritStatusOutput,
 )
-from nomos.service.telemetry import (
-    DECISION_TELEMETRY_SCOPE,
-    CouncilTelemetryPublisher,
-    decision_telemetry,
-)
+from nomos.service.telemetry import CouncilTelemetryPublisher
 from nomos.service.workflow_runtime import WorkflowRuntime, drain
 from nomos.store.base import DurableStore
 from nomos.store.postgres_store import PostgresStore
@@ -209,6 +207,130 @@ def _stage(
 
 
 # ── Council Service (holds state, used by NAT functions) ────────────────
+
+
+_TELEMETRY_LABEL_MAX = 96
+_DecisionMethod = TypeVar(
+    "_DecisionMethod", bound=Callable[..., Awaitable[AuthorizeOutput | ProposeIntentOutput]]
+)
+
+# Holds the telemetry record of the request in flight, so the facts of the reply
+# (who asked, how the council voted, why it refused) are published with its timing.
+_DECISION_TELEMETRY_SCOPE: ContextVar[dict[str, Any] | None] = ContextVar(
+    "council_telemetry_scope", default=None
+)
+
+
+def _decision_telemetry(method: _DecisionMethod) -> _DecisionMethod:
+    """Publish one telemetry record per request, completed from its reply."""
+
+    @functools.wraps(method)
+    async def wrapper(
+        self: "CouncilService",
+        input_data: AuthorizeInput | ProposeIntentInput,
+        *args: Any,
+        **kwargs: Any,
+    ) -> AuthorizeOutput | ProposeIntentOutput:
+        scope: dict[str, Any] = {}
+        token = _DECISION_TELEMETRY_SCOPE.set(scope)
+        result = None
+        try:
+            result = await method(self, input_data, *args, **kwargs)
+            return result
+        except Exception:
+            try:
+                payload = scope.get("payload")
+                if payload is None:
+                    self._publish_latency(
+                        tool=f"council_{method.__name__}",
+                        intent_id="",
+                        outcome="error",
+                        stages={},
+                        actors=[],
+                        error_class="upstream",
+                    )
+                else:
+                    payload["outcome"] = "error"
+                    payload["error_class"] = "upstream"
+            except Exception:  # telemetry must never replace the original exception
+                logger.debug("council telemetry error record skipped", exc_info=True)
+            raise
+        finally:
+            _DECISION_TELEMETRY_SCOPE.reset(token)
+            payload = scope.get("payload")
+            if payload is not None:
+                try:
+                    _complete_telemetry(payload, scope, input_data, result)
+                except Exception:  # telemetry must never fail a decision
+                    logger.debug("council telemetry facts skipped", exc_info=True)
+                if self.auth_required and not scope.get("agent_id"):
+                    payload["pre_auth_refusal"] = True
+                self._telemetry.publish_later(payload)
+
+    # The wrapper forwards the original arguments and returns the method's result unchanged.
+    return cast(_DecisionMethod, wrapper)
+
+
+class _DecisionTelemetry(BaseModel):
+    """Decision facts published across the council-to-monitor boundary."""
+
+    risk_level: str
+    threshold: str
+    approval_votes: int
+    denial_votes: int
+    abstain_votes: int
+    changed_votes: int
+    debate_rounds: int
+    code_review: str
+    missing_permissions: list[str]
+    guidance_count: int
+    writ_id: str
+
+
+def _complete_telemetry(
+    payload: dict[str, Any],
+    scope: dict[str, Any],
+    input_data: AuthorizeInput | ProposeIntentInput,
+    result: AuthorizeOutput | ProposeIntentOutput | None,
+) -> None:
+    authenticated = scope.get("agent_id")
+    agent_id = authenticated or input_data.agent_id or ""
+    payload["agent_id"] = str(agent_id)[:_TELEMETRY_LABEL_MAX]
+    payload["agent_authenticated"] = bool(authenticated)
+    if result is None:
+        return
+    # The public wrapper can withhold an approved writ if it expires
+    # while the final workflow snapshots are flushed.
+    if isinstance(result, AuthorizeOutput) and result.status == "error":
+        payload["outcome"] = "error"
+    votes = {"approve": 0, "deny": 0, "abstain": 0}
+    changed = 0
+    for vote in result.council_members:
+        decision = vote.decision.lower()
+        votes[decision if decision in ("approve", "deny") else "abstain"] += 1
+        changed += bool(vote.changed_vote)
+    missing = list(getattr(result, "missing_permissions", []))
+    payload["decision"] = _DecisionTelemetry(
+        risk_level=result.chairman.risk_level if result.chairman else "",
+        threshold=result.chairman.threshold if result.chairman else "",
+        approval_votes=votes["approve"],
+        denial_votes=votes["deny"],
+        abstain_votes=votes["abstain"],
+        changed_votes=changed,
+        debate_rounds=result.debate_rounds,
+        code_review=result.code_review.decision.lower() if result.code_review else "",
+        missing_permissions=missing,
+        guidance_count=len(getattr(result, "guidance", [])),
+        writ_id=getattr(result, "writ_id", ""),
+    ).model_dump()
+    if not payload["error_class"]:
+        outcome = payload["outcome"]
+        if missing:
+            payload["error_class"] = "permission"
+        elif outcome == "denied":
+            payload["error_class"] = "council"
+        elif outcome == "error":
+            payload["error_class"] = "upstream"
 
 
 def build_denial_guidance(votes: list[MemberVote]) -> list[str]:
@@ -791,7 +913,7 @@ class CouncilService:
             return None, "Authentication service unavailable (fail-closed: require_auth is enabled)"
 
         identity = await self._authenticate(auth_token)
-        scope = DECISION_TELEMETRY_SCOPE.get()
+        scope = _DECISION_TELEMETRY_SCOPE.get()
         if scope is not None and identity is not None:
             scope["agent_id"] = identity.agent_id
         if self.auth_required and identity is None:
@@ -2412,7 +2534,7 @@ class CouncilService:
             payload["stage_intervals"] = stage_intervals
         if timing_model is not None:
             payload["timing_model"] = timing_model
-        scope = DECISION_TELEMETRY_SCOPE.get()
+        scope = _DECISION_TELEMETRY_SCOPE.get()
         if scope is None:
             self._telemetry.publish_later(payload)
         else:
@@ -2608,7 +2730,7 @@ class CouncilService:
         except Exception as e:
             return PublicKeyOutput(error=str(e))
 
-    @decision_telemetry
+    @_decision_telemetry
     async def propose_intent(
         self,
         input_data: ProposeIntentInput,
@@ -2619,7 +2741,7 @@ class CouncilService:
             self._propose_intent(input_data, enable_debate, max_debate_rounds), "propose"
         )
 
-    @decision_telemetry
+    @_decision_telemetry
     async def authorize(
         self,
         input_data: AuthorizeInput,
