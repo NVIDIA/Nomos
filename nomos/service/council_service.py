@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
@@ -36,11 +37,17 @@ from nomos.crypto.signer_provider import (
     VaultTransitSigner,
 )
 from nomos.level_0.crypto import ContentHasher, Signer
+from nomos.level_0.tool_catalog import (
+    AsyncToolCatalogResolver,
+    ToolCatalogError,
+    ToolCatalogUnavailableError,
+)
 from nomos.level_0.types import (
     AgentRole,
     AttestationVector,
     CouncilMember,
     Intent,
+    ToolCallRequest,
 )
 from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_0.types.writ import VoteSummary
@@ -278,6 +285,9 @@ class CouncilService:
         if settings.llm_fallbacks:
             validate_council_deployment_preflight(settings)
         self._settings = settings
+        # A held service keeps one operator revision even after registry reload.
+        self._tools = deepcopy(settings.tools)
+        self._tool_catalog_resolver = AsyncToolCatalogResolver()
         self._limiter_pool = limiter_pool if limiter_pool is not None else LimiterPool()
         self._on_authorize_output = on_authorize_output
         self._limiters: list[EndpointLimiter] = []
@@ -2758,6 +2768,21 @@ class CouncilService:
 
         try:
             intent = Intent.create(**intent_kwargs)
+            intent._trusted_tool_context = await self._tool_catalog_resolver.resolve(
+                council_id=self.council_id,
+                tools=self._tools,
+            )
+            intent.trusted_tool_context_for_review()
+        except ToolCatalogUnavailableError as e:
+            _stage(stages, tool, "intent_build", stage_start)
+            _stage(stages, tool, "total", total_start)
+            return ProposeIntentOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                success=False,
+                error=f"Tool catalog unavailable: {e}",
+                retryable=True,
+            )
         except Exception as e:
             _stage(stages, tool, "intent_build", stage_start)
             _stage(stages, tool, "total", total_start)
@@ -3665,7 +3690,23 @@ class CouncilService:
                 status="error",
                 error=metadata_error,
             )
-        input_data = input_data.model_copy(update={"council_id": effective_council_id})
+        try:
+            tool_call = (
+                ToolCallRequest.model_validate(input_data.tool_call.model_dump(mode="python"))
+                if input_data.tool_call is not None
+                else None
+            )
+        except (ValueError, TypeError, RecursionError):
+            _stage(stages, tool, "total", total_start)
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                error="Invalid tool call: malformed structured request",
+            )
+        input_data = input_data.model_copy(
+            update={"council_id": effective_council_id, "tool_call": tool_call}
+        )
         try:
             agent_identity, auth_error = await self._resolve_pre_intent_agent(
                 input_data.agent_id,
@@ -3774,7 +3815,7 @@ class CouncilService:
             if input_data.tool_call is not None:
                 # Keep exact business arguments in process only for this
                 # review; the durable Intent and writ use the derived digest.
-                intent._tool_review_material = input_data.tool_call
+                intent._tool_review_material = tool_call
                 intent._trusted_runtime_context = trusted_runtime
             elif not input_data.description:
                 intent._shell_description_generated = True
@@ -3791,12 +3832,12 @@ class CouncilService:
 
         # 3. Categorize intent → required permissions
         required_perms = categorize_intent(intent)
-        _stage(stages, tool, "intent_build", stage_start, intent_id=intent.intent_id)
         if agent_identity:
             missing_permissions = sorted(
                 p.value for p in required_perms if p.value not in agent_permissions
             )
             if missing_permissions:
+                _stage(stages, tool, "intent_build", stage_start, intent_id=intent.intent_id)
                 if input_data.policy_only:
                     # Record the authenticated refusal without inventing an OPA
                     # verdict: permission checks stop inspection before policy runs.
@@ -3827,6 +3868,46 @@ class CouncilService:
                     error="Insufficient permissions",
                     missing_permissions=missing_permissions,
                 )
+
+        # Check permissions before consulting the catalog or validating arguments.
+        try:
+            intent._trusted_tool_context = await self._tool_catalog_resolver.resolve(
+                council_id=self.council_id,
+                tools=self._tools,
+                tool_call=tool_call,
+            )
+            intent.trusted_tool_context_for_review()
+        except ToolCatalogUnavailableError as e:
+            # Out of time or capacity, not an invalid call: the same request may succeed.
+            _stage(stages, tool, "intent_build", stage_start)
+            _stage(stages, tool, "total", total_start)
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                error=f"Tool catalog unavailable: {e}",
+                retryable=True,
+            )
+        except ToolCatalogError as e:
+            _stage(stages, tool, "intent_build", stage_start)
+            _stage(stages, tool, "total", total_start)
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                error=f"Invalid tool call: {e}",
+            )
+        except Exception as e:
+            _stage(stages, tool, "intent_build", stage_start)
+            _stage(stages, tool, "total", total_start)
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                error=f"Invalid intent: {e}",
+                decision_id="",
+            )
+        _stage(stages, tool, "intent_build", stage_start, intent_id=intent.intent_id)
 
         stage_start = time.perf_counter()
         opa_decision = await self._evaluate_opa_filter(

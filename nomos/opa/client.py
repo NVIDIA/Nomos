@@ -483,7 +483,7 @@ def build_intent_filter_input(
             tool_input["shell_analysis"] = analyze_shell_command(
                 tool_input["tool_arguments"].get(command_key)
             )
-    return {
+    input_doc: dict[str, Any] = {
         "request": {
             "type": request_type,
             "authenticated": authenticated,
@@ -559,6 +559,13 @@ def build_intent_filter_input(
             ],
         },
     }
+
+    context = intent.trusted_tool_context_for_review()
+    if context is not None:
+        trusted = context.to_public_dict()
+        input_doc["council"]["tools"] = trusted["tools"]
+        input_doc["intent"]["tool_definition"] = trusted["matched_tool"]
+    return input_doc
 
 
 def _string_list(value: Any) -> list[str]:
