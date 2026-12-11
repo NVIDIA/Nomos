@@ -17,7 +17,9 @@ from typing import Any
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from .attestation import AttestationVector
+from .opa_evaluation import OPAEvaluationSummary
 from .packaged_file import PackagedFile
+from .runtime_context import ToolRuntimeContext
 from .tool_call import ToolCallOperation, ToolCallRequest
 
 INTENT_DESCRIPTION_MAX_LENGTH = 16000
@@ -161,6 +163,21 @@ class Intent(BaseModel):
     # Exact business arguments are needed only while the Council reviews this
     # request. The durable Intent and signed writ carry the derived operation.
     _tool_review_material: ToolCallRequest | None = PrivateAttr(default=None)
+    # Council sets this after validating a report from an authenticated account
+    # with runtime_context:attest. The field keeps host paths out of ordinary
+    # Intent metadata. A structured Writ binds the report as a condition that
+    # the worker checks before dispatch.
+    _trusted_runtime_context: ToolRuntimeContext | None = PrivateAttr(default=None)
+    # Shell authorization records fallback provenance for Council prompt rendering.
+    _shell_description_generated: bool = PrivateAttr(default=False)
+    # Recorded only after the OPA stage returns. Retain diagnostics with this
+    # request for response/audit consistency, including cancellation cleanup;
+    # never serialize them as agent-supplied Intent or signed authority fields.
+    _opa_evaluation: OPAEvaluationSummary | None = PrivateAttr(default=None)
+    # Council derives this from the exact shell analysis sent to OPA. None
+    # means no analysis was available; False means it was incomplete. This is
+    # a routing condition, never an agent assertion or an execution grant.
+    _opa_shell_analysis_complete: bool | None = PrivateAttr(default=None)
     # Set only by the council service from its own system one call. The chairman and the
     # read-only fast path read it here, never from agent-reachable fields.
     _attestation: AttestationVector | None = PrivateAttr(default=None)
@@ -174,7 +191,7 @@ class Intent(BaseModel):
         pattern=r"^[a-zA-Z0-9_-]*$",
         description="ID of the council selected to review this intent",
     )
-    # Internal only — no longer supplied by agents in NAT inputs. Kept on the
+    # Internal only — no longer supplied by agents in tool inputs. Kept on the
     # stored Intent for legacy call sites (ledger entries, pattern-matchers
     # that fall back when there's no command). The Chairman will eventually
     # derive required permissions via RBAC lookup instead of reading this.

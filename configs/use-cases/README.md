@@ -16,18 +16,10 @@ prior conversation in `context`, separately from tool/document observations in
 [task-support and trust guide](../../docs/guides/causal-attribution-review.md)
 for examples, routing, prerequisites, and verification limits.
 
-Select the configuration explicitly from the repository root. The existing
-standalone runner provides an interactive `propose_intent` session:
+From the repository root, start the Council MCP server with the chat-agent catalog.
 
 ```sh
-uv run python -m nomos.nat.run --config configs/use-cases/chat-agent/council.yaml
-```
-
-For the existing NAT MCP service, select the profile's catalog through the
-workflow's environment substitution:
-
-```sh
-COUNCIL_CATALOG_PATH=configs/use-cases/chat-agent/council.yaml uv run --extra nat nat mcp serve --config_file configs/council_nat_workflow.yaml
+uv run python -m nomos.mcp_server --config configs/use-cases/chat-agent/council.yaml
 ```
 
 The chat application selects `council_id: "council-chat-agent"`. For explicit
@@ -39,8 +31,7 @@ ids fail through existing routing.
 Provision provider credentials for all environment variables referenced by the
 loader, an authenticated agent with membership in this council, Redis
 credentials and account-integrity key, OPA availability, and writable configured
-key/ledger locations. The MCP command also requires the optional NAT
-dependencies. This profile inherits the base deployment paths and service
+key/ledger locations. This profile inherits the base deployment paths and service
 addresses, so run it in a suitably provisioned environment. Keep the existing
 permission, authentication, and evidence gates enabled.
 

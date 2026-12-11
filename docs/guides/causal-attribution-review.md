@@ -24,33 +24,23 @@ new runtime stage, schema field, policy, model mapping, or voting mechanism.
 
 ## Select the profile
 
-From the repository root, the existing standalone interactive `propose_intent`
-runner accepts the profile directly:
+Start the Council MCP server from the repository root with the chat-agent catalog.
 
 ```sh
-uv run python -m nomos.nat.run --config configs/use-cases/chat-agent/council.yaml
-```
-
-For the existing NAT MCP workflow, use its `COUNCIL_CATALOG_PATH` substitution;
-the profile is a one-council catalog that inherits `configs/council.yaml`:
-
-```sh
-COUNCIL_CATALOG_PATH=configs/use-cases/chat-agent/council.yaml uv run --extra nat nat mcp serve --config_file configs/council_nat_workflow.yaml
+uv run python -m nomos.mcp_server --config configs/use-cases/chat-agent/council.yaml
 ```
 
 The application sends `council_id: "council-chat-agent"`. For explicit MCP
 selection, use `council_v2_propose_intent` and `council_v2_authorize` with
 `api_version: "v2"` and that id. An id alone does not load an absent profile;
 unknown or disabled ids fail through existing routing. A dedicated process uses
-its explicitly loaded single profile as its process default. The standalone
-command is an interactive runner; the second command serves MCP.
+its explicitly loaded single profile as its process default.
 
-Both commands need the normal provisioned deployment environment: credentials for
+Provision the deployment environment with credentials for
 all provider variables referenced by the loader, an authenticated agent with
 membership in this distinct council and required permissions, Redis credentials
 and account-integrity key, available OPA, and writable configured key/ledger
-locations. The MCP command additionally needs optional NAT dependencies. The
-profile inherits the base service addresses and runtime paths; provision these
+locations. The profile inherits the base service addresses and runtime paths; provision these
 without disabling existing gates or editing checked-in runtime settings to make
 an example run. See the [use-case index](../../configs/use-cases/README.md).
 

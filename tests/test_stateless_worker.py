@@ -1,113 +1,177 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the stateless MCP front-end worker (nomos/nat/stateless_worker.py)."""
+"""Tests for stateless HTTP transport and sink cleanup in nomos.mcp_server.app."""
+
+from __future__ import annotations
 
 import asyncio
-import importlib.util
-from types import SimpleNamespace
+from contextlib import asynccontextmanager
 
+import anyio
+import httpx
 import pytest
-from mcp.server.fastmcp import FastMCP
+import yaml
 
-# Skip only when nvidia-nat[mcp] is absent (find_spec locates without importing),
-# so a present-but-broken install still fails at the real import below rather
-# than silently skipping like importorskip would.
-_NAT_MCP_WORKER = "nat.plugins.mcp.server.front_end_plugin_worker"
-_NAT_MCP_PARENTS = {
-    "nat",
-    "nat.plugins",
-    "nat.plugins.mcp",
-    "nat.plugins.mcp.server",
-}
-try:
-    _has_nat_mcp = importlib.util.find_spec(_NAT_MCP_WORKER) is not None
-except ModuleNotFoundError as exc:
-    # find_spec imports parents; only expected path misses mean "not installed".
-    if exc.name in _NAT_MCP_PARENTS or exc.name == _NAT_MCP_WORKER:
-        _has_nat_mcp = False
-    else:
-        raise
+from nomos.mcp_server import app as mcp_app
+from nomos.mcp_server import delivery_trace
+from nomos.mcp_server.delivery_trace import DeliverySink
+from nomos.service import registry as service_registry
 
-if not _has_nat_mcp:
-    pytest.skip("nvidia-nat[mcp] not installed", allow_module_level=True)
 
-from nomos.nat.stateless_worker import MCPFrontEndPluginWorker, StatelessMCPWorker  # noqa: E402
+def _write_catalog(tmp_path) -> str:
+    path = tmp_path / "catalog.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "shared": {
+                    "require_auth": False,
+                    "require_council_membership": True,
+                    "llm_backends": {},
+                    "members": [],
+                    "opa": {"enabled": False},
+                    "council_key_path": "",
+                    "ledger_path": "",
+                    "redis": {"host": ""},
+                    "storage": {"mode": "redis"},
+                },
+                "councils": {"council-a": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+@asynccontextmanager
+async def _run_asgi_lifespan(app):
+    startup_complete = anyio.Event()
+    shutdown_trigger = anyio.Event()
+    startup_error: BaseException | None = None
+
+    async def receive():
+        if not startup_complete.is_set():
+            return {"type": "lifespan.startup"}
+        await shutdown_trigger.wait()
+        return {"type": "lifespan.shutdown"}
+
+    async def send(message):
+        nonlocal startup_error
+        msg_type = message["type"]
+        if msg_type == "lifespan.startup.complete":
+            startup_complete.set()
+        elif msg_type == "lifespan.startup.failed":
+            startup_error = RuntimeError(message.get("message", "lifespan startup failed"))
+            startup_complete.set()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(app, {"type": "lifespan"}, receive, send)
+        await startup_complete.wait()
+        if startup_error is not None:
+            raise startup_error
+        try:
+            yield
+        finally:
+            shutdown_trigger.set()
 
 
 @pytest.mark.asyncio
-async def test_stateless_worker_enables_stateless_http(monkeypatch):
-    """The worker flips the FastMCP transport to stateless so any council
-    replica can serve any request (horizontal scale-out, no session affinity)."""
+async def test_mcp_server_enables_stateless_http(monkeypatch, tmp_path) -> None:
+    """The server configures StreamableHTTPSessionManager in stateless SSE mode so any
+    council replica can serve any request (horizontal scale-out, no session affinity)."""
+    monkeypatch.setattr(service_registry, "_registries", {})
+    monkeypatch.delenv("NOMOS_DELIVERY_TRACE", raising=False)
+    catalog = _write_catalog(tmp_path)
 
-    async def fake_base_create(self):
-        return FastMCP(name="test-council")
-
-    # super().create_mcp_server() resolves to the base worker; stub it so we
-    # don't need a full NAT config to build the FastMCP instance.
-    monkeypatch.setattr(MCPFrontEndPluginWorker, "create_mcp_server", fake_base_create)
-
-    worker = StatelessMCPWorker.__new__(StatelessMCPWorker)  # __init__ needs full NAT config
-    mcp = await worker.create_mcp_server()
-
-    assert mcp.settings.stateless_http is True
+    _, session_manager = mcp_app.create_mcp_server(catalog, host="127.0.0.1")
+    assert session_manager.stateless is True
     # Left False so responses stay SSE and the monitor's stream parsing is unaffected.
-    assert mcp.settings.json_response is False
+    assert session_manager.json_response is False
 
-    # The flag actually drives a stateless session manager (no per-pod session state).
-    mcp.streamable_http_app()
-    assert mcp.session_manager.stateless is True
+    app = mcp_app.create_asgi_app(catalog, host="127.0.0.1", port=9901)
+    async with _run_asgi_lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:9901") as http:
+            init_resp = await http.post(
+                "/mcp",
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "2025-03-26",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "stateless-test", "version": "1.0"},
+                    },
+                },
+            )
+            assert init_resp.status_code == 200
+            assert init_resp.headers["content-type"].startswith("text/event-stream")
+            assert "mcp-session-id" not in {k.lower() for k in init_resp.headers}
+
+            # Subsequent calls work without any session ID header.
+            list_resp = await http.post(
+                "/mcp",
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "2025-03-26",
+                },
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            )
+            assert list_resp.status_code == 200
+            assert "council_authorize" in list_resp.text
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
-async def test_delivery_sink_closed_when_route_registration_fails(monkeypatch, tmp_path, failure):
-    from nomos.nat.delivery_trace import DeliverySink
-
+async def test_delivery_sink_closed_when_handler_registration_fails(
+    monkeypatch, tmp_path, failure
+) -> None:
     expected = failure("controlled route failure")
 
-    async def bad_routes(self, mcp, builder):
+    def bad_handlers(*args, **kwargs):
         raise expected
 
-    monkeypatch.setattr(MCPFrontEndPluginWorker, "add_routes", bad_routes)
-    worker = StatelessMCPWorker.__new__(StatelessMCPWorker)
+    monkeypatch.setattr(mcp_app, "register_server_handlers", bad_handlers)
     sink = DeliverySink(str(tmp_path))
-    worker._delivery_sink = sink
     with pytest.raises(failure) as caught:
-        await worker.add_routes(None, None)
+        mcp_app.create_asgi_app(_write_catalog(tmp_path), host="127.0.0.1", delivery_sink=sink)
     assert caught.value is expected
     assert sink.closed.is_set() and not sink.thread.is_alive() and sink.file.closed
-    assert worker._delivery_sink is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("where", ["factory", "middleware"])
-async def test_delivery_sink_closed_before_lifespan_factory_failure(monkeypatch, tmp_path, where):
+async def test_delivery_sink_closed_before_lifespan_factory_failure(
+    monkeypatch, tmp_path, where
+) -> None:
     expected = RuntimeError("controlled app setup failure")
+    created: list[DeliverySink | None] = []
+    real_configured = delivery_trace.configured_sink
 
-    class App:
-        def add_middleware(self, *args, **kwargs):
-            raise expected
+    def capture_sink():
+        sink = real_configured()
+        created.append(sink)
+        return sink
 
-    class MCP:
-        settings = SimpleNamespace(stateless_http=False)
+    def fail(*args, **kwargs):
+        raise expected
 
-        def streamable_http_app(self):
-            if where == "factory":
-                raise expected
-            return App()
-
-    async def create(self):
-        return MCP()
-
-    monkeypatch.setattr(MCPFrontEndPluginWorker, "create_mcp_server", create)
+    target = "create_mcp_server" if where == "factory" else "BodySizeLimitMiddleware"
+    monkeypatch.setattr(mcp_app, "configured_sink", capture_sink)
+    monkeypatch.setattr(mcp_app, target, fail)
     monkeypatch.setenv("NOMOS_DELIVERY_TRACE", "1")
     monkeypatch.setenv("NOMOS_DELIVERY_TRACE_DIRECTORY", str(tmp_path))
-    worker = StatelessMCPWorker.__new__(StatelessMCPWorker)
-    mcp = await worker.create_mcp_server()
-    sink = worker._delivery_sink
+
     with pytest.raises(RuntimeError) as caught:
-        mcp.streamable_http_app()
+        mcp_app.create_asgi_app(_write_catalog(tmp_path), host="127.0.0.1")
     assert caught.value is expected
+    assert len(created) == 1
+    sink = created[0]
+    assert sink is not None
     assert sink.closed.is_set() and not sink.thread.is_alive() and sink.file.closed
-    assert worker._delivery_sink is None

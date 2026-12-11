@@ -23,9 +23,10 @@ from nomos.llm.council_agent import (
     _EmptyReasoningError,
     _parse_evaluation,
 )
-from nomos.nat import functions
-from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
 from nomos.opa.client import OPAHttpClient
+from nomos.service import council_service
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 from trusted_executor_contract import ExecutionResult, WritOfExecution
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -317,7 +318,7 @@ def make_service(monkeypatch, tmp_path, template, case, *, baseline=False, execu
     responses.append({"decision": "deny", "reasoning": "Unexpected code review call."})
     backends = [RecordingBackend(response) for response in responses]
     pending = iter(backends)
-    monkeypatch.setattr(functions, "create_backend", lambda *_a, **_k: next(pending))
+    monkeypatch.setattr(council_service, "create_backend", lambda *_a, **_k: next(pending))
 
     # Stub OPA HTTP response, retaining the real transport parsing and filter integration.
     async def allow_policy(_client, _input_doc):

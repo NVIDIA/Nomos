@@ -10,9 +10,7 @@
 # so changes there reach this profile.
 #
 # Select explicitly from the repository root (see configs/use-cases/README.md):
-#   uv run python -m nomos.nat.run --config configs/use-cases/chat-agent/council.yaml
-#   COUNCIL_CATALOG_PATH=configs/use-cases/chat-agent/council.yaml \
-#     uv run --extra nat nat mcp serve --config_file configs/council_nat_workflow.yaml
+#   uv run python -m nomos.mcp_server --config configs/use-cases/chat-agent/council.yaml
 # This profile is not enrolled in the default catalog or deployment.
 # ─────────────────────────────────────────────────────────────
 
