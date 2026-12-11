@@ -5,7 +5,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import os
 import re
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from textwrap import indent
 from typing import Any
 
 import pytest
@@ -143,6 +150,91 @@ def test_settings_from_env_reads_sentinel_topology(monkeypatch: pytest.MonkeyPat
     assert settings.redis_sentinel_service_name == "nomos-master"
     assert settings.redis_sentinel_nodes == ("sentinel-a:26379", "sentinel-b:26379")
     assert settings.redis_password == "redis-test"  # pragma: allowlist secret
+
+
+def test_standalone_signup_advertises_the_council_gateway(monkeypatch):
+    monkeypatch.delenv("NOMOS_SIGNUP_COUNCIL_ENDPOINT", raising=False)
+    assert server.settings_from_env().council_endpoint == "http://localhost:9900/mcp"
+
+
+def test_generated_signup_example_initializes_through_an_authenticated_gateway():
+    gateway_credential = "fixture-gateway-credential"
+    agent_credential = "fixture-agent-credential"
+    calls = []
+
+    class Gateway(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            authorization = self.headers.get("Authorization")
+            calls.append((body, authorization))
+            if authorization != f"Bearer {gateway_credential}":
+                self.send_error(401)
+                return
+            if body["method"] == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            if body["method"] == "initialize":
+                result = {
+                    "protocolVersion": body["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fixture-gateway", "version": "1"},
+                }
+            elif body["method"] == "tools/list":
+                result = {
+                    "tools": [{"name": "council_authorize", "inputSchema": {"type": "object"}}]
+                }
+            else:
+                assert body["method"] == "tools/call"
+                result = {"content": [{"type": "text", "text": '{"status":"denied"}'}]}
+            response = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        def log_message(self, *_args):
+            pass
+
+    gateway = HTTPServer(("127.0.0.1", 0), Gateway)
+    thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    thread.start()
+    try:
+        settings = make_settings(council_endpoint=f"http://127.0.0.1:{gateway.server_port}/mcp")
+        result = TestClient(server.create_app(settings)).post(
+            "/api/skill", json={"agent_id": "reader", "mode": "mcp"}, headers=admin_auth()
+        )
+        assert result.status_code == 200
+        assert gateway_credential not in result.text and agent_credential not in result.text
+        code = re.search(r"```python\n(.*?)```", result.text, re.S)
+        assert code is not None
+        process = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import asyncio\nasync def run():\n"
+                + indent(code[1], "    ")
+                + "\nasyncio.run(run())\n",
+            ],
+            env={
+                **os.environ,
+                "MONITOR_MCP_PROXY_TOKEN": gateway_credential,
+                "NOMOS_AUTH_TOKEN": agent_credential,
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert process.returncode == 0, process.stderr
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        thread.join(timeout=5)
+    assert calls[0][0]["method"] == "initialize"
+    assert all(authorization == f"Bearer {gateway_credential}" for _, authorization in calls)
+    (tool_call,) = [body for body, _ in calls if body["method"] == "tools/call"]
+    assert tool_call["params"]["arguments"]["auth_token"] == agent_credential
 
 
 def admin_auth() -> dict[str, str]:

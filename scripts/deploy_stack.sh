@@ -75,6 +75,8 @@ KIND_PORT_FORWARD_ADDRESS="${KIND_PORT_FORWARD_ADDRESS:-127.0.0.1}"
 KIND_PORT_FORWARD_DIR="${KIND_PORT_FORWARD_DIR:-${TMPDIR:-/tmp}/nomos-kind-$KIND_CLUSTER_NAME-port-forwards}"
 KIND_PORT_FORWARD_TIMEOUT_SECONDS="${KIND_PORT_FORWARD_TIMEOUT_SECONDS:-20}"
 KIND_PORT_FORWARD_GATEWAY="${KIND_PORT_FORWARD_GATEWAY:-1}"
+KIND_COUNCIL_FORWARD=""
+KIND_COUNCIL_MTLS=0
 KIND_PORT_FORWARD_MONITOR="${KIND_PORT_FORWARD_MONITOR:-1}"
 KIND_PORT_FORWARD_GRPC="${KIND_PORT_FORWARD_GRPC:-1}"
 KIND_PORT_FORWARD_AGENT_SIGNUP="${KIND_PORT_FORWARD_AGENT_SIGNUP:-1}"
@@ -172,7 +174,7 @@ Common environment knobs:
   KIND_CREATE_CLUSTER=1               Create Kind cluster when missing.
   KIND_USE_EXISTING_SECRET_ONLY=1     Use pre-created Kind Secret; do not write deploy/.env.
   KIND_PORT_FORWARD=1                 Start Kind port-forwards.
-  KIND_PORT_FORWARD_GATEWAY=1         Forward the Council Gateway on COUNCIL_GATEWAY_PORT (9900).
+  KIND_PORT_FORWARD_GATEWAY=1         Forward Council MCP on COUNCIL_GATEWAY_PORT (9900).
   VALIDATION_IDENTITY=1               Provision or reuse a dedicated readonly validation identity.
   AGENT_FORCE_ROTATE=1                Deliberately rotate the selected identity's token.
   EXECUTOR_PROFILE=executor-openshell Executor profile to deploy.
@@ -844,7 +846,29 @@ kind_listener_url() {
   fi
 }
 
+load_kind_council_forward() {
+  KIND_COUNCIL_FORWARD=""
+  KIND_COUNCIL_MTLS=0
+  is_true "$KIND_PORT_FORWARD_GATEWAY" || return 0
+
+  local gateway target
+  gateway="$(kubectl_kind -n "$KIND_NAMESPACE" get service "$HELM_RELEASE-council-gateway" --ignore-not-found -o name)" || die "Could not check for the deployed Council Gateway Service"
+  if [[ -n "$gateway" ]]; then
+    KIND_COUNCIL_FORWARD=council-gateway
+    return
+  fi
+
+  target="$(kubectl_kind -n "$KIND_NAMESPACE" get service "$HELM_RELEASE-council" -o 'jsonpath={.spec.ports[?(@.name=="mcp")].targetPort}')" || die "Could not read the deployed Council MCP Service"
+  case "$target" in
+    mtls) KIND_COUNCIL_MTLS=1 ;;
+    mcp) ;;
+    *) die "The deployed Council Service has an unexpected MCP target port: $target" ;;
+  esac
+  KIND_COUNCIL_FORWARD=council
+}
+
 load_kind_mtls_settings() {
+  load_kind_council_forward
   local service settings
   if is_true "$KIND_PORT_FORWARD_MONITOR"; then
     service="$HELM_RELEASE-monitor"
@@ -853,7 +877,7 @@ load_kind_mtls_settings() {
   elif is_true "$KIND_PORT_FORWARD_AGENT_SIGNUP"; then
     service="$HELM_RELEASE-agent-signup"
   else
-    return
+    return 0
   fi
   settings="$(kubectl_kind -n "$KIND_NAMESPACE" get deployment "$service" -o 'jsonpath={.spec.template.spec.volumes[?(@.name=="nomos-mtls")].projected.sources[*].secret.name}')" || die "Could not read deployed Kind TLS settings for $service"
   if [[ -n "$settings" ]]; then
@@ -880,18 +904,34 @@ write_kind_secret_fields() {
 
 kind_port_forward_specs() {
   local gateway_port monitor_port grpc_port agent_signup_port demo_port executor_port
-  local signup_url signup_health
+  local signup_url signup_health council_service council_url council_health
   gateway_port="$(current_or_default COUNCIL_GATEWAY_PORT 9900)"
   monitor_port="${KIND_FORWARD_MONITOR_PORT:-$(current_or_default MONITOR_PORT 9901)}"
   grpc_port="${KIND_FORWARD_GRPC_PORT:-$(current_or_default COUNCIL_GRPC_PORT 9904)}"
   agent_signup_port="${KIND_FORWARD_AGENT_SIGNUP_PORT:-$(current_or_default AGENT_SIGNUP_PORT 9905)}"
   demo_port="${KIND_FORWARD_DEMO_PORT:-$(current_or_default DEMO_PORT 8000)}"
   executor_port="${KIND_FORWARD_EXECUTOR_PORT:-$(current_or_default EXECUTOR_OPENSHELL_PORT 9907)}"
-  if is_true "$KIND_PORT_FORWARD_GATEWAY"; then
+  if [[ "$KIND_COUNCIL_FORWARD" == council-gateway ]]; then
     printf 'council-gateway\t%s-council-gateway\t%s\thttp\t%s\t%s\n' \
       "$HELM_RELEASE" "$gateway_port" \
       "$(kind_localhost_url http "$gateway_port" /mcp)" \
       "$(kind_localhost_url http "$gateway_port" /healthz)"
+  elif [[ "$KIND_COUNCIL_FORWARD" == council ]]; then
+    council_service="$HELM_RELEASE-council"
+    if is_true "$KIND_COUNCIL_MTLS"; then
+      council_url="https://$council_service:$gateway_port/mcp"
+      if [[ -n "$KIND_MTLS_CLIENT_SECRET" ]]; then
+        council_health="https://$council_service:$gateway_port/debug/tools/list"
+      else
+        # Verify the forward without borrowing the Council server's certificate.
+        council_health="tcp://127.0.0.1:$gateway_port"
+      fi
+    else
+      council_url="$(kind_localhost_url http "$gateway_port" /mcp)"
+      council_health="$(kind_localhost_url http "$gateway_port" /debug/tools/list)"
+    fi
+    printf 'council\t%s\t%s\tmcp\t%s\t%s\n' \
+      "$council_service" "$gateway_port" "$council_url" "$council_health"
   fi
   if is_true "$KIND_PORT_FORWARD_MONITOR"; then
     printf 'monitor\t%s-monitor\t%s\t9901\t%s\t%s\n' \
@@ -1015,7 +1055,7 @@ verify_kind_port_forwards() (
   fi
 
   local tls_dir=""
-  if is_true "$KIND_MTLS_ENABLED" && { is_true "$KIND_PORT_FORWARD_MONITOR" || is_true "$KIND_PORT_FORWARD_EXECUTOR" || is_true "$KIND_PORT_FORWARD_AGENT_SIGNUP"; }; then
+  if [[ -n "$KIND_MTLS_CLIENT_SECRET" ]]; then
     tls_dir="$(mktemp -d)"
     chmod 700 "$tls_dir"
     umask 077
@@ -1039,7 +1079,7 @@ verify_kind_port_forwards() (
         if [[ "$health_url" == https://* ]]; then
           curl_args=(-kfsS --max-time 10 -o /dev/null)
         fi
-        if [[ -n "$tls_dir" && ( "$name" == monitor || "$name" == executor || "$name" == agent-signup ) ]]; then
+        if [[ -n "$tls_dir" && "$health_url" == https://* && ( "$name" == council || "$name" == monitor || "$name" == executor || "$name" == agent-signup ) ]]; then
           curl_args=(-fsS --max-time 10 -o /dev/null
             --cacert "$tls_dir/ca.crt" --cert "$tls_dir/tls.crt" --key "$tls_dir/tls.key"
             --resolve "$service:$local_port:127.0.0.1")
@@ -1059,6 +1099,12 @@ start_kind_port_forwards() {
     return
   fi
 
+  # The direct Council and Gateway forwards use the same local port.
+  case "$KIND_COUNCIL_FORWARD" in
+    council) stop_kind_port_forward council-gateway ;;
+    council-gateway) stop_kind_port_forward council ;;
+  esac
+
   local name service local_port remote_port url health_url
   while IFS=$'\t' read -r name service local_port remote_port url health_url; do
     [[ -n "$name" ]] || continue
@@ -1072,7 +1118,7 @@ print_kind_urls() {
   while IFS=$'\t' read -r name service local_port remote_port url health_url; do
     [[ -n "$name" ]] || continue
     case "$name" in
-      council-gateway) printf 'Council MCP:     %s\n' "$url" ;;
+      council | council-gateway) printf 'Council MCP:     %s\n' "$url" ;;
       monitor) printf 'Monitor UI:      %s\n' "$url" ;;
       council-grpc) printf 'Council gRPC:    %s\n' "$url" ;;
       agent-signup) printf 'Agent signup:    %s\n' "$url" ;;
@@ -1080,7 +1126,11 @@ print_kind_urls() {
       executor) printf 'Executor:        %s\n' "$url" ;;
       *) printf '%s: %s\n' "$name" "$url" ;;
     esac
-    if is_true "$KIND_MTLS_ENABLED" && [[ "$name" == monitor || "$name" == executor || "$name" == agent-signup ]]; then
+    if [[ "$name" == council && "$url" == https://* ]]; then
+      printf '  Direct Council MCP requires the deployment CA and a client certificate.\n'
+      printf '  curl --resolve %s:%s:127.0.0.1 --cacert "$CA_FILE" --cert "$CLIENT_CERT" --key "$CLIENT_KEY" %s\n' \
+        "$service" "$local_port" "https://$service:$local_port/debug/tools/list"
+    elif is_true "$KIND_MTLS_ENABLED" && [[ "$name" == monitor || "$name" == executor || "$name" == agent-signup ]]; then
       printf '  curl --resolve %s:%s:127.0.0.1 --cacert "$CA_FILE" --cert "$CLIENT_CERT" --key "$CLIENT_KEY" %s\n' \
         "$service" "$local_port" "$url"
     fi
