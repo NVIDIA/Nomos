@@ -13,7 +13,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from nomos.auth.writ_factory import WritFactory, _compute_intent_hash
+from nomos.auth.writ_factory import (
+    WritFactory,
+    WritIssuanceEvent,
+    WritSigningExpiredError,
+    _compute_intent_hash,
+)
 from nomos.level_0.crypto.signing import KeyPair
 from nomos.level_0.types import Intent, PackagedFile
 from nomos.level_0.types.writ import VoteSummary
@@ -94,6 +99,40 @@ async def test_audit_distinguishes_writ_issuance_outcomes(failure, storage, link
     assert "private" not in str(outcome)
     if writ is not None:
         assert outcome["writ_id"] == writ.writ_id
+
+
+@pytest.mark.asyncio
+async def test_mint_withholds_writ_when_approval_expires_during_completed_audit():
+    approval_is_current = True
+
+    async def record_issuance(event: WritIssuanceEvent) -> None:
+        nonlocal approval_is_current
+        if event["outcome"] == "completed":
+            approval_is_current = False
+
+    auditor = AsyncMock(side_effect=record_issuance)
+    factory = WritFactory(
+        council_key_pair=KeyPair.generate(key_id="council-test"),
+        store=AsyncMock(),
+        audit_issuance=auditor,
+    )
+
+    with pytest.raises(WritSigningExpiredError, match="approval expired during writ mint"):
+        await factory.mint_writ(
+            _make_intent(),
+            "agent-dev",
+            "quorum",
+            [],
+            "low",
+            still_approved=lambda: approval_is_current,
+        )
+
+    started, completed = (call.args[0] for call in auditor.await_args_list)
+    assert started["outcome"] == "started"
+    assert completed["outcome"] == "completed"
+    assert completed["signature_confirmed"] is True
+    assert completed["writ_storage"] == "acknowledged"
+    assert completed["intent_link"] == "acknowledged"
 
 
 @pytest.mark.asyncio

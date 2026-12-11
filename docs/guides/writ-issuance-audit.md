@@ -79,6 +79,22 @@ ID. A recorded uncertainty is historical evidence of what the service knew
 at the time. Reconcile it against the current store using the recorded Writ
 ID before deciding whether to take further action.
 
+## Upgrade and rollback
+
+Older Council Service builds and other readers that validate ledger entry types
+cannot read `writ_issuance_recorded`. On PostgreSQL, this can break reads of
+pages containing both old and new entries. An older Council Service also cannot
+reopen a file ledger containing the new type.
+
+1. Before an upgraded Council Service can mint Writs against a shared ledger,
+   upgrade or stop every incompatible Council instance and typed ledger reader
+   using it. Resume issuance once the readers that remain understand the new
+   entry type.
+2. After the first issuance event has been written, keep a compatible build
+   available for rollback. Only roll back to a build that can read the new type
+   while continuing to use that ledger. Changing the PostgreSQL index does not
+   make existing issuance events readable by older builds.
+
 ### PostgreSQL retry protection
 
 Each new observation has a stable `event_id` built from the Writ ID and its
