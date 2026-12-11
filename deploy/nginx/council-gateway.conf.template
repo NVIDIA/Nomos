@@ -35,6 +35,7 @@ server {
     }
 
     location /mcp {
+        client_max_body_size ${MCP_CLIENT_MAX_BODY_SIZE};
         auth_request /__nomos_agent_auth;
         proxy_pass ${MCP_UPSTREAM};
         include /etc/nginx/gateway-upstream/*.conf;

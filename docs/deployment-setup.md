@@ -367,6 +367,7 @@ selected gRPC, signup, executor, and demo workloads.
 | `COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY` | Yes | Council, signup, account CLI | HMAC key for account-critical Redis state. |
 | `COUNCIL_MANAGEMENT_TOKEN` | Yes | Council | Required for mutating dynamic-council MCP tools. |
 | `MONITOR_INTERNAL_TOKEN` | Yes | Council, monitor | Internal telemetry auth from council to monitor. |
+| `MONITOR_REDIS_PASSWORD` | Yes | Redis, Sentinel, Monitor | Separate password for Monitor's read-only telemetry account. |
 | `MONITOR_DASHBOARD_USER` | Defaults `admin` | Monitor | Browser dashboard basic-auth user. |
 | `MONITOR_DASHBOARD_PASSWORD` | Yes | Monitor | Browser dashboard basic-auth password. |
 | `NOMOS_SIGNUP_ADMIN_USER` | Defaults `admin` | Signup | Signup admin user. |
@@ -527,6 +528,43 @@ For a Compose upgrade from Monitor's former MCP proxy, move clients from port
 dashboard links on the Monitor port (`MONITOR_PORT`, default 9901). Helm
 clients already using the Council Gateway keep their existing MCP URL.
 
+The Gateway carries the full MCP request body, including base64-encoded
+packaged files. The default request budget of `0` preserves the former
+proxy's behavior by disabling NGINX's implicit 1 MiB limit. To set a budget,
+use `COUNCIL_GATEWAY_MAX_BODY_SIZE=8m` in Compose or
+`councilGateway.maxRequestBodySize: "8m"` in Helm. Size it for the encoded
+JSON body and any ingress limits in front of the Gateway. Requests larger
+than the configured limit receive HTTP 413.
+
+### Monitor telemetry access
+
+The Council Service writes decision telemetry to Redis. Monitor connects as
+`nomos-monitor` and reads the configured stream. The bundled Redis nodes grant
+that account `XREVRANGE` on the literal telemetry key. In Sentinel deployments,
+the accompanying Sentinel account can discover the primary with
+`SENTINEL MASTERS`. Monitor receives the reader password only.
+
+- **Compose:** `scripts/deploy_stack.sh` and `deploy/scripts/compose-up.sh`
+  generate `MONITOR_REDIS_PASSWORD` in `deploy/.env`. For direct Compose
+  commands, supply a generated password distinct from `REDIS_PASSWORD`. The
+  reader and the Redis ACL both use `MONITOR_STATS_STREAM`, which defaults
+  to `nomos:council:telemetry`.
+- **Helm:** Provide the same `MONITOR_REDIS_PASSWORD` key in the Redis and
+  Monitor component Secrets when using separate existing Secrets. Bundled
+  Redis and Sentinel provision the ACL on startup. The ACL and the Monitor
+  reader use the same `monitor.statsStream` value with the `nomos:` prefix.
+  Set a generated value when deploying beyond local development.
+- **Custom Redis:** Provision a named ACL user with the same command and key
+  restrictions on every eligible primary. For custom credentials, set
+  `MONITOR_REDIS_USERNAME` and `MONITOR_REDIS_PASSWORD`. Sentinel discovery
+  uses those credentials by default and supports independent
+  `MONITOR_REDIS_SENTINEL_USERNAME` and `MONITOR_REDIS_SENTINEL_PASSWORD`.
+
+When rotating the bundled reader password, recreate the Redis and Sentinel
+workloads that provision the ACL and roll Monitor with the updated secret.
+
+### Council Gateway transport
+
 In Compose mTLS mode, the Council Gateway authenticates client certificates and
 uses its own certificate to connect to the Council Service's mTLS sidecar. For
 Helm, gRPC uses the Council Gateway when enabled with plaintext transport. A
@@ -645,14 +683,24 @@ that instance after Redis recovers so it can rebuild its authenticator.
 The Assurance live Council validator, QA ladder, and System One validation
 use `NOMOS_LEDGER_READ_TOKEN` for ledger reads. Set it to a dedicated scoped
 reader credential alongside the existing review credentials in the private
-environment or validator environment file. Use an HTTPS MCP endpoint for the
-live Assurance and QA ladder runs. For a Council endpoint that requires mTLS,
-set `COUNCIL_MCP_TLS_ENABLED=true` and supply the local paths in
+environment or validator environment file. For the live Assurance and QA
+ladder runs, prefer the Council Service's direct mTLS endpoint. For example,
+a ladder running on the Compose network can set
+`LADDER_MCP_URL=https://council:9443/mcp`. Set
+`COUNCIL_MCP_TLS_ENABLED=true` and supply the local paths in
 `COUNCIL_MCP_TLS_CA_FILE`, `COUNCIL_MCP_TLS_CERT_FILE`, and
 `COUNCIL_MCP_TLS_KEY_FILE`. Export these for the QA ladder. The Assurance
-validator also accepts them in its private `--env-file`. The System One wrapper
-invokes its check against `http://127.0.0.1:9901/mcp` inside the Council pod and
-supplies its reader token over kubectl's stdin.
+validator also accepts them in its private `--env-file`.
+
+If these tools connect through a route or Council Gateway, configure
+verified TLS on every hop that forwards the reader credential. For example,
+an ingress router that terminates HTTPS must also use TLS to reach the
+Gateway, and the Gateway must use TLS to reach the Council Service. The
+validator can verify its own HTTPS peer. Deployment configuration protects
+the remaining hops.
+
+The System One wrapper invokes its check against `http://127.0.0.1:9901/mcp`
+inside the Council pod and supplies its reader token over kubectl's stdin.
 
 ### Council gRPC Proxy
 

@@ -171,7 +171,13 @@ authorization mechanism.
 
 ## Development Compose deployment
 
-Generate throwaway development material and apply the overlay:
+Generate throwaway development material and apply the overlay. When running
+Compose directly, first set a Monitor Redis reader credential
+in your private environment. Reuse the saved values when restarting a stack.
+
+```bash
+export MONITOR_REDIS_PASSWORD="$(openssl rand -hex 32)"
+```
 
 ```bash
 .venv/bin/python scripts/generate_dev_mtls_pki.py deploy/mtls

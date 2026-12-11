@@ -33,8 +33,10 @@ def _run_service_compose_config(
     *,
     password: str | None,
     encoded_password: str | None,
+    reader_password: str = "fixture-reader-password",  # noqa: S107
     redis_prefix: str = "nomos:",
     monitor_stream: str = "",
+    gateway_body_size: str = "",
 ) -> subprocess.CompletedProcess[str]:
     docker = shutil.which("docker")
     if docker is None:
@@ -53,6 +55,8 @@ def _run_service_compose_config(
     env_file.write_text("")
     env = {
         **os.environ,
+        "MONITOR_REDIS_PASSWORD": reader_password,
+        "COUNCIL_GATEWAY_MAX_BODY_SIZE": gateway_body_size,
         "NOMOS_REDIS_PREFIX": redis_prefix,
         "MONITOR_STATS_STREAM": monitor_stream,
     }
@@ -83,6 +87,57 @@ def _run_service_compose_config(
     )
 
 
+def test_compose_requires_a_telemetry_reader_password(tmp_path: Path) -> None:
+    fixture_db = "fixture-db"
+    result = _run_service_compose_config(
+        tmp_path, password=fixture_db, encoded_password=fixture_db, reader_password=""
+    )
+    assert result.returncode != 0
+    assert "MONITOR_REDIS_PASSWORD" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("key", "password", "error"),
+    [
+        ("test:*", "fixture-reader", "requires a literal telemetry stream key"),
+        ("test:telemetry", "fixture-admin", "must differ from the Redis default-user password"),
+    ],
+)
+def test_monitor_acl_refuses_unsafe_configuration(key: str, password: str, error: str) -> None:
+    path = ROOT / "deploy" / "kubernetes" / "nomos" / "files" / "redis" / "monitor-reader.sh"
+    result = subprocess.run(
+        ["sh", "-c", '. "$1"; monitor_reader_rule stream', "sh", str(path)],
+        env={
+            **os.environ,
+            "REDIS_PASSWORD": "fixture-admin",  # pragma: allowlist secret
+            "MONITOR_REDIS_PASSWORD": password,
+            "MONITOR_STATS_STREAM": key,
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert error in result.stderr
+
+
+@pytest.mark.parametrize(("configured", "expected"), [("", "0"), ("8m", "8m")])
+def test_compose_configures_the_mcp_request_budget(
+    tmp_path: Path, configured: str, expected: str
+) -> None:
+    fixture_db = "fixture-db"
+    result = _run_service_compose_config(
+        tmp_path, password=fixture_db, encoded_password=fixture_db, gateway_body_size=configured
+    )
+    assert result.returncode == 0, result.stderr
+    gateway = yaml.safe_load(result.stdout)["services"]["council-gateway"]["environment"]
+    assert gateway["MCP_CLIENT_MAX_BODY_SIZE"] == expected
+    assert "MCP_CLIENT_MAX_BODY_SIZE" in gateway["NGINX_ENVSUBST_FILTER"].split("|")
+    template = (ROOT / "deploy" / "nginx" / "council-gateway.conf.template").read_text()
+    assert "client_max_body_size ${MCP_CLIENT_MAX_BODY_SIZE};" in template
+
+
 @pytest.mark.parametrize(
     ("override", "expected"),
     [("", "nomos:council:telemetry"), ("custom:reviews", "custom:reviews")],
@@ -99,8 +154,17 @@ def test_compose_monitor_stream_uses_the_council_default_or_override(
         monitor_stream=override,
     )
     assert result.returncode == 0, result.stderr
-    monitor = yaml.safe_load(result.stdout)["services"]["monitor"]
-    assert monitor["environment"]["MONITOR_STATS_STREAM"] == expected
+    services = yaml.safe_load(result.stdout)["services"]
+    monitor_env = services["monitor"]["environment"]
+    assert (
+        monitor_env["MONITOR_STATS_STREAM"]
+        == services["redis"]["environment"]["MONITOR_STATS_STREAM"]
+        == expected
+    )
+    assert monitor_env["MONITOR_REDIS_USERNAME"] == "nomos-monitor"
+    assert (
+        monitor_env["MONITOR_REDIS_PASSWORD"] != services["redis"]["environment"]["REDIS_PASSWORD"]
+    )
 
 
 def test_service_compose_requires_an_explicit_postgres_password() -> None:
@@ -317,8 +381,11 @@ def test_compose_sentinel_override_defines_redis_quorum() -> None:
         f"redis-sentinel-{index}-data:/run/nomos/sentinel-state-{index}:ro" for index in (1, 2, 3)
     ]
     assert services["redis"]["volumes"] == ["redis-data:/data", *sentinel_states]
-    assert services["redis-1"]["volumes"] == ["redis-data-1:/data", *sentinel_states]
-    assert services["redis-2"]["volumes"] == ["redis-data-2:/data", *sentinel_states]
+    reader_script = (
+        "./kubernetes/nomos/files/redis/monitor-reader.sh:/run/nomos/monitor-reader.sh:ro"
+    )
+    assert services["redis-1"]["volumes"] == ["redis-data-1:/data", reader_script, *sentinel_states]
+    assert services["redis-2"]["volumes"] == ["redis-data-2:/data", reader_script, *sentinel_states]
     assert "redis-data-1" in compose["volumes"]
     assert "redis-data-2" in compose["volumes"]
 

@@ -168,6 +168,7 @@ def test_compose_profile_is_opt_in_and_does_not_need_secrets_to_parse(
     # Do not consume developer credentials or .env content during config validation.
     env = {k: v for k, v in os.environ.items() if not k.startswith("ASSURANCE_")}
     env.update(limits)
+    env["MONITOR_REDIS_PASSWORD"] = "fixture-reader-password"  # pragma: allowlist secret
     args = [
         binary,
         "compose",

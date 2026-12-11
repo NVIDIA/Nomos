@@ -182,6 +182,7 @@ _KIND_SECRET_ENV_KEYS = (
     "MONITOR_DASHBOARD_PASSWORD",
     "MONITOR_DASHBOARD_USER",
     "MONITOR_INTERNAL_TOKEN",
+    "MONITOR_REDIS_PASSWORD",
     "NOMOS_AGENT_ID",
     "NOMOS_AUTH_TOKEN",
     "NOMOS_AUTH_TOKEN_K8S_ADMIN",
@@ -1224,6 +1225,7 @@ def test_compose_mtls_summary_uses_generated_certificate_loopback_san(tmp_path: 
             **os.environ,
             "NOMOS_PUBLIC_HOST": "192.0.2.10",
             "NOMOS_SIGNUP_COUNCIL_ENDPOINT": "",
+            "MONITOR_REDIS_PASSWORD": "fixture-reader-password",  # pragma: allowlist secret
         },
         check=True,
         capture_output=True,

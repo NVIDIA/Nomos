@@ -53,7 +53,8 @@ def load_config() -> dict[str, str]:
         raise ConfigError(
             "missing required environment: "
             + ", ".join(missing)
-            + "\n  LADDER_MCP_URL   the Council Gateway HTTPS /mcp endpoint"
+            + "\n  LADDER_MCP_URL   the Council Service's direct mTLS /mcp URL (recommended)"
+            + "\n                   for a gateway URL, require TLS on every upstream hop"
             + "\n  LADDER_EXEC_URL  the executor base URL"
             + "\n  NOMOS_AGENT_ID / NOMOS_AUTH_TOKEN  from deploy/.env"
             + "\n  NOMOS_LEDGER_READ_TOKEN  a dedicated account with ledger:read"

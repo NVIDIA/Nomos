@@ -51,6 +51,7 @@ data:
         }
 
         location /mcp {
+            client_max_body_size {{ .Values.councilGateway.maxRequestBodySize }};
             auth_request /__nomos_agent_auth;
             # Fresh upstream connection per request -> kube-proxy round-robins
             # across council pods (stateless council = any pod is correct).

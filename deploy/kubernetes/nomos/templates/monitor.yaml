@@ -81,7 +81,7 @@ spec:
             # Stats path: read the council telemetry stream from redis (same
             # topology contract as council; stream = redis key_prefix + council stream).
             - name: MONITOR_STATS_STREAM
-              value: {{ printf "nomos:%s" (.Values.monitor.statsStream | default "council:telemetry") | quote }}
+              value: {{ include "nomos.monitorStatsStream" . | quote }}
             - name: MONITOR_REDIS_MODE
               value: {{ include "nomos.redisMode" . | quote }}
             - name: MONITOR_REDIS_HOST
@@ -92,9 +92,9 @@ spec:
               value: {{ .Values.redis.sentinel.masterName | quote }}
             - name: MONITOR_REDIS_SENTINEL_NODES
               value: {{ include "nomos.redisSentinelNodes" . | quote }}
-            - name: MONITOR_REDIS_PASSWORD
-              valueFrom:
-                {{- include "nomos.secretKeyRef" (dict "root" . "component" "monitor" "key" .Values.secrets.keys.redisPassword) | nindent 16 }}
+            - name: MONITOR_REDIS_USERNAME
+              value: nomos-monitor
+            {{- include "nomos.redisMonitorReaderEnv" (dict "root" . "component" "monitor" "key" .Values.secrets.keys.monitorRedisPassword) | nindent 12 }}
             {{- include "nomos.mtlsClientEnv" (dict "root" . "prefix" "MONITOR_REDIS") | nindent 12 }}
             {{- end }}
             {{- if $ledgerFromFile }}

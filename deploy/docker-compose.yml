@@ -86,11 +86,32 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-nomos-dev}
+      MONITOR_REDIS_PASSWORD: ${MONITOR_REDIS_PASSWORD:?Set MONITOR_REDIS_PASSWORD for the Monitor telemetry reader}
+      MONITOR_STATS_STREAM: ${MONITOR_STATS_STREAM:-nomos:council:telemetry}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ "$$1" != redis-server ]; then
+          exec /usr/local/bin/docker-entrypoint.sh "$$@"
+        fi
+        . /run/nomos/monitor-reader.sh
+        config="$$(mktemp)"
+        monitor_reader_rule stream > "$$config"
+        if [ "$$(id -u)" = 0 ]; then
+          chown redis "$$config"
+        fi
+        shift
+        exec /usr/local/bin/docker-entrypoint.sh redis-server "$$config" "$$@"
+      - --
     command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-nomos-dev}
     ports:
       - "${REDIS_BIND_ADDR:-0.0.0.0}:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis-data:/data
+      - ./kubernetes/nomos/files/redis/monitor-reader.sh:/run/nomos/monitor-reader.sh:ro
     networks:
       - nomos-net
     healthcheck:
@@ -210,7 +231,8 @@ services:
     environment:
       MCP_UPSTREAM: http://council:9901
       MCP_LISTEN_OPTIONS: ""
-      NGINX_ENVSUBST_FILTER: "MCP_UPSTREAM|MCP_LISTEN_OPTIONS"
+      MCP_CLIENT_MAX_BODY_SIZE: ${COUNCIL_GATEWAY_MAX_BODY_SIZE:-0}
+      NGINX_ENVSUBST_FILTER: "MCP_UPSTREAM|MCP_LISTEN_OPTIONS|MCP_CLIENT_MAX_BODY_SIZE"
     volumes:
       - ./nginx/council-gateway.conf.template:/etc/nginx/templates/default.conf.template:ro
     networks:
@@ -243,7 +265,8 @@ services:
       - MONITOR_DASHBOARD_PASSWORD=${MONITOR_DASHBOARD_PASSWORD:-}
       - MONITOR_STATS_SOURCE=redis
       - MONITOR_REDIS_HOST=redis
-      - MONITOR_REDIS_PASSWORD=${REDIS_PASSWORD:-nomos-dev}
+      - MONITOR_REDIS_USERNAME=nomos-monitor
+      - MONITOR_REDIS_PASSWORD=${MONITOR_REDIS_PASSWORD:?Set MONITOR_REDIS_PASSWORD for the Monitor telemetry reader}
       - MONITOR_STATS_STREAM=${MONITOR_STATS_STREAM:-nomos:council:telemetry}
       - MONITOR_LEDGER_PATHS=${MONITOR_LEDGER_PATHS:-/app/ledger/*.jsonl}
     volumes:

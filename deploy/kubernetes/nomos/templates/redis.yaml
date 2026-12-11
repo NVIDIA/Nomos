@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 {{- if .Values.redis.enabled }}
 {{- $redisMode := include "nomos.redisMode" . }}
+{{- $monitorReader := and .Values.monitor.enabled (eq (include "nomos.monitorStatsSource" .) "redis") }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -10,6 +11,10 @@ metadata:
     {{- include "nomos.labels" . | nindent 4 }}
     app.kubernetes.io/component: redis
 data:
+  {{- if $monitorReader }}
+  monitor-reader.sh: |
+    {{- .Files.Get "files/redis/monitor-reader.sh" | nindent 4 }}
+  {{- end }}
   redis.conf: |
     dir /data
     {{- if .Values.mtls.enabled }}
@@ -111,6 +116,10 @@ spec:
                 printf 'requirepass %s\n' "$REDIS_PASSWORD"
                 printf 'masterauth %s\n' "$REDIS_PASSWORD"
               } >> /tmp/redis.conf
+              {{- if $monitorReader }}
+              . /etc/redis/monitor-reader.sh
+              monitor_reader_rule stream >> /tmp/redis.conf
+              {{- end }}
               if [ {{ $redisMode | quote }} = "sentinel" ]; then
                 ordinal="${HOSTNAME##*-}"
                 self_host="$HOSTNAME.{{ include "nomos.fullname" . }}-redis-headless"
@@ -137,6 +146,11 @@ spec:
             - name: REDIS_PASSWORD
               valueFrom:
                 {{- include "nomos.secretKeyRef" (dict "root" . "component" "redis" "key" .Values.secrets.keys.redisPassword) | nindent 16 }}
+            {{- if $monitorReader }}
+            - name: MONITOR_STATS_STREAM
+              value: {{ include "nomos.monitorStatsStream" . | quote }}
+            {{- include "nomos.redisMonitorReaderEnv" (dict "root" . "component" "redis" "key" .Values.secrets.keys.monitorRedisPassword) | nindent 12 }}
+            {{- end }}
           ports:
             - name: redis
               containerPort: {{ .Values.redis.service.port }}
@@ -317,11 +331,18 @@ spec:
               sentinel failover-timeout {{ .Values.redis.sentinel.masterName }} {{ .Values.redis.sentinel.failoverTimeoutMilliseconds }}
               sentinel parallel-syncs {{ .Values.redis.sentinel.masterName }} {{ .Values.redis.sentinel.parallelSyncs }}
               EOF
+              {{- if $monitorReader }}
+              . /etc/redis/monitor-reader.sh
+              monitor_reader_rule sentinel >> /tmp/sentinel.conf
+              {{- end }}
               exec redis-sentinel /tmp/sentinel.conf
           env:
             - name: REDIS_PASSWORD
               valueFrom:
                 {{- include "nomos.secretKeyRef" (dict "root" . "component" "redis" "key" .Values.secrets.keys.redisPassword) | nindent 16 }}
+            {{- if $monitorReader }}
+            {{- include "nomos.redisMonitorReaderEnv" (dict "root" . "component" "redis" "key" .Values.secrets.keys.monitorRedisPassword) | nindent 12 }}
+            {{- end }}
           ports:
             - name: sentinel
               containerPort: {{ .Values.redis.sentinel.service.port }}
@@ -348,6 +369,11 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
           volumeMounts:
+            {{- if $monitorReader }}
+            - name: redis-config
+              mountPath: /etc/redis
+              readOnly: true
+            {{- end }}
             - name: tmp
               mountPath: /tmp
             {{- include "nomos.mtlsVolumeMount" . | nindent 12 }}
@@ -356,6 +382,11 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
+        {{- if $monitorReader }}
+        - name: redis-config
+          configMap:
+            name: {{ include "nomos.fullname" . }}-redis-config
+        {{- end }}
         - name: tmp
           emptyDir: {}
         {{- include "nomos.mtlsVolume" (dict "root" . "component" "redis") | nindent 8 }}
