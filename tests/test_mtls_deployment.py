@@ -1090,54 +1090,44 @@ def test_compose_assurance_mtls_wires_reader_identity() -> None:
     )
 
 
-@pytest.mark.parametrize("identity", ["valid", "missing", "untrusted"])
-def test_assurance_reader_ledger_read_over_mutual_tls(
-    tmp_path: Path, monkeypatch, identity: str
-) -> None:
+@pytest.fixture
+def council_mtls_listener(tmp_path):
     import json
 
-    from fastapi.testclient import TestClient
-
-    from assurance.council_source import create_app
     from nomos_runtime import ServerTLSConfig
     from scripts.generate_dev_mtls_pki import generate
 
     pki = tmp_path / "pki"
     generate(pki)
-    monkeypatch.setenv("COUNCIL_SOURCE_TLS_ENABLED", "true")
-    ca = pki / "ca.crt"
-    if identity == "untrusted":
-        other = tmp_path / "other"
-        generate(other)
-        ca = other / "ca.crt"
-    monkeypatch.setenv("COUNCIL_SOURCE_TLS_CA_FILE", str(ca))
-    monkeypatch.setenv(
-        "COUNCIL_SOURCE_TLS_CERT_FILE",
-        str(pki / "assurance-reader.crt") if identity != "missing" else "",
-    )
-    monkeypatch.setenv(
-        "COUNCIL_SOURCE_TLS_KEY_FILE",
-        str(pki / "assurance-reader.key") if identity != "missing" else "",
-    )
-    peers = []
+    requests = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            peers.append(self.connection.getpeercert())
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(
+                (body, self.headers.get("Authorization"), self.connection.getpeercert())
+            )
             if body["method"] == "notifications/initialized":
                 self.send_response(202)
                 self.end_headers()
                 return
-            result = (
-                {"protocolVersion": "2025-03-26"}
-                if body["method"] == "initialize"
-                else {
+            if body["method"] == "initialize":
+                result = {
+                    "protocolVersion": body["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fixture-council", "version": "1"},
+                }
+            elif body["method"] == "tools/list":
+                result = {
+                    "tools": [{"name": "council_ledger_page", "inputSchema": {"type": "object"}}]
+                }
+            else:
+                assert body["method"] == "tools/call"
+                result = {
                     "content": [
                         {"type": "text", "text": json.dumps({"council_id": "test", "entries": []})}
                     ]
                 }
-            )
             response = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1160,31 +1150,149 @@ def test_assurance_reader_ledger_read_over_mutual_tls(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        app = create_app(
-            upstream_url=f"https://localhost:{server.server_port}",
-            council_id="test",
-            token="reader",
-        )
-        with TestClient(app) as client:
-            response = client.post(
-                "/debug/tools/call/council_ledger_page",
-                json={},
-                headers={"Authorization": "Bearer reader"},
-            )
-        if identity == "valid":
-            assert response.status_code == 200, response.text
-            assert response.json() == {"council_id": "test", "entries": []}
-            assert len(peers) == 3
-            assert any(
-                value == "assurance-reader"
-                for rdn in peers[0]["subject"]
-                for key, value in rdn
-                if key == "commonName"
-            )
-        else:
-            assert response.status_code == 502
-            assert peers == []
+        yield f"https://localhost:{server.server_port}", pki, requests
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("identity", ["valid", "missing", "untrusted"])
+def test_assurance_reader_ledger_read_over_mutual_tls(
+    tmp_path: Path, monkeypatch, identity: str, council_mtls_listener
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from assurance.council_source import create_app
+    from scripts.generate_dev_mtls_pki import generate
+
+    origin, pki, requests = council_mtls_listener
+    monkeypatch.setenv("COUNCIL_SOURCE_TLS_ENABLED", "true")
+    ca = pki / "ca.crt"
+    if identity == "untrusted":
+        other = tmp_path / "other"
+        generate(other)
+        ca = other / "ca.crt"
+    monkeypatch.setenv("COUNCIL_SOURCE_TLS_CA_FILE", str(ca))
+    monkeypatch.setenv(
+        "COUNCIL_SOURCE_TLS_CERT_FILE",
+        str(pki / "assurance-reader.crt") if identity != "missing" else "",
+    )
+    monkeypatch.setenv(
+        "COUNCIL_SOURCE_TLS_KEY_FILE",
+        str(pki / "assurance-reader.key") if identity != "missing" else "",
+    )
+    app = create_app(upstream_url=origin, council_id="test", token="reader")
+    with TestClient(app) as client:
+        response = client.post(
+            "/debug/tools/call/council_ledger_page",
+            json={},
+            headers={"Authorization": "Bearer reader"},
+        )
+    if identity == "valid":
+        assert response.status_code == 200, response.text
+        assert response.json() == {"council_id": "test", "entries": []}
+        assert len(requests) == 3
+        assert any(
+            value == "assurance-reader"
+            for rdn in requests[0][2]["subject"]
+            for key, value in rdn
+            if key == "commonName"
+        )
+    else:
+        assert response.status_code == 502
+        assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_ladder_opens_real_mcp_session_over_mutual_tls(monkeypatch, council_mtls_listener):
+    from mcp import ClientSession
+
+    from scripts.qa.ladder_probe import call, council_stream
+
+    origin, pki, requests = council_mtls_listener
+    monkeypatch.setenv("COUNCIL_MCP_TLS_ENABLED", "true")
+    monkeypatch.setenv("COUNCIL_MCP_TLS_CA_FILE", str(pki / "ca.crt"))
+    monkeypatch.setenv("COUNCIL_MCP_TLS_CERT_FILE", str(pki / "assurance-reader.crt"))
+    monkeypatch.setenv("COUNCIL_MCP_TLS_KEY_FILE", str(pki / "assurance-reader.key"))
+    async with (
+        council_stream(f"{origin}/mcp", "fixture-ladder-token") as (read, write, _),
+        ClientSession(read, write) as session,
+    ):
+        await session.initialize()
+        result = await call(session, "council_ledger_page", {"limit": 1})
+    assert result == {"council_id": "test", "entries": []}
+    assert requests[0][0]["method"] == "initialize"
+    assert all(bearer == "Bearer fixture-ladder-token" and peer for _, bearer, peer in requests)
+
+
+@pytest.mark.parametrize("client_certificate", [True, False])
+def test_assurance_validator_cli_uses_council_tls_configuration(
+    tmp_path, monkeypatch, council_mtls_listener, client_certificate
+):
+    import json
+    import sys
+    import time
+
+    import httpx
+
+    from scripts import assurance_live_council_tests as validator
+
+    origin, pki, requests = council_mtls_listener
+    values = {
+        "NOMOS_MCP_URL": f"{origin}/mcp",
+        "NOMOS_EXECUTOR_URL": "http://executor.test",
+        "NOMOS_AGENT_ID": "fixture-agent",
+        "NOMOS_AUTH_TOKEN": "fixture-worker",
+        "MONITOR_MCP_PROXY_TOKEN": "fixture-proxy",
+        "NOMOS_LEDGER_READ_TOKEN": "fixture-reader",
+        "NOMOS_COUNCIL_ID": "test",
+        "COUNCIL_MCP_TLS_ENABLED": "true",
+        "COUNCIL_MCP_TLS_CA_FILE": str(pki / "ca.crt"),
+        "COUNCIL_MCP_TLS_CERT_FILE": str(pki / "assurance-reader.crt")
+        if client_certificate
+        else "",
+        "COUNCIL_MCP_TLS_KEY_FILE": str(pki / "assurance-reader.key") if client_certificate else "",
+    }
+    env = tmp_path / "validator.env"
+    env.write_text("\n".join(f"{key}={value}" for key, value in values.items()) + "\n")
+    trust = tmp_path / "trust.json"
+    trust.write_text(
+        json.dumps(
+            {
+                "trust": {
+                    "valid_until": time.time() + 60,
+                    "council_public_key_hex": "00" * 32,
+                    "executors": {"fixture": ["public-key"]},
+                }
+            }
+        )
+    )
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["validator", "--env-file", str(env), "--trust-file", str(trust), "--output", str(output)],
+    )
+
+    async def check_ledger(config, _run_id, *, client, council_client):
+        assert client is not council_client
+        council = validator.Council(config, council_client)
+        if not client_certificate:
+            with pytest.raises(httpx.TransportError):
+                await council.call("council_ledger_page", {"limit": 1})
+            return {"passed": False}
+        result = await council.call("council_ledger_page", {"limit": 1})
+        assert result == {"council_id": "test", "entries": []}
+        return {"passed": True}
+
+    monkeypatch.setattr(validator, "run", check_ledger)
+    with pytest.raises(SystemExit) as result:
+        validator.main()
+    assert result.value.code == (0 if client_certificate else 1)
+    assert json.loads(output.read_text()) == {"passed": client_certificate}
+    if client_certificate:
+        assert all(bearer == "Bearer fixture-proxy" and peer for _, bearer, peer in requests)
+        assert requests[-1][0]["params"]["arguments"]["auth_token"] == "fixture-reader"
+    else:
+        assert requests == []
