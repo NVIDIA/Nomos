@@ -28,6 +28,7 @@ data:
         }
 
         location /mcp {
+            client_max_body_size {{ .Values.councilGateway.maxRequestBodySize }};
             if ($mcp_authorized = 0) {
                 return 401;
             }

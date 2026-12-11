@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import threading
 import urllib.error
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -28,6 +29,7 @@ def _tool(name: str) -> str:
 @pytest.fixture(autouse=True)
 def compose_gateway_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "fixture-gateway-value")
+    monkeypatch.setenv("MONITOR_REDIS_PASSWORD", "fixture-reader-password")
 
 
 def test_compose_mtls_overlay_renders_protected_edges() -> None:
@@ -168,7 +170,13 @@ def test_sentinel_startup_refreshes_password_without_erasing_learned_state(
 ) -> None:
     script = yaml.safe_load((ROOT / compose_file).read_text())[anchor][-1]
     config_dir = tmp_path / "sentinel"
-    script = script.replace("$$", "$").replace("/data/sentinel", str(config_dir))
+    script = (
+        script.replace("$$", "$")
+        .replace("/data/sentinel", str(config_dir))
+        .replace(
+            "/run/nomos/monitor-reader.sh", "deploy/kubernetes/nomos/files/redis/monitor-reader.sh"
+        )
+    )
     bindir = tmp_path / "bin"
     bindir.mkdir()
     sentinel = bindir / "redis-sentinel"
@@ -187,11 +195,13 @@ def test_sentinel_startup_refreshes_password_without_erasing_learned_state(
                 **os.environ,
                 "PATH": f"{bindir}:{os.environ['PATH']}",
                 "REDIS_PASSWORD": password,
+                "MONITOR_REDIS_PASSWORD": f"{password}-reader",
                 "REDIS_SENTINEL_SERVICE_NAME": service,
                 "REDIS_SENTINEL_DOWN_AFTER_MS": down_after,
                 "REDIS_SENTINEL_FAILOVER_TIMEOUT_MS": failover,
             },
             check=False,
+            cwd=ROOT,
             capture_output=True,
             text=True,
         )
@@ -205,6 +215,10 @@ def test_sentinel_startup_refreshes_password_without_erasing_learned_state(
     refreshed = conf.read_text()
     assert "requirepass second-password" in refreshed
     assert "sentinel auth-pass nomos-master second-password" in refreshed
+    digest = sha256(b"second-password-reader").hexdigest()
+    assert refreshed.count("user nomos-monitor ") == 1
+    rule = f"user nomos-monitor reset on #{digest} +sentinel|masters +ping"
+    assert rule in refreshed
     assert "first-password" not in refreshed
     assert "sentinel known-replica nomos-master redis-2 6379" in refreshed
     assert "sentinel down-after-milliseconds nomos-master 7000" in refreshed
@@ -268,6 +282,9 @@ def test_redis_cold_start_uses_authoritative_persisted_sentinel_quorum(
         .replace("/run/nomos/sentinel-state", str(tmp_path / "sentinel-state"))
         .replace("/tmp/redis.conf", str(tmp_path / "source.conf"))
         .replace("/tmp/current-master", str(tmp_path / "current-master"))
+        .replace(
+            "/run/nomos/monitor-reader.sh", "deploy/kubernetes/nomos/files/redis/monitor-reader.sh"
+        )
     )
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -289,11 +306,14 @@ def test_redis_cold_start_uses_authoritative_persisted_sentinel_quorum(
                 "PATH": f"{bindir}:{os.environ['PATH']}",
                 "CAPTURE_FILE": str(captured),
                 "REDIS_PASSWORD": "test-password",  # pragma: allowlist secret
+                "MONITOR_REDIS_PASSWORD": "fixture-reader-password",  # pragma: allowlist secret
+                "MONITOR_STATS_STREAM": "test:telemetry",
                 "REDIS_SENTINEL_SERVICE_NAME": "nomos-master",
                 "REDIS_INITIAL_MASTER": "redis",
                 "REDIS_ANNOUNCE_HOST": node,
             },
             check=False,
+            cwd=ROOT,
             capture_output=True,
             text=True,
         )
@@ -304,6 +324,7 @@ def test_redis_cold_start_uses_authoritative_persisted_sentinel_quorum(
             continue
         assert result.returncode == 0, result.stderr
         text = captured.read_text()
+        assert "%R~test:telemetry +xrevrange +ping" in text
         if node == expected_master:
             assert "replicaof " not in text
         else:
@@ -344,6 +365,54 @@ def test_helm_monitor_can_reach_sentinel_without_the_gateway() -> None:
         for rule in policies["nomos-monitor"]["egress"]
         for peer in rule.get("to", [])
     )
+
+
+def test_helm_defines_a_scoped_monitor_identity_and_mcp_body_limit() -> None:
+    result = subprocess.run(
+        [
+            _tool("helm"),
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "--set",
+            "councilGateway.enabled=true",
+            "--set",
+            "councilGateway.maxRequestBodySize=8m",
+            "--set",
+            "monitor.statsStream=custom:telemetry",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    rendered = {
+        (item["kind"], item["metadata"]["name"]): item
+        for item in yaml.safe_load_all(result.stdout)
+        if item
+    }
+    monitor = rendered["Deployment", "nomos-monitor"]["spec"]["template"]["spec"]["containers"][0]
+    redis = rendered["StatefulSet", "nomos-redis"]["spec"]["template"]["spec"]["containers"][0]
+    sentinel = rendered["Deployment", "nomos-redis-sentinel"]["spec"]["template"]["spec"][
+        "containers"
+    ][0]
+    monitor_env, redis_env, sentinel_env = (
+        {entry["name"]: entry for entry in service["env"]} for service in (monitor, redis, sentinel)
+    )
+    assert "REDIS_PASSWORD" not in monitor_env
+    assert monitor_env["MONITOR_REDIS_USERNAME"]["value"] == "nomos-monitor"
+    assert (
+        monitor_env["MONITOR_STATS_STREAM"]["value"]
+        == redis_env["MONITOR_STATS_STREAM"]["value"]
+        == "nomos:custom:telemetry"
+    )
+    for env in (monitor_env, redis_env, sentinel_env):
+        assert (
+            env["MONITOR_REDIS_PASSWORD"]["valueFrom"]["secretKeyRef"]["key"]
+            == "MONITOR_REDIS_PASSWORD"
+        )
+    gateway = rendered["ConfigMap", "nomos-council-gateway-config"]["data"]["default.conf.template"]
+    assert "client_max_body_size 8m;" in gateway
 
 
 def test_helm_mtls_values_render_sidecar_and_projected_identities() -> None:

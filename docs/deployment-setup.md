@@ -369,6 +369,7 @@ selected gRPC, signup, executor, and demo workloads.
 | `COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY` | Yes | Council, signup, account CLI | HMAC key for account-critical Redis state. |
 | `COUNCIL_MANAGEMENT_TOKEN` | Yes | Council | Required for mutating dynamic-council MCP tools. |
 | `MONITOR_INTERNAL_TOKEN` | Yes | Council, monitor | Internal telemetry auth from council to monitor. |
+| `MONITOR_REDIS_PASSWORD` | Yes | Redis, Sentinel, Monitor | Separate password for Monitor's read-only telemetry account. |
 | `MONITOR_MCP_PROXY_TOKEN` | Yes | Council Gateway and MCP clients | Shared bearer credential the Council Gateway checks on `/mcp`. |
 | `MONITOR_DASHBOARD_USER` | Defaults `admin` | Monitor | Browser dashboard basic-auth user. |
 | `MONITOR_DASHBOARD_PASSWORD` | Yes | Monitor | Browser dashboard basic-auth password. |
@@ -530,6 +531,43 @@ For a Compose upgrade from Monitor's former MCP proxy, move clients from port
 dashboard links on the Monitor port (`MONITOR_PORT`, default 9901). The gateway
 uses the existing `MONITOR_MCP_PROXY_TOKEN` secret for its bearer check. Helm
 clients already using the Council Gateway keep their existing MCP URL.
+
+The Gateway carries the full MCP request body, including base64-encoded
+packaged files. The default request budget of `0` preserves the former
+proxy's behavior by disabling NGINX's implicit 1 MiB limit. To set a budget,
+use `COUNCIL_GATEWAY_MAX_BODY_SIZE=8m` in Compose or
+`councilGateway.maxRequestBodySize: "8m"` in Helm. Size it for the encoded
+JSON body and any ingress limits in front of the Gateway. Requests larger
+than the configured limit receive HTTP 413.
+
+### Monitor telemetry access
+
+The Council Service writes decision telemetry to Redis. Monitor connects as
+`nomos-monitor` and reads the configured stream. The bundled Redis nodes grant
+that account `XREVRANGE` on the literal telemetry key. In Sentinel deployments,
+the accompanying Sentinel account can discover the primary with
+`SENTINEL MASTERS`. Monitor receives the reader password only.
+
+- **Compose:** `scripts/deploy_stack.sh` and `deploy/scripts/compose-up.sh`
+  generate `MONITOR_REDIS_PASSWORD` in `deploy/.env`. For direct Compose
+  commands, supply a generated password distinct from `REDIS_PASSWORD`. The
+  reader and the Redis ACL both use `MONITOR_STATS_STREAM`, which defaults
+  to `nomos:council:telemetry`.
+- **Helm:** Provide the same `MONITOR_REDIS_PASSWORD` key in the Redis and
+  Monitor component Secrets when using separate existing Secrets. Bundled
+  Redis and Sentinel provision the ACL on startup. The ACL and the Monitor
+  reader use the same `monitor.statsStream` value with the `nomos:` prefix.
+  Set a generated value when deploying beyond local development.
+- **Custom Redis:** Provision a named ACL user with the same command and key
+  restrictions on every eligible primary. For custom credentials, set
+  `MONITOR_REDIS_USERNAME` and `MONITOR_REDIS_PASSWORD`. Sentinel discovery
+  uses those credentials by default and supports independent
+  `MONITOR_REDIS_SENTINEL_USERNAME` and `MONITOR_REDIS_SENTINEL_PASSWORD`.
+
+When rotating the bundled reader password, recreate the Redis and Sentinel
+workloads that provision the ACL and roll Monitor with the updated secret.
+
+### Council Gateway transport
 
 In Compose mTLS mode, the Council Gateway authenticates client certificates and
 uses its own certificate to connect to the Council Service's mTLS sidecar. For

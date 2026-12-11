@@ -105,7 +105,7 @@ NVIDIA_API_KEY=nvapi-... DEPLOY_TARGET=compose WITH_DEMO=1 ./scripts/deploy_stac
 ```
 
 The script keeps `deploy/.env` at mode `600`. It creates the file if needed
-and, on every run, generates any missing Redis, dashboard, shared gateway
+and, on every run, generates any missing Redis, Monitor Redis reader, dashboard, shared gateway
 (`MONITOR_MCP_PROXY_TOKEN`), signup, account-integrity, telemetry,
 council-management and demo secrets. If the agent account is new, it stores
 `NOMOS_AGENT_ID` and `NOMOS_AUTH_TOKEN` in `deploy/.env`.

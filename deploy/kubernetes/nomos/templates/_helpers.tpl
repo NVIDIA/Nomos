@@ -260,3 +260,13 @@ on the MCP request path.
 {{- define "nomos.monitorStatsSource" -}}
 {{- .Values.monitor.statsSource | default "redis" -}}
 {{- end -}}
+
+{{- define "nomos.monitorStatsStream" -}}
+{{- printf "nomos:%s" (.Values.monitor.statsStream | default "council:telemetry") -}}
+{{- end -}}
+
+{{- define "nomos.redisMonitorReaderEnv" -}}
+- name: MONITOR_REDIS_PASSWORD
+  valueFrom:
+    {{- include "nomos.secretKeyRef" . | nindent 4 }}
+{{- end -}}

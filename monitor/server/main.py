@@ -83,13 +83,20 @@ def _build_stats_reader(window_seconds: float, history_limit: int) -> RedisStats
         label="monitor Redis",
         strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
     )
+    username = os.environ.get("MONITOR_REDIS_USERNAME", "")
+    password = os.environ.get("MONITOR_REDIS_PASSWORD", "")
+    if not username or username == "default" or not password:
+        logger.warning("Monitor Redis telemetry requires a named reader and its password")
+        return None
     config = RedisConnectionConfig(
         mode=os.environ.get("MONITOR_REDIS_MODE", "standalone").strip() or "standalone",
         host=os.environ.get("MONITOR_REDIS_HOST", "localhost"),
         port=int(os.environ.get("MONITOR_REDIS_PORT", "6379")),
-        password=os.environ.get("MONITOR_REDIS_PASSWORD", ""),
+        username=username,
+        password=password,
         sentinel_service_name=os.environ.get("MONITOR_REDIS_SENTINEL_SERVICE_NAME", ""),
         sentinel_nodes=nodes,
+        sentinel_username=os.environ.get("MONITOR_REDIS_SENTINEL_USERNAME") or username,
         sentinel_password=os.environ.get("MONITOR_REDIS_SENTINEL_PASSWORD", ""),
         tls=tls.enabled,
         tls_ca_file=tls.ca_file,

@@ -384,6 +384,7 @@ write_kind_secret_values() {
     write_kind_secret_value councilRedisAccountIntegrityKey COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY
     write_kind_secret_value councilManagementToken COUNCIL_MANAGEMENT_TOKEN
     write_kind_secret_value monitorInternalToken MONITOR_INTERNAL_TOKEN
+    write_kind_secret_value monitorRedisPassword MONITOR_REDIS_PASSWORD
     write_kind_secret_value monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN
     write_kind_secret_value monitorDashboardUser MONITOR_DASHBOARD_USER admin
     write_kind_secret_value monitorDashboardPassword MONITOR_DASHBOARD_PASSWORD
@@ -437,6 +438,7 @@ write_kind_secret_patch() {
     write_kind_secret_patch_value COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY
     write_kind_secret_patch_value COUNCIL_MANAGEMENT_TOKEN COUNCIL_MANAGEMENT_TOKEN
     write_kind_secret_patch_value MONITOR_INTERNAL_TOKEN MONITOR_INTERNAL_TOKEN
+    write_kind_secret_patch_value MONITOR_REDIS_PASSWORD MONITOR_REDIS_PASSWORD
     write_kind_secret_patch_value MONITOR_MCP_PROXY_TOKEN MONITOR_MCP_PROXY_TOKEN
     write_kind_secret_patch_value MONITOR_DASHBOARD_USER MONITOR_DASHBOARD_USER admin
     write_kind_secret_patch_value MONITOR_DASHBOARD_PASSWORD MONITOR_DASHBOARD_PASSWORD
@@ -766,6 +768,7 @@ ensure_kind_existing_secret_only() {
     COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY
     COUNCIL_MANAGEMENT_TOKEN
     MONITOR_INTERNAL_TOKEN
+    MONITOR_REDIS_PASSWORD
     MONITOR_MCP_PROXY_TOKEN
     MONITOR_DASHBOARD_USER
     MONITOR_DASHBOARD_PASSWORD
@@ -814,6 +817,7 @@ write_kind_secret_values_from_existing_secret() {
     write_kind_secret_value_from_secret councilRedisAccountIntegrityKey COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY
     write_kind_secret_value_from_secret councilManagementToken COUNCIL_MANAGEMENT_TOKEN
     write_kind_secret_value_from_secret monitorInternalToken MONITOR_INTERNAL_TOKEN
+    write_kind_secret_value_from_secret monitorRedisPassword MONITOR_REDIS_PASSWORD
     write_kind_secret_value_from_secret monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN
     write_kind_secret_value_from_secret monitorDashboardUser MONITOR_DASHBOARD_USER
     write_kind_secret_value_from_secret monitorDashboardPassword MONITOR_DASHBOARD_PASSWORD
@@ -1143,7 +1147,7 @@ ensure_env() {
   fi
 
   local key value
-  for key in REDIS_PASSWORD COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_MANAGEMENT_TOKEN; do
+  for key in REDIS_PASSWORD MONITOR_REDIS_PASSWORD COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_MANAGEMENT_TOKEN; do
     value="${!key:-}"
     if [[ -n "$value" ]]; then
       validate_env_value "$key" "$value"
@@ -1162,6 +1166,7 @@ REDIS_PASSWORD=
 COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY=
 COUNCIL_MANAGEMENT_TOKEN=
 MONITOR_INTERNAL_TOKEN=
+MONITOR_REDIS_PASSWORD=
 MONITOR_MCP_PROXY_TOKEN=
 MONITOR_DASHBOARD_USER=admin
 MONITOR_DASHBOARD_PASSWORD=
@@ -1178,7 +1183,7 @@ EOF
     chmod 600 "$ENV_FILE"
   fi
 
-  for key in REDIS_PASSWORD COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_MANAGEMENT_TOKEN; do
+  for key in REDIS_PASSWORD MONITOR_REDIS_PASSWORD COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_MANAGEMENT_TOKEN; do
     value="${!key:-}"
     if [[ -n "$value" ]]; then
       set_env_var "$key" "$value"
@@ -1193,6 +1198,14 @@ EOF
     redis_password="$(random_secret)"
     set_env_var REDIS_PASSWORD "$redis_password"
     log "Generated REDIS_PASSWORD in deploy/.env"
+  fi
+  local monitor_redis_password
+  monitor_redis_password="$(current_value MONITOR_REDIS_PASSWORD)"
+  if [[ -z "$monitor_redis_password" ]]; then
+    set_env_var MONITOR_REDIS_PASSWORD "$(random_secret)"
+    log "Generated MONITOR_REDIS_PASSWORD in deploy/.env"
+  elif [[ "$monitor_redis_password" == "$redis_password" ]]; then
+    die "MONITOR_REDIS_PASSWORD must differ from REDIS_PASSWORD"
   fi
 
   local council_management_token
