@@ -879,7 +879,7 @@ def test_kind_port_forward_specs_use_default_services_and_env_ports(tmp_path: Pa
             "council-gateway",
             "nomos-council-gateway",
             "19900",
-            "8080",
+            "http",
             "http://127.0.0.1:19900/mcp",
             "http://127.0.0.1:19900/healthz",
         ],

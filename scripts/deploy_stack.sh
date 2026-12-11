@@ -888,7 +888,7 @@ kind_port_forward_specs() {
   demo_port="${KIND_FORWARD_DEMO_PORT:-$(current_or_default DEMO_PORT 8000)}"
   executor_port="${KIND_FORWARD_EXECUTOR_PORT:-$(current_or_default EXECUTOR_OPENSHELL_PORT 9907)}"
   if is_true "$KIND_PORT_FORWARD_GATEWAY"; then
-    printf 'council-gateway\t%s-council-gateway\t%s\t8080\t%s\t%s\n' \
+    printf 'council-gateway\t%s-council-gateway\t%s\thttp\t%s\t%s\n' \
       "$HELM_RELEASE" "$gateway_port" \
       "$(kind_localhost_url http "$gateway_port" /mcp)" \
       "$(kind_localhost_url http "$gateway_port" /healthz)"
