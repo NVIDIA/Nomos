@@ -11,15 +11,21 @@ import json
 import logging
 import os
 import ssl
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import httpx
 from pydantic import BaseModel
 
 from nomos.auth.signing_executor import drain_signing
 from nomos.config.settings import CouncilSettings
-from nomos.service.schemas import AuthorizeOutput
+from nomos.service.schemas import (
+    AuthorizeInput,
+    AuthorizeOutput,
+    ProposeIntentInput,
+    ProposeIntentOutput,
+)
 from nomos_runtime import (
     ClientTLSConfig,
     require_secure_url,
@@ -29,10 +35,15 @@ from nomos_runtime import (
 if TYPE_CHECKING:
     import redis.asyncio as aioredis
 
+    from nomos.service.council_service import CouncilService
+
 logger = logging.getLogger(__name__)
 
 
 _TELEMETRY_LABEL_MAX = 96
+_DecisionMethod = TypeVar(
+    "_DecisionMethod", bound=Callable[..., Awaitable[AuthorizeOutput | ProposeIntentOutput]]
+)
 
 # Holds the telemetry record of the request in flight, so the facts of the reply
 # (who asked, how the council voted, why it refused) are published with its timing.
@@ -41,11 +52,16 @@ DECISION_TELEMETRY_SCOPE: ContextVar[dict[str, Any] | None] = ContextVar(
 )
 
 
-def decision_telemetry(method: Any) -> Any:
+def decision_telemetry(method: _DecisionMethod) -> _DecisionMethod:
     """Publish one telemetry record per request, completed from its reply."""
 
     @functools.wraps(method)
-    async def wrapper(self: Any, input_data: Any, *args: Any, **kwargs: Any) -> Any:
+    async def wrapper(
+        self: CouncilService,
+        input_data: AuthorizeInput | ProposeIntentInput,
+        *args: Any,
+        **kwargs: Any,
+    ) -> AuthorizeOutput | ProposeIntentOutput:
         scope: dict[str, Any] = {}
         token = DECISION_TELEMETRY_SCOPE.set(scope)
         result = None
@@ -82,7 +98,8 @@ def decision_telemetry(method: Any) -> Any:
                     payload["pre_auth_refusal"] = True
                 self._telemetry.publish_later(payload)
 
-    return wrapper
+    # The wrapper forwards the original arguments and returns the method's result unchanged.
+    return cast(_DecisionMethod, wrapper)
 
 
 class _DecisionTelemetry(BaseModel):
@@ -102,10 +119,13 @@ class _DecisionTelemetry(BaseModel):
 
 
 def _complete_telemetry(
-    payload: dict[str, Any], scope: dict[str, Any], input_data: Any, result: Any
+    payload: dict[str, Any],
+    scope: dict[str, Any],
+    input_data: AuthorizeInput | ProposeIntentInput,
+    result: AuthorizeOutput | ProposeIntentOutput | None,
 ) -> None:
     authenticated = scope.get("agent_id")
-    agent_id = authenticated or getattr(input_data, "agent_id", "") or ""
+    agent_id = authenticated or input_data.agent_id or ""
     payload["agent_id"] = str(agent_id)[:_TELEMETRY_LABEL_MAX]
     payload["agent_authenticated"] = bool(authenticated)
     if result is None:
