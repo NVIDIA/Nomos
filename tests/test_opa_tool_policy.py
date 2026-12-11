@@ -560,7 +560,7 @@ def test_unknown_or_malformed_result_versions_are_not_legacy(version):
         )
 
 
-@pytest.mark.parametrize("decision", [None, "requires_human_approval"])
+@pytest.mark.parametrize("decision", [None])
 def test_v1_requires_a_supported_explicit_decision(decision):
     with pytest.raises(OPAEvaluationError, match="decision"):
         parse_opa_decision(

@@ -342,6 +342,14 @@ class AuthorizeInput(DuplicateSafeJsonModel):
             "Council to petition. Optional on v1 compatibility tools; required on v2 tools."
         ),
     )
+    policy_only: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Evaluate authenticated policy only, without model review or a writ. "
+            "A policy_allowed result is not execution authorization."
+        ),
+    )
     command: str = Field(default="", description="Exact shell command to authorize")
     working_directory: str = Field(
         default="", description="Directory where a shell command will run"
@@ -473,8 +481,14 @@ class AuthorizeOutput(_LoadSheddingOutput):
     )
     api_version: str = API_VERSION_V1
     council_id: str = ""
-    status: Literal["approved", "denied", "error"] = Field(
-        default="denied", description="'approved', 'denied', or 'error'"
+    status: Literal["approved", "denied", "requires_human_approval", "policy_allowed", "error"] = (
+        Field(
+            default="denied",
+            description=(
+                "'approved', 'denied', 'requires_human_approval', 'error', "
+                "or inspection-only 'policy_allowed'"
+            ),
+        )
     )
     writ: str | None = Field(
         default=None, description="Base64-encoded writ blob (only if approved)"
@@ -488,7 +502,9 @@ class AuthorizeOutput(_LoadSheddingOutput):
         default_factory=list,
         description="Council or policy guidance when authorization does not approve",
     )
-    error: str = Field(default="", description="Reason for a denial or error")
+    error: str = Field(
+        default="", description="Reason for a denial, human-approval requirement, or error"
+    )
     council_members: list[MemberVote] = Field(default_factory=list, description="Member votes")
     chairman: ChairmanInfo | None = Field(default=None, description="Chairman decision")
     code_review: MemberVote | None = Field(
