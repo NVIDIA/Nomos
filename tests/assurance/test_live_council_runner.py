@@ -20,11 +20,54 @@ from nomos.level_1.ledger.entry import LedgerEntryType
 from scripts.assurance_live_council_tests import (
     Config,
     check_observer,
+    load_config,
     run,
     validate_receipt,
     validate_writ,
 )
 from trusted_executor_contract import ExecutionResult, WritOfExecution
+
+
+@pytest.mark.parametrize(
+    ("reader_token", "mcp_url", "error"),
+    [
+        ("", "https://council/mcp", "dedicated ledger reader"),
+        ("fixture-worker", "https://council/mcp", "dedicated ledger reader"),
+        ("fixture-reader", "http://council/mcp", "verified HTTPS"),
+        ("fixture-reader", "https://council/mcp", None),
+    ],
+)
+def test_config_requires_a_dedicated_reader_and_https(tmp_path, reader_token, mcp_url, error):
+    env = tmp_path / "validator.env"
+    values = {
+        "NOMOS_MCP_URL": mcp_url,
+        "NOMOS_EXECUTOR_URL": "https://executor",
+        "NOMOS_AGENT_ID": "fixture-agent",
+        "NOMOS_AUTH_TOKEN": "fixture-worker",
+        "MONITOR_MCP_PROXY_TOKEN": "fixture-proxy",
+        "NOMOS_LEDGER_READ_TOKEN": reader_token,
+        "NOMOS_COUNCIL_ID": "fixture-council",
+    }
+    env.write_text("\n".join(f"{key}={value}" for key, value in values.items()) + "\n")
+    trust = tmp_path / "trust.json"
+    trust.write_text(
+        json.dumps(
+            {
+                "trust": {
+                    "valid_until": time.time() + 60,
+                    "council_public_key_hex": KeyPair.generate("fixture-council").public_key_hex(),
+                    "executors": {"fixture-executor": ["fixture-key"]},
+                }
+            }
+        )
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            load_config(env, trust)
+    else:
+        config = load_config(env, trust)
+        assert config.mcp_url == mcp_url
+        assert config.ledger_read_token == reader_token
 
 
 @pytest.fixture

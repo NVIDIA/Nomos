@@ -548,6 +548,8 @@ their scoped token is configured. Enable the existing
 reader Secrets. The Compose mTLS overlay points Monitor and the Assurance
 reader at `https://council:9443` and supplies their CA and client certificates.
 If Monitor cannot read the ledger, its dashboard reports it as unavailable.
+If Redis was unavailable when a Council Service instance initialized, restart
+that instance after Redis recovers so it can rebuild its authenticator.
 
 The Assurance live Council validator, QA ladder, and System One validation
 use `NOMOS_LEDGER_READ_TOKEN` for ledger reads. Set it to a dedicated scoped
