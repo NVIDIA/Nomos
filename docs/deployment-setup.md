@@ -526,8 +526,11 @@ Compose service: `monitor`
 ### Provision an audit reader
 
 Create a dedicated account in the Council Service's account store for each
-API-backed reader. Grant `ledger:read` and membership in the Council it reads.
-Browser signup and preset roles do not grant this permission.
+API-backed reader, a component that fetches audit records through the
+Council Service's MCP tools. Grant `ledger:read` and access to the Council
+whose records it needs. Browser signup and preset roles do not grant this
+permission. Monitor installations that read local ledger files keep using
+those files.
 
 ```bash
 ./scripts/agent_accounts.sh create nomos-monitor --council council-prod --permission ledger:read
@@ -535,18 +538,22 @@ Browser signup and preset roles do not grant this permission.
 
 Run the CLI with the deployment's account-store settings and save the issued
 token in a secret manager. Set `MONITOR_LEDGER_AGENT_TOKEN` for Monitor when it
-calls the Council Service directly. If using the Assurance reader bridge,
-provision a separate scoped account and set `COUNCIL_SOURCE_LEDGER_AGENT_TOKEN`
-on the bridge. Monitor's `MONITOR_LEDGER_API_TOKEN` still authenticates to the
-bridge when configured. In Helm, place each token in the corresponding Monitor
-or Assurance Secret. Provision credentials before upgrading API-backed readers
-to a Council Service that enforces the scope.
+calls the Council Service directly. The optional [Assurance reader](assurance/DEPLOYMENT.md)
+is a read-only bridge that fetches signed records for the Assurance observer.
+Give the bridge its own scoped account and set
+`COUNCIL_SOURCE_LEDGER_AGENT_TOKEN` on it. The bridge's upstream Council token
+is separate from the `SOURCE_TOKEN` that the observer uses to reach it.
+Monitor uses `MONITOR_LEDGER_API_TOKEN` when it calls a bridge configured to
+require a bearer credential. In Helm, use the exact environment variable names
+as keys in the corresponding Monitor or Assurance Secret.
 
-The reader clients require verified HTTPS to the Council Service when
-their scoped token is configured. Enable the existing
-[Compose mTLS overlay](mtls.md) or the Helm mTLS profile before adding the
-reader Secrets. The Compose mTLS overlay points Monitor and the Assurance
-reader at `https://council:9443` and supplies their CA and client certificates.
+Provision the account and a verified HTTPS connection before switching an
+API-backed reader to this Council Service. An existing plaintext deployment
+needs a protected reader-to-Council connection before API audit reads can resume.
+Use the [Compose mTLS overlay](mtls.md#development-compose-deployment) or
+configure [Helm mTLS](mtls.md#kubernetes-and-private-pki). The Compose overlay
+points Monitor and the Assurance reader at `https://council:9443` and
+supplies their CA and client certificates.
 If Monitor cannot read the ledger, its dashboard reports it as unavailable.
 If Redis was unavailable when a Council Service instance initialized, restart
 that instance after Redis recovers so it can rebuild its authenticator.
