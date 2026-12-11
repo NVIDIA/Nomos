@@ -134,3 +134,19 @@ fail closed until the host initializes again.
 {{code nemo_relay_nomos/plugin.py NomosPlugin.register}}
 
 Next: [the model request (H1)](02-request-path-h1.md).
+
+## Connect to a Council Gateway that requires an agent bearer token
+
+Set `auth_token_in_header = true` in the worker's connection settings. The
+worker uses its existing `auth_token` file on every MCP HTTP request, including
+session initialization. It omits the tool's `auth_token` argument in this
+mode. Leave `proxy_token` unset.
+
+```toml
+[plugins.dynamic.config.connection]
+mcp_url = "https://nomos.example.com/mcp"
+agent_id = "example-agent"
+council_id = "council-prod"
+auth_token_in_header = true
+auth_token = { file = "/run/secrets/nomos-agent-token" }
+```

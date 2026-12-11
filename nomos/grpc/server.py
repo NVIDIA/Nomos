@@ -203,7 +203,8 @@ async def serve(
 
     async def check_http_health() -> None:
         base = mcp_url.rsplit("/mcp", 1)[0]
-        async with httpx.AsyncClient(timeout=3.0, **outbound_tls.httpx_kwargs()) as http:
+        verify = outbound_tls.ssl_context() if outbound_tls.enabled else True
+        async with httpx.AsyncClient(timeout=3.0, verify=verify) as http:
             response = await http.get(base + "/health")
             if response.status_code == 404:
                 response = await http.get(base + "/healthz")

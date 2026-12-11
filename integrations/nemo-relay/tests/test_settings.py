@@ -281,3 +281,14 @@ def test_exact_native_exclusion_settings(tmp_path, mutation):
     else:
         with pytest.raises(SettingsError):
             Settings.from_config(cfg)
+
+
+def test_agent_bearer_mode_rejects_a_shared_proxy_token():
+    config = base_config()
+    config["connection"].update(
+        auth_token_in_header=True,
+        proxy_token="fixture-proxy-credential",
+    )
+
+    with pytest.raises(SettingsError, match=r"connection\.proxy_token.*omit this in agent bearer mode"):
+        Settings.from_config(config)
