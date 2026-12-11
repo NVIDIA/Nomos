@@ -288,7 +288,8 @@ ensure_host_port_available() {
 }
 
 preflight_ports() {
-  ensure_host_port_available "$(current_or_default MONITOR_PORT 9901)" "Monitor/MCP"
+  ensure_host_port_available "$(current_or_default MONITOR_PORT 9901)" "Monitor"
+  ensure_host_port_available "$(current_or_default COUNCIL_GATEWAY_PORT 9900)" "Council Gateway"
   ensure_host_port_available "$(current_or_default COUNCIL_GRPC_PORT 9904)" "Council gRPC"
   ensure_host_port_available "$(current_or_default REDIS_PORT 6379)" "Redis"
   if is_true "$WITH_OPA"; then
@@ -1884,9 +1885,9 @@ main_compose() {
     # OPA loads policy files at startup. Recreate the bundled sidecar so
     # deploys pick up policy changes instead of serving stale/empty data.
     compose up -d --force-recreate opa
-    compose_up_with_optional_build council monitor council-grpc
+    compose_up_with_optional_build council council-gateway monitor council-grpc
   else
-    compose_up_with_optional_build council monitor council-grpc
+    compose_up_with_optional_build council council-gateway monitor council-grpc
   fi
 
   local redis_service
@@ -1934,7 +1935,7 @@ main_compose() {
     # public host. Keep the printed endpoints usable with hostname verification.
     public_host=127.0.0.1
   fi
-  printf 'Council MCP:     %s://%s:%s/mcp\n' "$transport_scheme" "$public_host" "$monitor_port"
+  printf 'Council MCP:     %s://%s:%s/mcp\n' "$transport_scheme" "$public_host" "$(current_or_default COUNCIL_GATEWAY_PORT 9900)"
   printf 'Monitor UI:      %s://%s:%s/\n' "$transport_scheme" "$public_host" "$monitor_port"
   printf 'Monitor auth:    user %s, password in %s\n' "$(current_value MONITOR_DASHBOARD_USER)" "$ENV_FILE"
   printf 'Redis:           %s:%s\n' "$public_host" "$redis_port"

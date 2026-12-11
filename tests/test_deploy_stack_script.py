@@ -1086,7 +1086,7 @@ def test_compose_mtls_summary_uses_generated_certificate_loopback_san(tmp_path: 
         public_host="",
         executor_profile="executor-openshell",
     )
-    assert "Council MCP:     https://127.0.0.1:9901/mcp" in output
+    assert "Council MCP:     https://127.0.0.1:9900/mcp" in output
     assert "Monitor UI:      https://127.0.0.1:9901/" in output
     assert "Executor:        https://127.0.0.1:9907" in output
     assert "Agent signup:    https://127.0.0.1:19905/" in output
@@ -1117,7 +1117,7 @@ def test_compose_mtls_summary_uses_generated_certificate_loopback_san(tmp_path: 
     signup_endpoint = json.loads(rendered.stdout)["services"]["agent-signup"]["environment"][
         "NOMOS_SIGNUP_COUNCIL_ENDPOINT"
     ]
-    assert signup_endpoint == "https://127.0.0.1:9901/mcp"
+    assert signup_endpoint == "https://127.0.0.1:9900/mcp"
     assert ipaddress.ip_address(urlsplit(signup_endpoint).hostname) in ips
 
 

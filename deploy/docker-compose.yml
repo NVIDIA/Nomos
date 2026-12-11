@@ -8,10 +8,9 @@
 #   - redis:    Persistent key-value store (nonces, accounts, writs)
 #   - opa:      Optional Open Policy Agent sidecar for intent filtering
 #   - council:  MCP server with LLM-backed security council (internal-only)
-#   - monitor:  Reverse proxy + observability dashboard; publishes :9901
-#               externally and forwards MCP traffic to council.
+#   - council-gateway: NGINX MCP entry point on port 9900.
+#   - monitor: Council dashboard and audit views on port 9901.
 #   - council-grpc: gRPC proxy for the council MCP server (port 9904).
-#               Routes through monitor so unified request stats include gRPC.
 #   - agent-signup: Local account signup UI/API (port 9905).
 #   - executor: Writ executor sandbox (profile-selectable configs)
 #
@@ -128,7 +127,7 @@ services:
       redis:
         condition: service_healthy
     # Council MCP is reachable only on the docker network. External MCP
-    # traffic enters via the `monitor` service, which proxies it here.
+    # traffic enters via the Council Gateway, which proxies it here.
     expose:
       - "9901"
     environment:
@@ -199,10 +198,33 @@ services:
       start_period: 15s
       retries: 3
 
-  # ── Council Monitor: proxy + observability dashboard ────────
-  # Binds the externally visible MCP port (9901) and forwards traffic
-  # to the internal council:9901. Records per-request timing and
-  # X-Council-Source attribution. Dashboard at http://localhost:9901/.
+  # ── nginx /mcp gateway (token-gated entrypoint, mirrors Kind) ─────────
+  council-gateway:
+    image: ${GATEWAY_IMAGE:-nginxinc/nginx-unprivileged:1.27-alpine}
+    restart: unless-stopped
+    depends_on:
+      council:
+        condition: service_healthy
+    ports:
+      - "${COUNCIL_GATEWAY_PORT:-9900}:8080"
+    environment:
+      MCP_PROXY_TOKEN: ${MONITOR_MCP_PROXY_TOKEN:-}
+      MCP_UPSTREAM: http://council:9901
+      MCP_LISTEN_OPTIONS: ""
+      NGINX_ENVSUBST_FILTER: "MCP_PROXY_TOKEN|MCP_UPSTREAM|MCP_LISTEN_OPTIONS"
+    volumes:
+      - ./nginx/council-gateway.conf.template:/etc/nginx/templates/default.conf.template:ro
+    networks:
+      - nomos-net
+    healthcheck:
+      # nginx-unprivileged:alpine ships busybox wget, not curl. Use 127.0.0.1
+      # (not localhost) — localhost resolves to ::1 first and nginx listens on IPv4.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # ── Council Monitor dashboard ─────────────────────────────
   monitor:
     build:
       context: ..
@@ -220,7 +242,10 @@ services:
       - MONITOR_INTERNAL_TOKEN=${MONITOR_INTERNAL_TOKEN:-nomos-dev-telemetry}
       - MONITOR_DASHBOARD_USER=${MONITOR_DASHBOARD_USER:-admin}
       - MONITOR_DASHBOARD_PASSWORD=${MONITOR_DASHBOARD_PASSWORD:-}
-      - MONITOR_MCP_PROXY_TOKEN=${MONITOR_MCP_PROXY_TOKEN:-}
+      - MONITOR_STATS_SOURCE=redis
+      - MONITOR_REDIS_HOST=redis
+      - MONITOR_REDIS_PASSWORD=${REDIS_PASSWORD:-nomos-dev}
+      - MONITOR_STATS_STREAM=${NOMOS_REDIS_PREFIX:-nomos:}council:telemetry
       - MONITOR_LEDGER_PATHS=${MONITOR_LEDGER_PATHS:-/app/ledger/*.jsonl}
     volumes:
       - council-ledger:/app/ledger:ro
@@ -242,15 +267,12 @@ services:
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
     depends_on:
-      monitor:
+      council-gateway:
         condition: service_healthy
     ports:
       - "${COUNCIL_GRPC_BIND_ADDR:-0.0.0.0}:${COUNCIL_GRPC_PORT:-9904}:9904"
     environment:
-      # Forward through monitor so gRPC traffic appears in unified stats
-      # alongside direct MCP and the demo. The gRPC proxy tags outbound
-      # MCP requests with X-Council-Source: grpc.
-      - COUNCIL_MCP_URL=http://monitor:9901/mcp
+      - COUNCIL_MCP_URL=http://council-gateway:8080/mcp
       - COUNCIL_MCP_PROXY_TOKEN=${MONITOR_MCP_PROXY_TOKEN:-}
       - COUNCIL_GRPC_HOST=0.0.0.0
       - COUNCIL_GRPC_PORT=9904
@@ -279,7 +301,7 @@ services:
     depends_on:
       redis:
         condition: service_healthy
-      monitor:
+      council-gateway:
         condition: service_healthy
     ports:
       - "${AGENT_SIGNUP_BIND_ADDR:-0.0.0.0}:${AGENT_SIGNUP_PORT:-9905}:9905"
@@ -292,7 +314,7 @@ services:
       - NOMOS_SIGNUP_ALLOWED_COUNCILS=${NOMOS_SIGNUP_ALLOWED_COUNCILS:-council-prod}
       - NOMOS_SIGNUP_DEFAULT_ROLE=${NOMOS_SIGNUP_DEFAULT_ROLE:-developer}
       - NOMOS_SIGNUP_ALLOWED_ROLES=${NOMOS_SIGNUP_ALLOWED_ROLES:-readonly,developer}
-      - NOMOS_SIGNUP_COUNCIL_ENDPOINT=http://${NOMOS_PUBLIC_HOST:-localhost}:${MONITOR_PORT:-9901}/mcp
+      - NOMOS_SIGNUP_COUNCIL_ENDPOINT=http://${NOMOS_PUBLIC_HOST:-localhost}:${COUNCIL_GATEWAY_PORT:-9900}/mcp
       - NOMOS_SIGNUP_ADMIN_USER=${NOMOS_SIGNUP_ADMIN_USER:-admin}
       - NOMOS_SIGNUP_ADMIN_PASSWORD=${NOMOS_SIGNUP_ADMIN_PASSWORD:-}
     networks:
@@ -313,15 +335,12 @@ services:
       dockerfile: deploy/Dockerfile.demo
     restart: unless-stopped
     depends_on:
-      monitor:
+      council-gateway:
         condition: service_healthy
     ports:
       - "${DEMO_PORT:-8000}:8000"
     environment:
-      # Route through the monitor so demo traffic shows up in unified stats.
-      # The demo's CouncilClient sets X-Council-Source: demo and authenticates
-      # to the monitor with the same bearer token the monitor validates.
-      - NOMOS_COUNCIL_URL=http://monitor:9901/mcp
+      - NOMOS_COUNCIL_URL=http://council-gateway:8080/mcp
       - MONITOR_MCP_PROXY_TOKEN=${MONITOR_MCP_PROXY_TOKEN:-}
       - NOMOS_EXECUTOR_URL=${NOMOS_EXECUTOR_URL:-http://executor-openshell:9906}
       - NOMOS_WORKSPACE=/workspace

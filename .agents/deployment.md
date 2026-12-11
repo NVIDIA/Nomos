@@ -17,8 +17,8 @@ the selected executor profile, and optionally the demo UI.
 
 ## Defaults
 
-- The internal council MCP service is Docker-network-only. The `monitor`
-  proxy owns the host MCP/dashboard port, `9901` by default.
+- The Council Service is Docker-network-only. The Council Gateway publishes
+  MCP on port `9900`, and Monitor serves the dashboard on port `9901`.
 - Published service ports are externally reachable by default. Set
   `NOMOS_PUBLIC_HOST` on remote machines so deploy output and generated signup
   credentials use a reachable IP address. Auto-detection prefers the first

@@ -174,7 +174,7 @@ Starts:
 - Redis Sentinel topology by default.
 - OPA, unless `WITH_OPA=0`.
 - Council.
-- Monitor/MCP proxy.
+- Council Gateway and Monitor dashboard.
 - gRPC proxy.
 - Agent signup, unless `WITH_AGENT_SIGNUP=0`.
 - The selected executor profile, default `executor-openshell`.
@@ -369,7 +369,7 @@ based on the selected flags.
 | `COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY` | Yes | Council, signup, account CLI | HMAC key for account-critical Redis state. |
 | `COUNCIL_MANAGEMENT_TOKEN` | Yes | Council | Required for mutating dynamic-council MCP tools. |
 | `MONITOR_INTERNAL_TOKEN` | Yes | Council, monitor | Internal telemetry auth from council to monitor. |
-| `MONITOR_MCP_PROXY_TOKEN` | Yes | Monitor, gRPC proxy, demo, every MCP client | Bearer token the monitor enforces on `/mcp`. Without it every MCP call is refused with `401`. |
+| `MONITOR_MCP_PROXY_TOKEN` | Yes | Monitor, gRPC proxy, demo, every MCP client | Bearer token the Council Gateway checks on `/mcp`. |
 | `MONITOR_DASHBOARD_USER` | Defaults `admin` | Monitor | Browser dashboard basic-auth user. |
 | `MONITOR_DASHBOARD_PASSWORD` | Yes | Monitor | Browser dashboard basic-auth password. |
 | `NOMOS_SIGNUP_ADMIN_USER` | Defaults `admin` | Signup | Signup admin user. |
@@ -507,21 +507,36 @@ Important volumes:
 - `council-ledger` -> `/app/ledger`
 - `./dynamic-config` -> `/app/dynamic-config`
 
-### Monitor
+### Council Gateway and Monitor
 
-Compose service: `monitor`
+The Council Gateway is the NGINX entry point for MCP. The Council Service runs
+the MCP tools and evaluates requests. Monitor serves the dashboard and ledger
+views. The default Compose ports are 9900 for MCP and 9901 for Monitor.
 
-- Publishes `${MONITOR_PORT:-9901}:9901`.
-- Proxies external MCP `/mcp` traffic to `council:9901`.
-- Serves dashboard at `/`.
-- Reads `MONITOR_MCP_PROXY_TOKEN` and enforces it as `Authorization: Bearer` on
-  `/mcp`. Every MCP client — the gRPC proxy, the demo, and your own agents —
-  must send it, or the request is refused with `401` before the council is
-  reached. `/debug/tools/list` is deliberately unauthenticated, so it does not
-  exercise this token.
-- Reads `MONITOR_DASHBOARD_USER` and `MONITOR_DASHBOARD_PASSWORD`.
-- Reads `MONITOR_INTERNAL_TOKEN` for internal telemetry.
-- Reads `MONITOR_LEDGER_PATHS` for dashboard ledger visibility.
+```mermaid
+flowchart LR
+    Client["MCP client, gRPC bridge, or demo"] --> Gateway["Council Gateway"]
+    Gateway --> Council["Council Service"]
+    Council --> Redis["Redis decision telemetry"]
+    Redis --> Monitor["Monitor"]
+    Monitor --> Council
+```
+
+For a Compose upgrade, move MCP clients from port 9901 to 9900
+(`COUNCIL_GATEWAY_PORT`). Keep browser dashboard links pointed at 9901
+(`MONITOR_PORT`). The Council Gateway still reads the existing
+`MONITOR_MCP_PROXY_TOKEN` secret for its gateway bearer check.
+
+In Compose mTLS mode, the Council Gateway authenticates client certificates and
+uses its own certificate to connect to the Council Service's mTLS sidecar. For
+Helm, gRPC uses the Council Gateway when enabled with plaintext transport. A
+Helm gRPC bridge with mTLS connects to the Council Service's mTLS endpoint to
+preserve peer verification. Set the signup endpoint explicitly when clients
+use an external ingress hostname.
+
+Monitor uses the Council telemetry stream for completed-review counts, outcomes,
+and latency. The stream covers reviews handled
+by the Council Service.
 
 ### Provision an audit reader
 
@@ -547,7 +562,7 @@ to a Council Service that enforces the scope.
 Compose service: `council-grpc`
 
 - Publishes `${COUNCIL_GRPC_BIND_ADDR:-0.0.0.0}:${COUNCIL_GRPC_PORT:-9904}:9904`.
-- Uses `COUNCIL_MCP_URL=http://monitor:9901/mcp` and
+- Uses `COUNCIL_MCP_URL=http://council-gateway:8080/mcp` and
   `COUNCIL_MCP_PROXY_TOKEN=${MONITOR_MCP_PROXY_TOKEN}`.
 - Tags traffic through monitor so gRPC appears in unified stats.
 
@@ -569,7 +584,7 @@ Compose service: `demo`
 
 - Controlled by `WITH_DEMO=1`.
 - Publishes `${DEMO_PORT:-8000}:8000`.
-- Uses `NOMOS_COUNCIL_URL=http://monitor:9901/mcp`.
+- Uses `NOMOS_COUNCIL_URL=http://council-gateway:8080/mcp`.
 - Uses `NOMOS_EXECUTOR_URL`, default `http://executor-openshell:9906`.
 - Reads `NOMOS_AUTH_TOKEN`, `NOMOS_AGENT_ID`, and optional K8s persona tokens.
 
@@ -973,7 +988,7 @@ Compose publishes these by default when the relevant service is enabled:
 | Endpoint | Default URL | Gate |
 |---|---|---|
 | Monitor UI | `http://$NOMOS_PUBLIC_HOST:9901/` | Always in Compose deploy. |
-| MCP | `http://$NOMOS_PUBLIC_HOST:9901/mcp` | Always in Compose deploy. Requires `Authorization: Bearer $MONITOR_MCP_PROXY_TOKEN`. |
+| MCP | `http://$NOMOS_PUBLIC_HOST:9900/mcp` | Always in Compose deploy. Requires `Authorization: Bearer $MONITOR_MCP_PROXY_TOKEN`. |
 | gRPC | `$NOMOS_PUBLIC_HOST:9904` | Always in Compose deploy. |
 | Agent signup | `https://$NOMOS_PUBLIC_HOST:9905/` | `WITH_AGENT_SIGNUP=1` default. |
 | Agent admin | `https://$NOMOS_PUBLIC_HOST:9905/admin` | `WITH_AGENT_SIGNUP=1` default. |
@@ -986,7 +1001,7 @@ Kind uses local port-forwards instead of host-published ports:
 
 | Port-forward | Default local URL | Gate |
 |---|---|---|
-| Monitor/MCP | `http://127.0.0.1:9901` | `KIND_PORT_FORWARD_MONITOR=1`. |
+| Monitor dashboard | `http://127.0.0.1:9901` | `KIND_PORT_FORWARD_MONITOR=1`. |
 | Council gRPC | `127.0.0.1:9904` | `KIND_PORT_FORWARD_GRPC=1`. |
 | Signup | `https://127.0.0.1:9905` | `KIND_PORT_FORWARD_AGENT_SIGNUP=1`. |
 | Demo | n/a | The chart has no demo workload to forward to; the demo is Compose-only. |

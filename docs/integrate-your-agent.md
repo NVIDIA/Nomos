@@ -19,7 +19,7 @@ never runs the action itself; your adapter carries the decision between services
 
 | Value | Used for |
 |---|---|
-| `NOMOS_COUNCIL_URL` | MCP endpoint, for example `http://127.0.0.1:9901/mcp` on a local stack |
+| `NOMOS_COUNCIL_URL` | MCP endpoint, for example `http://127.0.0.1:9900/mcp` on a local stack |
 | `MONITOR_MCP_PROXY_TOKEN` | HTTP `Authorization: Bearer` header on every MCP request |
 | `NOMOS_AGENT_ID`, `NOMOS_AUTH_TOKEN` | The agent's identity, sent inside each tool call's arguments |
 | `NOMOS_COUNCIL_ID` | The council to petition (the shipped default is `council-prod`) |

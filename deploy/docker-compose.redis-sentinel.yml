@@ -318,10 +318,16 @@ services:
     environment:
       <<: *redis-client-env
 
+  monitor:
+    environment:
+      MONITOR_REDIS_MODE: sentinel
+      MONITOR_REDIS_SENTINEL_SERVICE_NAME: ${REDIS_SENTINEL_SERVICE_NAME:-nomos-master}
+      MONITOR_REDIS_SENTINEL_NODES: redis-sentinel-1:26379,redis-sentinel-2:26379,redis-sentinel-3:26379
+
   agent-signup:
     depends_on:
       <<: *redis-sentinel-depends
-      monitor:
+      council-gateway:
         condition: service_healthy
     environment:
       <<: *signup-redis-client-env
