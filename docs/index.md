@@ -67,7 +67,7 @@ they show as source. Each topic is also covered by the Markdown pages above.
 
 | Page | Best for |
 |---|---|
-| [Workflow walkthrough](interactive/workflow.html) | Watching a request move through the monitor, OPA, the council, Writ signing, executor verification and the ledger |
+| [Workflow walkthrough](interactive/workflow.html) | Follow a request through the Council Gateway, the Council Service's policy and review stages, Writ signing, and executor verification |
 | [Getting started walkthrough](interactive/getting-started.html) | Stepping through Kind or Compose setup |
 | [Deployment planner](interactive/deployment.html) | Choosing OPA mode, executor profiles, demo UI and exposure on Compose |
 | [Writ executor walkthrough](interactive/writ-executor.html) | Why an executor can still reject a council-approved Writ |

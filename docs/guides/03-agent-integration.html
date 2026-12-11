@@ -298,15 +298,12 @@ MCP_PROXY_TOKEN   = os.environ[<span class="str">"MONITOR_MCP_PROXY_TOKEN"</span
     The council's tool results are FLAT -- there is no success/data envelope.
     council_authorize returns status/writ/writ_id/guidance/error directly."""</span>
     r = client.post(COUNCIL_URL,
-        headers={<span class="str">"Authorization"</span>: <span class="str">f"Bearer {MCP_PROXY_TOKEN}"</span>,
-                 <span class="str">"X-Council-Source"</span>: <span class="str">"my-agent"</span>},
+        headers={<span class="str">"Authorization"</span>: <span class="str">f"Bearer {MCP_PROXY_TOKEN}"</span>},
         json={<span class="str">"jsonrpc"</span>: <span class="str">"2.0"</span>, <span class="str">"id"</span>: str(uuid.uuid4()),
               <span class="str">"method"</span>: <span class="str">"tools/call"</span>,
               <span class="str">"params"</span>: {<span class="str">"name"</span>: name,
                          <span class="str">"arguments"</span>: {<span class="str">"auth_token"</span>: AGENT_TOKEN, **arguments}}},
-        <span class="cm"># Above the monitor proxy deadline (180s), which is itself above the</span>
-        <span class="cm"># council retry budget (150s). At the default 30s this client hangs up</span>
-        <span class="cm"># before a healthy council answers -- measured responses reach 47s.</span>
+        <span class="cm"># Give the Council Service time to complete its configured review.</span>
         timeout=240)
     r.raise_for_status()
     parsed = json.loads(r.json()[<span class="str">"result"</span>][<span class="str">"content"</span>][0][<span class="str">"text"</span>])
@@ -582,7 +579,7 @@ curl -s https://my-exec.example.com\
     <div class="card"><h3 style="font-size:14px">Permissions</h3><p style="font-size:12px"><code>propose_intent</code> succeeds only if the agent's role grants the relevant scope (<code>shell:read</code>, <code>shell:write</code>, <code>file:read</code>, …). New action classes need extending the scheme in <code>nomos/auth/permissions.py</code>.</p></div>
     <div class="card cfg"><h3 style="font-size:14px">Token rotation</h3><p style="font-size:12px">Agent tokens are long-lived. Plan rotation via <code>POST /api/admin/accounts/{id}/rotate-token</code>. Reload from source-of-truth (Vault, K8s Secret) without restarting.</p></div>
     <div class="card sec"><h3 style="font-size:14px">Idempotency</h3><p style="font-size:12px">Council rejects duplicate <code>intent_id</code>s; generate a fresh one on retry. Executor is idempotent via the writ's nonce — second submission gets a <code>nonce</code> verification failure.</p></div>
-    <div class="card ext"><h3 style="font-size:14px">Observability</h3><p style="font-size:12px">Always send <code>X-Council-Source: &lt;your-agent-name&gt;</code>. The monitor partitions metrics by source — cheapest way to tell "did our agent spike" from "is the council broken."</p></div>
+    <div class="card ext"><h3 style="font-size:14px">Observability</h3><p style="font-size:12px">Monitor displays completed reviews, outcomes, and latency reported by the Council Service.</p></div>
   </div>
 
   <div class="section-head">
