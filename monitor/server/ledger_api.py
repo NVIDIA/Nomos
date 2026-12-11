@@ -4,20 +4,22 @@
 """Council-API ledger source for the monitor.
 
 In PVC-free deployments the monitor holds no database credentials and mounts
-no ledger volume: it reads ledger entries through the council's
-`council_ledger_page` / `council_ledger_get` tools (NAT debug endpoint) and
-renders them through the same view/verification layer as file mode
+no ledger volume. It reads through the Council Service's MCP ledger tools or
+the optional Assurance reader bridge and uses the file-mode verification layer
 (hash re-verification, link checks, redaction).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 from typing import Any
 
 import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 
 from monitor.server.ledger import (
     DEFAULT_PAGE_LIMIT,
@@ -40,18 +42,26 @@ async def _call_tool(
     tool: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """Invoke a council tool via the NAT debug endpoint and decode its result."""
-    url = f"{api_url.rstrip('/')}/debug/tools/call/{tool}"
-    # A read-only MCP bridge can provide this HTTP contract when the NAT
-    # frontend exposes tools only over MCP. Never reuse management credentials.
-    token = os.environ.get("MONITOR_LEDGER_API_TOKEN", "")
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    """Read via the Council Service's MCP transport or the reader bridge."""
     agent_token = os.environ.get("MONITOR_LEDGER_AGENT_TOKEN", "")
     if agent_token:
-        payload = {**payload, "auth_token": agent_token}
-    response = await client.post(url, json=payload, headers=headers, timeout=10.0)
-    response.raise_for_status()
-    body = response.json()
+        async with (
+            asyncio.timeout(10),
+            streamable_http_client(f"{api_url.rstrip('/')}/mcp", http_client=client) as streams,
+            ClientSession(streams[0], streams[1]) as session,
+        ):
+            await session.initialize()
+            reply = await session.call_tool(tool, arguments={**payload, "auth_token": agent_token})
+        if reply.isError or not reply.content or reply.content[0].type != "text":
+            raise ValueError("Council ledger call failed")
+        body = reply.content[0].text
+    else:
+        url = f"{api_url.rstrip('/')}/debug/tools/call/{tool}"
+        token = os.environ.get("MONITOR_LEDGER_API_TOKEN", "")
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        response = await client.post(url, json=payload, headers=headers, timeout=10.0)
+        response.raise_for_status()
+        body = response.json()
     if isinstance(body, str):
         body = json.loads(body)
     result = body.get("result", body)

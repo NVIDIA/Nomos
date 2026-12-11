@@ -36,3 +36,26 @@ async def test_monitor_propagates_rejected_reader_credential(monkeypatch):
         with pytest.raises(httpx.HTTPStatusError) as exc:
             await _call_tool(client, "http://reader", "council_ledger_page", {"limit": 1})
     assert exc.value.response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_monitor_scoped_account_calls_council_over_mcp(monkeypatch):
+    from mcp.server.fastmcp import FastMCP
+
+    monkeypatch.setenv("MONITOR_LEDGER_AGENT_TOKEN", "scoped-monitor")
+    council = FastMCP("fixture", stateless_http=True)
+
+    @council.tool()
+    async def council_ledger_page(limit: int, auth_token: str) -> str:
+        assert (limit, auth_token) == (1, "scoped-monitor")
+        return '{"chain_id":"fixture","head_sequence":1}'
+
+    app = council.streamable_http_app()
+    async with (
+        council.session_manager.run(),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        result = await _call_tool(
+            client, "http://localhost:8000", "council_ledger_page", {"limit": 1}
+        )
+    assert result["chain_id"] == "fixture"
