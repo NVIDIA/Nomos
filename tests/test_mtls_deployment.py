@@ -1190,6 +1190,7 @@ def test_assurance_validator_cli_uses_council_tls_configuration(
     tmp_path, monkeypatch, council_mtls_listener, client_certificate
 ):
     import json
+    import ssl
     import sys
     import time
 
@@ -1238,7 +1239,9 @@ def test_assurance_validator_cli_uses_council_tls_configuration(
         assert client is not council_client
         council = validator.Council(config, council_client)
         if not client_certificate:
-            with pytest.raises(httpx.TransportError):
+            # Depending on when the TLS alert arrives, HTTPX may propagate
+            # the SSL error directly instead of wrapping it.
+            with pytest.raises((httpx.TransportError, ssl.SSLError)):
                 await council.call("council_ledger_page", {"limit": 1})
             return {"passed": False}
         result = await council.call("council_ledger_page", {"limit": 1})
