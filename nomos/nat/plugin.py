@@ -511,6 +511,9 @@ async def council_ledger_page(config: LedgerPageConfig, builder: Builder):
                 council_id=input_data.council_id,
                 error=str(exc),
             ).model_dump_json()
+        error = await service.ledger_read_error(input_data.auth_token)
+        if error:
+            return LedgerPageOutput(error=error).model_dump_json()
         # Ledger reads are synchronous database calls; keep them off the event
         # loop so a monitor paging the ledger cannot stall reviews in progress.
         page = await _read_in_thread(service.get_ledger_page, input_data)
@@ -535,6 +538,9 @@ async def council_ledger_get(config: LedgerEntryConfig, builder: Builder):
                 council_id=input_data.council_id,
                 error=str(exc),
             ).model_dump_json()
+        error = await service.ledger_read_error(input_data.auth_token)
+        if error:
+            return LedgerEntryOutput(error=error).model_dump_json()
         found = await _read_in_thread(service.get_ledger_entry, input_data)
         return found.model_dump_json()  # type: ignore[no-any-return]
 

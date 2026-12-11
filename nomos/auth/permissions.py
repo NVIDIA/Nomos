@@ -27,6 +27,7 @@ class PermissionScope(StrEnum):
     FILE_DELETE = "file:delete"  # Delete files
     INFRA_DEPLOY = "infra:deploy"  # Deploy infrastructure
     INFRA_DESTROY = "infra:destroy"  # Destroy infrastructure
+    LEDGER_READ = "ledger:read"  # Read signed audit records
     TOOL_WRITE = "tool:write"  # Invoke an external application tool
 
 
@@ -64,7 +65,8 @@ ROLE_PERMISSIONS: dict[str, tuple[str, ...]] = {
         PermissionScope.INFRA_DEPLOY.value,
     ),
     # admin is the only role granting infra:destroy.
-    "admin": ALL_PERMISSIONS,
+    # Audit access is granted explicitly, including for admin accounts.
+    "admin": tuple(scope for scope in ALL_PERMISSIONS if scope != PermissionScope.LEDGER_READ),
     # demo mirrors developer; kept distinct so the demo persona can be
     # re-scoped without affecting real developer accounts.
     "demo": (

@@ -45,8 +45,8 @@ async with streamablehttp_client(
 | `council_get_public_key` | Get council's Ed25519 public key | optional `council_id` |
 | `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, `auth_token`, optional `council_id` |
 | `council_pending_approvals` | List intents awaiting approval | optional `council_id` |
-| `council_ledger_page` | Page through signed ledger entries, newest first | `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
-| `council_ledger_get` | Get one signed ledger entry by sequence | `council_id`, `sequence` |
+| `council_ledger_page` | Page through signed ledger entries, newest first | `auth_token`, `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
+| `council_ledger_get` | Get one signed ledger entry by sequence | `auth_token`, `council_id`, `sequence` |
 | `council_list_councils` | List configured dynamic council profiles | optional `management_token` |
 | `council_show_council` | Describe one council profile | `council_id`, optional `management_token` |
 | `council_create_council` | Create a generated profile from a server-side template | `management_token`, `council_id`, optional `template` (default `strict-production`), `enabled` (default `false`) |
@@ -137,6 +137,27 @@ that token for `council_list_councils`, `council_show_council`, and
 `council_validate_catalog`, set `allow_unauthenticated_read: false` on each
 corresponding tool configuration. In PostgreSQL storage mode the mutating tools
 are refused whatever the token: manage the static catalog instead.
+
+### Audit ledger access
+
+The Council Service requires an authenticated account with an explicit
+`ledger:read` grant and membership in the requested Council. The check applies
+to both ledger tools, including direct calls from inside the deployment.
+A worker's review permissions do not grant audit access.
+
+```json
+{
+  "name": "council_ledger_page",
+  "arguments": {
+    "council_id": "council-prod",
+    "limit": 1,
+    "auth_token": "<monitor-agent-token>"
+  }
+}
+```
+
+The same request with an ordinary worker credential returns a permission error
+without ledger metadata or entries.
 
 ### Trusted Executor API
 

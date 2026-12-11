@@ -64,6 +64,9 @@ class FakeService:
         finally:
             self.active = False
 
+    async def ledger_read_error(self, auth_token):
+        return None
+
     def get_ledger_page(self, input_data):
         self.active = True
         self.read_entered.set()

@@ -523,6 +523,25 @@ Compose service: `monitor`
 - Reads `MONITOR_INTERNAL_TOKEN` for internal telemetry.
 - Reads `MONITOR_LEDGER_PATHS` for dashboard ledger visibility.
 
+### Provision an audit reader
+
+Create a dedicated account in the Council Service's account store for each
+API-backed reader. Grant `ledger:read` and membership in the Council it reads.
+Browser signup and preset roles do not grant this permission.
+
+```bash
+./scripts/agent_accounts.sh create nomos-monitor --council council-prod --permission ledger:read
+```
+
+Run the CLI with the deployment's account-store settings and save the issued
+token in a secret manager. Set `MONITOR_LEDGER_AGENT_TOKEN` for Monitor when it
+calls the Council Service directly. If using the Assurance reader bridge,
+provision a separate scoped account and set `COUNCIL_SOURCE_LEDGER_AGENT_TOKEN`
+on the bridge. Monitor's `MONITOR_LEDGER_API_TOKEN` still authenticates to the
+bridge when configured. In Helm, place each token in the corresponding Monitor
+or Assurance Secret. Provision credentials before upgrading API-backed readers
+to a Council Service that enforces the scope.
+
 ### Council gRPC Proxy
 
 Compose service: `council-grpc`

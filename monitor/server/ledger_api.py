@@ -46,6 +46,9 @@ async def _call_tool(
     # frontend exposes tools only over MCP. Never reuse management credentials.
     token = os.environ.get("MONITOR_LEDGER_API_TOKEN", "")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
+    agent_token = os.environ.get("MONITOR_LEDGER_AGENT_TOKEN", "")
+    if agent_token:
+        payload = {**payload, "auth_token": agent_token}
     response = await client.post(url, json=payload, headers=headers, timeout=10.0)
     response.raise_for_status()
     body = response.json()
