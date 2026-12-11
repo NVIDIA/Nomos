@@ -18,8 +18,9 @@ from nomos.auth.writ_factory import WritFactory
 from nomos.config.settings import ChairmanConfig, CouncilSettings, OPAConfig
 from nomos.level_0.types import CouncilMember, Intent
 from nomos.llm.council_agent import ChairmanDecision, IntentEvaluation
-from nomos.nat.dependency_errors import DependencyUnavailableError
-from nomos.nat.functions import AuthorizeInput, AuthorizeOutput, CouncilService, ProposeIntentInput
+from nomos.service.council_service import CouncilService
+from nomos.service.errors import DependencyUnavailableError
+from nomos.service.schemas import AuthorizeInput, AuthorizeOutput, ProposeIntentInput
 
 _NO_SIGNER_KEY_PATH = "/nonexistent/nomos-decision-telemetry-tests/keys"
 
@@ -288,3 +289,44 @@ async def test_an_unexpected_failure_still_publishes_one_error_record(monkeypatc
     assert records[0]["error_class"] == "upstream"
     assert records[0]["stages"] == {}
     assert "decision" not in records[0]
+
+
+@pytest.mark.asyncio
+async def test_native_policy_inspection_refusal_is_published_without_a_model_latency_sample():
+    service = _service()
+    records = _records(service)
+    request = AuthorizeInput(
+        agent_id="unverified",
+        api_version="v2",
+        council_id=service.council_id,
+        policy_only=True,
+        tool_call={"tool_name": "example", "arguments": {}, "subject": "project"},
+    )
+    result = await service.authorize(request)
+    assert result.error_code == "authentication_required"
+    assert len(records) == 1
+    assert records[0]["error_class"] == "auth"
+    assert records[0]["agent_authenticated"] is False
+    assert records[0]["intent_id"] == ""
+    assert service._intent_latency_ewma_s is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["authorize", "propose_intent"])
+async def test_native_undefined_policy_denial_is_attributed_to_opa(tool, monkeypatch):
+    from nomos.opa import OPAPolicyDecision
+
+    service = _service()
+    records = _records(service)
+
+    async def undefined(*_args, **_kwargs):
+        return OPAPolicyDecision(allow=False, evaluation_state="undefined")
+
+    monkeypatch.setattr(service, "_evaluate_opa_filter", undefined)
+    request = _authorization() if tool == "authorize" else _proposal()
+    result = await getattr(service, tool)(request)
+
+    assert "no policy decision" in result.error
+    assert len(records) == 1
+    assert records[0]["outcome"] == "denied"
+    assert records[0]["error_class"] == "opa"

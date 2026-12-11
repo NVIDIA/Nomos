@@ -27,6 +27,7 @@ import httpx
 from starlette.responses import StreamingResponse
 
 from monitor.server.metrics import COUNCIL_TOOLS, DecisionSummary, MetricsRegistry, RequestSummary
+from nomos_runtime.mcp_http import extract_mcp_result_payload, iter_sse_json_events
 
 logger = logging.getLogger(__name__)
 
@@ -303,25 +304,19 @@ def _is_propose_tool(tool: str) -> bool:
     }
 
 
+def _extract_mcp_result_payload(result: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract a tool payload dict from an MCP CallToolResult object."""
+    return extract_mcp_result_payload(result)
+
+
 def _extract_tool_payload_from_json(parsed: dict[str, Any]) -> dict[str, Any] | None:
     """Extract a tool payload from a decoded JSON-RPC object or raw payload."""
-    # NAT/MCP streamable HTTP response shape.
+    # MCP streamable HTTP response shape.
     result = parsed.get("result")
     if isinstance(result, dict):
-        structured = result.get("structuredContent")
-        if isinstance(structured, dict):
-            return structured
-        content = result.get("content")
-        if isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                text = block.get("text")
-                if not isinstance(text, str) or not text:
-                    continue
-                payload = _json_loads(text.encode("utf-8"))
-                if isinstance(payload, dict):
-                    return payload
+        payload = _extract_mcp_result_payload(result)
+        if payload is not None:
+            return payload
 
     # Useful for unit tests and debug endpoints that return the tool payload
     # directly instead of wrapping it in JSON-RPC content.
@@ -331,44 +326,8 @@ def _extract_tool_payload_from_json(parsed: dict[str, Any]) -> dict[str, Any] | 
 
 
 def _iter_sse_json_events(response_body: bytes) -> list[dict[str, Any]]:
-    """Decode JSON payloads from text/event-stream frames.
-
-    MCP streamable HTTP responses may arrive as SSE, where the JSON-RPC
-    response is carried in one or more `data:` lines. The proxy captures the
-    already-streamed bytes for metrics only, so this parser must be best-effort
-    and must never affect the client response path.
-    """
-    try:
-        text = response_body.decode("utf-8")
-    except UnicodeDecodeError:
-        text = response_body.decode("utf-8", errors="replace")
-
-    events: list[dict[str, Any]] = []
-    data_lines: list[str] = []
-
-    def flush() -> None:
-        if not data_lines:
-            return
-        data = "\n".join(data_lines).strip()
-        data_lines.clear()
-        if not data or data == "[DONE]":
-            return
-        parsed = _json_loads(data.encode("utf-8"))
-        if isinstance(parsed, dict):
-            events.append(parsed)
-
-    for raw_line in text.splitlines():
-        line = raw_line.rstrip("\r")
-        if line == "":
-            flush()
-            continue
-        if line.startswith(":"):
-            continue
-        if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip(" "))
-
-    flush()
-    return events
+    """Decode JSON payloads from text/event-stream frames (best-effort for metrics)."""
+    return iter_sse_json_events(response_body, best_effort=True)
 
 
 def _json_loads(data: bytes) -> Any:

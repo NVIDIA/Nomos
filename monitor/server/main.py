@@ -431,6 +431,7 @@ def build_app(
                 )
         return load_ledger_page(
             patterns=app.state.ledger_patterns,
+            council_id=council_id,
             limit=limit,
             cursor=cursor,
             chain_id=chain_id,
@@ -456,6 +457,7 @@ def build_app(
                 chain_id=chain_id,
                 sequence=sequence,
                 patterns=app.state.ledger_patterns,
+                council_id=council_id,
             )
         if entry is None:
             return JSONResponse({"error": "not_found"}, status_code=404)

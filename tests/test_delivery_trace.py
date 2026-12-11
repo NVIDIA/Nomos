@@ -14,7 +14,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.fastmcp import FastMCP
 
-from nomos.nat.delivery_trace import (
+from nomos.mcp_server.delivery_trace import (
     DeliveryASGI,
     DeliverySink,
     configured_sink,
@@ -333,7 +333,7 @@ def test_file_limit_preserves_summary_and_conservation(tmp_path):
 def test_failed_sink_initialization_closes_owned_descriptor(tmp_path, monkeypatch, stage):
     import os
 
-    import nomos.nat.delivery_trace as module
+    import nomos.mcp_server.delivery_trace as module
 
     descriptors = []
     actual_open = os.open

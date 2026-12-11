@@ -169,8 +169,21 @@ The [integration guide](docs/integrate-your-agent.md) has the complete adapter,
 the values to get from your operator, denial handling, IDE agents, application
 tools and custom executors.
 
-Already running NeMo Relay? The [NeMo Relay plugin](integrations/nemo-relay/README.md)
-does the adapter's work from configuration, with no change to the agent.
+### NeMo Relay plugin workflows
+
+**Direct mode for Hermes and LangChain.** Relay holds the tool call while Nomos asks the Council
+for a decision. A denial stops dispatch. After Nomos verifies the writ, it can resume the application's
+handler or send the call to a trusted executor. [Direct workflow and evidence](integrations/nemo-relay/README.md#direct-mode-for-hermes-and-langchain)
+
+[![Relay holds tool dispatch until Nomos verifies the Council writ.](integrations/nemo-relay/docs/figures/direct-workflow.svg)](integrations/nemo-relay/docs/figures/direct-lifecycle.svg)
+
+**Experimental wrapped mode for Claude Code and Codex.** Both Linux profiles are disabled by default.
+The CLI owns tool dispatch. For a guarded call, its pre-tool hook asks the Nomos broker for approval,
+then claims a single-use permit after the broker verifies the writ. The post-tool hook reports what
+the CLI observed. With evidence enabled, the model can cite that signed observation on a later call.
+A missing post-tool report leaves the outcome unknown. [Wrapped workflow and hook limits](integrations/nemo-relay/README.md#native-cli-mode-for-claude-code-and-codex)
+
+[![The CLI asks the broker before dispatch and reports the result afterward.](integrations/nemo-relay/docs/figures/native-workflow.svg)](integrations/nemo-relay/docs/figures/wrapped-lifecycle.svg)
 
 **Watch: Nomos through the NeMo Relay plugin (8 min).** What Relay is, how to
 configure the plugin on a system that already runs it, and how its two hooks
@@ -224,5 +237,5 @@ Apache License 2.0; see [LICENSE](LICENSE). This project downloads and installs
 additional third-party open source software. Review their license terms before
 use; see [LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY).
 
-Nomos is built for integration with NVIDIA NeMo Agent Toolkit and speaks MCP for
-broad agent compatibility. Its kernel follows John Lakos's levelized design.
+Nomos speaks Streamable-HTTP MCP and gRPC for broad agent compatibility
+across frameworks. Its kernel follows John Lakos's levelized design.

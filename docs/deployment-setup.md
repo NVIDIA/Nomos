@@ -133,7 +133,6 @@ There are five layers of configuration:
      PVCs, NetworkPolicies, ConfigMaps, and Secret references.
 
 5. Application config files
-   - `configs/council_nat_workflow.yaml`
    - `configs/local_council_catalog.yaml`
    - `configs/council.yaml`
    - `deploy/dynamic-config/`
@@ -414,7 +413,7 @@ Optional settings and their defaults:
 | `OPA_POLICY_DIR` | `../policies` | Compose OPA | Policy directory mounted into OPA. |
 | `OPA_LOG_LEVEL` | `info` | Compose OPA | OPA log level. |
 | `MONITOR_PORT` | `9901` | Compose, deploy output, signup | Public monitor/MCP port. |
-| `MONITOR_LEDGER_PATHS` | `/app/ledger/*.jsonl` | Monitor | Ledger files used by dashboard. |
+| `MONITOR_LEDGER_PATHS` | `/app/ledger/*.jsonl` | Monitor | Ledger files used by the dashboard. In file mode a Council selection includes files whose genesis records name that Council as creator and declare its native chain ID (`ledger-<council_id>`). All Councils also includes older files without that identity. Filenames do not determine Council membership. |
 | `MONITOR_LEDGER_SOURCE` | `files` | Monitor | `files` reads `MONITOR_LEDGER_PATHS`; `api` reads the ledger through the council's `council_ledger_page` tool, so the monitor needs no ledger volume. The Helm chart sets `api` in service deployments. |
 | `MONITOR_LEDGER_COUNCILS` | empty | Monitor | Comma-separated additional Council IDs that every dashboard user may read in API mode. By default the selector filters the upstream default Council. In Helm, set `monitor.ledgerCouncils`. |
 | `MONITOR_LEDGER_API_URL` | Council host of `MONITOR_UPSTREAM` | Monitor | Base URL of the council's tool endpoint, used when the ledger source is `api`. |
@@ -770,13 +769,9 @@ Council OPA values:
 
 ## Application Config Flow
 
-NAT starts from:
-
-```text
-configs/council_nat_workflow.yaml
-```
-
-It points each tool at:
+The council MCP server (`python -m nomos.mcp_server` / `nomos-mcp-server`) loads
+the `--config` (or `--config-file`) CLI path when supplied, and otherwise falls
+back to:
 
 ```text
 ${COUNCIL_CATALOG_PATH:-configs/local_council_catalog.yaml}

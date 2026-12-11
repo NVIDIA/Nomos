@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+--- a/nemo_relay/integrations/langchain/_serialization.py
++++ b/nemo_relay/integrations/langchain/_serialization.py
+@@ -243,7 +243,12 @@
+                 content=content, name=name, tool_calls=tool_calls or [], additional_kwargs=additional_kwargs
+             )
+         if role == "tool":
+-            return ToolMessage(content=content, name=name, tool_call_id=str(message.get("tool_call_id") or ""))
++            return ToolMessage(
++                content=content,
++                name=name,
++                tool_call_id=str(message.get("tool_call_id") or ""),
++                status=original_message.status if isinstance(original_message, ToolMessage) else "success",
++            )
+         raise ValueError(f"Unsupported annotated LangChain message role: {role!r}")
+ 
+     @classmethod

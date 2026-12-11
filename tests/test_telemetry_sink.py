@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the Redis telemetry sink (nomos/nat/telemetry_sink.py) and the
+"""Tests for the Redis telemetry sink (nomos/service/telemetry.py) and the
 publisher fan-out (council writes stats to the Redis stream post-gateway)."""
 
 import asyncio
@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from nomos.nat.telemetry_sink import RedisTelemetrySink
+from nomos.service.telemetry import RedisTelemetrySink
 
 
 class FakeRedis:
@@ -66,7 +66,7 @@ async def test_sink_xadds_payload_with_cap():
 @pytest.mark.asyncio
 async def test_pre_auth_refusals_do_not_consume_decision_admission_or_retention(monkeypatch):
     from nomos.config.settings import CouncilSettings
-    from nomos.nat.functions import CouncilTelemetryPublisher
+    from nomos.service.telemetry import CouncilTelemetryPublisher
 
     publisher = CouncilTelemetryPublisher(
         CouncilSettings(
@@ -123,7 +123,7 @@ async def test_disabled_sink_does_not_publish():
 async def test_publisher_fans_out_to_redis_when_http_disabled():
     """publish_later fires the redis sink even when the HTTP sink is off."""
     from nomos.config.settings import CouncilSettings
-    from nomos.nat.functions import CouncilTelemetryPublisher
+    from nomos.service.telemetry import CouncilTelemetryPublisher
 
     settings = CouncilSettings()  # telemetry.enabled defaults False (no HTTP)
     pub = CouncilTelemetryPublisher(settings)
@@ -145,7 +145,7 @@ async def test_publisher_drops_records_when_the_sink_is_behind():
     import asyncio
 
     from nomos.config.settings import CouncilSettings
-    from nomos.nat.functions import CouncilTelemetryPublisher
+    from nomos.service.telemetry import CouncilTelemetryPublisher
 
     publisher = CouncilTelemetryPublisher(
         CouncilSettings(

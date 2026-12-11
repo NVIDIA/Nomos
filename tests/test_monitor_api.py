@@ -779,3 +779,127 @@ async def test_api_ledger_verification_requires_confirmed_scope(api_ledger_clien
     assert data["summary"]["invalid_chain_count"] == 0
     assert data["chains"] == []
     assert data["entries"] == []
+
+
+@pytest.mark.asyncio
+async def test_proxy_records_decision_metrics_from_wrapped_structured_content(monkeypatch):
+    from monitor.server.main import build_app
+
+    monkeypatch.setenv("MONITOR_INTERNAL_TOKEN", "test-monitor-token")
+    monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
+
+    inner = json.dumps(
+        {
+            "status": "approved",
+            "writ": "opaque-writ",
+            "writ_id": "writ-1",
+            "decision_id": "dec-1",
+            "chairman": {"threshold": "unanimous", "risk_level": "low"},
+            "council_members": [
+                {"member_id": "m1", "decision": "approve"},
+                {"member_id": "m2", "decision": "approve"},
+            ],
+        }
+    )
+
+    upstream = FastAPI()
+
+    @upstream.post("/mcp")
+    async def mcp_wrapped():
+        return JSONResponse(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "content": [{"type": "text", "text": inner}],
+                    "structuredContent": {"result": inner},
+                    "isError": False,
+                },
+            }
+        )
+
+    @upstream.get("/healthz")
+    async def healthz():
+        return {"ok": True}
+
+    app = build_app(
+        upstream_url="http://upstream/mcp",
+        upstream_health_url="http://upstream/healthz",
+        upstream_transport=httpx.ASGITransport(app=upstream),
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://m") as c:
+        resp = await c.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "council_authorize", "arguments": {"agent_id": "agent-demo"}},
+            },
+            headers={"x-council-source": "demo"},
+        )
+        metrics = await c.get("/api/metrics")
+
+    assert resp.status_code == 200
+    data = metrics.json()
+    assert data["decisions_total"] == 1
+    assert data["by_decision_outcome"] == {"approved": 1}
+    assert data["by_risk"] == {"low": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validate", [False, True])
+async def test_file_ledger_council_selection_applies_to_entries_verification_and_detail(
+    upstream_app, monkeypatch, tmp_path, validate
+):
+    from monitor.server.main import build_app
+
+    for name, chain, creator in (
+        ("arbitrary-name", "ledger-council-a", "council-a"),
+        ("other", "ledger-council-b", "council-b"),
+        ("ledger-council-c", "archive", ""),
+    ):
+        payload = {"chain_id": chain}
+        if creator:
+            payload["creator_id"] = creator
+        genesis = _ledger_entry(0, payload, None)
+        (tmp_path / f"{name}.jsonl").write_text(json.dumps(genesis) + "\n")
+
+    monkeypatch.setenv("MONITOR_LEDGER_SOURCE", "files")
+    monkeypatch.setenv("MONITOR_LEDGER_PATHS", str(tmp_path / "*.jsonl"))
+    monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
+    app = build_app(upstream_transport=httpx.ASGITransport(app=upstream_app))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://monitor"
+    ) as client:
+        selected = {"council_id": "council-a", "validate": validate}
+        page = (await client.get("/api/ledger", params=selected)).json()
+        assert [chain["chain_id"] for chain in page["chains"]] == ["ledger-council-a"]
+        assert [entry["chain_id"] for entry in page["entries"]] == ["ledger-council-a"]
+        assert page["summary"]["validated_entry_count"] == 1
+        assert page["validation_mode"] == ("full" if validate else "fast")
+        assert (
+            await client.get("/api/ledger/ledger-council-a/0", params=selected)
+        ).status_code == 200
+        assert (
+            await client.get("/api/ledger/ledger-council-b/0", params=selected)
+        ).status_code == 404
+
+        missing = (
+            await client.get("/api/ledger", params={"council_id": "council-c", "validate": True})
+        ).json()
+        assert missing["entries"] == missing["chains"] == []
+        assert missing["summary"]["validated_entry_count"] == 0
+        assert missing["validation_mode"] == "partial"
+        assert "unavailable" in missing["error"]
+        assert (
+            await client.get("/api/ledger/archive/0", params={"council_id": "council-c"})
+        ).status_code == 404
+        all_chains = (await client.get("/api/ledger")).json()["chains"]
+        assert {chain["chain_id"] for chain in all_chains} == {
+            "ledger-council-a",
+            "ledger-council-b",
+            "archive",
+        }
+        assert (await client.get("/api/ledger/archive/0")).status_code == 200

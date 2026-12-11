@@ -36,8 +36,10 @@ spec:
       labels:
         {{- include "nomos.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: opa
-      {{- with .Values.global.podAnnotations }}
       annotations:
+        checksum/opa-policy: {{ (.Files.Glob "files/policies/*").AsConfig | sha256sum }}
+        {{- /* The chart owns its rollout checksum; keep other operator annotations. */}}
+        {{- with omit (.Values.global.podAnnotations | default dict) "checksum/opa-policy" }}
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:

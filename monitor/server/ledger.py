@@ -153,6 +153,7 @@ class LedgerChainView:
 def load_ledger_page(
     *,
     patterns: list[str] | None = None,
+    council_id: str = "",
     limit: int = DEFAULT_PAGE_LIMIT,
     cursor: str = "",
     chain_id: str = "",
@@ -163,7 +164,9 @@ def load_ledger_page(
 ) -> dict[str, Any]:
     """Load one page of ledger entries without scanning entire files by default."""
     limit = max(1, min(limit, MAX_PAGE_LIMIT))
-    paths = _ledger_paths(patterns)
+    paths = _ledger_paths(patterns, council_id)
+    if council_id and not paths:
+        return empty_ledger_page(limit, validate, error="selected Council is unavailable")
     before = _decode_cursor(cursor)
     chains = [_load_chain(path) if validate else _summarize_chain(path) for path in paths]
 
@@ -243,13 +246,32 @@ def ledger_validation(
     }
 
 
+def empty_ledger_page(limit: int, validate: bool, *, error: str) -> dict[str, Any]:
+    page: dict[str, Any] = {
+        "chains": [],
+        "entries": [],
+        "next_cursor": "",
+        "has_more": False,
+        "page_limit": limit,
+        **ledger_validation([], 0, requested=validate),
+    }
+    if validate:
+        page["validation_mode"] = "partial"
+        page["summary"]["signed_entry_count"] = None
+        page["summary"]["unsigned_entry_count"] = None
+    if error:
+        page["error"] = error
+    return page
+
+
 def get_ledger_entry(
     *,
     chain_id: str,
     sequence: int,
     patterns: list[str] | None = None,
+    council_id: str = "",
 ) -> dict[str, Any] | None:
-    for path in _ledger_paths(patterns):
+    for path in _ledger_paths(patterns, council_id):
         chain = _summarize_chain(path)
         if chain.chain_id != chain_id:
             continue
@@ -259,7 +281,7 @@ def get_ledger_entry(
     return None
 
 
-def _ledger_paths(patterns: list[str] | None) -> list[Path]:
+def _ledger_paths(patterns: list[str] | None, council_id: str) -> list[Path]:
     expanded: list[Path] = []
     for pattern in patterns or [DEFAULT_LEDGER_GLOB]:
         matches = glob.glob(pattern)
@@ -269,7 +291,29 @@ def _ledger_paths(patterns: list[str] | None) -> list[Path]:
             path = Path(pattern)
             if path.exists():
                 expanded.append(path)
-    return sorted({path.resolve() for path in expanded if path.is_file()})
+    paths = sorted({path.resolve() for path in expanded if path.is_file()})
+    if not council_id:
+        return paths
+
+    # Native Council writes both fields in its genesis entry. A filename or
+    # an unscoped historical chain cannot identify a Council for this view.
+    selected = []
+    for path in paths:
+        first = _first_json_line(path)
+        if (
+            first is None
+            or first.get("sequence") != 0
+            or first.get("entry_type") != "policy_updated"
+        ):
+            continue
+        payload = first.get("payload")
+        if (
+            isinstance(payload, dict)
+            and payload.get("creator_id") == council_id
+            and payload.get("chain_id") == f"ledger-{council_id}"
+        ):
+            selected.append(path)
+    return selected
 
 
 def _load_chain(path: Path) -> LedgerChainView:
