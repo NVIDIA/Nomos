@@ -144,7 +144,12 @@ async def call(session: ClientSession, tool: str, args: dict) -> dict:
 async def run_ladder(cfg: dict[str, str]) -> int:
     headers = {"Authorization": f"Bearer {cfg['proxy_token']}"} if cfg["proxy_token"] else None
     workspace = cfg["workspace"]
-    async with _http_client(cfg["mcp_url"], headers=headers, timeout=300) as (r, w, _):
+    async with _http_client(
+        cfg["mcp_url"],
+        headers=headers,
+        timeout=300,
+        httpx_client_factory=ClientTLSConfig().mcp_http_client_factory(),
+    ) as (r, w, _):
         async with ClientSession(r, w) as session:
             await session.initialize()
             tool_names = [t.name for t in (await session.list_tools()).tools]

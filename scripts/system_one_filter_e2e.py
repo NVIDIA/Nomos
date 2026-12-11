@@ -19,7 +19,10 @@ from council_test_helpers import proxy_headers
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
-MCP_URL = os.environ.get("NOMOS_MCP_URL", "http://localhost:9900/mcp")
+from nomos_runtime import ClientTLSConfig
+
+# The wrapper runs inside the Council pod and calls the Council Service directly.
+MCP_URL = os.environ.get("NOMOS_MCP_URL", "http://localhost:9901/mcp")
 AGENT_ID = os.environ.get("NOMOS_AGENT_ID", "dev-agent")
 AUTH_TOKEN = os.environ.get("NOMOS_AUTH_TOKEN", "")
 COUNCIL_ID = os.environ.get("NOMOS_COUNCIL_ID", "council-prod")
@@ -98,7 +101,11 @@ async def main(ledger_read_token: str) -> int:
     print(
         f"endpoint={MCP_URL} agent={AGENT_ID} council={COUNCIL_ID} token={'set' if AUTH_TOKEN else 'MISSING'}"
     )
-    async with streamablehttp_client(MCP_URL, headers=proxy_headers(MCP_URL)) as (r, w, _):
+    async with streamablehttp_client(
+        MCP_URL,
+        headers=proxy_headers(MCP_URL),
+        httpx_client_factory=ClientTLSConfig().mcp_http_client_factory(),
+    ) as (r, w, _):
         async with ClientSession(r, w) as session:
             await session.initialize()
 

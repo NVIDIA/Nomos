@@ -245,7 +245,9 @@ def _run_e2e(
     calls: list[str] = []
 
     @contextlib.asynccontextmanager
-    async def _transport(url, headers=None):
+    async def _transport(url, headers=None, httpx_client_factory=None):
+        async with httpx_client_factory() as client:
+            assert not client.follow_redirects
         yield None, None, None
 
     class _Session:
