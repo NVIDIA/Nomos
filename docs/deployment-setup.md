@@ -626,12 +626,23 @@ that instance after Redis recovers so it can rebuild its authenticator.
 The Assurance live Council validator, QA ladder, and System One validation
 use `NOMOS_LEDGER_READ_TOKEN` for ledger reads. Set it to a dedicated scoped
 reader credential alongside the existing review credentials in the private
-environment or validator environment file. Use an HTTPS MCP endpoint for the
-live Assurance and QA ladder runs. For a Council endpoint that requires mTLS,
-set `COUNCIL_MCP_TLS_ENABLED=true` and supply the local paths in
+environment or validator environment file. For the live Assurance and QA
+ladder runs, prefer the Council Service's direct mTLS endpoint. For example,
+a ladder running on the Compose network can set
+`LADDER_MCP_URL=https://council:9443/mcp`. Set
+`COUNCIL_MCP_TLS_ENABLED=true` and supply the local paths in
 `COUNCIL_MCP_TLS_CA_FILE`, `COUNCIL_MCP_TLS_CERT_FILE`, and
 `COUNCIL_MCP_TLS_KEY_FILE`. Export these for the QA ladder. The Assurance
-validator also accepts them in its private `--env-file`. The System One wrapper
+validator also accepts them in its private `--env-file`.
+
+If these tools connect through a route or Council Gateway, configure
+verified TLS on every hop that forwards the reader credential. For example,
+an ingress router that terminates HTTPS must also use TLS to reach the
+Gateway, and the Gateway must use TLS to reach the Council Service. The
+validator can verify its own HTTPS peer. Deployment configuration protects
+the remaining hops.
+
+The System One wrapper
 invokes its check inside the Council pod and supplies its reader token over
 kubectl's stdin.
 
