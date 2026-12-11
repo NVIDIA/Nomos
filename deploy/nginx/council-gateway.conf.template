@@ -21,12 +21,12 @@ server {
 server {
     listen 8080 ${MCP_LISTEN_OPTIONS};
     server_name _;
+    client_max_body_size ${MCP_CLIENT_MAX_BODY_SIZE};
     include /etc/nginx/gateway-listener/*.conf;
 
     location = /healthz { return 200 "ok\n"; }
 
     location /mcp {
-        client_max_body_size ${MCP_CLIENT_MAX_BODY_SIZE};
         if ($mcp_authorized = 0) {
             return 401;
         }

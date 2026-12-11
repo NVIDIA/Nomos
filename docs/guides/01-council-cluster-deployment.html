@@ -277,6 +277,7 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
       <ul>
         <li><strong>NVIDIA_API_KEY</strong> — LLM backend access. Required.</li>
         <li><strong>REDIS_PASSWORD</strong> — Redis AUTH. Required outside dev.</li>
+        <li><strong>MONITOR_REDIS_PASSWORD</strong> — Separate Redis password for Monitor's read-only telemetry account.</li>
         <li><strong>COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY</strong> — HMACs account records against direct Redis tampering. Required.</li>
         <li><strong>MONITOR_MCP_PROXY_TOKEN</strong> — Bearer token gating <code>/mcp</code>. Required.</li>
         <li><strong>MONITOR_DASHBOARD_PASSWORD</strong> — Basic auth on <code>/</code> and <code>/api/*</code>.</li>
@@ -307,6 +308,7 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
 <span class="kw">MONITOR_DASHBOARD_PASSWORD</span>=$(openssl rand -hex 24)
 <span class="kw">MONITOR_MCP_PROXY_TOKEN</span>=$(openssl rand -hex 32)
 <span class="kw">REDIS_PASSWORD</span>=$(openssl rand -hex 32)
+<span class="kw">MONITOR_REDIS_PASSWORD</span>=$(openssl rand -hex 32)
 
 kubectl create namespace nomos --dry-run=client -o yaml | kubectl apply -f -
 
@@ -315,6 +317,7 @@ kubectl create namespace nomos --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n nomos create secret generic nomos-secrets --dry-run=client -o yaml \
   --from-literal=<span class="var">NVIDIA_API_KEY</span>=<span class="str">"$NVIDIA_API_KEY"</span> \
   --from-literal=<span class="var">REDIS_PASSWORD</span>=<span class="str">"$REDIS_PASSWORD"</span> \
+  --from-literal=<span class="var">MONITOR_REDIS_PASSWORD</span>=<span class="str">"$MONITOR_REDIS_PASSWORD"</span> \
   --from-literal=<span class="var">COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY</span>=<span class="str">"$ACCOUNT_INTEGRITY_KEY"</span> \
   --from-literal=<span class="var">COUNCIL_MANAGEMENT_TOKEN</span>=<span class="str">"$COUNCIL_MGMT_TOKEN"</span> \
   --from-literal=<span class="var">MONITOR_INTERNAL_TOKEN</span>=<span class="str">"$MONITOR_INTERNAL_TOKEN"</span> \

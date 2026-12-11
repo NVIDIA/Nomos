@@ -412,7 +412,7 @@ def test_helm_defines_a_scoped_monitor_identity_and_mcp_body_limit() -> None:
             == "MONITOR_REDIS_PASSWORD"
         )
     gateway = rendered["ConfigMap", "nomos-council-gateway-config"]["data"]["default.conf.template"]
-    assert "client_max_body_size 8m;" in gateway
+    assert gateway.index("client_max_body_size 8m;") < gateway.index("location /mcp")
 
 
 def test_helm_mtls_values_render_sidecar_and_projected_identities() -> None:

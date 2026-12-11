@@ -146,7 +146,9 @@ def test_compose_configures_the_mcp_request_budget(
     assert gateway["MCP_CLIENT_MAX_BODY_SIZE"] == expected
     assert "MCP_CLIENT_MAX_BODY_SIZE" in gateway["NGINX_ENVSUBST_FILTER"].split("|")
     template = (ROOT / "deploy" / "nginx" / "council-gateway.conf.template").read_text()
-    assert "client_max_body_size ${MCP_CLIENT_MAX_BODY_SIZE};" in template
+    assert template.index("client_max_body_size ${MCP_CLIENT_MAX_BODY_SIZE};") < template.index(
+        "location /mcp"
+    )
 
 
 @pytest.mark.parametrize(

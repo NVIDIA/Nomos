@@ -20,6 +20,7 @@ data:
     server {
         listen {{ .Values.councilGateway.service.port }};
         server_name _;
+        client_max_body_size {{ .Values.councilGateway.maxRequestBodySize }};
 
         # Liveness/readiness — local, no upstream dependency.
         location = /healthz {
@@ -28,7 +29,6 @@ data:
         }
 
         location /mcp {
-            client_max_body_size {{ .Values.councilGateway.maxRequestBodySize }};
             if ($mcp_authorized = 0) {
                 return 401;
             }
