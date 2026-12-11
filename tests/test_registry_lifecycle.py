@@ -204,6 +204,51 @@ async def test_cancelled_registered_read_keeps_lease_until_thread_returns(regist
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_name,config_name,input_name,storage_method",
+    [
+        ("council_ledger_page", "LedgerPageConfig", "LedgerPageInput", "get_ledger_page"),
+        ("council_ledger_get", "LedgerEntryConfig", "LedgerEntryInput", "get_ledger_entry"),
+    ],
+)
+@pytest.mark.parametrize("auth_unavailable", [False, True])
+async def test_registered_ledger_denial_never_reads_storage(
+    registry, monkeypatch, tool_name, config_name, input_name, storage_method, auth_unavailable
+):
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from nomos.nat import functions
+
+    async def authenticate(service, token):
+        assert token == "fixture-reader"
+        if auth_unavailable:
+            raise RedisConnectionError("fixture store offline")
+        return None
+
+    def forbidden_read(*args):
+        pytest.fail("Ledger storage was reached before authorization")
+
+    monkeypatch.setattr(FakeService, "_authenticate", authenticate, raising=False)
+    monkeypatch.setattr(FakeService, "council_id", "council-a", raising=False)
+    monkeypatch.setattr(
+        FakeService, "ledger_read_error", functions.CouncilService.ledger_read_error
+    )
+    monkeypatch.setattr(FakeService, storage_method, forbidden_read, raising=False)
+    args = {"council_id": "council-a", "auth_token": "fixture-reader"}
+    if tool_name == "council_ledger_get":
+        args["sequence"] = 0
+    async with getattr(plugin, tool_name)(getattr(plugin, config_name)(), None) as callback:
+        result = json.loads(await callback(getattr(functions, input_name)(**args)))
+
+    expected = (
+        "Ledger authentication service unavailable"
+        if auth_unavailable
+        else "Ledger authentication required"
+    )
+    assert result["error"] == expected
+
+
+@pytest.mark.asyncio
 async def test_delayed_initialization_cannot_install_old_generation(registry):
     FakeService.init_release = asyncio.Event()
     FakeService.init_entered = asyncio.Event()

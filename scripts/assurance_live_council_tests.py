@@ -30,6 +30,7 @@ from dotenv import dotenv_values
 
 from assurance.council_source import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, _rpc_result
 from assurance.monitor import verify_batch
+from nomos_runtime import ClientTLSConfig, require_secure_url
 from scripts.assurance_smoke import analysis_wait_seconds
 from trusted_executor_contract import ExecutionResult, WritOfExecution
 
@@ -43,6 +44,7 @@ class Config:
     agent_id: str
     auth_token: str = field(repr=False)
     proxy_token: str = field(repr=False)
+    ledger_read_token: str = field(repr=False)
     council_id: str
     working_directory: str
     council_key_hex: str
@@ -61,6 +63,7 @@ def load_config(env_file: Path, trust_file: Path) -> Config:
         agent_id=values["NOMOS_AGENT_ID"],
         auth_token=values["NOMOS_AUTH_TOKEN"],
         proxy_token=values["MONITOR_MCP_PROXY_TOKEN"],
+        ledger_read_token=values.get("NOMOS_LEDGER_READ_TOKEN") or "",
         council_id=values["NOMOS_COUNCIL_ID"],
         working_directory=values.get("NOMOS_WORKING_DIRECTORY", "/workspace"),
         council_key_hex=trust["council_public_key_hex"],
@@ -68,6 +71,15 @@ def load_config(env_file: Path, trust_file: Path) -> Config:
     )
     if not all((config.agent_id, config.auth_token, config.council_id, config.proxy_token)):
         raise ValueError("Agent and proxy credentials are required")
+    if not config.ledger_read_token or config.ledger_read_token == config.auth_token:
+        raise ValueError("Set NOMOS_LEDGER_READ_TOKEN to a dedicated ledger reader credential")
+    require_secure_url(
+        config.mcp_url,
+        tls=ClientTLSConfig(),
+        label="NOMOS_MCP_URL",
+        strict=False,
+        require_verified_https=True,
+    )
     for url in (config.mcp_url, config.executor_url):
         parsed = urlsplit(url)
         if (
@@ -118,6 +130,8 @@ class Council:
     async def call(self, tool: str, arguments: dict) -> dict:
         if tool not in {"council_propose_intent", "council_authorize", "council_ledger_page"}:
             raise ValueError("Tool is outside the live validation contract")
+        if tool == "council_ledger_page":
+            arguments = {**arguments, "auth_token": self.config.ledger_read_token}
         async with asyncio.timeout(self.config.timeout_seconds):
             initialized = await self._rpc(
                 {

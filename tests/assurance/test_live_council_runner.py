@@ -35,11 +35,12 @@ def fixture():
         executor_key, executor_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     )
     config = Config(
-        mcp_url="http://council/mcp",
+        mcp_url="https://council/mcp",
         executor_url="http://executor",
         agent_id="test-agent",
         auth_token="test-agent-token",
         proxy_token="test-proxy-token",
+        ledger_read_token="test-ledger-reader",
         council_id="council-test",
         working_directory="/workspace",
         council_key_hex=council.public_key_hex(),
@@ -140,6 +141,7 @@ async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_r
             params = data["params"]
             dispatches.append(params["name"])
             if params["name"] == "council_ledger_page":
+                assert params["arguments"]["auth_token"] == "test-ledger-reader"
                 body = {
                     "chain_id": chain.chain_id,
                     "head_sequence": 0,

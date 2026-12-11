@@ -42,7 +42,10 @@ def _kubectl_calls(tmp_path: Path) -> list[list[str]]:
     )
     stub.chmod(0o755)
     env_file = tmp_path / ".env"
-    env_file.write_text("NOMOS_AGENT_ID=agent-test\n")
+    env_file.write_text(
+        "NOMOS_AGENT_ID=agent-test\n"
+        "NOMOS_LEDGER_READ_TOKEN=fixture-reader\n"  # pragma: allowlist secret
+    )
 
     subprocess.run(
         [str(ROOT / "scripts/system_one_filter_validate.sh")],
@@ -104,6 +107,8 @@ def test_probe_scripts_run_from_a_directory_created_in_the_pod(tmp_path: Path) -
     ]
 
     assert calls[-1][-3:] == ["rm", "-rf", str(created)]
+    assert any("--ledger-token-stdin" in args for args in calls)
+    assert not any("fixture-reader" in " ".join(args) for args in calls)
 
 
 def _deployed_profile(tmp_path: Path) -> Path:
@@ -258,12 +263,14 @@ def _run_e2e(
 
         async def call_tool(self, name: str, arguments: dict):
             calls.append(name)
+            if name == "council_ledger_page":
+                assert arguments["auth_token"] == "fixture-reader"
             payload = submitted if name == "council_propose_intent" else {"entries": entries}
             return SimpleNamespace(content=[SimpleNamespace(text=json.dumps(payload))])
 
     monkeypatch.setattr(e2e, "streamablehttp_client", _transport)
     monkeypatch.setattr(e2e, "ClientSession", _Session)
-    return asyncio.run(e2e.main()), calls
+    return asyncio.run(e2e.main("fixture-reader")), calls
 
 
 def test_e2e_fails_without_reading_the_ledger_when_the_submission_returns_no_intent(

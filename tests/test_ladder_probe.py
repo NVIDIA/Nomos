@@ -26,10 +26,11 @@ SPEC.loader.exec_module(ladder)
 
 def _env(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> None:
     base = {
-        "LADDER_MCP_URL": "http://monitor:9901/mcp",
+        "LADDER_MCP_URL": "https://gateway/mcp",
         "LADDER_EXEC_URL": "http://executor:9906",
         "NOMOS_AGENT_ID": "agent-developer",
         "NOMOS_AUTH_TOKEN": "t" * 64,  # pragma: allowlist secret
+        "NOMOS_LEDGER_READ_TOKEN": "fixture-ledger-reader",
     }
     base.update(overrides)
     for key in (*base, "LADDER_WORKSPACE", "LADDER_PROXY_TOKEN", "LADDER_COUNCIL_ID"):
@@ -64,6 +65,15 @@ def test_hostile_workspace_is_refused(monkeypatch: pytest.MonkeyPatch, workspace
 def test_ordinary_workspace_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     _env(monkeypatch, LADDER_WORKSPACE="/workspace/sub-dir_1")
     assert ladder.load_config()["workspace"] == "/workspace/sub-dir_1"
+
+
+def test_ledger_reader_must_be_dedicated_and_use_https(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch, NOMOS_LEDGER_READ_TOKEN="same", NOMOS_AUTH_TOKEN="same")
+    with pytest.raises(ladder.ConfigError, match="dedicated ledger reader"):
+        ladder.load_config()
+    _env(monkeypatch, LADDER_MCP_URL="http://gateway/mcp")
+    with pytest.raises(ladder.ConfigError, match="verified HTTPS"):
+        ladder.load_config()
 
 
 def test_transport_failure_is_not_a_passing_refusal() -> None:

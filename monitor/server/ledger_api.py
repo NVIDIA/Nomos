@@ -36,6 +36,10 @@ from monitor.server.ledger import (
 logger = logging.getLogger(__name__)
 
 
+class LedgerUnavailableError(RuntimeError):
+    """The Council Service or Assurance bridge could not serve the ledger."""
+
+
 async def _call_tool(
     client: httpx.AsyncClient,
     api_url: str,
@@ -151,7 +155,7 @@ async def load_ledger_page_from_api(
         head_raw = (head_page.get("entries") or [None])[0]
 
         if chain_id and council_chain_id != chain_id:
-            return _empty_page(limit, validate, error="")
+            return _empty_page(limit, validate)
 
         head_view = (
             _entry_from_raw(head_raw, chain_id=council_chain_id, expected_previous=None)
@@ -209,8 +213,8 @@ async def load_ledger_page_from_api(
             },
         }
     except Exception as exc:
-        logger.warning("council ledger API unavailable: %s", exc)
-        return _empty_page(limit, validate, error="council ledger API unavailable")
+        logger.warning("council ledger API unavailable (%s)", type(exc).__name__)
+        raise LedgerUnavailableError("council ledger API unavailable") from None
 
 
 async def get_ledger_entry_from_api(
@@ -229,7 +233,7 @@ async def get_ledger_entry_from_api(
             {"cursor": sequence + 1, "limit": 2},
         )
         if page.get("error"):
-            return None
+            raise ValueError(str(page["error"]))
         council_chain_id = str(page.get("chain_id") or "")
         if chain_id and council_chain_id != chain_id:
             return None
@@ -240,12 +244,12 @@ async def get_ledger_entry_from_api(
                 return view.detail()
         return None
     except Exception as exc:
-        logger.warning("council ledger API unavailable: %s", exc)
-        return None
+        logger.warning("council ledger API unavailable (%s)", type(exc).__name__)
+        raise LedgerUnavailableError("council ledger API unavailable") from None
 
 
-def _empty_page(limit: int, validate: bool, *, error: str) -> dict[str, Any]:
-    page: dict[str, Any] = {
+def _empty_page(limit: int, validate: bool) -> dict[str, Any]:
+    return {
         "chains": [],
         "entries": [],
         "next_cursor": "",
@@ -261,6 +265,3 @@ def _empty_page(limit: int, validate: bool, *, error: str) -> dict[str, Any]:
             "unsigned_entry_count": 0,
         },
     }
-    if error:
-        page["error"] = error
-    return page
