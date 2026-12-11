@@ -24,7 +24,12 @@ import yaml
 
 from nomos.auth.authenticator import AgentAuthenticator, AgentIdentity
 from nomos.auth.writ_factory import WritFactory
-from nomos.config.settings import CouncilMemberConfig, CouncilSettings, load_council_catalog
+from nomos.config.settings import (
+    CouncilMemberConfig,
+    CouncilSettings,
+    OPAConfig,
+    load_council_catalog,
+)
 from nomos.level_0.types.intent import Intent
 from nomos.level_0.types.packaged_file import PackagedFile
 from nomos.level_0.types.tool_call import ToolCallRequest
@@ -34,9 +39,10 @@ from nomos.llm.council_agent import (
     CodeReviewAgent,
     CouncilMemberAgent,
 )
-from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
-from nomos.nat.registry import CouncilRegistry
 from nomos.opa.client import OPAHttpClient, OPAPolicyDecision, build_intent_filter_input
+from nomos.service.council_service import CouncilService
+from nomos.service.registry import CouncilRegistry
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
 TOOL = "warehouse.delete_rows"
 MARK_A = "OPERATOR_A_ONLY_DELETE_SCRATCH"
@@ -146,11 +152,12 @@ def attach(i, context):
     return i
 
 
-def opa_doc(i, *, request_type="authorize"):
+def opa_doc(i, *, request_type="authorize", forward_arguments=False):
     return build_intent_filter_input(
         i,
         request_type=request_type,
         authenticated=True,
+        opa_config=OPAConfig(url="https://opa.example", forward_tool_arguments=forward_arguments),
         agent_permissions=["tool:write"],
         agent_councils=[i.council_id],
         required_permissions=["tool:write"],
@@ -228,6 +235,7 @@ def config_dict(
     *,
     opa=True,
     fail_closed=True,
+    forward_arguments=False,
     require_auth=False,
     members=1,
     chairman=False,
@@ -248,7 +256,12 @@ def config_dict(
             "backend": "qa" if chairman else "",
             "system_prompt_override": CUSTOM,
         },
-        "opa": {"enabled": opa, "fail_closed": fail_closed},
+        "opa": {
+            "enabled": opa,
+            "fail_closed": fail_closed,
+            "url": "https://opa.example",
+            "forward_tool_arguments": forward_arguments,
+        },
     }
     if tools is not OMITTED:
         d["tools"] = copy.deepcopy(tools)
@@ -288,7 +301,7 @@ def harness(monkeypatch, tmp_path):
         mint_calls.append((args, kwargs))
         return original_mint(self, *args, **kwargs)
 
-    monkeypatch.setattr("nomos.nat.functions.create_backend", create_backend)
+    monkeypatch.setattr("nomos.service.council_service.create_backend", create_backend)
     monkeypatch.setattr("nomos.llm.council_agent.create_backend", create_backend)
     monkeypatch.setattr(OPAHttpClient, "evaluate", evaluate)
     monkeypatch.setattr(WritFactory, "mint_writ", mint)
@@ -474,7 +487,7 @@ async def test_p02_advisory_and_shell_operator_availability_resists_client_forge
     doc = harness.opa_calls[0]
     assert doc["council"]["tools"] == catalog
     assert doc["intent"]["tool_definition"] is None
-    assert doc["intent"]["tool_arguments"] is None
+    assert "tool_arguments" not in doc["intent"]
     assert doc["intent"]["operation"] is None
     assert not harness.mint_calls
 
@@ -590,34 +603,40 @@ def test_p03_private_context_is_declared_preserved_in_copy_and_excluded_from_dum
         ("propose_intent", False, []),
     ],
 )
-def test_p04_opa_exact_additive_fields_and_deep_copy(request_type, structured, catalog):
+@pytest.mark.parametrize("forward_arguments", [False, True])
+def test_p04_opa_exact_additive_fields_and_deep_copy(
+    request_type, structured, catalog, forward_arguments
+):
     call = tool_call() if structured else None
     plain = intent_for(call)
-    legacy = opa_doc(plain, request_type=request_type)
+    legacy = opa_doc(plain, request_type=request_type, forward_arguments=forward_arguments)
     i = attach(intent_for(call), context_for(catalog=catalog, call=call))
-    out = opa_doc(i, request_type=request_type)
+    out = opa_doc(i, request_type=request_type, forward_arguments=forward_arguments)
     expected_args = arguments() if call else None
     assert out["council"]["tools"] == catalog
     assert out["intent"]["tool_definition"] == (definition() if call else None)
-    assert out["intent"]["tool_arguments"] == expected_args
+    if call and forward_arguments:
+        assert out["intent"]["tool_arguments"] == expected_args
+    else:
+        assert "tool_arguments" not in out["intent"]
     assert out["intent"]["operation"] == (
         call.to_operation().model_dump(mode="json") if call else None
     )
     old_shape = copy.deepcopy(out)
     del old_shape["council"]["tools"]
     del old_shape["intent"]["tool_definition"]
-    del old_shape["intent"]["tool_arguments"]
     assert old_shape == legacy, "NOMOS-13 changed existing OPA fields"
     snapshot = i._trusted_tool_context.to_public_dict()
     if catalog:
         out["council"]["tools"][0]["parameters"]["properties"]["limit"]["maximum"] = 999
     if call:
         out["intent"]["tool_definition"]["description"] = FORGED
-        out["intent"]["tool_arguments"]["options"]["labels"].append(FORGED)
+        if forward_arguments:
+            out["intent"]["tool_arguments"]["options"]["labels"].append(FORGED)
     assert i._trusted_tool_context.to_public_dict() == snapshot
-    again = opa_doc(i, request_type=request_type)
+    again = opa_doc(i, request_type=request_type, forward_arguments=forward_arguments)
     assert again["council"]["tools"] == catalog
-    assert again["intent"]["tool_arguments"] == expected_args
+    assert again["intent"].get("tool_arguments") == (expected_args if forward_arguments else None)
     if call:
         assert call.arguments == expected_args
 
@@ -695,10 +714,28 @@ async def test_p03_review_mismatch_never_calls_backend(mismatch):
 
 
 @pytest.mark.asyncio
+async def test_catalog_enforces_schema_independently_of_opa_forwarding(harness):
+    service = harness.service([definition()])
+
+    invalid = await service.authorize(authorize_request(tool_call(args=arguments(limit=6))))
+    assert invalid.status == "error" and invalid.writ is None
+    assert not harness.opa_calls and not harness.reviewer_calls
+
+    valid = await service.authorize(authorize_request(tool_call()))
+    assert valid.status == "approved" and valid.writ
+    (document,) = harness.opa_calls
+    assert document["intent"]["tool_definition"] == definition()
+    assert "tool_arguments" not in document["intent"]
+    assert ARG_MARK not in json.dumps(document)
+
+
+@pytest.mark.asyncio
 async def test_p04_mutating_opa_client_cannot_change_later_review_or_signed_operation(harness):
     harness.opa_state["mutate"] = True
     call = tool_call()
-    result = await harness.service([definition()]).authorize(authorize_request(call))
+    result = await harness.service([definition()], forward_arguments=True).authorize(
+        authorize_request(call)
+    )
     assert result.status == "approved", result.error
     assert harness.opa_calls[0]["intent"]["tool_arguments"] == arguments()
     assert_trusted_messages(harness.backend.calls[0], [definition()], expect_args=True)
@@ -977,7 +1014,9 @@ async def test_p08_control_legacy_shell_version_aliases_use_same_service(harness
 @pytest.mark.asyncio
 async def test_p04_schema_integer_float_keeps_exact_business_bytes(harness):
     call = tool_call(args=arguments(limit=2.0))
-    result = await harness.service([definition()]).authorize(authorize_request(call))
+    result = await harness.service([definition()], forward_arguments=True).authorize(
+        authorize_request(call)
+    )
     assert result.status == "approved" and result.writ
     value = harness.opa_calls[0]["intent"]["tool_arguments"]["limit"]
     assert type(value) is float and value == 2.0

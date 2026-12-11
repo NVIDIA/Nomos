@@ -13,7 +13,7 @@ see the proto for the exact list.
 
 ## MCP Tools Reference
 
-The council exposes eighteen MCP tools via NVIDIA NeMo Agent Toolkit:
+The council exposes eighteen MCP tools via `nomos.mcp_server` (Streamable-HTTP):
 authorization/status operations, explicit v1/v2 aliases for authorize and
 propose, signed-ledger reads, and first-class dynamic council management tools.
 Connect with any MCP client:
@@ -138,8 +138,9 @@ review; see [Trusted council tools](../guides/trusted-council-tools.md).
 Mutating dynamic-council tools are fail-closed unless the service environment
 sets `COUNCIL_MANAGEMENT_TOKEN` or `NOMOS_COUNCIL_MANAGEMENT_TOKEN`. To require
 that token for `council_list_councils`, `council_show_council`, and
-`council_validate_catalog`, set `allow_unauthenticated_read: false` on each
-corresponding tool configuration. In PostgreSQL storage mode the mutating tools
+`council_validate_catalog`, set `COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ=false`
+in the service environment or `server.allow_unauthenticated_management_read: false`
+in the council catalog. In PostgreSQL storage mode the mutating tools
 are refused whatever the token: manage the static catalog instead.
 
 ### Trusted Executor API

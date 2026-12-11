@@ -223,21 +223,22 @@ legitimate requests can complete within the budget.
 
 ## OPA input
 
-When a catalog is declared, the existing OPA input gains these fields:
+Council validates the exact tool arguments locally before calling OPA, even
+when argument forwarding is off. A declared catalog adds two fields to OPA:
 
 | Field | Value |
 | --- | --- |
-| `input.council.tools` | Complete trusted definition array, including `[]` |
-| `input.intent.tool_definition` | Full matched definition, or `null` |
-| `input.intent.tool_arguments` | Exact JSON business argument object, or `null` |
+| `input.council.tools` | Complete operator-defined catalog, including `[]` |
+| `input.intent.tool_definition` | Matched operator definition for a structured call, or `null` for a shell or advisory request |
 
-For the request above, `tool_definition` contains all four fields of
-`warehouse.delete_rows`, and `tool_arguments` is `{"table":"scratch","limit":3}`.
-Shell authorize and advisory propose carry the available catalog with both
-matched fields set to `null`. Omitted catalogs add none of these keys. Existing
-OPA fields, including `input.intent.operation` with its digest, remain intact.
-Policies must explicitly use any new restrictions they need; catalog membership
-does not imply a bundled policy allow decision.
+By default OPA receives the operation and its argument digest. To also send the
+exact business arguments of a structured call, set
+`opa.forward_tool_arguments: true` and configure an HTTPS OPA endpoint with
+certificate and hostname verification. This setting applies with or without a
+catalog. For the example above, enabling forwarding adds `input.intent.tool_arguments` with
+`{"table":"scratch","limit":3}`. With forwarding disabled, that field is absent.
+See [structured tool policy](structured-tool-policy.md) for the forwarding
+and transport settings. OPA still makes its own policy decision.
 
 ## Update and reload
 

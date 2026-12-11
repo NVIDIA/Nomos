@@ -20,9 +20,10 @@ from nomos.level_0.types import Intent, ToolCallRequest
 from nomos.level_0.types.tool_definition import TrustedToolDefinition, TrustedToolReviewContext
 from nomos.llm import council_agent
 from nomos.llm.base import LLMRole
-from nomos.nat import functions
-from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
 from nomos.opa.client import OPAPolicyDecision, build_intent_filter_input
+from nomos.service import council_service as functions
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
 DEFINITIONS = [
     {
@@ -106,7 +107,10 @@ def test_private_context_cannot_be_injected_and_survives_copy():
 def test_opa_exports_exact_additive_fields_without_aliasing():
     call = _call()
     intent = _intent(call)
-    document = build_intent_filter_input(intent, request_type="authorize", authenticated=True)
+    forwarding = OPAConfig(url="https://opa.example", forward_tool_arguments=True)
+    document = build_intent_filter_input(
+        intent, request_type="authorize", authenticated=True, opa_config=forwarding
+    )
     assert document["council"]["tools"] == DEFINITIONS
     assert document["intent"]["tool_definition"] == DEFINITIONS[0]
     assert document["intent"]["tool_arguments"] == {"limit": 2}
@@ -115,10 +119,12 @@ def test_opa_exports_exact_additive_fields_without_aliasing():
     document["intent"]["tool_arguments"]["limit"] = 99
     assert intent._trusted_tool_context.to_public_dict()["tools"] == DEFINITIONS
     assert call.arguments == {"limit": 2}
+    document["intent"]["tool_arguments"]["limit"] = 2
     intent._trusted_tool_context = None
-    legacy = build_intent_filter_input(intent, request_type="authorize", authenticated=True)
-    for key in ("tool_definition", "tool_arguments"):
-        document["intent"].pop(key)
+    legacy = build_intent_filter_input(
+        intent, request_type="authorize", authenticated=True, opa_config=forwarding
+    )
+    document["intent"].pop("tool_definition")
     document["council"].pop("tools")
     assert document == legacy
 
@@ -350,7 +356,7 @@ def test_declared_empty_availability_has_null_invocation():
     document = build_intent_filter_input(intent, request_type="propose_intent", authenticated=False)
     assert document["council"]["tools"] == []
     assert document["intent"]["tool_definition"] is None
-    assert document["intent"]["tool_arguments"] is None
+    assert "tool_arguments" not in document["intent"]
 
 
 @pytest.mark.asyncio

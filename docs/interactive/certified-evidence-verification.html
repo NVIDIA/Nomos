@@ -833,7 +833,7 @@ evidence = { payload, public_key_hex, key_fingerprint, signature }</pre>
                       <tr data-row="1">
                         <td>Evidence envelope is internally consistent.</td>
                         <td>The claimed fingerprint is derived from the embedded key.</td>
-                        <td><code>nomos/nat/functions.py::_validate_certified_evidence_result</code></td>
+                        <td><code>nomos/service/evidence.py::validate_certified_evidence_result</code></td>
                       </tr>
                       <tr data-row="2">
                         <td>Ed25519 signature verifies over canonical bytes.</td>
@@ -848,12 +848,12 @@ evidence = { payload, public_key_hex, key_fingerprint, signature }</pre>
                       <tr data-row="4">
                         <td>Payload fields match the returned result.</td>
                         <td>The signed hashes and status match what the council receives.</td>
-                        <td><code>nomos/nat/functions.py::_validate_evidence_payload_matches_result</code></td>
+                        <td><code>nomos/service/evidence.py::validate_evidence_payload_matches_result</code></td>
                       </tr>
                       <tr data-row="5">
                         <td>Rendered evidence block enters the council request.</td>
                         <td>Council members see that evidence is certified and why.</td>
-                        <td><code>nomos/nat/functions.py::_render_certified_evidence</code></td>
+                        <td><code>nomos/service/evidence.py::render_certified_evidence</code></td>
                       </tr>
                     </tbody>
                   </table>
@@ -912,7 +912,7 @@ evidence = { payload, public_key_hex, key_fingerprint, signature }</pre>
                     <p>Defines the evidence contract and Ed25519 signature verification method.</p>
                   </div>
                   <div class="source-card">
-                    <code>nomos/nat/functions.py</code>
+                    <code>nomos/service/evidence.py</code>
                     <p>Validates certified evidence, performs trusted registry checks, binds payload to result, and renders the council evidence block.</p>
                   </div>
                   <div class="source-card">
@@ -956,7 +956,7 @@ evidence = { payload, public_key_hex, key_fingerprint, signature }</pre>
           copy:
             "The council service checks that evidence exists, uses Ed25519, contains a 32-byte hex public key, and that SHA-256(public_key_bytes) equals the envelope fingerprint.",
           trust: "No trust granted yet.",
-          verifier: "nomos/nat/functions.py.",
+          verifier: "nomos/service/evidence.py.",
           failure: "Bad algorithm, invalid key, or mismatched fingerprint is rejected.",
           code:
             "public_key_bytes = bytes.fromhex(evidence.public_key_hex)\nactual = sha256(public_key_bytes).hexdigest()\nrequire actual == evidence.key_fingerprint",

@@ -12,6 +12,16 @@ What changed for operators and integrators. Interface-level detail: [`DESIGN.md`
 The first release, from NVIDIA/Nomos. The versions under [development history](#development-history-standalone-repository-unpublished)
 were never published.
 
+- **Adds experimental cooperative native CLI governance** for Codex CLI 0.166.0 and Claude Code 2.1.318.
+  Both profiles are disabled by default. A dedicated worker and broker correlate supported tool calls, issue single-use claims and record hook
+  observations. With evidence enabled, the hooks publish citable receipt IDs for the model to select
+  on a later turn. The broker verifies the selection before submitting it to the Council.
+  Claude accepts post-hook events up to 1 MiB, signs a bounded excerpt of eligible results and can
+  include the digest of a Bash result file under an operator-configured directory.
+  [Capture limits](docs/native-governance-integrator.md#claude-bash-persisted-output) · [Live Claude trial results](docs/native-testing.md#hosted-claude-with-a-real-council)
+  Enforced profiles refuse activation. Native OpenAI Responses streaming requires a
+  [patched Relay binary](docs/native-relay-compatibility.md). The [operator guide](docs/native-governance-integrator.md)
+  lists the gateway, native hook and live Council checks required before launch.
 - **Requires NeMo Relay 0.11.2.** The worker SDK, test bindings and test CLI are pinned to 0.11.2.
   The manifest declares `>=0.11.2,<0.12`. Relay 0.11 fixes the codec limitation with several edited tools
   ([findings](docs/findings.md)), so the one-guarded-tool workaround is no longer needed.
@@ -83,9 +93,8 @@ Development versions of the plugin before it moved into NVIDIA/Nomos. None was r
   `council_get_public_key` at `connection.mcp_url` on the first guarded call, instead of pinning
   `council_public_key_hex`. Fetched once per activation; refused calls (`council_key_unavailable`) until it arrives;
   needs https or loopback; `validate()` warns. The default (`pinned`) is unchanged.
-- This repository: the plugin moved out of the Nomos × NeMo Relay integration test bed
-  (`nomos_relay_playground` @ `324ae2a`), with its tests and documentation. The test bed keeps the unchanged agent,
-  the dashboard and the cluster-level live tests, and installs this package.
+- The standalone plugin, tests and documentation were extracted from the original integration
+  test bed at revision `324ae2a`. The test bed retained its agent, dashboard and cluster tests.
 - Package metadata: readme, SPDX license (`Apache-2.0`), classifiers and project URLs; the build backend needs
   `setuptools>=77`.
 - Tooling: pre-commit (file hygiene, ruff, mypy, codespell, manifest and schema checks, rendered docs current,

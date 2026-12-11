@@ -89,7 +89,7 @@ An unguarded tool passes straight through (`next(args)`, nothing stored). A guar
 
 Every refusal is listed in [every outcome](04-outcomes.md).
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 345–362](../../nemo_relay_nomos/plugin.py#L345-L362)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 369–386](../../nemo_relay_nomos/plugin.py#L369-L386)
 
 ```python
 arguments = json.loads(canonical({k: v for k, v in args.items() if k != "nomos"}))
@@ -112,7 +112,7 @@ finally:
     self._busy.discard(turn.conversation)
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 368–397](../../nemo_relay_nomos/plugin.py#L368-L397)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 392–421](../../nemo_relay_nomos/plugin.py#L392-L421)
 
 ```python
 call_id = ctx.tool_call_id
@@ -164,7 +164,7 @@ The row at the end of the run (at this moment it is still `authorizing`):
 |---|---|---|---|---|---|
 | `cv_40b6cc3fb5be4075af2df…` | `call_9c3f91f102` | `23c8f73be4c3d66a735fd0d7…` | `complete` | `602` | `2026-10-13 19:01:52.96Z` |
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 252–279](../../nemo_relay_nomos/repository.py#L252-L279)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 260–287](../../nemo_relay_nomos/repository.py#L260-L287)
 
 ```python
 def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
@@ -237,7 +237,7 @@ request: …`, and with a signer sends it only as a certified item (table below)
 | **observed, certified** | with [`tool_definitions`](../../DESIGN.md#observed-tool-definitions) on: the last `certified_evidence` item, the tool definitions H1 saw, signed with the plugin's registered key; without a signer, the same observation goes in `context`, labeled unsigned and cut at 4000 characters |
 | **cited, certified by the plugin** | a cited [local result](../../DESIGN.md#certified-local-results), as the `ExecutionResult` the plugin signed when the tool returned under its verified writ, or a cited [Council decision](../../DESIGN.md#certified-council-decisions), as the one it signed when the answer arrived |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 455–484](../../nemo_relay_nomos/plugin.py#L455-L484)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 479–508](../../nemo_relay_nomos/plugin.py#L479-L508)
 
 ```python
 intent = args["nomos"]
@@ -436,7 +436,7 @@ from here a lost response is **unknown** and blocks the conversation rather than
 
 The handler: validate, claim, `dispatching`, dispatch.
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 69–121](../../nemo_relay_nomos/writs.py#L69-L121)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 72–124](../../nemo_relay_nomos/writs.py#L72-L124)
 
 ```python
 async def handle(self, call: WritCall, encoded_writ: str, writ: dict) -> HandlerResult:
@@ -551,7 +551,7 @@ whitelist refusal is signed too):
 }
 ```
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._nomos_http` · lines 125–153](../../nemo_relay_nomos/writs.py#L125-L153)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._nomos_http` · lines 128–156](../../nemo_relay_nomos/writs.py#L128-L156)
 
 ```python
     result = await self.executor.execute(encoded_writ, self.s.connection.agent_id)
@@ -692,7 +692,7 @@ outcome is written.
 
 The `records` row and the journal row moving to `complete`:
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 287–298](../../nemo_relay_nomos/repository.py#L287-L298)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 295–306](../../nemo_relay_nomos/repository.py#L295-L306)
 
 ```python
 def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | None = None) -> None:
@@ -785,11 +785,12 @@ the conversation id:
 
 The annotation is split off the result here, so it reaches Relay but never the model:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 815–825](../../nemo_relay_nomos/plugin.py#L815-L825)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 853–875](../../nemo_relay_nomos/plugin.py#L853-L875)
 
 ```python
-@staticmethod
-def _out(result: dict, *, trace: dict | None = None, extra: Any = None) -> ToolExecutionInterceptOutcome:
+def _out(
+    self, ctx: Any, result: dict, *, trace: dict | None = None, extra: Any = None
+) -> ToolExecutionInterceptOutcome:
     """The tool result plus a host-only ``nomos`` annotation (never shown to the model)."""
     nomos = {k: result[k] for k in _ANNOTATED_KEYS if k in result}
     if trace:
@@ -798,6 +799,17 @@ def _out(result: dict, *, trace: dict | None = None, extra: Any = None) -> ToolE
     annotation = {"nomos": nomos}
     if extra is not None:
         annotation["tool"] = extra
+    if self.settings is not None and self._native_adapter is None:
+        mode = self.settings.tool_result_format
+        if "_langchain_result" in result or mode == "langchain":
+            result = dict(result)
+            original = result.pop("_langchain_result", None)
+            result = project(result, ctx.tool_call_id, ctx.tool_name, original)
+        elif mode == "auto" and "output" not in result:
+            # A successful plain local callback returned its own output. For refusals, remote
+            # execution and exceptions there is no callback value to identify the host's codec.
+            # Retain the JSON receipt fields and add the representation a typed host decodes.
+            result = {**result, **project(result, ctx.tool_call_id, ctx.tool_name, None)}
     return ToolExecutionInterceptOutcome(result, annotation=annotation)
 ```
 

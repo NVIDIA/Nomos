@@ -195,7 +195,8 @@ async def _async_case():
     from nomos.config.settings import CouncilSettings, OPAConfig
     from nomos.level_0.tool_catalog import ToolCatalogError
     from nomos.level_0.types.tool_call import ToolCallRequest
-    from nomos.nat.functions import AuthorizeInput, CouncilService
+    from nomos.service.council_service import CouncilService
+    from nomos.service.schemas import AuthorizeInput
 
     service = CouncilService(
         CouncilSettings(

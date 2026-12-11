@@ -32,8 +32,9 @@ from nomos.auth.authenticator import AgentAuthenticator, AgentIdentity
 from nomos.auth.writ_factory import WritFactory
 from nomos.config.settings import load_config
 from nomos.llm.base import LLMResponse, LLMRole
-from nomos.nat.functions import AuthorizeInput, CouncilService
 from nomos.opa.client import OPAHttpClient, OPAPolicyDecision
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput
 
 COUNCIL = "key-ops"
 AGENT = "ops-agent"
@@ -211,7 +212,7 @@ def council(monkeypatch, tmp_path):
         return None
 
     identity = {"permissions": {"council:petition", "tool:write"}}
-    monkeypatch.setattr("nomos.nat.functions.create_backend", lambda *a, **k: backend)
+    monkeypatch.setattr("nomos.service.council_service.create_backend", lambda *a, **k: backend)
     monkeypatch.setattr("nomos.llm.council_agent.create_backend", lambda *a, **k: backend)
     monkeypatch.setattr(OPAHttpClient, "evaluate", evaluate)
     monkeypatch.setattr(WritFactory, "mint_writ", mint)
@@ -287,11 +288,11 @@ async def test_well_formed_call_is_resolved_validated_and_reviewed_against_opera
     assert result.status == "approved", result.error
     assert result.writ
 
-    # OPA sees the operator's definition and the exact arguments.
+    # OPA receives the catalog definition. Raw arguments remain local by default.
     (opa,) = council.opa_inputs
     assert opa["council"]["tools"] == [CATALOG_DEFINITION]
     assert opa["intent"]["tool_definition"] == CATALOG_DEFINITION
-    assert opa["intent"]["tool_arguments"] == GOOD_ARGS
+    assert "tool_arguments" not in opa["intent"]
     assert opa["required_permissions"] == ["tool:write"]
 
     # Both members review; each gets the operator contract as a separate system

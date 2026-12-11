@@ -43,9 +43,8 @@ Current architectural intent:
 - `nomos/level_3`: verification and execution support. Depends on lower levels.
 - `nomos/level_4`: council orchestration. Depends on lower levels, not
   transport adapters.
-- `nomos/nat`, `nomos/grpc`: ingress and
-  adapter layers. These may depend inward, but domain layers must not depend
-  on them.
+- `nomos/service`: transport-neutral council orchestration, registry, and management policy (levels 5–7; no MCP, Starlette, or Uvicorn imports).
+- `nomos/mcp_server`, `nomos/grpc`: ingress and adapter layers (levels 8–13). These may depend inward, but domain layers must not depend on them.
 - `trusted_executor_contract`: public contract surface for third-party
   executors. Keep it small, stable, and transport-neutral where possible.
 - `executors`: trusted executor implementations. `executors/docker` is the

@@ -698,6 +698,8 @@ def test_c03_invalid_dynamic_update_is_atomic(dynamic_store, tmp_path, invalid):
 
 
 def test_c03_duplicate_dynamic_file_does_not_write(dynamic_store, tmp_path):
+    # Compare the previously published profile and catalog after the rejected update.
+    dynamic_store.update_council_profile("alpha", {"council_id": "alpha", "tools": [definition()]})
     source = tmp_path / "candidate.yaml"
     source.write_text("council_id: alpha\ntools: []\ntools: null\n")
     before = visible_bytes(tmp_path)

@@ -7,6 +7,7 @@ import asyncio
 import json
 import sqlite3
 import time
+from copy import deepcopy
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -70,10 +71,13 @@ def test_exported_annotations_keep_only_status_fields(setup):
     }
     fields = {
         "data": {"x": 1},
-        "category_profile": {"tool_result_annotation": {"nomos": full, "tool": {"a": 1}}},
+        "category_profile": {"opaque": 3, "tool_result_annotation": {"nomos": full, "tool": {"a": 1}}},
         "metadata": {"m": 1},
     }
+    original = deepcopy(fields)
     out = sanitize(None, fields)
+    assert fields == original
+    assert out["category_profile"]["opaque"] == 3
     assert out["category_profile"]["tool_result_annotation"] == {
         "nomos": {
             "status": "executed",
@@ -89,13 +93,6 @@ def test_exported_annotations_keep_only_status_fields(setup):
     ), "pure"
     other = {"data": None, "category_profile": {"kind": "llm"}, "metadata": None}
     assert sanitize(None, other) == other
-
-
-def test_authorization_runs_before_relays_caches_and_guardrails(setup):
-    # A cache hit returns before every later execution intercept (Relay's response-cache docs): the Council would be
-    # skipped. Relay's caches default to 150 (100 in 0.10), NeMo Guardrails to 100; lower runs first.
-    _, _, _, ctx = setup()
-    assert ctx.hooks["authorize-execution"][1]["priority"] < 100
 
 
 @pytest.mark.parametrize(
@@ -1036,3 +1033,180 @@ async def test_signed_refusal_from_the_executor_is_reported_as_not_run(setup):
     data = (await p.h3(call(turn=t), Next())).result
     assert data["status"] == "execution_failed" and data["execution_status"] == "not_executed"
     assert data["evidence_status"] == "locally_verified" and data["error"] == "Tool not allowed: date"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"category_profile": []},
+        {"category_profile": {"opaque": 1}},
+        {"category_profile": {"tool_result_annotation": {"nomos": None}}},
+    ],
+)
+def test_export_annotation_sanitizer_handles_unrelated_scope(fields):
+    from nemo_relay_nomos.plugin import sanitize_exported_annotation
+
+    out = sanitize_exported_annotation(None, fields)
+    assert set(out) == {"data", "category_profile", "metadata"}
+    assert out["category_profile"] == fields.get("category_profile")
+
+
+def test_native_worker_uses_injected_factory_without_direct_service_or_store(monkeypatch):
+    import dataclasses
+
+    from test_native_relay import RealisticRegistration, adapter
+
+    from nemo_relay_nomos.settings import NativeOptions, Settings
+
+    parsed = dataclasses.replace(Settings.from_config(base_config()), native=NativeOptions(enabled=True))
+    monkeypatch.setattr(Settings, "from_config", staticmethod(lambda *args, **kwargs: parsed))
+    received = []
+
+    def factory(settings):
+        received.append(settings)
+        return adapter()
+
+    context = RealisticRegistration()
+    context.register_tool_execution_intercept = context.register_llm_request_intercept
+    context.register_scope_sanitize_end_guardrail = context.register_llm_request_intercept
+    p = NomosPlugin(native_adapter_factory=factory)
+    p.register(context, base_config())
+    assert received == [parsed] and p.store is None and p.signer is None and p._council is None
+    assert "inject-intent" not in context.hooks and "native-intent-h1" in context.hooks
+    assert "authorize-execution" in context.hooks and "export-annotation" in context.hooks
+    p.close()
+
+
+async def test_native_worker_denies_direct_dispatch_and_missing_factory(monkeypatch):
+    import dataclasses
+
+    from test_native_relay import RealisticRegistration, adapter
+
+    from nemo_relay_nomos.settings import NativeOptions, Settings
+
+    parsed = dataclasses.replace(Settings.from_config(base_config()), native=NativeOptions(enabled=True))
+    monkeypatch.setattr(Settings, "from_config", staticmethod(lambda *args, **kwargs: parsed))
+    with pytest.raises(ValueError, match="factory"):
+        NomosPlugin().register(RealisticRegistration(), base_config())
+    with pytest.raises(ValueError, match="share"):
+        NomosPlugin(council=Council(), native_adapter_factory=lambda _: adapter()).register(
+            RealisticRegistration(), base_config()
+        )
+    p = NomosPlugin()
+    p._native_adapter = adapter()
+    out = await p.h3(call(), Next())
+    assert (
+        out.result["status"] == "unsupported_native_path" and out.result["execution_status"] == "not_executed"
+    )
+
+
+async def test_direct_denial_runs_before_default_cache_and_guardrail_priorities(setup):
+    p, council, _, context = setup()
+    council.status = "denied"
+    t = turn(p)
+    assert context.hooks["authorize-execution"][1]["priority"] < 100
+
+    class LaterCache:
+        calls = 0
+
+        async def call(self, args):
+            self.calls += 1
+            raise AssertionError("cache/tool dispatch after denial")
+
+    later = LaterCache()
+    out = await p.h3(call(turn=t), later)
+    assert out.result["status"] == "denied" and later.calls == 0
+
+
+def test_direct_multimodal_user_context_uses_text_and_empty_authoritative_tools(setup):
+    p, *_ = setup()
+    body = raw_request(
+        TOOL,
+        user=[
+            {"type": "text", "text": "read"},
+            {"type": "image", "data": "opaque"},
+            {"type": "text", "text": "toy"},
+            "opaque",
+        ],
+    )
+    out = p.h1("model", body, None)
+    token = TURN.search(nomos_message(out))[0]
+    assert p.store.turn(token).user_request == "read toy"
+    annotated = {"messages": [{"role": "user", "content": "annotated only"}], "tools": []}
+    out = p.h1("model", body, annotated)
+    assert out.request == body and out.annotated_request["tools"] == []
+
+
+def test_council_key_source_value_reference_and_annotation_without_council_are_private(setup):
+    from nemo_relay_nomos.plugin import _fetches_council_key, sanitize_exported_annotation
+
+    assert _fetches_council_key({"trust": {"council_public_key_source": {"value": "council"}}})
+    fields = {
+        "category_profile": {
+            "tool_result_annotation": {"nomos": {"operation": {"private": True}, "status": "denied"}}
+        }
+    }
+    assert sanitize_exported_annotation(None, fields)["category_profile"]["tool_result_annotation"][
+        "nomos"
+    ] == {"status": "denied"}
+
+
+def test_injected_wrong_owner_store_refuses_activation():
+    from support import Context
+
+    from nemo_relay_nomos.repository import EvidenceStore
+    from nemo_relay_nomos.settings import Limits
+
+    store = EvidenceStore(("other-agent", "council", "session-a"), Limits())
+    try:
+        with pytest.raises(ValueError, match="owner"):
+            NomosPlugin(council=Council(), executor=Executor(), store=store).register(
+                Context(), base_config()
+            )
+    finally:
+        store.close()
+
+
+async def test_nonobject_council_result_is_safe_refusal_before_dispatch(setup):
+    p, council, executor, _ = setup()
+
+    async def malformed(**fields):
+        return ["untrusted upstream reply"]
+
+    council.authorize = malformed
+    out = await p.h3(call(turn=turn(p)), Next())
+    assert out.result["status"] == "council_error" and not executor.calls
+
+
+def test_native_registration_notification_only_after_all_sdk_registrations(monkeypatch):
+    import dataclasses
+
+    from test_native_relay import RealisticRegistration, adapter
+
+    from nemo_relay_nomos.settings import NativeOptions, Settings
+
+    parsed = dataclasses.replace(Settings.from_config(base_config()), native=NativeOptions(enabled=True))
+    monkeypatch.setattr(Settings, "from_config", staticmethod(lambda *args, **kwargs: parsed))
+    context = RealisticRegistration()
+    context.register_tool_execution_intercept = context.register_llm_request_intercept
+    context.register_scope_sanitize_end_guardrail = context.register_llm_request_intercept
+    notifications = []
+    plugin = NomosPlugin(
+        native_adapter_factory=lambda _: adapter(),
+        native_registration_callback=lambda s, m: notifications.append((s, m, tuple(context.hooks))),
+    )
+    plugin.register(context, base_config())
+    assert notifications[0][0] is parsed and notifications[0][1].capture_registered
+    assert len(notifications[0][2]) == 5
+
+    class Failed(RealisticRegistration):
+        def register_llm_stream_execution_intercept(self, *args, **kwargs):
+            raise RuntimeError("SDK registration failed")
+
+    with pytest.raises(RuntimeError, match="SDK"):
+        NomosPlugin(
+            native_adapter_factory=lambda _: adapter(),
+            native_registration_callback=lambda *args: notifications.append(args),
+        ).register(Failed(), base_config())
+    assert len(notifications) == 1

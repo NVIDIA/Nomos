@@ -39,7 +39,7 @@ RUN pip install --no-cache-dir uv
 # We install the heavy deps before copying source so this layer is cached.
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project \
-        --extra nat --extra anthropic --extra openai --extra grpc --extra postgres
+        --extra anthropic --extra openai --extra grpc --extra postgres
 
 # ── Copy application code ────────────────────────────────────
 COPY nomos/ ./nomos/
@@ -51,21 +51,17 @@ COPY scripts/councils.py ./scripts/councils.py
 # pyproject declares `readme = "README.md"`, so the package build below reads it.
 COPY README.md ./
 
-# Install the package (registers entry points for NAT plugin discovery)
+# Install the package (registers console script entry points)
 RUN chmod -R a+rX ./nomos ./nomos_runtime ./trusted_executor_contract ./configs ./scripts && \
     uv sync --frozen --no-dev \
-        --extra nat --extra anthropic --extra openai --extra grpc --extra postgres
+        --extra anthropic --extra openai --extra grpc --extra postgres
 
 # Block incompatible dependency overrides and broken runtime crypto integrations.
-RUN python - <<'PY'
-import subprocess
-import sys
-
-pip_check = subprocess.run([sys.executable, "-m", "pip", "check"], check=False)
-
+RUN uv pip check --python /app/.venv/bin/python && python - <<'PY'
 from mcp import ClientSession
-from nat.builder.builder import Builder
 from nomos.level_0.crypto import KeyPair, Signer, Verifier
+from nomos.mcp_server.app import create_asgi_app
+from nomos.service.registry import get_registry
 
 payload = b"nomos-image-signing-validation"
 key_pair = KeyPair.generate(key_id="image-build")
@@ -74,8 +70,6 @@ verifier.register_key_pair(key_pair)
 signature = Signer(key_pair).sign(payload)
 if not verifier.verify(payload, signature):
     raise RuntimeError("Ed25519 signing verification failed")
-if pip_check.returncode:
-    raise SystemExit("pip check failed")
 PY
 
 # ── Create non-root user for execution sandbox ───────────────
@@ -91,9 +85,9 @@ EXPOSE 9901 9904
 # It's the only writable area — the rest of the container is read-only.
 ENV COUNCIL_WORKSPACE=/app/workspace
 
-USER council
+USER 1000:1000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -sf http://localhost:9901/debug/tools/list || exit 1
+    CMD ["curl", "-sf", "http://localhost:9901/debug/tools/list"]
 
-ENTRYPOINT ["nat", "mcp", "serve", "--config_file", "configs/council_nat_workflow.yaml", "--host", "0.0.0.0"]
+ENTRYPOINT ["python", "-m", "nomos.mcp_server", "--host", "0.0.0.0"]

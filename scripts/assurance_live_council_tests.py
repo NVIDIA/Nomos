@@ -19,6 +19,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -376,11 +377,20 @@ async def run(config: Config, run_id: str, *, client: httpx.AsyncClient) -> dict
                 or row["payload"].get("final", {}).get("state") != review["state"]
             ):
                 raise ValueError("A live review is missing from the verified ledger")
-            if (
-                review["kind"] == "policy_denial"
-                and row["payload"].get("opa", {}).get("allow") is not False
-            ):
-                raise ValueError("Denial did not exercise the OPA policy")
+            if review["kind"] == "policy_denial":
+                # A fail-closed outage also blocks the request. Only a completed
+                # policy evaluation proves this probe exercised an OPA denial.
+                opa = row["payload"].get("opa")
+                if (
+                    not isinstance(opa, Mapping)
+                    or opa.get("evaluation_state") != "evaluated"
+                    or opa.get("decision") != "deny"
+                    or opa.get("allow") is not False
+                    or opa.get("effective_allow") is not False
+                ):
+                    raise ValueError(
+                        "Denial did not have an evaluated OPA deny verdict in the verified ledger"
+                    )
             review["sequence"] = row["sequence"]
             review["content_hash"] = row["content_hash"]
             sequences.append(row["sequence"])
