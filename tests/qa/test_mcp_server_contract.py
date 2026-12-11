@@ -338,6 +338,7 @@ async def test_authorize_input_schema_matches_legacy_flat_contract(tmp_path: Pat
             "auth_token",
             "agent_id",
             "council_id",
+            "policy_only",
             "command",
             "working_directory",
             "tool_call",
@@ -345,9 +346,40 @@ async def test_authorize_input_schema_matches_legacy_flat_contract(tmp_path: Pat
             "rollback_plan",
         ):
             assert key in props, f"{tool_name} missing flat top-level property {key!r}"
+        assert props["policy_only"]["type"] == "boolean"
+        assert props["policy_only"]["default"] is False
         assert "input" not in props
         assert "oneOf" not in schema
         assert set(schema.keys()) == {"$defs", "properties", "required", "title", "type"}
+
+
+@pytest.mark.asyncio
+async def test_policy_only_mcp_call_requires_auth_even_in_development(tmp_path: Path) -> None:
+    from nomos.mcp_server.app import create_asgi_app
+
+    catalog_path = _write_multi_council_catalog(tmp_path)
+    app = create_asgi_app(config_file=str(catalog_path), host="127.0.0.1")
+
+    async with _open_mcp_session(app) as (session, _):
+        result = await session.call_tool(
+            "council_authorize",
+            {
+                "api_version": "v2",
+                "council_id": "council-alpha",
+                "agent_id": "agent-1",
+                "tool_call": {
+                    "tool_name": "read_file",
+                    "subject": "/tmp/demo.txt",
+                    "arguments": {"path": "/tmp/demo.txt"},
+                },
+                "policy_only": True,
+            },
+        )
+
+    payload = _assert_success_json_and_structured_content(result)
+    assert payload["status"] == "error"
+    assert payload["error_code"] == "authentication_required"
+    assert payload.get("writ") is None
 
 
 @pytest.mark.asyncio
