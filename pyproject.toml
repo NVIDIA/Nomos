@@ -94,7 +94,7 @@ dev = [
     "pre-commit>=4.7.0",
     # Activation script and seed-wheel fixes (CVE-2026-102925/102930/102937).
     "virtualenv>=21.7.13",
-    "bandit[toml]>=1.8.0",
+    "bandit[toml]>=1.9.4",
     "detect-secrets>=1.5.0",
 ]
 all = [
