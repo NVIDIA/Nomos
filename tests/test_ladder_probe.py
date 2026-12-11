@@ -26,7 +26,7 @@ SPEC.loader.exec_module(ladder)
 
 def _env(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> None:
     base = {
-        "LADDER_MCP_URL": "https://gateway/mcp",
+        "LADDER_MCP_URL": "https://council:9443/mcp",
         "LADDER_EXEC_URL": "http://executor:9906",
         "NOMOS_AGENT_ID": "agent-developer",
         "NOMOS_AUTH_TOKEN": "t" * 64,  # pragma: allowlist secret
@@ -48,6 +48,8 @@ def test_missing_configuration_names_what_is_missing(monkeypatch: pytest.MonkeyP
         ladder.load_config()
 
     assert "NOMOS_AUTH_TOKEN" in str(exc.value)
+    assert "Council Service's direct mTLS /mcp URL" in str(exc.value)
+    assert "require TLS on every upstream hop" in str(exc.value)
 
 
 @pytest.mark.parametrize(
