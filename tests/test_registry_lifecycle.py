@@ -325,7 +325,7 @@ def test_every_registered_tool_preserves_generator_wrapping():
             "council_pending_approvals",
             "PendingApprovalsConfig",
             "PendingApprovalsInput",
-            "get_pending_approvals_async",
+            "read_pending_approvals",
             True,
         ),
         ("council_get_public_key", "PublicKeyConfig", "PublicKeyInput", "get_public_key", False),

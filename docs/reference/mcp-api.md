@@ -47,7 +47,7 @@ async with streamablehttp_client(
 | `council_check_status` | Check intent/workflow status | `intent_id`, optional `council_id` (pass the council the intent was submitted to; the default council is assumed otherwise) |
 | `council_get_public_key` | Get council's Ed25519 public key | optional `council_id` |
 | `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, optional `council_id` |
-| `council_pending_approvals` | List intents awaiting approval | optional `council_id` |
+| `council_pending_approvals` | List intents awaiting approval in a Council the account can access | optional `council_id` (omit to use the default Council) |
 | `council_ledger_page` | Page through signed ledger entries, newest first | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
 | `council_ledger_get` | Get one signed ledger entry by sequence | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, `sequence` |
 | `council_list_councils` | List configured dynamic council profiles | optional `management_token` |
@@ -158,6 +158,12 @@ Send any separate credential a tool requires, such as `management_token`,
 in that tool's arguments. For gRPC, use authorization metadata with the same
 bearer value. The bridge also accepts the existing per-call gRPC
 `auth_token` argument and moves it to the upstream HTTP header.
+
+The Council Service checks the account's membership in the selected Council
+before returning its pending approvals. If `council_id` is omitted, the check
+applies to the default Council. This read requires membership even in
+development configurations that make authentication or membership optional
+for intent submission.
 
 ### Audit ledger access
 

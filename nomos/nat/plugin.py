@@ -459,7 +459,7 @@ async def council_pending_approvals(config: PendingApprovalsConfig, builder: Bui
     registry = await _get_registry(config.council_config_file)
 
     async def _pending(input_data: PendingApprovalsInput) -> str:
-        """List all intents currently awaiting council approval."""
+        """List intents awaiting approval in a Council the caller can access."""
         try:
             service = await registry.get(input_data.council_id)
         except ValueError as exc:
@@ -467,7 +467,7 @@ async def council_pending_approvals(config: PendingApprovalsConfig, builder: Bui
                 council_id=input_data.council_id,
                 error=str(exc),
             ).model_dump_json()
-        result = await service.get_pending_approvals_async()
+        result = await service.read_pending_approvals()
         return result.model_dump_json()  # type: ignore[no-any-return]
 
     yield _pending

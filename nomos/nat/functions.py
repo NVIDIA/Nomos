@@ -4416,7 +4416,27 @@ class CouncilService:
             ),
         )
 
+    async def read_pending_approvals(self) -> PendingApprovalsOutput:
+        """Require the MCP account to belong to this Council before reading its queue."""
+        try:
+            identity = await self.authenticate_agent(request_agent_token.get())
+        except DEPENDENCY_TRANSPORT_ERRORS:
+            return PendingApprovalsOutput(
+                council_id=self.council_id,
+                error="Pending approvals authentication service unavailable",
+            )
+        if identity is None:
+            return PendingApprovalsOutput(
+                council_id=self.council_id, error="Pending approvals authentication required"
+            )
+        if not AgentAuthenticator.can_petition_council(identity, self.council_id):
+            return PendingApprovalsOutput(
+                council_id=self.council_id, error="Pending approvals require access to this Council"
+            )
+        return await self.get_pending_approvals_async()
+
     async def get_pending_approvals_async(self) -> PendingApprovalsOutput:
+        """Read the queue for trusted callers within the Council process."""
         loaded: list[dict[str, Any]] = []
         read_error = ""
         limit = min(self._settings.max_pending_intents, 10000)
