@@ -31,6 +31,7 @@ entry_type: writ_issuance_recorded
 payload:
   intent_id: intent-example
   writ_id: writ-example
+  event_id: writ-example:completed
   threshold_used: quorum
   outcome: completed
   stage: link_intent
@@ -77,3 +78,15 @@ Use the selected Council's actual chain ID and the request's actual decision
 ID. A recorded uncertainty is historical evidence of what the service knew
 at the time. Reconcile it against the current store using the recorded Writ
 ID before deciding whether to take further action.
+
+### PostgreSQL retry protection
+
+Each new observation has a stable `event_id` built from the Writ ID and its
+outcome. Migration `0010_writ_issuance_event_idem.sql` enforces uniqueness per
+ledger chain. If a write commits and the service loses the acknowledgment,
+the retry can confirm the matching entry without adding another row. Historical
+observations stay unchanged.
+
+Council applies database migrations at startup by default. If your deployment
+manages migrations separately, apply this migration before upgrading the
+Council Service.
