@@ -18,7 +18,7 @@ from typing import Any, TypeVar, cast
 import anyio
 
 from nomos.auth.authenticator import AgentAuthenticator, AgentIdentity
-from nomos.auth.permissions import categorize_intent
+from nomos.auth.permissions import PermissionScope, categorize_intent
 from nomos.auth.signing_executor import (
     SigningCapacityError,
     WritSigningExecutor,
@@ -42,6 +42,7 @@ from nomos.level_0.types import (
     CouncilMember,
     Intent,
 )
+from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_0.types.writ import VoteSummary
 from nomos.level_1.ledger import (
     FileLedgerStorage,
@@ -820,6 +821,34 @@ class CouncilService:
                 type(exc).__name__,
             )
             raise DependencyUnavailableError("Authentication") from exc
+
+    def _trusted_runtime_context(
+        self, request: AuthorizeInput, identity: AgentIdentity | None
+    ) -> tuple[ToolRuntimeContext | None, str | None]:
+        """Admit host facts only from an account permitted to attest runtime context.
+
+        The operator grants the permission in the authenticated account store;
+        request names, source labels and business arguments cannot grant it.
+        Snapshot accepted facts before asynchronous review. This permission
+        vouches for reported runtime facts, not human approval or execution.
+        """
+        material = request.tool_call
+        context = material.runtime_context if material is not None else None
+        if context is None:
+            return None, None
+        assert material is not None
+        if (
+            identity is None
+            or PermissionScope.RUNTIME_CONTEXT_ATTEST.value not in identity.permissions
+        ):
+            return None, "Authenticated runtime_context:attest permission required"
+        try:
+            # Frozen models can still contain mutable lists. Revalidate a fresh
+            # JSON-shaped snapshot rather than trusting an already-built model.
+            admitted = ToolRuntimeContext.model_validate(context.model_dump(mode="json"))
+        except (ValueError, TypeError, RecursionError):
+            return None, "Runtime context is malformed or exceeds the review limits"
+        return admitted, None
 
     def _validate_request_metadata(self, api_version: str, council_id: str) -> str | None:
         """Validate API/council routing metadata for this service."""
@@ -3649,6 +3678,17 @@ class CouncilService:
                 error=auth_error,
             )
 
+        trusted_runtime, runtime_error = self._trusted_runtime_context(input_data, agent_identity)
+        if runtime_error:
+            _stage(stages, tool, "total", total_start)
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                error=runtime_error,
+                error_code="untrusted_runtime_context",
+            )
+
         overload = self._overload_rejection()
         if overload is not None:
             error, guidance = overload
@@ -3706,6 +3746,7 @@ class CouncilService:
                 # Keep exact business arguments in process only for this
                 # review; the durable Intent and writ use the derived digest.
                 intent._tool_review_material = input_data.tool_call
+                intent._trusted_runtime_context = trusted_runtime
             elif not input_data.description:
                 intent._shell_description_generated = True
         except Exception as e:

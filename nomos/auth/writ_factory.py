@@ -27,6 +27,7 @@ from nomos.crypto.signer_provider import InMemorySigner, SignerProvider
 from nomos.level_0.crypto.hashing import ContentHasher
 from nomos.level_0.crypto.signing import KeyPair, Signature
 from nomos.level_0.types import Intent
+from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_0.types.writ import (
     AuthorizationWrit,
     ToolCallWrit,
@@ -201,6 +202,14 @@ class WritFactory:
             )
             bytes_to_sign = writ.canonical_bytes()
         else:
+            # Only Council-admitted facts may enter the signed payload. Frozen
+            # context models still contain mutable lists, so revalidate a fresh
+            # snapshot before signing; never infer context from tool arguments.
+            runtime_fields: dict[str, Any] = {}
+            if intent._trusted_runtime_context is not None:
+                runtime_fields["runtime_context"] = ToolRuntimeContext.model_validate(
+                    intent._trusted_runtime_context.model_dump(mode="json")
+                )
             payload = ToolCallWritPayload(
                 writ_id=_generate_writ_id(),
                 intent_hash=_compute_intent_hash(intent),
@@ -213,6 +222,7 @@ class WritFactory:
                 threshold_used=threshold_used,
                 chairman_risk_level=risk,
                 ledger_entry_hash=ledger_entry_hash,
+                **runtime_fields,
             )
             writ = ToolCallWrit.from_payload(payload, member_votes=member_votes)
             bytes_to_sign = writ.signed_bytes()

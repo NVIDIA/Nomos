@@ -805,7 +805,7 @@ class OPAConfig(BaseModel):
     forward_tool_arguments: bool = Field(
         default=False,
         description=(
-            "Opt in to forwarding exact structured tool arguments "
+            "Opt in to forwarding exact structured tool arguments, admitted runtime context "
             "and explicitly bound shell/workspace facts to OPA under any policy profile. "
             "Requires verified HTTPS; when off, preserve existing metadata input."
         ),
@@ -1466,6 +1466,19 @@ class CouncilSettings(BaseModel):
     @classmethod
     def reject_unenforced_council_controls(cls, data: Any) -> Any:
         return _reject_unenforced_keys(data, _UNENFORCED_COUNCIL_KEYS, "council")
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_obsolete_runtime_trust_config(cls, data: Any) -> Any:
+        """Do not silently discard an older deployment's runtime trust restrictions."""
+        if isinstance(data, Mapping) and "runtime_context" in data:
+            raise ValueError(
+                "Council runtime_context.trusted_hosts configuration has been removed. "
+                "Grant runtime_context:attest through the account CLI's --permission option "
+                "to each trusted reporting account, then remove the Council runtime_context block. "
+                "This account permission replaces source/tool allowlists; no grant is automatic."
+            )
+        return data
 
     council_id: str = Field(default="council-default", description="Unique council identifier")
     enabled: bool = Field(default=True, description="Whether this council can receive requests")
