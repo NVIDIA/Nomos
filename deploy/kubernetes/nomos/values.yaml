@@ -488,6 +488,8 @@ councilGateway:
   # Reuses the monitor's MCP proxy token (secrets.keys.monitorMcpProxyToken).
   # Disabled by default; the route -> gateway cutover is a separate step.
   enabled: false
+  # proxy supports existing clients. agent verifies each worker bearer token.
+  authMode: proxy
   replicas: 2
   upstreamTimeoutSeconds: 3600
   service:

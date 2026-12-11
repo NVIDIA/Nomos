@@ -32,6 +32,11 @@ AGENT_ID="${AGENT_ID:-${NOMOS_AGENT_ID:-$(env_get NOMOS_AGENT_ID)}}"
 AGENT_ID="${AGENT_ID:-dev-agent}"
 AGENT_TOKEN="${AGENT_TOKEN:-$(env_get NOMOS_AUTH_TOKEN)}"
 PROXY_TOKEN="$(env_get MONITOR_MCP_PROXY_TOKEN)"
+MCP_AUTH_MODE="${COUNCIL_MCP_AUTH_MODE:-$(env_get COUNCIL_MCP_AUTH_MODE)}"
+GATEWAY_BEARER="$PROXY_TOKEN"
+if [[ "$MCP_AUTH_MODE" == agent ]]; then
+  GATEWAY_BEARER="$AGENT_TOKEN"
+fi
 GATEWAY_PORT="$(env_get COUNCIL_GATEWAY_PORT)"; GATEWAY_PORT="${GATEWAY_PORT:-9900}"
 MONITOR_PORT="$(env_get MONITOR_PORT)"; MONITOR_PORT="${MONITOR_PORT:-9901}"
 SIGNUP_PORT="$(env_get AGENT_SIGNUP_PORT)"; SIGNUP_PORT="${SIGNUP_PORT:-9905}"
@@ -52,7 +57,7 @@ _code() { curl -sk -o /dev/null -m 8 -w '%{http_code}' "$@"; }
 # subshell would not see _code or the script globals).
 _gw_healthz()  { [[ "$(_code "http://localhost:${GATEWAY_PORT}/healthz")" = 200 ]]; }
 _gw_noauth()   { [[ "$(_code -X POST "http://localhost:${GATEWAY_PORT}/mcp")" = 401 ]]; }
-_gw_auth()     { local c; c="$(_code -X POST -H "Authorization: Bearer ${PROXY_TOKEN}" "http://localhost:${GATEWAY_PORT}/mcp")"; [[ "$c" != 401 && "$c" != 000 ]]; }
+_gw_auth()     { local c; c="$(_code -X POST -H "Authorization: Bearer ${GATEWAY_BEARER}" "http://localhost:${GATEWAY_PORT}/mcp")"; [[ "$c" != 401 && "$c" != 000 ]]; }
 _monitor_up()  { [[ "$(_code "http://localhost:${MONITOR_PORT}/")" != 000 ]]; }
 
 log "Verifying Nomos compose stack (project: $COMPOSE_PROJECT)"
@@ -123,13 +128,14 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 GW = "http://council-gateway:8080/mcp"
 EXEC = "http://executor-openshell:9906/v1/writs/execute"
-TOKEN, PROXY = sys.argv[1], sys.argv[2]
+TOKEN, BEARER = sys.argv[1], sys.argv[2]
+AUTH_ARGS = {} if os.environ.get("COUNCIL_MCP_AUTH_MODE") == "agent" else {"auth_token": TOKEN}
 async def main():
-    async with streamablehttp_client(GW, headers={"Authorization": "Bearer " + PROXY}) as (r, w, _):
+    async with streamablehttp_client(GW, headers={"Authorization": "Bearer " + BEARER}) as (r, w, _):
         async with ClientSession(r, w) as s:
             await s.initialize()
             out = json.loads((await s.call_tool("council_authorize", arguments={
-                "agent_id": os.environ.get("AGENT_ID", "dev-agent"), "auth_token": TOKEN,
+                "agent_id": os.environ.get("AGENT_ID", "dev-agent"), **AUTH_ARGS,
                 "council_id": "council-prod", "command": "/bin/echo nomos-verify",
                 "working_directory": "/workspace",
                 "description": "Print a constant string to verify the execution path.",
@@ -151,7 +157,7 @@ PY
   chmod 0644 "$e2e_file"
   POD="$(dc ps -q council | head -n1)"
   docker cp "$e2e_file" "$POD":/tmp/nomos_compose_e2e.py >/dev/null 2>&1
-  if out="$(dc exec -T -e AGENT_ID="$AGENT_ID" council python /tmp/nomos_compose_e2e.py "$AGENT_TOKEN" "$PROXY_TOKEN" 2>&1)"; then
+  if out="$(dc exec -T -e AGENT_ID="$AGENT_ID" council python /tmp/nomos_compose_e2e.py "$AGENT_TOKEN" "$GATEWAY_BEARER" 2>&1)"; then
     echo "$out" | grep -q "AUTHORIZE_OK" && pass "authorize approved + writ minted ($(echo "$out" | grep AUTHORIZE_OK))"
     echo "$out" | grep -q "EXECUTE_OK"   && pass "executed + signed evidence ($(echo "$out" | grep EXECUTE_OK))" || fail "execute/evidence failed: $(echo "$out" | tail -n1)"
   else

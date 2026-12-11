@@ -538,6 +538,45 @@ Monitor uses the Council telemetry stream for completed-review counts, outcomes,
 and latency. The stream covers reviews handled
 by the Council Service.
 
+### Switch the Council Gateway to agent tokens
+
+The legacy gateway mode uses a shared `MONITOR_MCP_PROXY_TOKEN` for transport
+and the worker's `auth_token` tool argument for individual authentication.
+Agent mode accepts the worker's existing credential in the HTTP bearer header
+from the first MCP request.
+
+| Deployment | Enable agent bearer mode |
+| --- | --- |
+| Docker Compose | Set `COUNCIL_MCP_AUTH_MODE=agent` in the deployment environment. |
+| Helm | Set `councilGateway.authMode=agent` and enable the Council Gateway for external clients. |
+
+```mermaid
+sequenceDiagram
+    participant Client as MCP client
+    participant Gateway as Council Gateway
+    participant Service as Council Service
+    Client->>Gateway: MCP request with the agent bearer token
+    Gateway->>Service: Private authentication request
+    Service-->>Gateway: Verified account or authentication error
+    Gateway->>Service: Forward the authenticated MCP request
+    Service-->>Client: Tool result or permission error via the gateway
+```
+
+Provision audit reader credentials first and use verified TLS on remote paths.
+For the verification helpers, set `COUNCIL_MCP_AUTH_MODE=agent` in their
+environment or deployment env file. Coordinate the switch across the
+gateway, Council Service, and clients. The gateway rejects a request when
+authentication is unavailable. Use one account store for the Council profiles
+behind an agent-authenticated endpoint. The transport verifies the account
+using the default Council profile. Tool authorization checks the requested
+Council membership.
+
+The Compose demo, Monitor, and the Assurance bridge use the bearer credential
+from their configured accounts. The gRPC bridge takes the caller's credential from the
+existing gRPC tool arguments and puts it in the upstream HTTP header. A Relay
+worker sets `connection.auth_token_in_header = true` and omits
+`connection.proxy_token`. See [MCP per-agent HTTP authentication](reference/mcp-api.md#per-agent-http-authentication).
+
 ### Provision an audit reader
 
 Create a dedicated account in the Council Service's account store for each

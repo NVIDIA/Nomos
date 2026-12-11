@@ -121,6 +121,8 @@ spec:
                   name: {{ $a.existingSecret | quote }}
                   key: COUNCIL_SOURCE_LEDGER_AGENT_TOKEN
                   optional: true
+            - name: COUNCIL_MCP_AUTH_MODE
+              value: {{ $.Values.councilGateway.authMode | quote }}
             - name: COUNCIL_SOURCE_URL
               value: {{ printf "%s://%s-council:%v" (ternary "https" "http" $.Values.mtls.enabled) (include "nomos.fullname" $) $.Values.council.service.port | quote }}
             {{- include "nomos.mtlsClientEnv" (dict "root" $ "prefix" "COUNCIL_SOURCE") | nindent 12 }}

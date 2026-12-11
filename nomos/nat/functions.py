@@ -136,6 +136,9 @@ from trusted_executor_contract import ExecutionEvidence, ExecutionResult
 
 logger = logging.getLogger(__name__)
 
+# The MCP transport binds this only after verifying the HTTP credential.
+request_agent_token: ContextVar[str] = ContextVar("mcp_request_agent_token", default="")
+
 API_VERSION_V1 = "v1"
 API_VERSION_V2 = "v2"
 SUPPORTED_API_VERSIONS = {API_VERSION_V1, API_VERSION_V2}
@@ -1529,19 +1532,18 @@ class CouncilService:
         """Configured council id for this service instance."""
         return self._settings.council_id
 
-    async def _authenticate(self, auth_token: str) -> AgentIdentity | None:
-        """Authenticate an agent token. Returns None if auth is disabled or fails."""
-        if self._authenticator is None:
-            return None
-        if not auth_token:
+    async def authenticate_agent(self, auth_token: str) -> AgentIdentity | None:
+        """Validate the supplied agent credential against the current account store."""
+        if self._authenticator is None or not auth_token:
             return None
         identity = await self._authenticator.authenticate(auth_token)
         if identity is None:
-            logger.warning(
-                "Authentication failed for token %s...",
-                auth_token[:8] if len(auth_token) > 8 else "***",
-            )
+            logger.warning("Agent authentication failed")
         return identity
+
+    async def _authenticate(self, auth_token: str) -> AgentIdentity | None:
+        """Prefer the authenticated HTTP credential over a legacy tool argument."""
+        return await self.authenticate_agent(request_agent_token.get() or auth_token)
 
     async def _resolve_request_agent(
         self,

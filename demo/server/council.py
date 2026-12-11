@@ -41,8 +41,10 @@ class CouncilClient:
     # traffic in its dashboard. Ignored by the council itself.
     _SOURCE_HEADERS: ClassVar[dict[str, str]] = {"X-Council-Source": "demo"}
 
-    def __init__(self, council_url: str, proxy_token: str = ""):
+    def __init__(self, council_url: str, proxy_token: str = "", *, health_agent_token: str = ""):
         self.council_url = council_url
+        self.agent_bearer = os.environ.get("COUNCIL_MCP_AUTH_MODE", "proxy") == "agent"
+        self.health_agent_token = health_agent_token
         self.tls = ClientTLSConfig.from_env("NOMOS_COUNCIL")
         require_secure_url(
             council_url,
@@ -51,15 +53,20 @@ class CouncilClient:
             strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
         )
         self.headers = dict(self._SOURCE_HEADERS)
-        if proxy_token:
+        if proxy_token and not self.agent_bearer:
             self.headers["Authorization"] = f"Bearer {proxy_token}"
 
     @asynccontextmanager
-    async def session(self):
+    async def session(self, agent_token: str = ""):
         """Yield an initialized MCP ClientSession against the council."""
+        headers = (
+            {**self.headers, "Authorization": f"Bearer {agent_token}"}
+            if agent_token
+            else self.headers
+        )
         async with streamablehttp_client(
             self.council_url,
-            headers=self.headers,
+            headers=headers,
             httpx_client_factory=self.tls.mcp_http_client_factory(),
         ) as (
             read,
@@ -95,13 +102,16 @@ class CouncilClient:
 
     async def get_public_key(self) -> dict[str, Any]:
         """Call `council_get_public_key` — used to confirm the link is live."""
-        result = await self._call_tool("council_get_public_key", {})
+        args = {"auth_token": self.health_agent_token} if self.agent_bearer else {}
+        result = await self._call_tool("council_get_public_key", args)
         return _parse_tool_text(result)
 
     async def _call_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any:
         try:
-            async with self.session() as session:
-                return await session.call_tool(tool_name, arguments=arguments)
+            payload = dict(arguments)
+            agent_token = payload.pop("auth_token", "") if self.agent_bearer else ""
+            async with self.session(agent_token) as session:
+                return await session.call_tool(tool_name, arguments=payload)
         except Exception as exc:
             detail = _summarize_exception(exc)
             logger.exception("MCP tool call failed: %s: %s", tool_name, detail)

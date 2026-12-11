@@ -119,11 +119,17 @@ log "[3/9] Dev secrets (auto-generated, persisted to deploy/.env)"
 # Same set as kind-up.sh plus DEMO_AUTH_PASSWORD — compose runs the demo service
 # (the Kind chart does not). compose substitutes these into the stack from deploy/.env.
 for k in REDIS_PASSWORD COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_MANAGEMENT_TOKEN \
-         MONITOR_INTERNAL_TOKEN MONITOR_MCP_PROXY_TOKEN MONITOR_DASHBOARD_PASSWORD \
+         MONITOR_INTERNAL_TOKEN MONITOR_DASHBOARD_PASSWORD \
          NOMOS_SIGNUP_ADMIN_PASSWORD NOMOS_SIGNUP_COUNCIL_ADMIN_PASSWORD \
          DEMO_AUTH_PASSWORD POSTGRES_PASSWORD VAULT_DEV_ROOT_TOKEN; do
   gen_or_keep "$k" >/dev/null
 done
+if [[ "${COUNCIL_MCP_AUTH_MODE:-$(env_get COUNCIL_MCP_AUTH_MODE)}" == agent ]]; then
+  gateway_credential_hint="individual agent token"
+else
+  gen_or_keep MONITOR_MCP_PROXY_TOKEN >/dev/null
+  gateway_credential_hint="shared gateway token in deploy/.env"
+fi
 sync_postgres_url_password
 default_or_keep MONITOR_DASHBOARD_USER admin >/dev/null
 default_or_keep NOMOS_SIGNUP_ADMIN_USER admin >/dev/null
@@ -297,7 +303,7 @@ cat <<EOF
 
 ${C_G}${C_B}Nomos dev stack (docker-compose) is up and verified.${C_0}
 
-  council /mcp : http://localhost:${GATEWAY_PORT}/mcp     Bearer: $(env_get MONITOR_MCP_PROXY_TOKEN)
+  council /mcp : http://localhost:${GATEWAY_PORT}/mcp     Bearer: ${gateway_credential_hint}
   monitor      : http://localhost:${MONITOR_PORT}/        $(env_get MONITOR_DASHBOARD_USER) / $(env_get MONITOR_DASHBOARD_PASSWORD)
   agent-signup : https://localhost:${SIGNUP_PORT}/        $(env_get NOMOS_SIGNUP_ADMIN_USER) / $(env_get NOMOS_SIGNUP_ADMIN_PASSWORD)
                  council-create login:                    $(env_get NOMOS_SIGNUP_COUNCIL_ADMIN_USER) / $(env_get NOMOS_SIGNUP_COUNCIL_ADMIN_PASSWORD)

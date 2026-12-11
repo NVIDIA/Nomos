@@ -112,7 +112,7 @@ async def test_serve_warns_but_starts_for_development_plaintext_proxy_token(
         async def wait_for_termination(self):
             return None
 
-    def fake_client(mcp_url, *, headers, tls):
+    def fake_client(mcp_url, *, headers, tls, agent_bearer=False):
         started["headers"] = headers
         return RecordingMCPClient()
 
@@ -148,8 +148,9 @@ async def test_serve_allows_proxy_token_over_https(monkeypatch: pytest.MonkeyPat
         async def wait_for_termination(self):
             captured["terminated"] = True
 
-    def fake_client(mcp_url, *, headers, tls):
+    def fake_client(mcp_url, *, headers, tls, agent_bearer=False):
         captured["mcp_url"] = mcp_url
+        assert not agent_bearer
         captured["headers"] = headers
         captured["tls"] = tls
         return RecordingMCPClient()

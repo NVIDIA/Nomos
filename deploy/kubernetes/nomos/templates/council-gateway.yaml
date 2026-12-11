@@ -66,6 +66,7 @@ spec:
           imagePullPolicy: {{ include "nomos.pullPolicy" (dict "root" . "name" "gateway") }}
           securityContext:
             {{- toYaml .Values.councilGateway.securityContext | nindent 12 }}
+          {{- if ne .Values.councilGateway.authMode "agent" }}
           env:
             # Reuse the monitor's MCP proxy token so existing clients are unchanged.
             - name: MCP_PROXY_TOKEN
@@ -74,6 +75,7 @@ spec:
             # Only substitute our token; leave nginx $variables untouched.
             - name: NGINX_ENVSUBST_FILTER
               value: "MCP_PROXY_TOKEN"
+          {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.councilGateway.service.port }}

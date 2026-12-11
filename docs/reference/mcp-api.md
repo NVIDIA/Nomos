@@ -138,6 +138,24 @@ that token for `council_list_councils`, `council_show_council`, and
 corresponding tool configuration. In PostgreSQL storage mode the mutating tools
 are refused whatever the token: manage the static catalog instead.
 
+### Per-agent HTTP authentication
+
+The Council Gateway can require the agent's account credential on each
+Streamable HTTP request, including session initialization, notifications, and
+tool calls. It first makes a private authentication request to the Council
+Service. Only an authenticated request is proxied. The Council Service also
+validates the bearer header for direct access to its MCP endpoint and controls
+permissions for the requested tool.
+
+```http
+Authorization: Bearer <agent-account-token>
+```
+
+In agent bearer mode, move the existing agent credential from the tool's
+`auth_token` argument to this header. If an older client also sends a payload
+token, the validated header identity takes precedence. The gateway's legacy
+shared bearer token does not grant access in this mode.
+
 ### Audit ledger access
 
 The Council Service requires an authenticated account with an explicit

@@ -51,16 +51,18 @@ class StreamableHttpMCPClient:
         *,
         headers: Mapping[str, str] | None = None,
         tls: ClientTLSConfig | None = None,
+        agent_bearer: bool = False,
     ):
         self._mcp_url = mcp_url
         self._headers: dict[str, str] | None = dict(headers) if headers else None
         self._tls = tls or ClientTLSConfig()
+        self._agent_bearer = agent_bearer
 
     @asynccontextmanager
-    async def _session(self):
+    async def _session(self, headers: Mapping[str, str] | None):
         async with streamablehttp_client(
             self._mcp_url,
-            headers=self._headers,
+            headers=dict(headers) if headers else None,
             httpx_client_factory=self._tls.mcp_http_client_factory(),
         ) as (
             read,
@@ -72,8 +74,15 @@ class StreamableHttpMCPClient:
                 yield session
 
     async def call_tool(self, tool_name: str, arguments: Mapping[str, Any]) -> MCPToolResult:
-        async with self._session() as session:
-            result = await session.call_tool(tool_name, arguments=dict(arguments))
+        payload = dict(arguments)
+        headers = self._headers
+        if self._agent_bearer:
+            token = payload.pop("auth_token", None)
+            if not isinstance(token, str) or not token:
+                raise ValueError("Agent credentials are required for the MCP call")
+            headers = {**(headers or {}), "Authorization": f"Bearer {token}"}
+        async with self._session(headers) as session:
+            result = await session.call_tool(tool_name, arguments=payload)
         return parse_mcp_tool_result(result)
 
 

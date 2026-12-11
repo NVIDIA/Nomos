@@ -8,6 +8,7 @@ map $http_authorization $mcp_authorized {
     default 0;
     "Bearer ${MCP_PROXY_TOKEN}" 1;
 }
+
 server {
     listen 127.0.0.1:8081;
     server_name _;
@@ -25,10 +26,18 @@ server {
 
     location = /healthz { return 200 "ok\n"; }
 
+    location = /__nomos_agent_auth {
+        internal;
+        proxy_pass ${MCP_UPSTREAM}/internal/mcp/auth;
+        include /etc/nginx/gateway-upstream/*.conf;
+        proxy_method GET;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Authorization $http_authorization;
+    }
+
     location /mcp {
-        if ($mcp_authorized = 0) {
-            return 401;
-        }
+        include /etc/nginx/gateway-auth/${MCP_AUTH_MODE}/request.conf;
         proxy_pass ${MCP_UPSTREAM};
         include /etc/nginx/gateway-upstream/*.conf;
         proxy_http_version 1.1;

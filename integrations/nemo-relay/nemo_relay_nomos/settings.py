@@ -231,9 +231,14 @@ SCHEMA: dict[str, Any] = {
                 "executor_url": _string("Trusted Executor base URL.", "http://127.0.0.1:9907"),
                 "agent_id": _string("Nomos agent account id.", minLength=1),
                 "council_id": _string("Council that authorizes this agent's calls.", minLength=1),
-                "auth_token": _string("Nomos agent token, sent in council_authorize.", "", secret=True),
+                "auth_token": _string("Nomos agent account token.", "", secret=True),
                 "proxy_token": _string(
-                    "Bearer token for the Monitor MCP proxy, if it requires one.", "", secret=True
+                    "Shared Council Gateway bearer token for legacy deployments.", "", secret=True
+                ),
+                "auth_token_in_header": _leaf(
+                    {"type": "boolean"},
+                    "Send the agent token as the sole HTTP bearer credential.",
+                    default=False,
                 ),
                 "working_directory": _string(
                     "Working directory authorized for commands.", "/workspace", minLength=1
@@ -488,6 +493,7 @@ class Connection:
     working_directory: str = "/workspace"
     timeout_s: float = 180.0
     allow_insecure_http: bool = False
+    auth_token_in_header: bool = False
 
 
 @dataclass(frozen=True)
@@ -875,6 +881,8 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
             )
         )
     connection = cfg.get("connection", {})
+    if connection.get("auth_token_in_header") and connection.get("proxy_token"):
+        out.append(Diagnostic("connection.proxy_token", "omit this in agent bearer mode"))
     for key, default in (("mcp_url", "http://127.0.0.1:9901/mcp"), ("executor_url", "http://127.0.0.1:9907")):
         url = urlsplit(connection.get(key, default))
         if url.scheme not in ("https", "http") or not url.hostname:

@@ -100,7 +100,11 @@ _validate_demo_deployment_preflight(auth_password=DEMO_AUTH_PASSWORD)
 
 # Validate deployment-wide secrets before constructing downstream clients. This
 # keeps startup errors deterministic when more than one strict setting is absent.
-council = CouncilClient(COUNCIL_URL, proxy_token=COUNCIL_PROXY_TOKEN)
+council = CouncilClient(
+    COUNCIL_URL,
+    proxy_token=COUNCIL_PROXY_TOKEN,
+    health_agent_token=next((token for token in AGENT_TOKENS.values() if token), ""),
+)
 executor = ExecutorClient(EXECUTOR_URL)
 
 
