@@ -8,7 +8,7 @@ import pytest
 
 from nomos.level_0.types import CouncilMember, Intent
 from nomos.level_4.council.workflow import WorkflowState
-from nomos.nat import run
+from nomos.service import cli as run
 from tests.test_parallel_council_review import _service
 
 

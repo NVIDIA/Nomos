@@ -19,12 +19,12 @@ from nomos.level_0.types import ToolCallRequest
 from nomos.level_1.ledger.entry import LedgerEntryType
 from nomos.level_1.ledger.storage import FileLedgerStorage, InMemoryLedgerStorage
 from nomos.llm.limiter import EndpointLimiter
-from nomos.nat.functions import AuthorizeInput
 from nomos.opa import (
     OPAEvaluationError,
     OPAPolicyDecision,
     parse_opa_decision,
 )
+from nomos.service.schemas import AuthorizeInput
 from tests.opa_test_support import RecordingOPAClient, evaluate_shell_policy, make_opa_service
 
 

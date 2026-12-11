@@ -11,8 +11,8 @@ import pytest
 from nomos.level_0.clock import MockClock
 from nomos.level_0.types import Intent
 from nomos.level_0.types.workflow_snapshot import WorkflowSnapshot
-from nomos.nat.functions import IntentStatusInput
-from nomos.nat.workflow_runtime import WorkflowRuntime
+from nomos.service.schemas import IntentStatusInput
+from nomos.service.workflow_runtime import WorkflowRuntime
 from tests.test_parallel_council_review import _proposal, _service
 
 
@@ -107,7 +107,7 @@ async def test_outbox_coalesces_only_not_started_snapshots_and_has_hard_bound():
 async def test_repeated_cancelled_status_read_and_close_drain_actual_worker():
     store = Store()
     store.release.clear()
-    runtime = WorkflowRuntime(store, capacity=2)
+    runtime = WorkflowRuntime(store, capacity=2, read_workers=1)
     read = asyncio.create_task(runtime.read("get_workflow", "review"))
     await wait_entered(store)
     read.cancel()
@@ -293,7 +293,7 @@ async def test_normal_pending_response_keeps_open_quorum_until_expiry():
 async def test_status_read_waiters_are_bounded_and_queued_cancellation_releases_credit():
     store = Store()
     store.release.clear()
-    runtime = WorkflowRuntime(store, capacity=2)
+    runtime = WorkflowRuntime(store, capacity=2, read_workers=1)
     first = asyncio.create_task(runtime.read("get_workflow", "one"))
     await wait_entered(store)
     second = asyncio.create_task(runtime.read("get_workflow", "two"))

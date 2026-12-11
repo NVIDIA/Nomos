@@ -18,8 +18,9 @@ from nomos.auth.permissions import ALL_PERMISSIONS
 from nomos.config.settings import CouncilSettings, OPAConfig, SystemOneConfig
 from nomos.level_0.types import Attestation, AttestationVector, Intent
 from nomos.llm.limiter import EndpointLimiter
-from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
 from nomos.opa import OPAPolicyDecision
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 from nomos.system_one.client import (
     AttestationCatalog,
     CatalogQuestion,

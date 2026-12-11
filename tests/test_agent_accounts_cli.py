@@ -204,10 +204,10 @@ def test_explicit_permissions_make_custom_scope():
     assert permissions == ("file:write", "shell:read")
 
 
-def test_cli_accepts_runtime_attestation_permission():
-    """The existing permission flag can grant runtime reporting without a new flag."""
+@pytest.mark.parametrize("command", ["create", "set-permissions"])
+def test_cli_accepts_runtime_attestation_permission(command):
     args = agent_accounts.build_parser().parse_args(
-        ["create", "runtime-client", "--permission", "runtime_context:attest"]
+        [command, "runtime-client", "--permission", "runtime_context:attest"]
     )
     assert agent_accounts.resolve_permissions(args.role, args.permission) == (
         "runtime_context:attest",

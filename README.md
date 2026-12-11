@@ -237,5 +237,5 @@ Apache License 2.0; see [LICENSE](LICENSE). This project downloads and installs
 additional third-party open source software. Review their license terms before
 use; see [LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY).
 
-Nomos is built for integration with NVIDIA NeMo Agent Toolkit and speaks MCP for
-broad agent compatibility. Its kernel follows John Lakos's levelized design.
+Nomos speaks Streamable-HTTP MCP and gRPC for broad agent compatibility
+across frameworks. Its kernel follows John Lakos's levelized design.
