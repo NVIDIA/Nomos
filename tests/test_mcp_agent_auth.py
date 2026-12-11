@@ -89,7 +89,8 @@ async def test_pending_approvals_fail_closed_when_caller_cannot_be_authenticated
 
 
 @pytest.mark.asyncio
-async def test_agent_header_enforces_nat_read_permissions(monkeypatch, tmp_path):
+@pytest.mark.parametrize("catalog_source", ["custom", "custom-with-override", "bundled"])
+async def test_agent_header_enforces_nat_read_permissions(monkeypatch, tmp_path, catalog_source):
     pytest.importorskip("nat")
     import json
 
@@ -113,7 +114,15 @@ async def test_agent_header_enforces_nat_read_permissions(monkeypatch, tmp_path)
     from tests.test_council_registry import _write_catalog
 
     catalog = str(_write_catalog(tmp_path))
-    monkeypatch.setenv("COUNCIL_CATALOG_PATH", catalog)
+    if catalog_source == "bundled":
+        monkeypatch.setenv("COUNCIL_CATALOG_PATH", catalog)
+        reference = "${COUNCIL_CATALOG_PATH:-configs/local_council_catalog.yaml}"
+    else:
+        reference = catalog
+        if catalog_source == "custom-with-override":
+            monkeypatch.setenv("COUNCIL_CATALOG_PATH", str(tmp_path / "unused.yaml"))
+        else:
+            monkeypatch.delenv("COUNCIL_CATALOG_PATH", raising=False)
     monkeypatch.setattr("nomos.nat.registry._registries", {})
     monkeypatch.setattr(
         "nomos.nat.stateless_worker._nat_mcp_worker.SessionManager",
@@ -151,10 +160,10 @@ async def test_agent_header_enforces_nat_read_permissions(monkeypatch, tmp_path)
     config = Config(
         general=GeneralConfig(front_end=MCPFrontEndConfig(host="127.0.0.1", port=8000)),
         functions={
-            "council_ledger_page": LedgerPageConfig(council_config_file=catalog),
-            "council_pending_approvals": PendingApprovalsConfig(council_config_file=catalog),
+            "council_ledger_page": LedgerPageConfig(council_config_file=reference),
+            "council_pending_approvals": PendingApprovalsConfig(council_config_file=reference),
         },
-        workflow=LedgerPageConfig(council_config_file=catalog),
+        workflow=LedgerPageConfig(council_config_file=reference),
     )
     async with WorkflowBuilder.from_config(config=config) as builder:
         worker = StatelessMCPWorker(config)
@@ -218,3 +227,25 @@ async def test_agent_header_enforces_nat_read_permissions(monkeypatch, tmp_path)
         assert rejected["intents"] == []
     assert pending_reads == ["council-a", "council-b"]
     assert member["intents"] == explicit_member["intents"] == [{"intent_id": "fixture-intent"}]
+
+
+@pytest.mark.asyncio
+async def test_mcp_worker_refuses_mixed_council_catalogs(tmp_path):
+    pytest.importorskip("nat")
+    from nat.data_models.config import Config, GeneralConfig
+    from nat.plugins.mcp.server.front_end_config import MCPFrontEndConfig
+
+    from nomos.nat.plugin import LedgerPageConfig, PendingApprovalsConfig
+    from nomos.nat.stateless_worker import StatelessMCPWorker
+
+    ledger = LedgerPageConfig(council_config_file=str(tmp_path / "ledger.yaml"))
+    pending = PendingApprovalsConfig(council_config_file=str(tmp_path / "pending.yaml"))
+    config = Config(
+        general=GeneralConfig(front_end=MCPFrontEndConfig(host="127.0.0.1", port=8000)),
+        functions={"council_ledger_page": ledger, "council_pending_approvals": pending},
+        workflow=ledger,
+    )
+    worker = StatelessMCPWorker(config)
+
+    with pytest.raises(ValueError, match="must use the same council_config_file"):
+        await worker.create_mcp_server()

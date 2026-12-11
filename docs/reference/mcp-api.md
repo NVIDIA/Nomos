@@ -159,6 +159,12 @@ in that tool's arguments. For gRPC, use authorization metadata with the same
 bearer value. The bridge also accepts the existing per-call gRPC
 `auth_token` argument and moves it to the upstream HTTP header.
 
+For a custom NAT workflow, point all Council tools and the Council workflow
+at the same `council_config_file`. The Council Service uses that catalog for
+both HTTP bearer authentication and tool calls. It refuses to start an MCP
+worker with mixed Council catalogs. The bundled workflow uses
+`COUNCIL_CATALOG_PATH` in its shared catalog reference.
+
 The Council Service checks the account's membership in the selected Council
 before returning its pending approvals. If `council_id` is omitted, the check
 applies to the default Council. This read requires membership even in

@@ -403,14 +403,19 @@ def _get_registry_lock() -> asyncio.Lock:
     return _registry_lock
 
 
-async def get_registry(config_file: str) -> CouncilRegistry:
-    """Load and cache a registry for a council config path."""
+def council_catalog_path(config_file: str) -> Path:
+    """Normalize a catalog reference without following rotating mount symlinks."""
     config_file = str(_resolve_env_reference(config_file, default=config_file))
     # Kept unresolved. On a Kubernetes ConfigMap mount the file is reached
     # through a `..data` symlink that an update repoints before deleting the
     # directory it named; a path resolved once names that deleted directory
     # for the rest of the process's life. Each read resolves it afresh.
-    path = Path(os.path.abspath(config_file))
+    return Path(os.path.abspath(config_file))
+
+
+async def get_registry(config_file: str) -> CouncilRegistry:
+    """Load and cache a registry for a council config path."""
+    path = council_catalog_path(config_file)
     async with _get_registry_lock():
         if path not in _registries or _registries[path]._closed:
             # Fingerprint first, as reload_if_changed does: an update between

@@ -220,6 +220,21 @@ class _SizedSessionManager(SessionManager):
 class StatelessMCPWorker(MCPFrontEndPluginWorker):
     """Default NAT MCP worker, but serving streamable-HTTP statelessly."""
 
+    def _council_catalog(self) -> str:
+        """Use the same catalog for HTTP admission and the configured Council tools."""
+        from nomos.nat.registry import council_catalog_path
+
+        catalogs = {
+            council_catalog_path(reference)
+            for tool in (*self.full_config.functions.values(), self.full_config.workflow)
+            if (reference := getattr(tool, "council_config_file", None))
+        }
+        if len(catalogs) > 1:
+            raise ValueError("Council MCP tools and workflow must use the same council_config_file")
+        if catalogs:
+            return str(catalogs.pop())
+        return os.environ.get("COUNCIL_CATALOG_PATH") or "configs/local_council_catalog.yaml"
+
     def _close_delivery_sink(self) -> None:
         sink = getattr(self, "_delivery_sink", None)
         self._delivery_sink: DeliverySink | None = None
@@ -247,6 +262,7 @@ class StatelessMCPWorker(MCPFrontEndPluginWorker):
             raise
 
     async def create_mcp_server(self) -> FastMCP:
+        catalog = self._council_catalog()
         mcp: FastMCP = await super().create_mcp_server()
         # Read by FastMCP.streamable_http_app() when the transport is built
         # (after create_mcp_server + add_routes), so mutating it here takes
@@ -258,8 +274,6 @@ class StatelessMCPWorker(MCPFrontEndPluginWorker):
         self._delivery_sink = configured_sink()
         from nomos.nat.mcp_auth import MCPAgentAuth, bearer_token, check_agent_token
         from nomos.nat.registry import get_registry, request_scope
-
-        catalog = os.environ.get("COUNCIL_CATALOG_PATH", "configs/local_council_catalog.yaml")
 
         async def authenticate(token: str) -> bool:
             registry = await get_registry(catalog)
