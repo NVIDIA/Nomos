@@ -11,14 +11,16 @@ Primary local deployment entrypoint:
 NVIDIA_API_KEY=... ./scripts/deploy_stack.sh
 ```
 
-The script is intended to work on a clean host with Docker Compose. It creates
-or updates `deploy/.env`, forces mode `0600`, starts Redis, OPA, council, gRPC,
+This command defaults to Kind. To deploy with Docker Compose, set
+`DEPLOY_TARGET=compose`. The script creates or updates `deploy/.env`, forces mode `0600`, starts Redis, OPA, council, gRPC,
 the selected executor profile, and optionally the demo UI.
 
 ## Defaults
 
-- The Council Service is Docker-network-only. The Council Gateway publishes
-  MCP on port `9900`, and Monitor serves the dashboard on port `9901`.
+- In Compose, the Council Service is Docker-network-only. The Council Gateway
+  publishes MCP on port `9900`, and Monitor serves the dashboard on port `9901`.
+- The default Kind bootstrap forwards the Gateway at `http://127.0.0.1:9900/mcp`
+  and Monitor separately at `http://127.0.0.1:9901/`.
 - Published service ports are externally reachable by default. Set
   `NOMOS_PUBLIC_HOST` on remote machines so deploy output and generated signup
   credentials use a reachable IP address. Auto-detection prefers the first

@@ -131,7 +131,7 @@ mode for local development.
 | Connection | Client prefix | Listener prefix / server control |
 | --- | --- | --- |
 | Assurance reader to Council MCP sidecar | `COUNCIL_SOURCE` | nginx Council sidecar |
-| Council Gateway to Council Service sidecar (Compose) | `MCP_UPSTREAM` | NGINX Council sidecar |
+| Council Gateway to Council Service sidecar (Compose) | [Gateway NGINX upstream TLS configuration](../deploy/nginx/council-gateway-upstream-mtls.conf). `MCP_UPSTREAM` selects the upstream URL. | NGINX Council sidecar |
 | Monitor to Council MCP sidecar | `MONITOR_UPSTREAM` | nginx Council sidecar |
 | gRPC proxy to Monitor MCP | `COUNCIL_MCP` | `MONITOR_LISTENER` |
 | Demo to Monitor MCP | `NOMOS_COUNCIL` | `MONITOR_LISTENER` |

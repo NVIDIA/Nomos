@@ -244,7 +244,7 @@ services:
       - MONITOR_STATS_SOURCE=redis
       - MONITOR_REDIS_HOST=redis
       - MONITOR_REDIS_PASSWORD=${REDIS_PASSWORD:-nomos-dev}
-      - MONITOR_STATS_STREAM=${NOMOS_REDIS_PREFIX:-nomos:}council:telemetry
+      - MONITOR_STATS_STREAM=${MONITOR_STATS_STREAM:-nomos:council:telemetry}
       - MONITOR_LEDGER_PATHS=${MONITOR_LEDGER_PATHS:-/app/ledger/*.jsonl}
     volumes:
       - council-ledger:/app/ledger:ro

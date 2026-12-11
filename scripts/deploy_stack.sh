@@ -74,6 +74,7 @@ KIND_PORT_FORWARD="${KIND_PORT_FORWARD:-1}"
 KIND_PORT_FORWARD_ADDRESS="${KIND_PORT_FORWARD_ADDRESS:-127.0.0.1}"
 KIND_PORT_FORWARD_DIR="${KIND_PORT_FORWARD_DIR:-${TMPDIR:-/tmp}/nomos-kind-$KIND_CLUSTER_NAME-port-forwards}"
 KIND_PORT_FORWARD_TIMEOUT_SECONDS="${KIND_PORT_FORWARD_TIMEOUT_SECONDS:-20}"
+KIND_PORT_FORWARD_GATEWAY="${KIND_PORT_FORWARD_GATEWAY:-1}"
 KIND_PORT_FORWARD_MONITOR="${KIND_PORT_FORWARD_MONITOR:-1}"
 KIND_PORT_FORWARD_GRPC="${KIND_PORT_FORWARD_GRPC:-1}"
 KIND_PORT_FORWARD_AGENT_SIGNUP="${KIND_PORT_FORWARD_AGENT_SIGNUP:-1}"
@@ -171,6 +172,7 @@ Common environment knobs:
   KIND_CREATE_CLUSTER=1               Create Kind cluster when missing.
   KIND_USE_EXISTING_SECRET_ONLY=1     Use pre-created Kind Secret; do not write deploy/.env.
   KIND_PORT_FORWARD=1                 Start Kind port-forwards.
+  KIND_PORT_FORWARD_GATEWAY=1         Forward the Council Gateway on COUNCIL_GATEWAY_PORT (9900).
   VALIDATION_IDENTITY=1               Provision or reuse a dedicated readonly validation identity.
   AGENT_FORCE_ROTATE=1                Deliberately rotate the selected identity's token.
   EXECUTOR_PROFILE=executor-openshell Executor profile to deploy.
@@ -873,12 +875,20 @@ write_kind_secret_fields() {
 }
 
 kind_port_forward_specs() {
-  local monitor_port grpc_port agent_signup_port demo_port executor_port signup_url signup_health
+  local gateway_port monitor_port grpc_port agent_signup_port demo_port executor_port
+  local signup_url signup_health
+  gateway_port="$(current_or_default COUNCIL_GATEWAY_PORT 9900)"
   monitor_port="${KIND_FORWARD_MONITOR_PORT:-$(current_or_default MONITOR_PORT 9901)}"
   grpc_port="${KIND_FORWARD_GRPC_PORT:-$(current_or_default COUNCIL_GRPC_PORT 9904)}"
   agent_signup_port="${KIND_FORWARD_AGENT_SIGNUP_PORT:-$(current_or_default AGENT_SIGNUP_PORT 9905)}"
   demo_port="${KIND_FORWARD_DEMO_PORT:-$(current_or_default DEMO_PORT 8000)}"
   executor_port="${KIND_FORWARD_EXECUTOR_PORT:-$(current_or_default EXECUTOR_OPENSHELL_PORT 9907)}"
+  if is_true "$KIND_PORT_FORWARD_GATEWAY"; then
+    printf 'council-gateway\t%s-council-gateway\t%s\t8080\t%s\t%s\n' \
+      "$HELM_RELEASE" "$gateway_port" \
+      "$(kind_localhost_url http "$gateway_port" /mcp)" \
+      "$(kind_localhost_url http "$gateway_port" /healthz)"
+  fi
   if is_true "$KIND_PORT_FORWARD_MONITOR"; then
     printf 'monitor\t%s-monitor\t%s\t9901\t%s\t%s\n' \
       "$HELM_RELEASE" "$monitor_port" \
@@ -1058,6 +1068,7 @@ print_kind_urls() {
   while IFS=$'\t' read -r name service local_port remote_port url health_url; do
     [[ -n "$name" ]] || continue
     case "$name" in
+      council-gateway) printf 'Council MCP:     %s\n' "$url" ;;
       monitor) printf 'Monitor UI:      %s\n' "$url" ;;
       council-grpc) printf 'Council gRPC:    %s\n' "$url" ;;
       agent-signup) printf 'Agent signup:    %s\n' "$url" ;;
@@ -1318,6 +1329,9 @@ ensure_runtime_read_permissions() {
     "$ROOT_DIR/deploy/executor.yaml"
     "$ROOT_DIR/deploy/executor-dev.yaml"
     "$ROOT_DIR/deploy/executor-openshell.yaml"
+    "$ROOT_DIR/deploy/nginx/council-gateway.conf.template"
+    "$ROOT_DIR/deploy/nginx/council-gateway-listener-mtls.conf"
+    "$ROOT_DIR/deploy/nginx/council-gateway-upstream-mtls.conf"
   )
 
   local path
@@ -1873,6 +1887,7 @@ main_compose() {
     wait_for_health "$redis_service"
   done
   wait_for_health council
+  wait_for_health council-gateway
   wait_for_health monitor
   wait_for_health council-grpc
 
