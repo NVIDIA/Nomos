@@ -2477,10 +2477,9 @@ class CouncilService:
     ) -> None:
         """Publish timing telemetry, optionally sampling model-overload latency.
 
-        Model-free policy inspections set ``include_in_model_latency=False``:
-        their timings remain visible without diluting model latency or seeding
-        its cold-start average. Replay that runs denial screening is model work.
-        Ordinary review requests retain existing sampling.
+        Policy inspections set ``include_in_model_latency=False``, including
+        replay screening. Their timings remain visible without affecting
+        admission for ordinary Council review.
         """
         if not intent_id:
             return
@@ -3846,18 +3845,10 @@ class CouncilService:
                 error_code="untrusted_runtime_context",
             )
 
-        # Enforced screening needs model capacity to complete a policy inspection.
-        # Ordinary authorization also needs model capacity for its Council review.
-        screening_settings = self._settings.system_one.screening
-        needs_model = not input_data.policy_only or (
-            screening_settings.enabled
-            and bool(selected_screening_rules(screening_settings, policy_only=True))
-        )
-        overload = self._overload_rejection() if needs_model else None
-        skip_overloaded_shadow = (
-            overload is not None and input_data.policy_only and screening_settings.mode == "shadow"
-        )
-        if overload is not None and not skip_overloaded_shadow:
+        # Ordinary authorization retains its early admission check. Inspection
+        # decides whether it needs model capacity only after OPA has answered.
+        overload = None if input_data.policy_only else self._overload_rejection()
+        if overload is not None:
             error, guidance = overload
             _stage(stages, tool, "total", total_start)
             return AuthorizeOutput(
@@ -4015,9 +4006,44 @@ class CouncilService:
             and opa_decision.decision == "requires_human_approval"
             and opa_decision.evaluation_state == "evaluated"
         )
-        if screening_config.enabled and (
-            skip_overloaded_shadow or opa_decision is None or opa_decision.allow or opa_asks
-        ):
+        if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
+            replay_overload = (
+                self._overload_rejection()
+                if input_data.policy_only
+                and selected_screening_rules(screening_config, policy_only=True)
+                else None
+            )
+            if replay_overload is not None and screening_config.mode == "enforce":
+                error, guidance = replay_overload
+                await self._record_consolidated_review(
+                    intent,
+                    stages=stages,
+                    request_type="policy_only",
+                    final_state="policy_error",
+                    decision="error",
+                    opa_decision=opa_decision,
+                    denial_reason=error,
+                )
+                _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+                self._publish_latency(
+                    tool=tool,
+                    intent_id=intent.intent_id,
+                    outcome="error",
+                    stages=stages,
+                    actors=actors,
+                    include_in_model_latency=False,
+                )
+                return AuthorizeOutput(
+                    opa_evaluation=intent._opa_evaluation,
+                    api_version=input_data.api_version,
+                    council_id=effective_council_id,
+                    status="error",
+                    decision_id=intent.intent_id,
+                    error=error,
+                    guidance=guidance,
+                    retryable=True,
+                )
+            skip_overloaded_shadow = replay_overload is not None
             stage_start = time.perf_counter()
             intent, attestation_vector, screening = await self._run_system_one_screening(
                 intent,
@@ -4041,6 +4067,7 @@ class CouncilService:
                     outcome=screening.enforced_decision,
                     stages=stages,
                     actors=actors,
+                    include_in_model_latency=not input_data.policy_only,
                 )
                 return AuthorizeOutput(
                     opa_evaluation=intent._opa_evaluation,
@@ -4090,9 +4117,7 @@ class CouncilService:
                 outcome=outcome,
                 stages=stages,
                 actors=actors,
-                # OPA's human-review result can follow denial-only model screening.
-                include_in_model_latency=not input_data.policy_only
-                or (opa_asks and needs_model and not skip_overloaded_shadow),
+                include_in_model_latency=not input_data.policy_only,
             )
             return AuthorizeOutput(
                 opa_evaluation=intent._opa_evaluation,
@@ -4127,8 +4152,7 @@ class CouncilService:
                 outcome="policy_allowed",
                 stages=stages,
                 actors=actors,
-                # A successful replay can include denial-only model screening.
-                include_in_model_latency=needs_model and not skip_overloaded_shadow,
+                include_in_model_latency=False,
             )
             return AuthorizeOutput(
                 opa_evaluation=intent._opa_evaluation,

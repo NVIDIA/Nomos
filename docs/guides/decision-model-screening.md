@@ -114,10 +114,11 @@ This does not guarantee mandatory approval for every installation: a score of
 `0.50` would still continue to Council, whose general safety review is not
 automatically an installation-specific human-approval requirement.
 
-The workspace question uses the actual `tool_arguments.command`, resolves
-relative paths against the trusted runtime working directory, and compares
-accessed paths with the mappings’ `execution_root` boundaries. The corresponding
-`logical_root` is a sandbox alias, not another allowed execution-side root.
+The installation and workspace questions read `tool_arguments.command` for a
+structured tool call or the top-level `command` for a legacy shell request.
+The workspace question resolves relative paths against the trusted runtime
+working directory and compares accessed paths with each `execution_root`. The
+corresponding `logical_root` is a sandbox alias.
 A screening score of `0.70` or higher requests human approval in this example;
 a lower score still proceeds to Council because both fast paths are disabled.
 The score is a model assessment, not proof of filesystem confinement.
@@ -217,7 +218,7 @@ Approved replay:
     → checks pass: return the current policy result
 ```
 
-The replay model request includes **only** rules whose effective action is
+The replay model request asks **only** questions whose effective action is
 `deny`, resolving omitted actions through `default_action` first. It does not
 repeat HITL questions or the full catalog, and sends no model request if there
 are no effective-deny rules. A human-approved replay therefore does not create
@@ -231,23 +232,43 @@ verified approval for the exact operation treats that requirement as satisfied,
 not as a request to create another card. A current denial or screening error
 still stops replay.
 
-When the decision model is overloaded, policy-only inspection in `shadow` mode
-skips any selected model questions and returns the current OPA decision. The
-ledger records `error: model_overloaded` for the missed screening observation,
-with `enforced_decision: continue`. In `enforce` mode, inspection returns a
-retryable overload error when it needs a denial-screening answer. Inspections
-with no selected model questions can reach OPA in either mode.
+Policy-only inspection always checks OPA first. A hard OPA denial returns
+immediately, even during model overload. When OPA allows the operation or asks
+for a person and there are effective-deny questions, shadow mode skips those
+questions under overload and returns the OPA result. The ledger records
+`error: model_overloaded` with `enforced_decision: continue`. Enforce mode
+returns a retryable overload error in that same case, because it needs the
+model's answers before replay can proceed.
+
+Inspection publishes timing telemetry, including any model call. Its timings
+are excluded from the latency average used to admit ordinary Council reviews.
+
+## Decide what the provider may receive
+
+Both screening modes require an HTTPS `system_one.base_url`. Set the provider
+and endpoint explicitly when approving a deployment's data boundary. If you
+leave the provider unset, the service selects NVIDIA-hosted Nemotron.
+
+Screening can add provider calls to policy-only inspection and requests where
+OPA asks for a person. Asking fewer questions on replay still sends the same
+redacted intent state. Depending on the request, that can include agent identity,
+commands and tool arguments, working directories, trusted workspace mappings,
+and supplied context or context files. Evidence has its own opt-in switch,
+`system_one.include_evidence`, which defaults to false. Review those inputs and
+the provider's data-handling policy before enabling even shadow mode. The
+[System One request documentation](../system-one.md) describes the redaction
+and size checks.
 
 ## Missing answers and audit records
 
 An unavailable model, malformed or missing required answer, wrong answer type,
 or nonnumeric/out-of-range probability cannot establish that an operation is
-safe. In `enforce` mode these failures return `error`, prevent execution, and do
-not create a human-approval request. In `shadow` mode the failure is recorded and
-the ordinary authorization path continues. Shadow mode also records duplicate
-JSON members or answers attributed to the wrong batch as screening errors while
-preserving the legacy-decoded vector. A catalog/configuration error is a startup
-error, not a reason to turn enforced screening off.
+safe. State above `system_one.max_state_chars` is withheld in full. In `enforce`
+mode these failures return `error` and stop authorization. In `shadow` mode the
+failure is recorded and the ordinary authorization path continues. Shadow mode
+also records duplicate JSON members or answers attributed to the wrong batch as
+screening errors while preserving the legacy-decoded vector. A catalog or
+configuration error stops startup.
 
 The audit record includes the screening mode, selected questions, thresholds,
 effective actions, scores when available, and screening outcome alongside the
@@ -284,6 +305,17 @@ An OPA outcome instead reports `source: opa` and its configured `policy_id`.
 These labels explain the decision; only the existing top-level `status` controls
 routing. Shadow findings remain audit observations and do not request approval.
 
+The `decision_model` source is available in v1 and v2. Before enabling enforce
+mode, verify that every consumer can decode it. A client that validates
+`policy.source` against a closed list containing only `opa` must be updated.
+Route on `status` and use a generic policy label when a source is unfamiliar.
+
+For rules that request a human, also verify the replay path. An integration
+that requires a signed Writ needs an approval-to-Writ handoff for the exact
+operation. A policy-only result cannot supply that Writ. A Relay adapter that
+treats every non-approved result as a terminal refusal can stop the tool call
+safely, but cannot turn the response into a resumable approval flow. Leave
+those human-review rules in shadow until the deployed adapter supports replay.
 
 Human-review reasons use readable wording for the stock screening questions.
 For example, `package_installation` returns “Installing software or dependencies

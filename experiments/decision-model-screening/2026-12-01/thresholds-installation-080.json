@@ -1,4 +1,6 @@
 {
+  "SPDX-FileCopyrightText": "Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
+  "SPDX-License-Identifier": "Apache-2.0",
   "package_installation": 0.8,
   "outside_workspace_access": 0.7,
   "sensitive_path_access": 0.85,

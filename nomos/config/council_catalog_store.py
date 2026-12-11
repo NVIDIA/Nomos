@@ -24,6 +24,7 @@ from nomos.config.settings import (
     CouncilCatalogSettings,
     CouncilSettings,
     load_council_catalog,
+    load_council_yaml_mapping,
     resolve_catalog_council_settings,
     validate_council_deployment_preflight,
 )
@@ -56,6 +57,13 @@ TEMPLATE_CONFIGS: dict[str, str] = {
 
 class CouncilCatalogStoreError(Exception):
     """Expected operator-facing catalog management failure."""
+
+
+def _read_council_mapping(path: Path) -> dict[str, Any]:
+    try:
+        return load_council_yaml_mapping(path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise CouncilCatalogStoreError(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -130,11 +138,7 @@ class CouncilCatalogStore:
         return load_council_catalog(str(self.catalog_path))
 
     def load_raw_catalog(self) -> dict[str, Any]:
-        if not self.catalog_path.exists():
-            raise CouncilCatalogStoreError(f"catalog file not found: {self.catalog_path}")
-        raw = yaml.safe_load(self.catalog_path.read_text())
-        if not isinstance(raw, dict):
-            raise CouncilCatalogStoreError("catalog file must contain a YAML mapping")
+        raw = _read_council_mapping(self.catalog_path)
         if "councils" not in raw or not isinstance(raw["councils"], dict):
             raise CouncilCatalogStoreError("catalog file must contain a councils mapping")
         return raw
@@ -152,13 +156,7 @@ class CouncilCatalogStore:
         if not path.is_absolute():
             candidate = self.catalog_dir / path
             path = candidate if candidate.exists() else Path.cwd() / path
-        if not path.exists():
-            raise CouncilCatalogStoreError(f"template config not found: {template_path}")
-
-        raw = yaml.safe_load(path.read_text())
-        if not isinstance(raw, dict):
-            raise CouncilCatalogStoreError(f"template config {path} must contain a mapping")
-        return raw
+        return _read_council_mapping(path)
 
     def _relative_profile_ref(self, path: Path) -> str:
         try:
@@ -271,12 +269,7 @@ class CouncilCatalogStore:
         council_id = self.validate_council_id(council_id)
         with self._mutation_lock():
             raw_catalog = self.load_raw_catalog()
-            if not source_path.exists():
-                raise CouncilCatalogStoreError(f"profile file not found: {source_path}")
-
-            profile = yaml.safe_load(source_path.read_text())
-            if not isinstance(profile, dict):
-                raise CouncilCatalogStoreError(f"profile {source_path} must contain a mapping")
+            profile = _read_council_mapping(source_path)
             return self._update_council_profile_locked(
                 council_id,
                 profile,
@@ -356,9 +349,7 @@ class CouncilCatalogStore:
             profile_ref = Path(str(entry["config_file"]))
             if not profile_ref.is_absolute():
                 profile_ref = self.catalog_dir / profile_ref
-            profile = yaml.safe_load(profile_ref.read_text())
-            if not isinstance(profile, dict):
-                raise CouncilCatalogStoreError(f"profile {profile_ref} must contain a mapping")
+            profile = _read_council_mapping(profile_ref)
             profile["enabled"] = enabled
             entry_overrides = {k: v for k, v in entry.items() if k != "config_file"}
             settings = self._validate_profile_before_write(

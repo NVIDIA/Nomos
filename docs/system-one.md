@@ -25,9 +25,10 @@ approval or denial. Its enforcement mode returns an error if required answers ar
 preserves ordinary behavior. Screening is separate from the approval fast paths and is off by default.
 
 The request is sent to the system one backend with common credential shapes (keys, tokens, passwords) masked, field
-by field. Masking never touches what a writ covers: if it would alter the command, the operation or the tool
-arguments, nothing is sent. The request follows the applicable failure behavior above. Answers about a masked
-command would be answers about a different request.
+by field. If masking would alter the command, operation, tool arguments, or trusted runtime context, the service
+withholds the request and follows the applicable failure behavior above. Screening requires HTTPS in both modes.
+Review the [provider data boundary](guides/decision-model-screening.md#decide-what-the-provider-may-receive) before
+enabling it.
 
 ## Choosing which system one
 

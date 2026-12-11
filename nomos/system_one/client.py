@@ -630,9 +630,17 @@ class SystemOneClient:
         request_body = build_request(intent, catalog, self._config)
         start = time.perf_counter()
         batches = _batch_questions(request_body["questions"], self._config.question_batch_size)
-        payloads = await asyncio.gather(
-            *(self._post({**request_body, "questions": questions}) for questions in batches)
-        )
+        tasks = [
+            asyncio.create_task(self._post({**request_body, "questions": questions}))
+            for questions in batches
+        ]
+        try:
+            payloads = await asyncio.gather(*tasks)
+        except (asyncio.CancelledError, Exception):
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         invalid_screening_answers: set[str] = set()
         if self._config.screening.enabled:
             # Responses from separate batches must not overwrite each other's

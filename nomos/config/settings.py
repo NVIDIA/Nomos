@@ -13,7 +13,7 @@ import logging
 import math
 import os
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
 from enum import StrEnum
 from itertools import pairwise
 from pathlib import Path
@@ -1274,7 +1274,8 @@ class SystemOneConfig(BaseModel):
         le=200000,
         description=(
             "Upper bound on the (redacted) intent state sent to system one. Larger state is not "
-            "sent (never truncated); the intent goes to the council without a vector"
+            "sent or truncated. Informational evaluation can continue without a vector; "
+            "enforced screening returns an error when a required answer is unavailable."
         ),
     )
     include_evidence: bool = Field(
@@ -1360,11 +1361,13 @@ class SystemOneConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def require_https_in_strict_profile(self) -> "SystemOneConfig":
-        """Every request carries the provider key, so a strict profile refuses plaintext."""
+    def require_https_for_screening_and_strict_profiles(self) -> "SystemOneConfig":
+        """Require encrypted transport for screening and strict deployments."""
         if self.enabled and not self.base_url.startswith("https://"):
             from nomos_runtime import strict_transport_profile
 
+            if self.screening.enabled:
+                raise ValueError("system_one.base_url must use https:// when screening is enabled")
             if strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")):
                 raise ValueError("system_one.base_url must use https:// in this deployment profile")
         return self
@@ -1853,13 +1856,48 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
-def _load_raw_config(path: str) -> dict[str, Any]:
+class _CouncilYamlLoader(yaml.SafeLoader):
+    """Reject duplicate keys within a document before overlay resolution."""
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._checked_mappings: set[yaml.MappingNode] = set()
+
+    def flatten_mapping(self, node: Any) -> None:
+        # Inspect each mapping before PyYAML expands YAML merge keys. Explicit
+        # overrides and merges from other mappings keep their existing precedence.
+        if node in self._checked_mappings:
+            super().flatten_mapping(node)
+            return
+        self._checked_mappings.add(node)
+        seen: set[Hashable] = set()
+        for key_node, _ in node.value:
+            if key_node.tag in ("tag:yaml.org,2002:merge", "tag:yaml.org,2002:value"):
+                key = key_node.value
+            else:
+                key = self.construct_object(key_node)
+            if isinstance(key, Hashable):
+                if key in seen:
+                    raise ValueError(
+                        f"duplicate YAML key at {key_node.start_mark.name}:"
+                        f"{key_node.start_mark.line + 1}"
+                    )
+                seen.add(key)
+        super().flatten_mapping(node)
+
+
+def load_council_yaml_mapping(path: str | Path) -> dict[str, Any]:
+    """Read a Council YAML document without dropping duplicate keys."""
     config_path = Path(path)
     if not config_path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
 
-    with open(config_path) as f:
-        raw = yaml.safe_load(f)
+    with config_path.open() as stream:
+        loader = _CouncilYamlLoader(stream)
+        try:
+            raw = loader.get_single_data()
+        finally:
+            loader.dispose()
     if not isinstance(raw, dict):
         raise ValueError(f"Config file {path} must contain a YAML mapping")
     return raw
@@ -1992,7 +2030,7 @@ def load_council_catalog(path: str) -> CouncilCatalogSettings:
         members: [...]
     ```
     """
-    raw = _load_raw_config(path)
+    raw = load_council_yaml_mapping(path)
     base_dir = Path(path).resolve().parent
 
     if "councils" not in raw:
@@ -2030,7 +2068,7 @@ def load_council_catalog(path: str) -> CouncilCatalogSettings:
             ref_path = Path(config_ref)
             if not ref_path.is_absolute():
                 ref_path = base_dir / ref_path
-            referenced = _load_raw_config(str(ref_path))
+            referenced = load_council_yaml_mapping(ref_path)
             overrides = {k: v for k, v in council_raw.items() if k != "config_file"}
             settings = resolve_catalog_council_settings(
                 raw,

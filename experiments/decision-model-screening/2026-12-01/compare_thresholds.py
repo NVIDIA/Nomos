@@ -107,6 +107,8 @@ def main() -> None:
         thresholds = json.loads(args.thresholds.read_text())
         if not isinstance(thresholds, dict):
             raise ValueError("Threshold profile must be a JSON object.")
+        thresholds.pop("SPDX-FileCopyrightText", None)
+        thresholds.pop("SPDX-License-Identifier", None)
         result = compare(Path(__file__).resolve().parent, thresholds)
         encoded = json.dumps(result, indent=2, allow_nan=False) + "\n"
         if args.output:

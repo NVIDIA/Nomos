@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -327,17 +328,17 @@ async def test_replay_model_overload_applies_only_with_denial_questions(
         result = await service.authorize(_request(policy_only=True))
         assert result.writ is None
         assert client.calls == []
-        if mode == "enforce" and deny_rules:
+        assert len(service._opa_client.calls) == 1
+        assert service._intent_latency_ewma_s is None
+        assert len(telemetry) == 1
+        if mode == "enforce" and deny_rules and opa_verdict != "deny":
             assert result.status == "error"
             assert result.retryable is True
             assert "council_overloaded" in result.error
-            assert service._opa_client.calls == []
+            assert result.opa_evaluation.decision == opa_verdict
         else:
             assert result.status == expected
-            assert len(service._opa_client.calls) == 1
-            assert service._intent_latency_ewma_s is None
-            assert len(telemetry) == 1
-            if mode == "shadow" and deny_rules:
+            if mode == "shadow" and deny_rules and opa_verdict != "deny":
                 assert "system_one" not in telemetry[0]["stages"]
                 entry = service.council.ledger.get_review_by_intent(result.decision_id)
                 audit = entry.payload["attestation"]["screening"]
@@ -354,7 +355,7 @@ async def test_replay_model_overload_applies_only_with_denial_questions(
 @pytest.mark.parametrize("deny_rules", [False, True])
 @pytest.mark.parametrize("opa_verdict", ["allow", "deny", "requires_human_approval"])
 @pytest.mark.parametrize("initial_average", [None, 10.0])
-async def test_replay_policy_timing_samples_only_when_screening_ran(
+async def test_replay_policy_timing_is_isolated_from_council_admission(
     tmp_path, monkeypatch, mode, deny_rules, opa_verdict, initial_average
 ):
     rules = RULES if deny_rules else {ASK: RULES[ASK]}
@@ -382,16 +383,12 @@ async def test_replay_policy_timing_samples_only_when_screening_ran(
         assert event["outcome"] == result.status
         assert event["intent_id"] == result.decision_id
         assert event["stages"]["total"] >= event["stages"]["opa"] >= 0
+        assert service._intent_latency_ewma_s == initial_average
         if opa_verdict != "deny" and deny_rules:
             assert client.calls == [{DENY}]
-            sample = event["stages"]["total"] / 1000
-            expected_average = (
-                sample if initial_average is None else 0.8 * initial_average + 0.2 * sample
-            )
-            assert service._intent_latency_ewma_s == pytest.approx(expected_average, abs=0.0001)
+            assert event["stages"]["system_one"] >= 0
         else:
             assert client.calls == []
-            assert service._intent_latency_ewma_s == initial_average
     finally:
         await service.aclose()
 
@@ -468,6 +465,60 @@ def _intent():
         command="/bin/echo hello",
         target_resource="/tmp",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+@pytest.mark.parametrize("initial_average", [None, 10.0])
+async def test_replay_rejected_before_transport_keeps_council_latency_average(
+    tmp_path, monkeypatch, mode, initial_average
+):
+    service, _ = _service(tmp_path, mode=mode)
+    client = _client(mode=mode)
+    client._config.max_state_chars = 256
+    post = AsyncMock()
+    monkeypatch.setattr(client, "_post", post)
+    service._system_one_client = client
+    service._intent_latency_ewma_s = initial_average
+    events = []
+    monkeypatch.setattr(service._telemetry, "publish_later", events.append)
+    _no_council(monkeypatch, service)
+    try:
+        result = await service.authorize(_request(policy_only=True))
+        assert result.status == ("error" if mode == "enforce" else "policy_allowed")
+        assert result.writ is None
+        post.assert_not_awaited()
+        assert service._intent_latency_ewma_s == initial_average
+        (event,) = events
+        assert event["outcome"] == result.status
+        assert "total" in event["stages"]
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_batch_cancels_and_drains_its_in_flight_sibling():
+    client = _client()
+    client._config.max_questions_per_request = 1
+    sibling_started = asyncio.Event()
+    sibling_cancelled = asyncio.Event()
+
+    async def respond(request):
+        body = json.loads(request.content)
+        if DENY in body["questions"]:
+            await sibling_started.wait()
+            return httpx.Response(200, content=b'{"answers":{},"answers":{}}')
+        sibling_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            sibling_cancelled.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
+        client._client = transport
+        with pytest.raises(SystemOneEvaluationError, match="invalid JSON"):
+            await asyncio.wait_for(client.evaluate(_intent()), timeout=2)
+        assert sibling_cancelled.is_set()
 
 
 @pytest.mark.asyncio
@@ -729,20 +780,23 @@ async def test_screening_outcome_keeps_prior_opa_verdict(tmp_path, api, opa_asks
         scores={DENY: 0.95, ASK: 0.1},
         opa=OPAPolicyDecision(allow=not opa_asks, decision=verdict),
     )
-    request = _request()
-    result = (
-        await service.authorize(request)
-        if api == "authorize"
-        else await service.propose_intent(
-            ProposeIntentInput(**request.model_dump(exclude={"policy_only"}, exclude_none=True))
+    try:
+        request = _request()
+        result = (
+            await service.authorize(request)
+            if api == "authorize"
+            else await service.propose_intent(
+                ProposeIntentInput(**request.model_dump(exclude={"policy_only"}, exclude_none=True))
+            )
         )
-    )
-    assert result.opa_evaluation.state == "evaluated"
-    assert result.opa_evaluation.decision == verdict
-    assert (result.status if api == "authorize" else result.state) == "denied"
-    if api == "authorize":
-        assert result.policy.source == "decision_model"
-        assert result.writ is None
+        assert result.opa_evaluation.state == "evaluated"
+        assert result.opa_evaluation.decision == verdict
+        assert (result.status if api == "authorize" else result.state) == "denied"
+        if api == "authorize":
+            assert result.policy.source == "decision_model"
+            assert result.writ is None
+    finally:
+        await service.aclose()
 
 
 @pytest.mark.asyncio

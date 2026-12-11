@@ -180,9 +180,9 @@ including installations using the legacy review-audit mode. The opt-in
 requirements in both audit modes. Ordinary requests use `request_type: authorize`;
 inspections use `request_type: policy_only`. These records contain the
 privacy-minimized operation, policy outcome and reason, not fabricated Council
-votes or execution authorization. Model-free policy inspections do not count
-as model latency for overload protection. Inspections that run denial-screening
-questions remain model work and retain model-overload admission checks.
+votes or execution authorization. Policy inspections are excluded from the
+ordinary Council latency average. An inspection that needs a denial-screening
+answer still checks model capacity after OPA permits further review.
 
 Update consumers to recognize `requires_human_approval` before enabling this
 flow. Ordinary authorization clients must execute only explicit `approved`
