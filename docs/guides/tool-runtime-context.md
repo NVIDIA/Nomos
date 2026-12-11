@@ -82,10 +82,13 @@ python scripts/agent_accounts.py set-permissions example-agent \
 
 Preserve any other required scopes in your actual command, including
 `host_approval:attest` when the separate host-approved replay feature is in use.
-The normal `readonly`, `developer`, `operator` and `demo` roles do not include
-runtime-attestation authority. The existing `admin` role includes all registered
-permissions when provisioned or refreshed, including this one; existing stored
-accounts are not automatically changed. Do not grant admin just to enable reporting.
+Every account preset, including `admin`, requires a separate grant for runtime
+reporting. Creating an account with `--role admin` or reapplying that preset
+with `set-permissions --role admin` omits `runtime_context:attest`. If an
+account should retain this scope when replacing its permissions, include it
+in the explicit list. Upgrading Council preserves stored scopes. If an
+earlier build granted this scope to an admin through its preset, review the
+stored permissions and replace them if the account should lose that grant.
 
 Council checks the **authenticated account's permissions**, not an agent name,
 source label or permission claim supplied in the request. This permission is

@@ -9,12 +9,10 @@ from nomos.auth.permissions import ROLE_PERMISSIONS, PermissionScope, categorize
 from nomos.level_0.types import Intent
 
 
-def test_runtime_attestation_is_not_granted_by_ordinary_roles():
-    """Registering a normal caller must not also authorize its runtime assertions."""
+def test_runtime_attestation_requires_an_explicit_grant_for_every_role():
     scope = PermissionScope.RUNTIME_CONTEXT_ATTEST.value
-    for role in ("readonly", "developer", "operator", "demo"):
-        assert scope not in ROLE_PERMISSIONS[role]
-    assert scope in ROLE_PERMISSIONS["admin"]
+    assert all(scope not in permissions for permissions in ROLE_PERMISSIONS.values())
+    assert PermissionScope.INFRA_DESTROY.value in ROLE_PERMISSIONS["admin"]
 
 
 def _intent_with_command(command: str, action_type: str = "system.info") -> Intent:
