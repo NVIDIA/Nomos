@@ -337,6 +337,7 @@ async def test_a_failed_authorize_call_through_the_worker_logs_no_credential(
     """
     import asyncio
     import logging
+    from types import SimpleNamespace
 
     import httpx
     import nat.plugins.mcp.server.register_frontend  # noqa: F401 - registers the mcp front end
@@ -346,6 +347,8 @@ async def test_a_failed_authorize_call_through_the_worker_logs_no_credential(
     from nat.data_models.config import Config, GeneralConfig
     from nat.plugins.mcp.server.front_end_config import MCPFrontEndConfig
 
+    from nomos.auth.authenticator import AgentIdentity
+    from nomos.nat.functions import CouncilService
     from nomos.nat.plugin import AuthorizeConfig
     from tests.test_council_registry import _write_catalog
 
@@ -360,11 +363,14 @@ async def test_a_failed_authorize_call_through_the_worker_logs_no_credential(
     monkeypatch.delenv("NOMOS_DELIVERY_TRACE", raising=False)
     caplog.set_level(logging.DEBUG)
 
-    async def authenticate_agent(_service, token):
+    async def identify_agent(token):
         assert token == "fixture-reviewer"
-        return object()
+        return AgentIdentity("agent-developer", "", {"tool:write"}, {"council-a"})
 
-    monkeypatch.setattr("nomos.nat.functions.CouncilService.authenticate_agent", authenticate_agent)
+    async def init_redis(service):
+        service._authenticator = SimpleNamespace(authenticate=identify_agent)
+
+    monkeypatch.setattr(CouncilService, "init_redis", init_redis)
     catalog = str(_write_catalog(tmp_path))
     monkeypatch.setenv("COUNCIL_CATALOG_PATH", catalog)
     config = Config(

@@ -16,7 +16,7 @@ Usage:
 
 Environment:
   NOMOS_AGENT_ID    Agent identity sent to the council/executor (default: agent-developer)
-  NOMOS_AUTH_TOKEN  Optional council auth token from scripts/seed_accounts.py
+  NOMOS_AUTH_TOKEN  Required agent account token for MCP HTTP authentication
 """
 
 import asyncio
@@ -641,7 +641,7 @@ async def main():
     if AUTH_TOKEN:
         print("    Auth     configured via NOMOS_AUTH_TOKEN")
     else:
-        print("    Auth     not set; set NOMOS_AUTH_TOKEN for the default fail-closed deployment")
+        print("    Auth     not set; set NOMOS_AUTH_TOKEN to an agent account token")
     print()
 
     # ── Preflight ──

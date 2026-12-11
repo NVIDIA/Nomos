@@ -1064,6 +1064,7 @@ def test_assurance_reader_ledger_read_over_mutual_tls(
     pki = tmp_path / "pki"
     generate(pki)
     monkeypatch.setenv("COUNCIL_SOURCE_TLS_ENABLED", "true")
+    monkeypatch.setenv("COUNCIL_SOURCE_LEDGER_AGENT_TOKEN", "fixture-ledger-account")
     ca = pki / "ca.crt"
     if identity == "untrusted":
         other = tmp_path / "other"
@@ -1079,11 +1080,16 @@ def test_assurance_reader_ledger_read_over_mutual_tls(
         str(pki / "assurance-reader.key") if identity != "missing" else "",
     )
     peers = []
+    upstream_authorization = []
+    tool_arguments = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             peers.append(self.connection.getpeercert())
+            upstream_authorization.append(self.headers.get("Authorization"))
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if body["method"] == "tools/call":
+                tool_arguments.append(body["params"]["arguments"])
             if body["method"] == "notifications/initialized":
                 self.send_response(202)
                 self.end_headers()
@@ -1134,6 +1140,8 @@ def test_assurance_reader_ledger_read_over_mutual_tls(
             assert response.status_code == 200, response.text
             assert response.json() == {"council_id": "test", "entries": []}
             assert len(peers) == 3
+            assert upstream_authorization == ["Bearer fixture-ledger-account"] * 3
+            assert tool_arguments == [{"council_id": "test", "cursor": None, "limit": 100}]
             assert any(
                 value == "assurance-reader"
                 for rdn in peers[0]["subject"]

@@ -21,6 +21,8 @@ SCRIPT = Path(__file__).parents[1] / "scripts" / "test_live_e2e.py"
 def live_e2e(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     """Load the executable script without using pytest's command-line arguments."""
     monkeypatch.setattr(sys, "argv", [str(SCRIPT)])
+    monkeypatch.setenv("NOMOS_MCP_URL", "http://localhost:9900/mcp")
+    monkeypatch.setenv("NOMOS_AUTH_TOKEN", "fixture-reviewer")
     # The script imports its sibling council_test_helpers the way `python scripts/x.py` does.
     monkeypatch.syspath_prepend(str(SCRIPT.parent))
     spec = importlib.util.spec_from_file_location("live_e2e_under_test", SCRIPT)
