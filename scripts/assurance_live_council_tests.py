@@ -49,6 +49,7 @@ class Config:
     council_key_hex: str
     executor_keys: dict[str, list[str]]
     timeout_seconds: float = 240
+    council_tls: ClientTLSConfig = field(default_factory=ClientTLSConfig)
 
 
 def load_config(env_file: Path, trust_file: Path) -> Config:
@@ -66,6 +67,10 @@ def load_config(env_file: Path, trust_file: Path) -> Config:
         working_directory=values.get("NOMOS_WORKING_DIRECTORY", "/workspace"),
         council_key_hex=trust["council_public_key_hex"],
         executor_keys=trust["executors"],
+        council_tls=ClientTLSConfig.from_env(
+            "COUNCIL_MCP",
+            {**os.environ, **{key: value for key, value in values.items() if value is not None}},
+        ),
     )
     if not all((config.agent_id, config.auth_token, config.council_id)):
         raise ValueError("Agent credentials and Council ID are required")
@@ -73,7 +78,7 @@ def load_config(env_file: Path, trust_file: Path) -> Config:
         raise ValueError("Set NOMOS_LEDGER_READ_TOKEN to a dedicated ledger reader credential")
     require_secure_url(
         config.mcp_url,
-        tls=ClientTLSConfig(),
+        tls=config.council_tls,
         label="NOMOS_MCP_URL",
         strict=False,
         require_verified_https=True,
@@ -221,7 +226,13 @@ def validate_receipt(
     return result
 
 
-async def run(config: Config, run_id: str, *, client: httpx.AsyncClient) -> dict:
+async def run(
+    config: Config,
+    run_id: str,
+    *,
+    client: httpx.AsyncClient,
+    council_client: httpx.AsyncClient | None = None,
+) -> dict:
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", run_id):
         raise ValueError("Invalid run id")
     report = {
@@ -236,7 +247,7 @@ async def run(config: Config, run_id: str, *, client: httpx.AsyncClient) -> dict
         "passed": False,
         "observer_checked": False,
     }
-    council = Council(config, client)
+    council = Council(config, council_client if council_client is not None else client)
     fields = {
         "agent_id": config.agent_id,
         "council_id": config.council_id,
@@ -549,8 +560,14 @@ def main():
         )
 
     async def invoke():
-        async with httpx.AsyncClient(trust_env=False) as client:
-            report = await run(config, args.run_id, client=client)
+        # Scope the Council client certificate to the Council connection.
+        async with (
+            httpx.AsyncClient(
+                trust_env=False, **config.council_tls.httpx_kwargs()
+            ) as council_client,
+            httpx.AsyncClient(trust_env=False) as client,
+        ):
+            report = await run(config, args.run_id, client=client, council_client=council_client)
             if report["passed"] and args.observer_env_file:
                 try:
                     credentials = dotenv_values(args.observer_env_file, interpolate=False)

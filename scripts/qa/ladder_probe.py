@@ -21,16 +21,14 @@ import shlex
 import sys
 import urllib.error
 import urllib.request
+from contextlib import asynccontextmanager
 
+import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 
 from nomos_runtime import ClientTLSConfig, require_secure_url
-
-try:  # mcp >= 1.14 renamed the transport; the old name still works but warns.
-    from mcp.client.streamable_http import streamable_http_client as _http_client
-except ImportError:  # pragma: no cover - older mcp
-    from mcp.client.streamable_http import streamablehttp_client as _http_client
 
 REQUIRED = (
     "LADDER_MCP_URL",
@@ -72,7 +70,7 @@ def load_config() -> dict[str, str]:
     try:
         require_secure_url(
             os.environ["LADDER_MCP_URL"],
-            tls=ClientTLSConfig(),
+            tls=ClientTLSConfig.from_env("COUNCIL_MCP"),
             label="LADDER_MCP_URL",
             strict=False,
             require_verified_https=True,
@@ -140,16 +138,21 @@ async def call(session: ClientSession, tool: str, args: dict) -> dict:
         return {"_raw": text}
 
 
+@asynccontextmanager
+async def council_stream(url: str, bearer: str):
+    """Open the ladder's MCP transport with the configured Council TLS identity."""
+    tls = ClientTLSConfig.from_env("COUNCIL_MCP")
+    headers = {"Authorization": f"Bearer {bearer}"} if bearer else None
+    async with (
+        httpx.AsyncClient(headers=headers, timeout=300, **tls.httpx_kwargs()) as http_client,
+        streamable_http_client(url, http_client=http_client) as streams,
+    ):
+        yield streams
+
+
 async def run_ladder(cfg: dict[str, str]) -> int:
-    headers = {"Authorization": f"Bearer {cfg['auth_token']}"}
     workspace = cfg["workspace"]
-    client_factory = ClientTLSConfig().mcp_http_client_factory()
-    async with _http_client(
-        cfg["mcp_url"],
-        headers=headers,
-        timeout=300,
-        httpx_client_factory=client_factory,
-    ) as (r, w, _):
+    async with council_stream(cfg["mcp_url"], cfg["auth_token"]) as (r, w, _):
         async with ClientSession(r, w) as session:
             await session.initialize()
             tool_names = [t.name for t in (await session.list_tools()).tools]
@@ -230,12 +233,7 @@ async def run_ladder(cfg: dict[str, str]) -> int:
             # newest-first with previous_hash/content_hash, so each entry must name
             # its predecessor, and the page must actually start at the head.
             async with (
-                _http_client(
-                    cfg["mcp_url"],
-                    headers={"Authorization": f"Bearer {cfg['ledger_read_token']}"},
-                    timeout=300,
-                    httpx_client_factory=client_factory,
-                ) as (read, write, _),
+                council_stream(cfg["mcp_url"], cfg["ledger_read_token"]) as (read, write, _),
                 ClientSession(read, write) as ledger_session,
             ):
                 await ledger_session.initialize()
