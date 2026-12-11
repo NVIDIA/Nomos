@@ -331,7 +331,11 @@ async function pollHealth() {
 
 async function fetchJson(url) {
   const r = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-  if (!r.ok) throw new Error(`${url} → ${r.status}`);
+  if (!r.ok) {
+    const error = new Error(`${url} → ${r.status}`);
+    error.status = r.status;
+    throw error;
+  }
   return r.json();
 }
 
@@ -824,7 +828,8 @@ async function loadLedgerDetail(key) {
   } catch (err) {
     if (selectedLedgerKey === key) {
       renderedLedgerDetailKey = "";
-      els.ledgerDetail.innerHTML = '<div class="ledger-empty">entry detail unavailable</div>';
+      const message = err.status === 404 ? "ledger entry not found" : "ledger entry unavailable";
+      els.ledgerDetail.innerHTML = `<div class="ledger-empty">${message}</div>`;
     }
     console.error("ledger detail fetch failed:", err);
   } finally {
