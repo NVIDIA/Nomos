@@ -247,9 +247,8 @@ def _run_e2e(
 
     @contextlib.asynccontextmanager
     async def _transport(url, headers=None, httpx_client_factory=None):
-        if httpx_client_factory is not None:
-            async with httpx_client_factory() as client:
-                assert not client.follow_redirects
+        async with httpx_client_factory() as client:
+            assert not client.follow_redirects
         yield (headers or {}).get("Authorization"), None, None
 
     class _Session:

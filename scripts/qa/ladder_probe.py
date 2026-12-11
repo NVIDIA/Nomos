@@ -148,7 +148,13 @@ async def run_ladder(cfg: dict[str, str]) -> int:
     bearer = cfg["auth_token"] if agent_bearer else cfg["proxy_token"]
     headers = {"Authorization": f"Bearer {bearer}"} if bearer else None
     workspace = cfg["workspace"]
-    async with _http_client(cfg["mcp_url"], headers=headers, timeout=300) as (r, w, _):
+    client_factory = ClientTLSConfig().mcp_http_client_factory()
+    async with _http_client(
+        cfg["mcp_url"],
+        headers=headers,
+        timeout=300,
+        httpx_client_factory=client_factory,
+    ) as (r, w, _):
         async with ClientSession(r, w) as session:
             await session.initialize()
             tool_names = [t.name for t in (await session.list_tools()).tools]
@@ -235,7 +241,12 @@ async def run_ladder(cfg: dict[str, str]) -> int:
                 if agent_bearer:
                     ledger_headers = {"Authorization": f"Bearer {cfg['ledger_read_token']}"}
                     read, write, _ = await stack.enter_async_context(
-                        _http_client(cfg["mcp_url"], headers=ledger_headers, timeout=300)
+                        _http_client(
+                            cfg["mcp_url"],
+                            headers=ledger_headers,
+                            timeout=300,
+                            httpx_client_factory=client_factory,
+                        )
                     )
                     ledger_session = await stack.enter_async_context(ClientSession(read, write))
                     await ledger_session.initialize()
