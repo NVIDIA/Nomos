@@ -182,10 +182,10 @@ the caller can persist the new one; it is not a supported recovery procedure.
 
 The deploy script prints the active URLs at the end.
 
-| Service | Kind default with port-forwards | Compose default |
+| Service | Kind default | Compose default |
 |---|---|---|
 | Monitor UI | `http://127.0.0.1:9901/` | `http://$NOMOS_PUBLIC_HOST:9901/` |
-| Council MCP | `http://127.0.0.1:9900/mcp` | `http://$NOMOS_PUBLIC_HOST:9901/mcp` |
+| Council MCP | `http://mcp.nomos.local/mcp` | `http://$NOMOS_PUBLIC_HOST:9900/mcp` |
 | Council gRPC | `127.0.0.1:9904` | `$NOMOS_PUBLIC_HOST:9904` |
 | Agent signup | `https://127.0.0.1:9905/` | `https://$NOMOS_PUBLIC_HOST:9905/` |
 | Demo UI | not deployed (the Kind chart has no demo) | `https://$NOMOS_PUBLIC_HOST:8000/` when `WITH_DEMO=1` |
@@ -225,7 +225,7 @@ For Kind deployments that use only `nomos-secrets`, load live-test credentials
 from the Kubernetes Secret instead of sourcing `deploy/.env`:
 
 ```bash
-export NOMOS_MCP_LIVE_URL=http://127.0.0.1:9900/mcp
+export NOMOS_MCP_LIVE_URL=http://mcp.nomos.local/mcp
 export NOMOS_GRPC_SMOKE_ADDR=127.0.0.1:9904
 export NOMOS_AGENT_ID="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.NOMOS_AGENT_ID}' | base64 -d)"
 export NOMOS_AUTH_TOKEN="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.NOMOS_AUTH_TOKEN}' | base64 -d)"
