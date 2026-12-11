@@ -369,7 +369,7 @@ based on the selected flags.
 | `COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY` | Yes | Council, signup, account CLI | HMAC key for account-critical Redis state. |
 | `COUNCIL_MANAGEMENT_TOKEN` | Yes | Council | Required for mutating dynamic-council MCP tools. |
 | `MONITOR_INTERNAL_TOKEN` | Yes | Council, monitor | Internal telemetry auth from council to monitor. |
-| `MONITOR_MCP_PROXY_TOKEN` | Yes | Council Gateway and MCP clients | Shared bearer credential the Council Gateway checks on `/mcp`. |
+| `MONITOR_MCP_PROXY_TOKEN` | Yes, in default Compose proxy mode | Council Gateway and MCP clients | Shared bearer credential used only in `proxy` mode. |
 | `MONITOR_DASHBOARD_USER` | Defaults `admin` | Monitor | Browser dashboard basic-auth user. |
 | `MONITOR_DASHBOARD_PASSWORD` | Yes | Monitor | Browser dashboard basic-auth password. |
 | `NOMOS_SIGNUP_ADMIN_USER` | Defaults `admin` | Signup | Signup admin user. |
@@ -541,10 +541,10 @@ by the Council Service.
 
 ### Switch the Council Gateway to agent tokens
 
-The legacy gateway mode uses a shared `MONITOR_MCP_PROXY_TOKEN` for transport
-and the worker's `auth_token` tool argument for individual authentication.
-Agent mode accepts the worker's existing credential in the HTTP bearer header
-from the first MCP request.
+The default `proxy` mode uses `MONITOR_MCP_PROXY_TOKEN` in the HTTP bearer
+header. Review tools take the worker's account token in the `auth_token`
+argument. In `agent` mode, the worker sends its own account token in the
+HTTP bearer header on every MCP request, starting with initialization.
 
 | Deployment | Enable agent bearer mode |
 | --- | --- |
@@ -558,30 +558,42 @@ sequenceDiagram
     participant Service as Council Service
     Client->>Gateway: MCP request with the agent bearer token
     Gateway->>Service: Private authentication request
-    Service-->>Gateway: Verified account or authentication error
-    Gateway->>Service: Forward the authenticated MCP request
-    Service-->>Client: Tool result or permission error via the gateway
+    alt Valid credential
+        Service-->>Gateway: Account token verified
+        Gateway->>Service: Forward the MCP request
+        Service-->>Gateway: Tool result or permission error
+        Gateway-->>Client: Return the Council Service response
+    else Authentication fails or is unavailable
+        Service-->>Gateway: Authentication error
+        Gateway-->>Client: Refuse forwarding
+    end
 ```
 
-Provision audit reader credentials first and use verified TLS on remote paths.
-For the verification helpers, set `COUNCIL_MCP_AUTH_MODE=agent` in their
-environment or deployment env file. Coordinate the switch across the
-gateway, Council Service, and clients. The gateway rejects a request when
-authentication is unavailable. Use one account store for the Council profiles
-behind an agent-authenticated endpoint. The transport verifies the account
-using the default Council profile. Tool authorization checks the requested
-Council membership.
+1. [Provision audit readers](#provision-an-audit-reader) and verify TLS on
+   both the client-to-gateway and gateway-to-Council-Service connections.
+   For Helm, the gateway's upstream uses HTTPS when `mtls.enabled=true`.
+2. Prepare clients to send their account tokens in the HTTP header. Use one
+   account store for the Council profiles behind the endpoint. The transport
+   verifies the token with the default Council profile, and each tool
+   checks access to the Council profile selected by the request.
+3. Switch clients, the Council Gateway, and the Council Service together.
+   Each endpoint accepts one authentication mode at a time. To roll back,
+   restore `proxy` mode and the shared header credential in the client
+   configurations together.
 
 The Compose demo, Monitor, and the Assurance bridge use the bearer credential
 from their configured accounts. The gRPC bridge takes the caller's credential from the
 existing gRPC tool arguments and puts it in the upstream HTTP header. A Relay
 worker sets `connection.auth_token_in_header = true` and omits
-`connection.proxy_token`. See [MCP per-agent HTTP authentication](reference/mcp-api.md#per-agent-http-authentication).
+`connection.proxy_token`. See the [Relay worker example](../integrations/nemo-relay/docs/architecture/01-deployment-and-configuration.md#connect-to-a-council-gateway-that-requires-an-agent-bearer-token)
+and [MCP API reference](reference/mcp-api.md#per-agent-http-authentication).
 
-Set `COUNCIL_MCP_AUTH_MODE=agent` for the live validation tools when testing
-against an agent-authenticated Council Service. The tools use the review
-token for authorization and open a separate MCP session with the
-`NOMOS_LEDGER_READ_TOKEN` for audit readback.
+The Compose and Kind deploy smoke checks support agent mode. For the
+Assurance live validator, QA ladder, and System One validator, set
+`COUNCIL_MCP_AUTH_MODE=agent` in the validation environment or env file.
+These validators open a separate MCP session with `NOMOS_LEDGER_READ_TOKEN`
+for audit readback. The general [live MCP suite examples](council-mcp-validation.md)
+use the default shared gateway token.
 
 ### Provision an audit reader
 
@@ -1049,7 +1061,7 @@ Compose publishes these by default when the relevant service is enabled:
 | Endpoint | Default URL | Gate |
 |---|---|---|
 | Monitor UI | `http://$NOMOS_PUBLIC_HOST:9901/` | Always in Compose deploy. |
-| MCP | `http://$NOMOS_PUBLIC_HOST:9900/mcp` | Always in Compose deploy. Requires `Authorization: Bearer $MONITOR_MCP_PROXY_TOKEN`. |
+| MCP | `http://$NOMOS_PUBLIC_HOST:9900/mcp` | Council Gateway. Use the shared bearer in `proxy` mode or the account bearer in [agent mode](#switch-the-council-gateway-to-agent-tokens). |
 | gRPC | `$NOMOS_PUBLIC_HOST:9904` | Always in Compose deploy. |
 | Agent signup | `https://$NOMOS_PUBLIC_HOST:9905/` | `WITH_AGENT_SIGNUP=1` default. |
 | Agent admin | `https://$NOMOS_PUBLIC_HOST:9905/admin` | `WITH_AGENT_SIGNUP=1` default. |

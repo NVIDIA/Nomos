@@ -255,7 +255,10 @@ council_public_key_hex = { file = "/run/secrets/nomos/council_public_key" }
 
 This worker guards all routed application tools. After Council approval, the framework runs its own
 handler. To keep signed evidence, also supply a registered `signing_key`. Deployments that require a
-Monitor proxy token supply `connection.proxy_token`. To run a tool on the trusted Executor, configure
+shared gateway token supply `connection.proxy_token`. If the gateway uses
+per-agent authentication, set `connection.auth_token_in_header = true` and
+omit `connection.proxy_token`. See the [connection example](docs/architecture/01-deployment-and-configuration.md#connect-to-a-council-gateway-that-requires-an-agent-bearer-token).
+To run a tool on the trusted Executor, configure
 its `tools.<name>` route, `connection.executor_url`, and the corresponding `trust.executors` key.
 
 ### Choose a harness
@@ -291,7 +294,8 @@ The legacy `native` table remains supported for dedicated CLI workers.
 | `connection.mcp_url` | `http://127.0.0.1:9900/mcp` | Council MCP endpoint (streamable HTTP) |
 | `connection.executor_url` | `http://127.0.0.1:9907` | Trusted Executor base URL |
 | `connection.agent_id`, `connection.council_id` | required | The agent's Nomos identity; never taken from the model |
-| `connection.auth_token`, `connection.proxy_token` | `""` | Nomos agent token; Monitor proxy bearer token. **Use file references.** |
+| `connection.auth_token`, `connection.proxy_token` | `""` | Nomos agent token and shared Council Gateway bearer token, respectively. **Use file references.** |
+| `connection.auth_token_in_header` | `false` | Send the agent token as the HTTP bearer on every MCP request. Omit `connection.proxy_token` in this mode. |
 | `connection.working_directory` | `/workspace` | Directory the Council authorizes |
 | `connection.timeout_s` | `180` | HTTP/client deadline for a Council or Executor request. Native authorization also has a [separate broker deadline](docs/native-governance-integrator.md#council-authorization-deadline). |
 | `connection.allow_insecure_http` | `false` | Required for `http://` to a non-loopback Council or Executor (tokens and evidence would travel in clear) |

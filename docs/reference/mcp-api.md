@@ -16,12 +16,15 @@ see the proto for the exact list.
 The council exposes eighteen MCP tools via NVIDIA NeMo Agent Toolkit:
 authorization/status operations, explicit v1/v2 aliases for authorize and
 propose, signed-ledger reads, and first-class dynamic council management tools.
-Connect with any MCP client:
+The following client example uses the default shared gateway token. For
+a gateway configured to use per-agent tokens, see
+[Per-agent HTTP authentication](#per-agent-http-authentication).
 
 ```python
 from mcp.client.streamable_http import streamablehttp_client
 from mcp import ClientSession
 
+# Supply review_arguments with the tool's intent fields and the agent account token.
 # PROXY_TOKEN is MONITOR_MCP_PROXY_TOKEN from deploy/.env. Port 9900 is the
 # Council Gateway, which returns 401 without the Bearer header.
 async with streamablehttp_client(
@@ -32,7 +35,7 @@ async with streamablehttp_client(
 ) as (r, w, _):
     async with ClientSession(r, w) as session:
         await session.initialize()
-        result = await session.call_tool("council_authorize", arguments={...})
+        result = await session.call_tool("council_authorize", arguments=review_arguments)
 ```
 
 | Tool | Purpose | Key Parameters |
@@ -151,10 +154,12 @@ permissions for the requested tool.
 Authorization: Bearer <agent-account-token>
 ```
 
-In agent bearer mode, move the existing agent credential from the tool's
-`auth_token` argument to this header. If an older client also sends a payload
-token, the validated header identity takes precedence. The gateway's legacy
-shared bearer token does not grant access in this mode.
+In agent mode, omit `auth_token` from tool arguments that normally carry
+the agent credential. If the request includes a payload token, the Council
+Service uses the validated header identity. Any separate credential a tool
+requires, such as a `management_token` on a Council management tool, still
+belongs in that tool's arguments. The shared gateway token is accepted only
+in `proxy` mode.
 
 ### Audit ledger access
 

@@ -245,6 +245,9 @@ Expected signals:
 
 These tests are the safest first validation path for both Kind and Compose.
 They do not require direct Redis access from the host.
+The commands in this guide use the default shared gateway token. For an
+agent-authenticated endpoint, start with the deploy smoke checks and the
+[agent-token validation instructions](deployment-setup.md#switch-the-council-gateway-to-agent-tokens).
 
 ```bash
 uv run ./scripts/run_test_suite.py \
