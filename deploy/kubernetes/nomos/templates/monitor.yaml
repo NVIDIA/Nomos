@@ -59,8 +59,6 @@ spec:
               value: "1"
             - name: NOMOS_DEPLOY_PROFILE
               value: {{ .Values.deploymentProfile | quote }}
-            - name: COUNCIL_MCP_AUTH_MODE
-              value: {{ .Values.councilGateway.authMode | quote }}
             - name: MONITOR_UPSTREAM
               value: {{ printf "%s://%s-council:%v/mcp" (ternary "https" "http" .Values.mtls.enabled) (include "nomos.fullname" .) .Values.council.service.port | quote }}
             - name: MONITOR_UPSTREAM_HEALTH

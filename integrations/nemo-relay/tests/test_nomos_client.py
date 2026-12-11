@@ -16,7 +16,6 @@ async def test_agent_bearer_uses_the_existing_token_and_omits_it_from_arguments(
             agent_id="worker",
             council_id="council-prod",
             auth_token="fixture-credential",
-            auth_token_in_header=True,
         )
     )
     client._call = AsyncMock(return_value={"status": "approved"})

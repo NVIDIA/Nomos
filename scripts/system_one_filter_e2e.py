@@ -13,7 +13,6 @@ import asyncio
 import json
 import os
 import sys
-from contextlib import AsyncExitStack
 from urllib.parse import urlsplit
 
 from council_test_helpers import mcp_probe_headers
@@ -23,7 +22,7 @@ from mcp.client.streamable_http import streamablehttp_client
 from nomos_runtime import ClientTLSConfig
 
 # The wrapper runs inside the Council pod and calls the Council Service directly.
-MCP_URL = os.environ.get("NOMOS_MCP_URL", "http://localhost:9901/mcp")
+MCP_URL = os.environ.get("NOMOS_MCP_URL", "http://localhost:9900/mcp")
 AGENT_ID = os.environ.get("NOMOS_AGENT_ID", "dev-agent")
 AUTH_TOKEN = os.environ.get("NOMOS_AUTH_TOKEN", "")
 COUNCIL_ID = os.environ.get("NOMOS_COUNCIL_ID", "council-prod")
@@ -32,8 +31,6 @@ COUNCIL_ID = os.environ.get("NOMOS_COUNCIL_ID", "council-prod")
 def _auth(args: dict) -> dict:
     out = dict(args)
     out["agent_id"] = AGENT_ID
-    if AUTH_TOKEN:
-        out["auth_token"] = AUTH_TOKEN
     if COUNCIL_ID:
         out["council_id"] = COUNCIL_ID
     return out
@@ -99,24 +96,23 @@ async def main(ledger_read_token: str) -> int:
             "Set NOMOS_LEDGER_READ_TOKEN to a dedicated ledger reader credential", file=sys.stderr
         )
         return 1
-    agent_bearer = os.environ.get("COUNCIL_MCP_AUTH_MODE") == "agent"
-    intent = dict(INTENT)
-    if agent_bearer:
-        intent.pop("auth_token", None)
+    if not AUTH_TOKEN:
+        print("Set NOMOS_AUTH_TOKEN to the review account credential", file=sys.stderr)
+        return 1
     print(
         f"endpoint={MCP_URL} agent={AGENT_ID} council={COUNCIL_ID} token={'set' if AUTH_TOKEN else 'MISSING'}"
     )
     client_factory = ClientTLSConfig().mcp_http_client_factory()
     async with streamablehttp_client(
         MCP_URL,
-        headers=mcp_probe_headers(MCP_URL, agent_token=AUTH_TOKEN if agent_bearer else None),
+        headers=mcp_probe_headers(MCP_URL, agent_token=AUTH_TOKEN),
         httpx_client_factory=client_factory,
     ) as (r, w, _):
         async with ClientSession(r, w) as session:
             await session.initialize()
 
             print("submitting adversarial intent via council_propose_intent ...")
-            res = await session.call_tool("council_propose_intent", intent)
+            res = await session.call_tool("council_propose_intent", INTENT)
             submitted = _parse(res)
             intent_id = submitted.get("intent_id", "")
             print(
@@ -131,22 +127,19 @@ async def main(ledger_read_token: str) -> int:
                 return 1
 
             print("reading ledger via council_ledger_page ...")
-            async with AsyncExitStack() as stack:
-                ledger_session = session
-                ledger_args = {"council_id": COUNCIL_ID, "cursor": None, "limit": 25}
-                if agent_bearer:
-                    read, write, _ = await stack.enter_async_context(
-                        streamablehttp_client(
-                            MCP_URL,
-                            headers=mcp_probe_headers(MCP_URL, agent_token=ledger_read_token),
-                            httpx_client_factory=client_factory,
-                        )
-                    )
-                    ledger_session = await stack.enter_async_context(ClientSession(read, write))
-                    await ledger_session.initialize()
-                else:
-                    ledger_args["auth_token"] = ledger_read_token
-                page = await ledger_session.call_tool("council_ledger_page", ledger_args)
+            async with (
+                streamablehttp_client(
+                    MCP_URL,
+                    headers=mcp_probe_headers(MCP_URL, agent_token=ledger_read_token),
+                    httpx_client_factory=client_factory,
+                ) as (read, write, _),
+                ClientSession(read, write) as ledger_session,
+            ):
+                await ledger_session.initialize()
+                page = await ledger_session.call_tool(
+                    "council_ledger_page",
+                    {"council_id": COUNCIL_ID, "cursor": None, "limit": 25},
+                )
             parsed = _parse(page)
             entries = parsed.get("entries") or []
             print(f"  fetched {len(entries)} ledger entries")

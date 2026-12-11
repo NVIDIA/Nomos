@@ -362,7 +362,7 @@ def settings_from_env() -> SignupSettings:
         allowed_roles=allowed_roles,
         council_endpoint=os.environ.get(
             "NOMOS_SIGNUP_COUNCIL_ENDPOINT",
-            "http://localhost:9901/mcp",
+            "http://localhost:9900/mcp",
         ),
         admin_user=os.environ.get("NOMOS_SIGNUP_ADMIN_USER", "admin"),
         admin_password=os.environ.get("NOMOS_SIGNUP_ADMIN_PASSWORD")
@@ -2441,7 +2441,7 @@ Two paths from a denial:
 
 Don't substitute an equivalent command, decompose the action into smaller pieces, or
 re-ask through the other tool — each call is judged on its own content, so the verdict
-won't change. `error` on a bad/missing `auth_token` is not a denial: fix the token, don't retry blindly.
+won't change. HTTP 401 indicates a missing or invalid account bearer token. Check the runtime's credential before retrying.
 """
 
 _SKILL_CERTIFIED_EVIDENCE = """## Certified evidence (trusted executor)
@@ -2474,7 +2474,6 @@ def _skill_tool_use(agent_id: str, council_id: str) -> str:
             "```json\n"
             "{\n"
             '  "agent_id": "__AGENT__",\n'
-            '  "auth_token": "$NOMOS_AUTH_TOKEN",\n'
             '  "council_id": "__COUNCIL__",\n'
             '  "command": "kubectl rollout restart deployment/api-gateway -n prod",\n'
             '  "working_directory": "/home/agent",\n'
@@ -2491,7 +2490,8 @@ def _skill_tool_use(agent_id: str, council_id: str) -> str:
     )
     return f"""## Mode A — tool use (council tools registered)
 
-Your runtime exposes the council as MCP tools. Two matter:
+Your runtime exposes the Council Service as MCP tools and sends the account token in
+the HTTP bearer header. Two tools matter:
 
 - `council_propose_intent` — dry run: same evaluation, no writ minted. Use when unsure.
 - `council_authorize` — commit: on approval returns a signed **writ** for the trusted executor.
@@ -2506,15 +2506,18 @@ def _skill_mcp(agent_id: str, council_id: str, endpoint: str) -> str:
     example = (
         (
             "```python\n"
+            "import os\n\n"
             "from mcp import ClientSession\n"
             "from mcp.client.streamable_http import streamablehttp_client\n"
             "\n"
-            'async with streamablehttp_client("__ENDPOINT__") as (read, write, _):\n'
+            'token = os.environ["NOMOS_AUTH_TOKEN"]\n'
+            "async with streamablehttp_client(\n"
+            '    "__ENDPOINT__", headers={"Authorization": f"Bearer {token}"}\n'
+            ") as (read, write, _):\n"
             "    async with ClientSession(read, write) as session:\n"
             "        await session.initialize()\n"
             '        result = await session.call_tool("council_authorize", arguments={\n'
             '            "agent_id": "__AGENT__",\n'
-            '            "auth_token": "<NOMOS_AUTH_TOKEN>",\n'
             '            "council_id": "__COUNCIL__",\n'
             '            "command": "…",\n'
             '            "working_directory": "/home/agent",\n'

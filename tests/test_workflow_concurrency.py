@@ -360,7 +360,13 @@ async def test_a_failed_authorize_call_through_the_worker_logs_no_credential(
     monkeypatch.delenv("NOMOS_DELIVERY_TRACE", raising=False)
     caplog.set_level(logging.DEBUG)
 
+    async def authenticate_agent(_service, token):
+        assert token == "fixture-reviewer"
+        return object()
+
+    monkeypatch.setattr("nomos.nat.functions.CouncilService.authenticate_agent", authenticate_agent)
     catalog = str(_write_catalog(tmp_path))
+    monkeypatch.setenv("COUNCIL_CATALOG_PATH", catalog)
     config = Config(
         general=GeneralConfig(front_end=MCPFrontEndConfig(host="127.0.0.1", port=8000)),
         functions={"council_authorize": AuthorizeConfig(council_config_file=catalog)},
@@ -387,7 +393,9 @@ async def test_a_failed_authorize_call_through_the_worker_logs_no_credential(
         async with (
             asyncio.timeout(10),
             mcp.session_manager.run(),
-            httpx.AsyncClient(transport=transport) as client,
+            httpx.AsyncClient(
+                transport=transport, headers={"Authorization": "Bearer fixture-reviewer"}
+            ) as client,
             streamable_http_client("http://localhost:8000/mcp", http_client=client) as streams,
             ClientSession(streams[0], streams[1]) as session,
         ):

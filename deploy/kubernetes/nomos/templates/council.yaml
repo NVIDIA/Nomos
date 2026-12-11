@@ -185,8 +185,6 @@ spec:
               value: {{ .Values.council.systemOne.baseUrl | default "" | quote }}
             - name: COUNCIL_SYSTEM_ONE_MODEL
               value: {{ .Values.council.systemOne.model | default "" | quote }}
-            - name: COUNCIL_MCP_AUTH_MODE
-              value: {{ .Values.councilGateway.authMode | quote }}
             - name: COUNCIL_TELEMETRY_ENABLED
               value: {{ .Values.council.telemetry.enabled | quote }}
             - name: COUNCIL_TELEMETRY_URL

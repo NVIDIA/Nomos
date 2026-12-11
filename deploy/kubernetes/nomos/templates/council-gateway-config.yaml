@@ -1,10 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 {{- if .Values.councilGateway.enabled }}
-{{- if not (has .Values.councilGateway.authMode (list "proxy" "agent")) }}
-{{- fail "councilGateway.authMode must be proxy or agent" }}
-{{- end }}
-{{- $agentAuth := eq .Values.councilGateway.authMode "agent" }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -14,15 +10,6 @@ metadata:
     app.kubernetes.io/component: council-gateway
 data:
   default.conf.template: |
-    {{- if not $agentAuth }}
-    # The map key is "Bearer <token>"; a long token overflows nginx's default
-    # 64-byte map hash bucket (emerg: could not build map_hash), so size it up.
-    map_hash_bucket_size 256;
-    map $http_authorization $mcp_authorized {
-        default 0;
-        "Bearer ${MCP_PROXY_TOKEN}" 1;
-    }
-    {{- end }}
     server {
         listen {{ .Values.councilGateway.service.port }};
         server_name _;
@@ -33,7 +20,6 @@ data:
             return 200 "ok\n";
         }
 
-        {{- if $agentAuth }}
         location = /__nomos_agent_auth {
             internal;
             proxy_pass {{ ternary "https" "http" .Values.mtls.enabled }}://{{ include "nomos.fullname" . }}-council:{{ .Values.council.service.port }}/internal/mcp/auth;
@@ -50,16 +36,9 @@ data:
             proxy_set_header Content-Length "";
             proxy_set_header Authorization $http_authorization;
         }
-        {{- end }}
 
         location /mcp {
-            {{- if $agentAuth }}
             auth_request /__nomos_agent_auth;
-            {{- else }}
-            if ($mcp_authorized = 0) {
-                return 401;
-            }
-            {{- end }}
             # Fresh upstream connection per request -> kube-proxy round-robins
             # across council pods (stateless council = any pod is correct).
             proxy_pass {{ ternary "https" "http" .Values.mtls.enabled }}://{{ include "nomos.fullname" . }}-council:{{ .Values.council.service.port }};

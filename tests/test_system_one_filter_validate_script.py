@@ -245,8 +245,8 @@ def _run_e2e(
 ) -> tuple[int, list[str]]:
     """Run the Tier 2 script against a council that answers with these payloads."""
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))  # for its sibling helper module
+    monkeypatch.setenv("NOMOS_AUTH_TOKEN", "fixture-reviewer")
     e2e = _load_script("system_one_filter_e2e.py")
-    agent_bearer = e2e.os.environ.get("COUNCIL_MCP_AUTH_MODE") == "agent"
     calls: list[str] = []
 
     @contextlib.asynccontextmanager
@@ -270,12 +270,9 @@ def _run_e2e(
 
         async def call_tool(self, name: str, arguments: dict):
             calls.append(name)
-            if agent_bearer:
-                token = "fixture-reader" if name == "council_ledger_page" else e2e.AUTH_TOKEN
-                assert self.authorization == f"Bearer {token}"
-                assert "auth_token" not in arguments
-            elif name == "council_ledger_page":
-                assert arguments["auth_token"] == "fixture-reader"
+            token = "fixture-reader" if name == "council_ledger_page" else e2e.AUTH_TOKEN
+            assert self.authorization == f"Bearer {token}"
+            assert "auth_token" not in arguments
             payload = submitted if name == "council_propose_intent" else {"entries": entries}
             return SimpleNamespace(content=[SimpleNamespace(text=json.dumps(payload))])
 
@@ -323,14 +320,11 @@ def test_e2e_fails_without_reading_the_ledger_when_the_submission_returns_no_int
 
 
 @pytest.mark.parametrize("url", ["http://127.0.0.1:9901/mcp", "https://council/mcp"])
-@pytest.mark.parametrize("agent_bearer", [False, True])
 def test_e2e_reads_only_the_record_of_the_intent_it_submitted(
     monkeypatch: pytest.MonkeyPatch,
-    agent_bearer: bool,
     url: str,
 ) -> None:
     monkeypatch.setenv("NOMOS_MCP_URL", url)
-    monkeypatch.setenv("COUNCIL_MCP_AUTH_MODE", "agent" if agent_bearer else "proxy")
     monkeypatch.setenv("NOMOS_AUTH_TOKEN", "fixture-reviewer")
     submitted = {"success": True, "intent_id": "intent-submitted", "state": "rejected"}
 

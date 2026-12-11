@@ -24,7 +24,7 @@ def native_config(tmp_path):
     manifest.write_text(json.dumps({"v": 1}))
     manifest.chmod(0o600)
     cfg = base_config(
-        connection={**base_config()["connection"], "auth_token": "", "proxy_token": ""},
+        connection={**base_config()["connection"], "auth_token": ""},
         native={
             "enabled": True,
             "profile": PROFILE,
@@ -219,7 +219,7 @@ def test_native_limits_can_only_lower_declared_hard_caps(tmp_path, limits):
     assert diagnostics(cfg)
 
 
-@pytest.mark.parametrize("secret", ["auth_token", "proxy_token", "signing_key"])
+@pytest.mark.parametrize("secret", ["auth_token", "signing_key"])
 def test_native_worker_refuses_broker_only_credentials(tmp_path, secret):
     cfg = native_config(tmp_path)
     if secret == "signing_key":
@@ -289,12 +289,9 @@ def test_exact_native_exclusion_settings(tmp_path, mutation):
             Settings.from_config(cfg)
 
 
-def test_agent_bearer_mode_rejects_a_shared_proxy_token():
+@pytest.mark.parametrize("field", ["proxy_token", "auth_token_in_header"])
+def test_connection_rejects_previous_mcp_auth_options(field):
     config = base_config()
-    config["connection"].update(
-        auth_token_in_header=True,
-        proxy_token="fixture-proxy-credential",
-    )
-
-    with pytest.raises(SettingsError, match=r"connection\.proxy_token.*omit this in agent bearer mode"):
+    config["connection"][field] = True
+    with pytest.raises(SettingsError, match=field):
         Settings.from_config(config)

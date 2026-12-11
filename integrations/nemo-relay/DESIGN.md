@@ -90,7 +90,7 @@ cannot change what is authorized.
 
 | Field | Source | Kind |
 |---|---|---|
-| `agent_id`, `council_id`, `auth_token` | `settings.connection` (configuration; the token via C7) | observed |
+| `agent_id`, `council_id` | `settings.connection` (configuration) | observed |
 | `command`, `working_directory` | `nomos_http` only: configured working directory plus the configured command argument | observed |
 | `tool_call` | local tools only: schema version, observed tool name, exact business-argument object and configured opaque subject; Nomos derives the digest | observed except operator-supplied subject |
 | `context` | `tool=<name>` for `nomos_http` calls; without a signer, the bounded user request of the call's own turn, labeled unsigned (a truncation marker says when H1 shortened it), and with [`tool_definitions`](#observed-tool-definitions) on the unsigned tool-definitions observation. With a signer both travel only as certified evidence | observed |
@@ -306,9 +306,9 @@ included), plus the `llm_request` tests of `nomos_field(False)`.
 
 **Settings fields** (defaults in parentheses):
 - `connection: Connection`:
-  - `mcp_url` ("http://127.0.0.1:9901/mcp"), `executor_url` ("http://127.0.0.1:9907")
+  - `mcp_url` ("http://127.0.0.1:9900/mcp"), `executor_url` ("http://127.0.0.1:9907")
   - `agent_id` (required), `council_id` (required)
-  - `auth_token` (""), `proxy_token` ("")
+  - `auth_token` ("") for the HTTP bearer header
   - `working_directory` ("/workspace"), `timeout_s` (180.0)
 - `guard: Guard(include=("run_shell",), exclude=())`. `Guard.matches(name) -> bool` is true when `name`
   matches an include glob (`fnmatchcase`) and no exclude glob. The reserved prefix `nomos_` is never guarded.

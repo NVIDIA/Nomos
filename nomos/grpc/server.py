@@ -11,7 +11,6 @@ import logging
 import os
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
-from urllib.parse import urlparse
 
 import grpc
 import httpx
@@ -105,6 +104,16 @@ class CouncilGrpcProxy(council_pb2_grpc.CouncilProxyServicer):
         return await self._call_mcp_tool(RPC_TO_MCP_TOOL[rpc_name], arguments, context)
 
     async def _call_mcp_tool(self, tool_name: str, arguments: Mapping[str, Any], context):
+        credentials = [
+            value for key, value in context.invocation_metadata() if key == "authorization"
+        ]
+        if credentials:
+            parts = credentials[0].split()
+            if len(credentials) != 1 or len(parts) != 2 or parts[0].lower() != "bearer":
+                await context.abort(
+                    grpc.StatusCode.UNAUTHENTICATED, "Expected one agent bearer token"
+                )
+            arguments = {**arguments, "auth_token": parts[1]}
         try:
             result = await self._client.call_tool(tool_name, arguments)
         except Exception as exc:
@@ -174,31 +183,9 @@ async def serve(
     strict = strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE"))
     require_secure_url(mcp_url, tls=outbound_tls, label="COUNCIL_MCP_URL", strict=strict)
     require_strict_listener(listener_tls, label="Council gRPC listener", strict=strict)
-    agent_bearer = os.environ.get("COUNCIL_MCP_AUTH_MODE", "proxy") == "agent"
-    proxy_token = "" if agent_bearer else os.environ.get("COUNCIL_MCP_PROXY_TOKEN", "").strip()
-    # require_secure_url() above already rejects http:// whenever TLS is enabled
-    # or the profile is strict, so reaching this point with a plaintext URL means
-    # the development profile deliberately selected plaintext. Warn rather than
-    # refuse: the stock chart and the Compose stack both render http:// together
-    # with a proxy token, and refusing left the gRPC proxy unable to start on the
-    # default deployment path.
-    if proxy_token and urlparse(mcp_url).scheme.lower() != "https":
-        logger.warning(
-            "COUNCIL_MCP_PROXY_TOKEN is being sent in cleartext to %s; "
-            "this is supported only in the development profile",
-            mcp_url,
-        )
     server = grpc.aio.server()
-    # Tag outbound MCP traffic with the gRPC source so the council monitor
-    # can attribute calls in the dashboard. The header is informational and
-    # ignored by the council itself; only the monitor proxy reads it.
-    headers = {"X-Council-Source": "grpc"}
-    # When the upstream is the monitor proxy with MCP-auth enabled, forward
-    # the configured Bearer token so internal gRPC traffic isn't blocked.
-    if proxy_token:
-        headers["Authorization"] = f"Bearer {proxy_token}"
     client = StreamableHttpMCPClient(
-        mcp_url, headers=headers, tls=outbound_tls, agent_bearer=agent_bearer
+        mcp_url, headers={"X-Council-Source": "grpc"}, tls=outbound_tls
     )
 
     async def check_http_health() -> None:
@@ -208,12 +195,12 @@ async def serve(
             response = await http.get(base + "/health")
             if response.status_code == 404:
                 response = await http.get(base + "/healthz")
+            if response.status_code == 404:
+                response = await http.get(base + "/debug/tools/list")
             response.raise_for_status()
 
     council_pb2_grpc.add_CouncilProxyServicer_to_server(
-        CouncilGrpcProxy(
-            client, mcp_url=mcp_url, health_probe=check_http_health if agent_bearer else None
-        ),
+        CouncilGrpcProxy(client, mcp_url=mcp_url, health_probe=check_http_health),
         server,
     )
     bind_target = f"{host}:{port}"

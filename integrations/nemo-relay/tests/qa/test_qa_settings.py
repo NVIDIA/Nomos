@@ -69,7 +69,6 @@ def _full_config() -> dict:
             "agent_id": qa.AGENT_ID,
             "council_id": qa.COUNCIL_ID,
             "auth_token": "tok",
-            "proxy_token": "ptok",
             "working_directory": "/workspace",
             "timeout_s": 30.0,
         },
@@ -223,8 +222,8 @@ def test_storage_dir_is_no_longer_accepted(qa_config):
 def test_settings_defaults(qa_config):
     s = st.Settings.from_config(qa_config, environ={})
     c = s.connection
-    got = (c.mcp_url, c.executor_url, c.auth_token, c.proxy_token, c.working_directory, c.timeout_s)
-    want = ("http://127.0.0.1:9900/mcp", "http://127.0.0.1:9907", "", "", "/workspace", 180.0)
+    got = (c.mcp_url, c.executor_url, c.auth_token, c.working_directory, c.timeout_s)
+    want = ("http://127.0.0.1:9900/mcp", "http://127.0.0.1:9907", "", "/workspace", 180.0)
     assert got == want, f"connection defaults {got!r}, want {want!r}"
     assert tuple(s.guard.include) == ("run_shell",) and tuple(s.guard.exclude) == (), f"guard {s.guard!r}"
     assert s.tools == {"run_shell": st.ToolPolicy("nomos_http", "command")}, f"tools default {s.tools!r}"
@@ -290,11 +289,9 @@ def test_file_reference_resolves_into_settings(qa_config, tmp_path):
     secret.write_text(SECRET + "\n")
     os.chmod(secret, 0o600)
     raw = copy.deepcopy(qa_config)
-    raw["connection"]["proxy_token"] = {"file": str(secret)}
+    raw["connection"]["auth_token"] = {"file": str(secret)}
     s = st.Settings.from_config(raw, environ={})
-    assert s.connection.proxy_token == SECRET, (
-        f"proxy_token file ref resolved to {s.connection.proxy_token!r}"
-    )
+    assert s.connection.auth_token == SECRET, f"auth_token file ref resolved to {s.connection.auth_token!r}"
 
 
 def test_value_references_resolve_numbers_and_booleans(qa_config):
@@ -334,9 +331,9 @@ def test_diagnostics_never_contain_a_secret_from_a_bad_mode_file(qa_config, tmp_
     os.chmod(secret, 0o644)
     raw = copy.deepcopy(qa_config)
     raw["connection"]["auth_token"] = {"file": str(secret)}
-    raw["connection"]["proxy_token"] = {"env": "QA_PROXY"}
+    raw["signing_key"] = {"env": "QA_SIGNING"}
     raw["max_denials"] = {"env": "QA_DENIALS_ABSENT"}
-    diags = _diags(raw, environ={"QA_PROXY": SECRET})
+    diags = _diags(raw, environ={"QA_SIGNING": SECRET})
     assert diags, "0644 secret file must produce a diagnostic"
     assert SECRET not in _all_text(diags), f"diagnostics leaked a secret: {_all_text(diags)}"
 

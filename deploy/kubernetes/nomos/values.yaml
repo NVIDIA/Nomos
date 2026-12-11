@@ -147,7 +147,6 @@ secrets:
     councilRedisAccountIntegrityKey: kind-account-integrity-change-me  # pragma: allowlist secret
     councilManagementToken: kind-council-management-change-me  # pragma: allowlist secret
     monitorInternalToken: kind-monitor-internal-change-me  # pragma: allowlist secret
-    monitorMcpProxyToken: kind-monitor-mcp-proxy-change-me  # pragma: allowlist secret
     monitorDashboardUser: admin
     monitorDashboardPassword: admin  # pragma: allowlist secret
     signupAdminUser: admin
@@ -174,7 +173,6 @@ secrets:
     councilRedisAccountIntegrityKey: COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY  # pragma: allowlist secret
     councilManagementToken: COUNCIL_MANAGEMENT_TOKEN  # pragma: allowlist secret
     monitorInternalToken: MONITOR_INTERNAL_TOKEN  # pragma: allowlist secret
-    monitorMcpProxyToken: MONITOR_MCP_PROXY_TOKEN  # pragma: allowlist secret
     monitorDashboardUser: MONITOR_DASHBOARD_USER
     monitorDashboardPassword: MONITOR_DASHBOARD_PASSWORD  # pragma: allowlist secret
     signupAdminUser: NOMOS_SIGNUP_ADMIN_USER
@@ -231,7 +229,6 @@ externalSecrets:
     councilRedisAccountIntegrityKey: COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY  # pragma: allowlist secret
     councilManagementToken: COUNCIL_MANAGEMENT_TOKEN  # pragma: allowlist secret
     monitorInternalToken: MONITOR_INTERNAL_TOKEN  # pragma: allowlist secret
-    monitorMcpProxyToken: MONITOR_MCP_PROXY_TOKEN  # pragma: allowlist secret
     monitorDashboardUser: MONITOR_DASHBOARD_USER
     monitorDashboardPassword: MONITOR_DASHBOARD_PASSWORD  # pragma: allowlist secret
     signupAdminUser: NOMOS_SIGNUP_ADMIN_USER
@@ -485,11 +482,8 @@ councilGateway:
   # Stateless nginx reverse proxy: token-gates the public /mcp endpoint and
   # load-balances per request across the council pods (council MCP is stateless,
   # so plain round-robin to the council ClusterIP needs no session affinity).
-  # Reuses the monitor's MCP proxy token (secrets.keys.monitorMcpProxyToken).
   # Disabled by default; the route -> gateway cutover is a separate step.
   enabled: false
-  # proxy supports existing clients. agent verifies each worker bearer token.
-  authMode: proxy
   replicas: 2
   upstreamTimeoutSeconds: 3600
   service:

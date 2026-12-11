@@ -265,16 +265,14 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
         <p>What the agent stores in its environment:</p>
         <ul>
           <li><strong>NOMOS_AGENT_ID</strong> — your identifier.</li>
-          <li><strong>NOMOS_AUTH_TOKEN</strong> — the agent token, sent <em>inside</em> tool arguments.</li>
+          <li><strong>NOMOS_AUTH_TOKEN</strong> — the agent token, sent in the HTTP bearer header.</li>
           <li><strong>NOMOS_COUNCIL_URL</strong> — e.g. <code>https://nomos.example.com/mcp</code>.</li>
           <li><strong>NOMOS_EXECUTOR_URL</strong> — e.g. <code>https://exec-prod.example.com</code>.</li>
-          <li><strong>MONITOR_MCP_PROXY_TOKEN</strong> — Bearer on the transport.</li>
         </ul>
       </div>
       <div class="card sec">
-        <h3>A.2 — Two credentials, two purposes</h3>
-        <p><strong>Transport (Bearer):</strong> the Council Gateway <code>/mcp</code> token. Gates whether you can reach the council at all. One value per deployment.</p>
-        <p><strong>Identity (auth_token):</strong> the agent's own token, sent inside each MCP tool's <code>arguments</code>. The council looks it up to know <em>which</em> agent is calling and what permissions to apply.</p>
+        <h3>A.2 — Account authentication and executor binding</h3>
+        <p><strong>Transport (Bearer):</strong> the agent's account token on each request. The Council Gateway verifies it with the Council Service, which applies the account's tool permissions.</p>
         <p><strong>Executor binding (X-Agent-ID):</strong> sent on the executor call so it can verify the writ's <code>target_agent_id</code> matches.</p>
       </div>
     </div>
@@ -290,7 +288,6 @@ COUNCIL_URL       = os.environ[<span class="str">"NOMOS_COUNCIL_URL"</span>]
 EXECUTOR_URL      = os.environ[<span class="str">"NOMOS_EXECUTOR_URL"</span>]
 AGENT_ID          = os.environ[<span class="str">"NOMOS_AGENT_ID"</span>]
 AGENT_TOKEN       = os.environ[<span class="str">"NOMOS_AUTH_TOKEN"</span>]
-MCP_PROXY_TOKEN   = os.environ[<span class="str">"MONITOR_MCP_PROXY_TOKEN"</span>]
 
 <span class="kw">def</span> <span class="fn">_mcp</span>(client, name, **arguments):
     <span class="cm">"""One MCP tools/call. Returns the tool's result object.
@@ -298,11 +295,11 @@ MCP_PROXY_TOKEN   = os.environ[<span class="str">"MONITOR_MCP_PROXY_TOKEN"</span
     The council's tool results are FLAT -- there is no success/data envelope.
     council_authorize returns status/writ/writ_id/guidance/error directly."""</span>
     r = client.post(COUNCIL_URL,
-        headers={<span class="str">"Authorization"</span>: <span class="str">f"Bearer {MCP_PROXY_TOKEN}"</span>},
+        headers={<span class="str">"Authorization"</span>: <span class="str">f"Bearer {AGENT_TOKEN}"</span>},
         json={<span class="str">"jsonrpc"</span>: <span class="str">"2.0"</span>, <span class="str">"id"</span>: str(uuid.uuid4()),
               <span class="str">"method"</span>: <span class="str">"tools/call"</span>,
               <span class="str">"params"</span>: {<span class="str">"name"</span>: name,
-                         <span class="str">"arguments"</span>: {<span class="str">"auth_token"</span>: AGENT_TOKEN, **arguments}}},
+                         <span class="str">"arguments"</span>: arguments}},
         <span class="cm"># Give the Council Service time to complete its configured review.</span>
         timeout=240)
     r.raise_for_status()
@@ -590,7 +587,7 @@ curl -s https://my-exec.example.com\
   <div class="checkrow">
     <div class="dot"></div>
     <div><h5>1. Authentication works</h5>
-      <p><code>curl -s $COUNCIL/debug/tools/list</code> returns the tool catalog. This endpoint is unauthenticated — it confirms the council is reachable and answering, not that your proxy token is correct. A wrong token shows up as a <code>401</code> on the first <code>/mcp</code> call in step 2.</p></div>
+      <p><code>curl -s $COUNCIL/debug/tools/list</code> returns the tool catalog. This endpoint is unauthenticated — it checks Council Service reachability. A wrong token shows up as a <code>401</code> on the first <code>/mcp</code> call in step 2.</p></div>
   </div>
   <div class="checkrow">
     <div class="dot"></div>

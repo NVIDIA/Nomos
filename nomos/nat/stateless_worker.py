@@ -37,6 +37,7 @@ from nat.plugins.mcp.server.front_end_plugin_worker import MCPFrontEndPluginWork
 from nat.runtime.session import SessionManager
 from pydantic import BaseModel
 from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
 if TYPE_CHECKING:
     from nomos.nat.delivery_trace import DeliverySink
@@ -233,45 +234,48 @@ class StatelessMCPWorker(MCPFrontEndPluginWorker):
         from nomos.nat.delivery_trace import DeliveryASGI, configured_sink
 
         self._delivery_sink = configured_sink()
-        auth_mode = os.environ.get("COUNCIL_MCP_AUTH_MODE", "proxy")
-        if auth_mode not in {"proxy", "agent"}:
-            raise ValueError("COUNCIL_MCP_AUTH_MODE must be proxy or agent")
+        from nomos.nat.mcp_auth import MCPAgentAuth, bearer_token, check_agent_token
+        from nomos.nat.registry import get_registry, request_scope
 
-        if auth_mode == "agent":
-            from nomos.nat.mcp_auth import MCPAgentAuth, bearer_token, check_agent_token
-            from nomos.nat.registry import get_registry, request_scope
+        catalog = os.environ.get("COUNCIL_CATALOG_PATH", "configs/local_council_catalog.yaml")
 
-            async def authenticate(token: str) -> bool:
-                catalog = os.environ.get(
-                    "COUNCIL_CATALOG_PATH", "configs/local_council_catalog.yaml"
+        async def authenticate(token: str) -> bool:
+            registry = await get_registry(catalog)
+            async with request_scope():
+                service = await registry.get()
+                return await service.authenticate_agent(token) is not None
+
+        @mcp.custom_route("/internal/mcp/auth", methods=["GET"])
+        async def gateway_auth(request: Request):
+            return await check_agent_token(bearer_token(request.headers), authenticate)
+
+        @mcp.custom_route("/internal/council-public-key", methods=["GET"])
+        async def executor_bootstrap_key(_request: Request) -> Response:
+            """Publish only the verification key for executor startup before agent provisioning."""
+            registry = await get_registry(catalog)
+            async with request_scope():
+                service = await registry.get()
+                key = service.get_public_key()
+            if not key.public_key_hex:
+                return Response(status_code=503)
+            return JSONResponse({"public_key_hex": key.public_key_hex})
+
+        app_factory = mcp.streamable_http_app
+
+        def configured_app():
+            try:
+                app = app_factory()
+                if self._delivery_sink is not None:
+                    app.add_middleware(DeliveryASGI, sink=self._delivery_sink)
+                app.add_middleware(
+                    MCPAgentAuth,
+                    authenticate=authenticate,
+                    mcp_path=mcp.settings.streamable_http_path,
                 )
-                registry = await get_registry(catalog)
-                async with request_scope():
-                    service = await registry.get()
-                    return await service.authenticate_agent(token) is not None
+                return app
+            except BaseException:
+                self._close_delivery_sink()
+                raise
 
-            @mcp.custom_route("/internal/mcp/auth", methods=["GET"])
-            async def gateway_auth(request: Request):
-                return await check_agent_token(bearer_token(request.headers), authenticate)
-
-        if self._delivery_sink is not None or auth_mode == "agent":
-            app_factory = mcp.streamable_http_app
-
-            def configured_app():
-                try:
-                    app = app_factory()
-                    if self._delivery_sink is not None:
-                        app.add_middleware(DeliveryASGI, sink=self._delivery_sink)
-                    if auth_mode == "agent":
-                        app.add_middleware(
-                            MCPAgentAuth,
-                            authenticate=authenticate,
-                            mcp_path=mcp.settings.streamable_http_path,
-                        )
-                    return app
-                except BaseException:
-                    self._close_delivery_sink()
-                    raise
-
-            mcp.streamable_http_app = configured_app  # type: ignore[method-assign]
+        mcp.streamable_http_app = configured_app  # type: ignore[method-assign]
         return mcp

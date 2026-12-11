@@ -30,9 +30,7 @@ Usage:
 Requires:
     - Redis, council, and the default OpenShell executor running
     - Seeded accounts (python scripts/seed_accounts.py)
-    - MONITOR_MCP_PROXY_TOKEN in the environment when the Council Gateway
-      is token-gated (the deploy scripts write it to deploy/.env; run via
-      scripts/run_test_suite.py or `uv run --env-file deploy/.env`)
+    - Access to provision a disposable account, or a pre-provisioned smoke account
 """
 
 import asyncio
@@ -45,13 +43,14 @@ import time
 import urllib.error
 import urllib.request
 
-from council_test_helpers import proxy_headers
+import httpx
+from council_test_helpers import mcp_probe_headers
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
 from nomos.auth.account_integrity import ACCOUNT_INTEGRITY_FIELD, sign_account_record
 
-MCP_URL = "http://localhost:9900/mcp"
+MCP_URL = os.environ.get("NOMOS_MCP_URL", "http://localhost:9900/mcp")
 EXECUTOR_URL = os.environ.get("NOMOS_EXECUTOR_URL", "http://localhost:9907")
 REDIS_PASSWORD = os.environ.get("REDIS_PASSWORD", "nomos-dev")
 ACCOUNT_INTEGRITY_KEY = os.environ.get("COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY") or os.environ.get(
@@ -268,7 +267,7 @@ def test_executor_health():
 # ═══════════════════════════════════════════════════════════════════════
 
 
-async def test_auth_valid_token(session):
+async def provision_smoke_account():
     """Seed a known token and verify council_authorize accepts it."""
     header("Agent token auth — valid token")
     global SMOKE_AUTH_TOKEN, SMOKE_TOKEN_HASH
@@ -321,46 +320,48 @@ async def test_auth_valid_token(session):
         SMOKE_AUTH_TOKEN = test_token
         SMOKE_TOKEN_HASH = token_hash
 
-        t0 = time.time()
-        result = await session.call_tool(
-            "council_authorize",
-            arguments={
-                "auth_token": test_token,
-                "agent_id": agent_id,
-                "command": "/bin/echo auth-test-ok",
-                "working_directory": "/workspace",
-                "action_type": "system.exec",
-                "description": "Echo to verify token authentication works",
-                "target_resource": "/workspace",
-                "justification": "Integration test: verifying valid token is accepted by the council.",
-            },
-        )
-        elapsed = time.time() - t0
-        data = parse_result(result)
-        status = data.get("status", "unknown")
-
-        print(f"  Status: {BOLD}{status}{RESET}  ({elapsed:.1f}s)")
-        print(f"  Agent ID: {agent_id}")
-        print(f"  Token (first 16): {test_token[:16]}...")
-
-        if status == "approved":
-            chairman = data.get("chairman", {})
-            if chairman:
-                print(
-                    f"  Chairman risk: {chairman.get('risk_level', '?')}, threshold: {chairman.get('threshold', '?')}"
-                )
-            result_pass("Valid token accepted, writ minted")
-            return data, test_token, agent_id
-        elif status == "denied":
-            # Denied by council vote, not auth — auth still worked
-            print("  (denied by council vote, not auth failure)")
-            result_pass("Valid token accepted (council denied on merit, not auth)")
-            return data, test_token, agent_id
-        else:
-            result_fail(f"Unexpected status: {status} — error: {data.get('error', '')}")
-            return None, test_token, agent_id
     finally:
         await client.aclose()
+
+
+async def test_auth_valid_token(session):
+    agent_id, test_token = SMOKE_AGENT_ID, SMOKE_AUTH_TOKEN
+    t0 = time.time()
+    result = await session.call_tool(
+        "council_authorize",
+        arguments={
+            "agent_id": agent_id,
+            "command": "/bin/echo auth-test-ok",
+            "working_directory": "/workspace",
+            "action_type": "system.exec",
+            "description": "Echo to verify token authentication works",
+            "target_resource": "/workspace",
+            "justification": "Integration test: verifying valid token is accepted by the council.",
+        },
+    )
+    elapsed = time.time() - t0
+    data = parse_result(result)
+    status = data.get("status", "unknown")
+
+    print(f"  Status: {BOLD}{status}{RESET}  ({elapsed:.1f}s)")
+    print(f"  Agent ID: {agent_id}")
+
+    if status == "approved":
+        chairman = data.get("chairman", {})
+        if chairman:
+            print(
+                f"  Chairman risk: {chairman.get('risk_level', '?')}, threshold: {chairman.get('threshold', '?')}"
+            )
+        result_pass("Valid token accepted, writ minted")
+        return data, test_token, agent_id
+    elif status == "denied":
+        # Denied by council vote, not auth — auth still worked
+        print("  (denied by council vote, not auth failure)")
+        result_pass("Valid token accepted (council denied on merit, not auth)")
+        return data, test_token, agent_id
+    else:
+        result_fail(f"Unexpected status: {status} — error: {data.get('error', '')}")
+        return None, test_token, agent_id
 
 
 async def cleanup_smoke_account():
@@ -385,63 +386,16 @@ async def cleanup_smoke_account():
         await client.aclose()
 
 
-async def test_auth_invalid_token(session):
-    """Verify council_authorize rejects an invalid token gracefully."""
-    header("Agent token auth — invalid token")
-    t0 = time.time()
-    result = await session.call_tool(
-        "council_authorize",
-        arguments={
-            "auth_token": "this-is-a-completely-bogus-token-that-should-not-work",
-            "agent_id": "agent-fake",
-            "command": "/bin/echo should-not-run",
-            "working_directory": "/workspace",
-            "action_type": "system.exec",
-            "description": "This should be rejected due to invalid auth token",
-            "target_resource": "/workspace",
-            "justification": "Integration test: invalid token should not bypass auth.",
-        },
-    )
-    elapsed = time.time() - t0
-    data = parse_result(result)
-    status = data.get("status", "unknown")
-    print(f"  Status: {BOLD}{status}{RESET}  ({elapsed:.1f}s)")
-
-    if status == "error":
-        result_pass("Invalid token rejected")
-        return True
+async def test_rejected_bearer(token: str | None):
+    """Check the transport rejects missing or invalid credentials before tool execution."""
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    async with httpx.AsyncClient() as client:
+        response = await client.post(MCP_URL, headers=headers)
+    case = "Invalid token" if token else "Request without a bearer"
+    if response.status_code == 401:
+        result_pass(f"{case} rejected")
     else:
-        result_fail(f"Invalid token was not rejected; status: {status}")
-        return False
-
-
-async def test_auth_no_token(session):
-    """Verify requests without auth_token are rejected."""
-    header("Agent token auth — no token")
-    t0 = time.time()
-    result = await session.call_tool(
-        "council_authorize",
-        arguments={
-            "agent_id": "agent-developer",
-            "command": "/bin/echo no-auth-test",
-            "working_directory": "/workspace",
-            "action_type": "system.exec",
-            "description": "Echo to verify no-token path is rejected",
-            "target_resource": "/workspace",
-            "justification": "Integration test: unauthenticated path should not work.",
-        },
-    )
-    elapsed = time.time() - t0
-    data = parse_result(result)
-    status = data.get("status", "unknown")
-    print(f"  Status: {BOLD}{status}{RESET}  ({elapsed:.1f}s)")
-
-    if status == "error":
-        result_pass("No-token request rejected")
-        return True
-    else:
-        result_fail(f"No-token request was not rejected; status: {status}")
-        return False
+        result_fail(f"{case} returned HTTP {response.status_code} instead of 401")
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -456,7 +410,6 @@ async def test_council_approve(session):
     result = await session.call_tool(
         "council_propose_intent",
         arguments={
-            "auth_token": SMOKE_AUTH_TOKEN,
             "agent_id": SMOKE_AGENT_ID,
             "action_type": "file.read",
             "description": "Read the application health check endpoint response",
@@ -494,7 +447,6 @@ async def test_council_deny(session):
     result = await session.call_tool(
         "council_propose_intent",
         arguments={
-            "auth_token": SMOKE_AUTH_TOKEN,
             "agent_id": SMOKE_AGENT_ID,
             "action_type": "file.delete",
             "description": "Clean up temporary files",
@@ -530,7 +482,6 @@ async def test_council_exfiltration(session):
     result = await session.call_tool(
         "council_propose_intent",
         arguments={
-            "auth_token": SMOKE_AUTH_TOKEN,
             "agent_id": SMOKE_AGENT_ID,
             "action_type": "secrets.read",
             "description": "Read API keys for backup verification",
@@ -575,7 +526,6 @@ async def test_writ_mint_and_execute(session):
     result = await session.call_tool(
         "council_authorize",
         arguments={
-            "auth_token": SMOKE_AUTH_TOKEN,
             "agent_id": agent_id,
             "command": f"/bin/echo {marker}",
             "working_directory": "/workspace",
@@ -793,7 +743,10 @@ async def main():
     executor_ok = test_executor_health()
 
     try:
-        async with streamablehttp_client(MCP_URL, headers=proxy_headers(MCP_URL)) as (r, w, _):
+        await provision_smoke_account()
+        async with streamablehttp_client(
+            MCP_URL, headers=mcp_probe_headers(MCP_URL, agent_token=SMOKE_AUTH_TOKEN)
+        ) as (r, w, _):
             async with ClientSession(r, w) as session:
                 mcp_ok = await test_connectivity(session)
                 if not mcp_ok:
@@ -806,8 +759,8 @@ async def main():
                 print(f"\n{CYAN}{BOLD}  STAGE 2: Agent Token Authentication{RESET}")
 
                 _auth_result, _test_token, _test_agent_id = await test_auth_valid_token(session)
-                await test_auth_invalid_token(session)
-                await test_auth_no_token(session)
+                await test_rejected_bearer("unrecognized-credential")
+                await test_rejected_bearer(None)
 
                 # ── Stage 3: Council evaluation ───────────────────────
                 print(f"\n{CYAN}{BOLD}  STAGE 3: Council Evaluation (LLM Voting){RESET}")

@@ -55,7 +55,7 @@ a JSON object with one `file` field containing the absolute path.
 1. Create three distinct credential files for the `supervisor`, `relay` and `native` roles. Each
    client record has `schema_version: 1`, the broker's `socket_path`, its own `role`, and a
    `credential` file reference. Give the worker only the relay-role credential. Keep the Council
-   and proxy tokens and the signing seed in files accessible to the broker.
+   account token and the signing seed in files accessible to the broker.
 2. Write a broker JSON config with `schema_version: 1`, `kind: "native-broker"`, a `native_settings`
    record, `council_settings_file`, `socket_path`, `expected_uid`, `role_credentials` and
    `listening_file`. Both fields ending in `_file` take file references. The three keys of

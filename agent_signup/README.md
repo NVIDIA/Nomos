@@ -6,7 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 # Nomos Agent Signup
 
 `agent-signup` is a local bootstrap UI/API for creating Redis-backed Nomos
-agent accounts. It is intentionally small:
+agent accounts. Clients send the issued account token as the HTTP bearer
+on each MCP request. It is intentionally small:
 
 - creates a new `agent_id`
 - grants default council membership
@@ -31,7 +32,7 @@ Useful environment variables:
 - `AGENT_SIGNUP_PORT`: host port, default `9905`
 - `AGENT_SIGNUP_BIND_ADDR`: host bind address, default `0.0.0.0`
 - `NOMOS_SIGNUP_COUNCIL_ENDPOINT`: endpoint shown to users, default
-  `http://${NOMOS_PUBLIC_HOST}:9901/mcp`
+  `http://${NOMOS_PUBLIC_HOST}:9900/mcp`
 - `NOMOS_SIGNUP_COUNCIL_ID`: default council grant, default `council-prod`
 - `NOMOS_SIGNUP_ALLOWED_COUNCILS`: comma-separated public signup council
   choices, default `council-prod`. Admins can update the live list from

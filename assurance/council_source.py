@@ -77,7 +77,6 @@ def create_app(
     council_id = os.environ["COUNCIL_ID"] if council_id is None else council_id
     token = os.environ["SOURCE_TOKEN"] if token is None else token
     ledger_token = os.environ.get("COUNCIL_SOURCE_LEDGER_AGENT_TOKEN", "")
-    agent_bearer = os.environ.get("COUNCIL_MCP_AUTH_MODE", "proxy") == "agent"
     parsed = urlsplit(upstream_url)
     if (
         parsed.scheme not in {"http", "https"}
@@ -147,7 +146,8 @@ def create_app(
         return {**value.model_dump(), "council_id": council_id}
 
     async def rpc(body: dict) -> dict:
-        auth_headers = {"Authorization": f"Bearer {ledger_token}"} if agent_bearer else {}
+        if not ledger_token:
+            raise ValueError("An Assurance ledger account token is required")
         async with app.state.client.stream(
             "POST",
             endpoint,
@@ -155,7 +155,7 @@ def create_app(
             headers={
                 "Accept": "application/json, text/event-stream",
                 "MCP-Protocol-Version": PROTOCOL_VERSION,
-                **auth_headers,
+                "Authorization": f"Bearer {ledger_token}",
             },
             auth=None,
             follow_redirects=False,
@@ -176,8 +176,6 @@ def create_app(
 
     async def read(tool: str, fields: dict) -> dict:
         try:
-            if ledger_token and not agent_bearer:
-                fields = {**fields, "auth_token": ledger_token}
             async with asyncio.timeout(READ_TIMEOUT_SECONDS):
                 initialized = await rpc(
                     {

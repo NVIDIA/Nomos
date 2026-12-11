@@ -90,7 +90,10 @@ async def test_delivery_sink_closed_before_lifespan_factory_failure(monkeypatch,
             raise expected
 
     class MCP:
-        settings = SimpleNamespace(stateless_http=False)
+        settings = SimpleNamespace(stateless_http=False, streamable_http_path="/mcp")
+
+        def custom_route(self, *_args, **_kwargs):
+            return lambda handler: handler
 
         def streamable_http_app(self):
             if where == "factory":

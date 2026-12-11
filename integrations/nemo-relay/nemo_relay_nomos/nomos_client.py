@@ -53,19 +53,17 @@ class McpCouncil:
         self.c = connection
 
     def _headers(self) -> dict[str, str]:
-        token = self.c.auth_token if self.c.auth_token_in_header else self.c.proxy_token
-        return {"Authorization": f"Bearer {token}"} if token else {}
+        if not self.c.auth_token:
+            raise ValueError("A Council agent account token is required")
+        return {"Authorization": f"Bearer {self.c.auth_token}"}
 
     async def _call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         from mcp import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
+        from mcp.client.streamable_http import streamable_http_client
 
         async with (
-            streamablehttp_client(self.c.mcp_url, headers=self._headers(), timeout=self.c.timeout_s) as (
-                r,
-                w,
-                _,
-            ),
+            httpx.AsyncClient(headers=self._headers(), timeout=self.c.timeout_s) as client,
+            streamable_http_client(self.c.mcp_url, http_client=client) as (r, w, _),
             ClientSession(r, w) as session,
         ):
             await session.initialize()
@@ -73,8 +71,7 @@ class McpCouncil:
         return _parse_tool_result(result)
 
     async def authorize(self, **fields: Any) -> dict[str, Any]:
-        if self.c.auth_token_in_header:
-            fields.pop("auth_token", None)
+        fields.pop("auth_token", None)
         return await self._call("council_authorize", fields)
 
     async def public_key(self, council_id: str) -> dict[str, Any]:

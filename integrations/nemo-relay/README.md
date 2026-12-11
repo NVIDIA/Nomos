@@ -151,7 +151,7 @@ What crosses each connection (arrowheads in the figure show who initiates; the f
 | **C1** | application → Relay host | in-process calls | `llm.execute(request)`, `tools.execute(name, args, tool_call_id)`; results back. The plugin is not on this link | every model call and tool call |
 | **C2** | Relay host → model provider | the application's model call (HTTPS) | the request as H1 edited it (guarded tools require `nomos`; one trailing Nomos message holds the turn token and the catalog); the reply, possibly a tool call whose arguments carry `nomos`. The plugin never contacts the provider | every model call |
 | **C3** | Relay host → plugin worker | Relay's worker protocol (gRPC, `grpc-v1`) | H1: model name and request in, edited request out. H3: tool name, arguments (with `nomos`) and `tool_call_id` in; the result plus a host-only `{"nomos": …}` annotation out. For a `local` tool the worker calls back through Relay (`next_`) with the arguments minus `nomos` | H1 on every model request, H3 on every tool call; the worker is started once |
-| **C4** | H3 → Council | MCP over streamable HTTP, bearer proxy token | `council_authorize`: identity, the observed command or tool call, the call's turn's user request, the four intent fields, cited evidence, and (opt-in) the tool list the application offered; back: `approved` with a base64 writ and `writ_id`, or `denied` / `error` with reasons and votes. Opt-in, once: `council_get_public_key` | once per guarded call that passes the plugin's own checks |
+| **C4** | H3 → Council | MCP over streamable HTTP, agent account bearer token | `council_authorize`: identity, the observed command or tool call, the call's turn's user request, the four intent fields, cited evidence, and (opt-in) the tool list the application offered; back: `approved` with a base64 writ and `writ_id`, or `denied` / `error` with reasons and votes. Opt-in, once: `council_get_public_key` | once per guarded call that passes the plugin's own checks |
 | **C5** | writ handler → Executor | HTTP `POST /execute`, header `X-Agent-ID` | `{"writ": …}` unchanged; back: an Executor-signed `ExecutionResult`, read with a byte bound | once per approved `nomos_http` call, after the nonce claim; never for `local` tools |
 | **C6** | worker ⇄ its store | SQLite `:memory:` inside the worker | turns, conversations, catalog reads, the call journal, records, writ claims, tool lists | every H1; up to three journal transactions per H3 call |
 | **C7** | config loader (`values`) → secret files | file read: absolute path, owner-only, no symlinks, ≤ 64 KiB | tokens and the signing key, never logged | once, at worker start |
@@ -254,10 +254,7 @@ council_public_key_hex = { file = "/run/secrets/nomos/council_public_key" }
 ```
 
 This worker guards all routed application tools. After Council approval, the framework runs its own
-handler. To keep signed evidence, also supply a registered `signing_key`. Deployments that require a
-shared Council Gateway bearer token supply `connection.proxy_token`. If the gateway uses
-per-agent authentication, set `connection.auth_token_in_header = true` and
-omit `connection.proxy_token`. See the [connection example](docs/architecture/01-deployment-and-configuration.md#connect-to-a-council-gateway-that-requires-an-agent-bearer-token).
+handler. To keep signed evidence, also supply a registered `signing_key`. The worker sends `connection.auth_token` as the HTTP bearer on every MCP request. See the [connection example](docs/architecture/01-deployment-and-configuration.md#connect-to-a-council-gateway-that-requires-an-agent-bearer-token).
 To run a tool on the trusted Executor, configure its `tools.<name>` route,
 `connection.executor_url`, and the corresponding `trust.executors` key.
 
@@ -294,8 +291,7 @@ The legacy `native` table remains supported for dedicated CLI workers.
 | `connection.mcp_url` | `http://127.0.0.1:9900/mcp` | Council MCP endpoint (streamable HTTP) |
 | `connection.executor_url` | `http://127.0.0.1:9907` | Trusted Executor base URL |
 | `connection.agent_id`, `connection.council_id` | required | The agent's Nomos identity; never taken from the model |
-| `connection.auth_token`, `connection.proxy_token` | `""` | Nomos agent token and shared Council Gateway bearer token, respectively. **Use file references.** |
-| `connection.auth_token_in_header` | `false` | Send the agent token as the HTTP bearer on every MCP request. Omit `connection.proxy_token` in this mode. |
+| `connection.auth_token` | `""` | Nomos agent account token for the MCP HTTP bearer header. **Use a file reference.** |
 | `connection.working_directory` | `/workspace` | Directory the Council authorizes |
 | `connection.timeout_s` | `180` | HTTP/client deadline for a Council or Executor request. Native authorization also has a [separate broker deadline](docs/native-governance-integrator.md#council-authorization-deadline). |
 | `connection.allow_insecure_http` | `false` | Required for `http://` to a non-loopback Council or Executor (tokens and evidence would travel in clear) |

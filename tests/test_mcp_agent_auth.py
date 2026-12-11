@@ -67,14 +67,13 @@ async def test_agent_header_reaches_the_nat_ledger_tools(monkeypatch, tmp_path):
     from nat.runtime.session import SessionManager
 
     from nomos.auth.authenticator import AgentIdentity
-    from nomos.nat.functions import CouncilService, LedgerPageOutput
+    from nomos.nat.functions import CouncilService, LedgerPageOutput, PublicKeyOutput
     from nomos.nat.plugin import LedgerPageConfig
     from nomos.nat.stateless_worker import StatelessMCPWorker
     from tests.test_council_registry import _write_catalog
 
     catalog = str(_write_catalog(tmp_path))
     monkeypatch.setenv("COUNCIL_CATALOG_PATH", catalog)
-    monkeypatch.setenv("COUNCIL_MCP_AUTH_MODE", "agent")
     monkeypatch.setattr("nomos.nat.registry._registries", {})
     monkeypatch.setattr(
         "nomos.nat.stateless_worker._nat_mcp_worker.SessionManager",
@@ -95,6 +94,9 @@ async def test_agent_header_reaches_the_nat_ledger_tools(monkeypatch, tmp_path):
 
     monkeypatch.setattr(CouncilService, "init_redis", init_redis)
     monkeypatch.setattr(CouncilService, "get_ledger_page", ledger)
+    monkeypatch.setattr(
+        CouncilService, "get_public_key", lambda _self: PublicKeyOutput(public_key_hex="ab" * 32)
+    )
 
     config = Config(
         general=GeneralConfig(front_end=MCPFrontEndConfig(host="127.0.0.1", port=8000)),
@@ -122,11 +124,20 @@ async def test_agent_header_reaches_the_nat_ledger_tools(monkeypatch, tmp_path):
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://localhost:8000"
             ) as client:
+                bootstrap_key = await client.get("/internal/council-public-key")
                 missing = await client.get("/internal/mcp/auth")
+                old_bearer = await client.post(
+                    "/mcp",
+                    headers={"Authorization": "Bearer former-shared-token"},
+                    json={"auth_token": "ledger-reader"},
+                )
                 valid = await client.get(
                     "/internal/mcp/auth", headers={"Authorization": "Bearer ordinary-agent"}
                 )
+            assert bootstrap_key.status_code == 200
+            assert bootstrap_key.json() == {"public_key_hex": "ab" * 32}
             assert missing.status_code == 401
+            assert old_bearer.status_code == 401
             assert valid.status_code == 204
             denied, allowed = await asyncio.gather(
                 ledger_call("ordinary-agent", {"auth_token": "ledger-reader"}),

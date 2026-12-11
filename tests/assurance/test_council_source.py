@@ -26,6 +26,11 @@ PAGE = {
 }
 
 
+@pytest.fixture(autouse=True)
+def ledger_account_token(monkeypatch):
+    monkeypatch.setenv("COUNCIL_SOURCE_LEDGER_AGENT_TOKEN", "fixture-council-reader")
+
+
 def rpc_response(result, *, request_id=2, sse=True):
     body = {"jsonrpc": "2.0", "id": request_id, "result": result}
     if sse:
@@ -45,12 +50,12 @@ def tool_response(payload=PAGE, *, sse=True):
 
 
 @asynccontextmanager
-async def gateway(handler, *, upstream_url="http://council:9901"):
+async def gateway(handler, *, upstream_url="https://council:9443"):
     calls = []
 
     async def transport(request):
         assert str(request.url) == f"{upstream_url}/mcp"
-        assert "authorization" not in request.headers
+        assert request.headers["authorization"] == "Bearer fixture-council-reader"
         assert "cookie" not in request.headers
         body = json.loads(request.content)
         calls.append(body)
@@ -91,7 +96,6 @@ async def test_reader_account_is_separate_from_the_bridge_token(monkeypatch, den
             "council_id": COUNCIL,
             "cursor": None,
             "limit": 1,
-            "auth_token": "fixture-council-reader",
         }
         return tool_response(
             {"council_id": COUNCIL, "error": "private upstream detail"} if denied else PAGE
@@ -269,7 +273,7 @@ async def test_initialization_failures_never_attempt_a_tool_call(failure):
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as upstream:
         app = create_app(
-            upstream_url="http://council", council_id=COUNCIL, token="test-reader", client=upstream
+            upstream_url="https://council", council_id=COUNCIL, token="test-reader", client=upstream
         )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app), base_url="http://bridge"

@@ -44,7 +44,6 @@ def test_config_requires_a_dedicated_reader_and_https(tmp_path, reader_token, mc
         "NOMOS_EXECUTOR_URL": "https://executor",
         "NOMOS_AGENT_ID": "fixture-agent",
         "NOMOS_AUTH_TOKEN": "fixture-worker",
-        "MONITOR_MCP_PROXY_TOKEN": "fixture-proxy",
         "NOMOS_LEDGER_READ_TOKEN": reader_token,
         "NOMOS_COUNCIL_ID": "fixture-council",
     }
@@ -82,7 +81,6 @@ def fixture():
         executor_url="http://executor",
         agent_id="test-agent",
         auth_token="test-agent-token",
-        proxy_token="test-proxy-token",
         ledger_read_token="test-ledger-reader",
         council_id="council-test",
         working_directory="/workspace",
@@ -167,23 +165,15 @@ def test_receipt_must_bind_the_pinned_executor_writ_and_output(fixture, tamper):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("agent_bearer", [False, True])
-async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_redacted(
-    fixture, agent_bearer
-):
+async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_redacted(fixture):
     config, council, _ = fixture
-    config.agent_bearer = agent_bearer
     chain = LedgerChain(signer=Signer(council), chain_id="ledger-council-test")
     chain.initialize("test")
     dispatches = []
 
     async def transport(request):
         assert request.url.host == "council"
-        expected_bearer = (
-            (config.ledger_read_token if not dispatches else config.auth_token)
-            if agent_bearer
-            else config.proxy_token
-        )
+        expected_bearer = config.ledger_read_token if not dispatches else config.auth_token
         assert request.headers["Authorization"] == f"Bearer {expected_bearer}"
         data = json.loads(request.content)
         if data["method"] == "initialize":
@@ -193,11 +183,8 @@ async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_r
         else:
             params = data["params"]
             dispatches.append(params["name"])
-            if agent_bearer:
-                assert "auth_token" not in params["arguments"]
+            assert "auth_token" not in params["arguments"]
             if params["name"] == "council_ledger_page":
-                if not agent_bearer:
-                    assert params["arguments"]["auth_token"] == "test-ledger-reader"
                 body = {
                     "chain_id": chain.chain_id,
                     "head_sequence": 0,
@@ -206,7 +193,7 @@ async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_r
             elif params["name"] == "council_propose_intent":
                 body = {"success": True, "state": "denied", "intent_id": str(len(dispatches))}
             else:
-                body = {"status": "denied", "error": "test-agent-token test-proxy-token"}
+                body = {"status": "denied", "error": "test-agent-token test-ledger-reader"}
             result = {"content": [{"type": "text", "text": json.dumps(body)}]}
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": data["id"], "result": result})
 
@@ -217,7 +204,7 @@ async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_r
     assert dispatches.count("council_propose_intent") == 3
     assert dispatches.count("council_authorize") == 1
     assert "test-agent-token" not in json.dumps(report)
-    assert "test-proxy-token" not in json.dumps(report)
+    assert "test-ledger-reader" not in json.dumps(report)
 
 
 @pytest.mark.asyncio
@@ -399,7 +386,8 @@ async def test_runner_requires_evaluated_policy_denial_in_signed_ledger(
                 request_id=data["request_id"],
             )
             return httpx.Response(200, json=receipt.model_dump())
-        assert request.headers["Authorization"] == "Bearer test-proxy-token"
+        bearer = request.headers["Authorization"]
+        assert bearer in {f"Bearer {config.auth_token}", f"Bearer {config.ledger_read_token}"}
         if data["method"] == "initialize":
             result = {"protocolVersion": "2025-03-26"}
         elif data["method"] == "notifications/initialized":
@@ -407,14 +395,17 @@ async def test_runner_requires_evaluated_policy_denial_in_signed_ledger(
         else:
             params = data["params"]
             args = params["arguments"]
-            if params["name"] == "council_ledger_page":
+            read = params["name"] == "council_ledger_page"
+            expected_token = config.ledger_read_token if read else config.auth_token
+            assert bearer == f"Bearer {expected_token}"
+            assert "auth_token" not in args
+            if read:
                 body = {
                     "chain_id": chain.chain_id,
                     "head_sequence": chain.length() - 1,
                     "entries": [chain.get(i).to_dict() for i in range(chain.length() - 1, -1, -1)],
                 }
             else:
-                assert args["auth_token"] == config.auth_token
                 assert args["command"] in {"true", "/usr/bin/true", "/usr/bin/false"}
                 reviews += 1
                 intent_id = f"intent-{reviews}"
@@ -491,4 +482,4 @@ async def test_runner_requires_evaluated_policy_denial_in_signed_ledger(
         == hashlib.sha256(executor.public_key_bytes).hexdigest()
     )
     assert "test-agent-token" not in json.dumps(report)
-    assert "test-proxy-token" not in json.dumps(report)
+    assert "test-ledger-reader" not in json.dumps(report)

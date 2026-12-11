@@ -74,7 +74,7 @@ ok "LLM key present (stored in $ENV_FILE)"
 # ── 3. dev secrets (generate + persist) ─────────────────────────────────
 log "[3/9] Dev secrets (auto-generated, persisted to deploy/.env)"
 for k in REDIS_PASSWORD COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_MANAGEMENT_TOKEN \
-         MONITOR_INTERNAL_TOKEN MONITOR_MCP_PROXY_TOKEN MONITOR_DASHBOARD_PASSWORD \
+         MONITOR_INTERNAL_TOKEN MONITOR_DASHBOARD_PASSWORD \
          NOMOS_SIGNUP_ADMIN_PASSWORD NOMOS_SIGNUP_COUNCIL_ADMIN_PASSWORD \
          POSTGRES_PASSWORD VAULT_DEV_ROOT_TOKEN; do
   gen_or_keep "$k" >/dev/null
@@ -94,7 +94,6 @@ emit() { printf '    %s: "%s"\n' "$1" "$(env_get "$2")"; }
   emit councilRedisAccountIntegrityKey COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY
   emit councilManagementToken COUNCIL_MANAGEMENT_TOKEN
   emit monitorInternalToken MONITOR_INTERNAL_TOKEN
-  emit monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN
   emit monitorDashboardUser MONITOR_DASHBOARD_USER
   emit monitorDashboardPassword MONITOR_DASHBOARD_PASSWORD
   emit signupAdminUser NOMOS_SIGNUP_ADMIN_USER
@@ -275,7 +274,7 @@ ${C_G}${C_B}Nomos dev stack is up and verified.${C_0}
 
 Add to /etc/hosts:  127.0.0.1 mcp.nomos.local monitor.nomos.local signup.nomos.local
 
-  council /mcp : http://mcp.nomos.local/mcp     Bearer: $(env_get MONITOR_MCP_PROXY_TOKEN)
+  council /mcp : http://mcp.nomos.local/mcp     Bearer: individual agent token
   monitor      : http://monitor.nomos.local/    $(env_get MONITOR_DASHBOARD_USER) / $(env_get MONITOR_DASHBOARD_PASSWORD)
   agent-signup : https://signup.nomos.local/    $(env_get NOMOS_SIGNUP_ADMIN_USER) / $(env_get NOMOS_SIGNUP_ADMIN_PASSWORD)
                  council-create login:          $(env_get NOMOS_SIGNUP_COUNCIL_ADMIN_USER) / $(env_get NOMOS_SIGNUP_COUNCIL_ADMIN_PASSWORD)

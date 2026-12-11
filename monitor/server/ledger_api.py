@@ -15,12 +15,11 @@ import asyncio
 import json
 import logging
 import os
-from contextlib import AsyncExitStack
 from typing import Any
 
 import httpx
 from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
+from mcp.client.streamable_http import streamablehttp_client
 
 from monitor.server.ledger import (
     DEFAULT_PAGE_LIMIT,
@@ -51,24 +50,18 @@ async def _call_tool(
     """Read via the Council Service's MCP transport or the reader bridge."""
     agent_token = os.environ.get("MONITOR_LEDGER_AGENT_TOKEN", "")
     if agent_token:
-        async with asyncio.timeout(10), AsyncExitStack() as stack:
-            arguments = dict(payload)
-            if os.environ.get("COUNCIL_MCP_AUTH_MODE", "proxy") == "agent":
-                tls = ClientTLSConfig.from_env("MONITOR_UPSTREAM")
-                client = await stack.enter_async_context(
-                    httpx.AsyncClient(
-                        headers={"Authorization": f"Bearer {agent_token}"},
-                        **tls.httpx_kwargs(),
-                    )
-                )
-            else:
-                arguments["auth_token"] = agent_token
-            streams = await stack.enter_async_context(
-                streamable_http_client(f"{api_url.rstrip('/')}/mcp", http_client=client)
-            )
-            session = await stack.enter_async_context(ClientSession(streams[0], streams[1]))
+        tls = ClientTLSConfig.from_env("MONITOR_UPSTREAM")
+        async with (
+            asyncio.timeout(10),
+            streamablehttp_client(
+                f"{api_url.rstrip('/')}/mcp",
+                headers={"Authorization": f"Bearer {agent_token}"},
+                httpx_client_factory=tls.mcp_http_client_factory(),
+            ) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
             await session.initialize()
-            reply = await session.call_tool(tool, arguments=arguments)
+            reply = await session.call_tool(tool, arguments=payload)
         if reply.isError or not reply.content or reply.content[0].type != "text":
             raise ValueError("Council ledger call failed")
         body = reply.content[0].text

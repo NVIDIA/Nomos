@@ -21,7 +21,6 @@ import shlex
 import sys
 import urllib.error
 import urllib.request
-from contextlib import AsyncExitStack
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from mcp import ClientSession
@@ -60,7 +59,7 @@ def load_config() -> dict[str, str]:
             + "\n  LADDER_EXEC_URL  the executor base URL"
             + "\n  NOMOS_AGENT_ID / NOMOS_AUTH_TOKEN  from deploy/.env"
             + "\n  NOMOS_LEDGER_READ_TOKEN  a dedicated account with ledger:read"
-            + "\n  optional: COUNCIL_MCP_AUTH_MODE, LADDER_PROXY_TOKEN, LADDER_WORKSPACE, LADDER_COUNCIL_ID"
+            + "\n  optional: LADDER_WORKSPACE, LADDER_COUNCIL_ID"
         )
     workspace = os.environ.get("LADDER_WORKSPACE", "/workspace")
     if not WORKSPACE_RE.fullmatch(workspace):
@@ -86,8 +85,6 @@ def load_config() -> dict[str, str]:
         "agent_id": os.environ["NOMOS_AGENT_ID"],
         "auth_token": os.environ["NOMOS_AUTH_TOKEN"],
         "ledger_read_token": os.environ["NOMOS_LEDGER_READ_TOKEN"],
-        "proxy_token": os.environ.get("LADDER_PROXY_TOKEN", ""),
-        "mcp_auth_mode": os.environ.get("COUNCIL_MCP_AUTH_MODE", "proxy"),
         "workspace": workspace,
         "council_id": os.environ.get("LADDER_COUNCIL_ID", "council-prod"),
     }
@@ -144,9 +141,7 @@ async def call(session: ClientSession, tool: str, args: dict) -> dict:
 
 
 async def run_ladder(cfg: dict[str, str]) -> int:
-    agent_bearer = cfg["mcp_auth_mode"] == "agent"
-    bearer = cfg["auth_token"] if agent_bearer else cfg["proxy_token"]
-    headers = {"Authorization": f"Bearer {bearer}"} if bearer else None
+    headers = {"Authorization": f"Bearer {cfg['auth_token']}"}
     workspace = cfg["workspace"]
     client_factory = ClientTLSConfig().mcp_http_client_factory()
     async with _http_client(
@@ -168,7 +163,6 @@ async def run_ladder(cfg: dict[str, str]) -> int:
                 session,
                 "council_authorize",
                 {
-                    **({} if agent_bearer else {"auth_token": cfg["auth_token"]}),
                     "agent_id": cfg["agent_id"],
                     "command": command,
                     "working_directory": workspace,
@@ -235,24 +229,21 @@ async def run_ladder(cfg: dict[str, str]) -> int:
             # L8 — walk the hash chain. council_ledger_page returns entries
             # newest-first with previous_hash/content_hash, so each entry must name
             # its predecessor, and the page must actually start at the head.
-            async with AsyncExitStack() as stack:
-                ledger_session = session
-                ledger_args = {"council_id": cfg["council_id"], "limit": 200}
-                if agent_bearer:
-                    ledger_headers = {"Authorization": f"Bearer {cfg['ledger_read_token']}"}
-                    read, write, _ = await stack.enter_async_context(
-                        _http_client(
-                            cfg["mcp_url"],
-                            headers=ledger_headers,
-                            timeout=300,
-                            httpx_client_factory=client_factory,
-                        )
-                    )
-                    ledger_session = await stack.enter_async_context(ClientSession(read, write))
-                    await ledger_session.initialize()
-                else:
-                    ledger_args["auth_token"] = cfg["ledger_read_token"]
-                led = await call(ledger_session, "council_ledger_page", ledger_args)
+            async with (
+                _http_client(
+                    cfg["mcp_url"],
+                    headers={"Authorization": f"Bearer {cfg['ledger_read_token']}"},
+                    timeout=300,
+                    httpx_client_factory=client_factory,
+                ) as (read, write, _),
+                ClientSession(read, write) as ledger_session,
+            ):
+                await ledger_session.initialize()
+                led = await call(
+                    ledger_session,
+                    "council_ledger_page",
+                    {"council_id": cfg["council_id"], "limit": 200},
+                )
             entries = led.get("entries", [])
             if not entries:
                 record("L8 ledger chain valid", False, f"no entries returned: {str(led)[:200]}")

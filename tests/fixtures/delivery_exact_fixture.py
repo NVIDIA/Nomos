@@ -10,6 +10,7 @@ import logging
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx
 import uvloop
@@ -25,7 +26,7 @@ from nat.runtime.loader import PluginTypes, discover_and_register_plugins
 from pydantic import BaseModel
 
 from nomos.nat.delivery_trace import current_trace
-from nomos.nat.functions import CouncilService
+from nomos.nat.functions import AuthorizeOutput, CouncilService
 from nomos.nat.stateless_worker import StatelessMCPWorker
 
 logging.disable(logging.CRITICAL)
@@ -49,7 +50,7 @@ async def registered(config, builder):
         seen.append(trace.http_id)
 
         async def fake_authorize(*args):
-            return SimpleNamespace(
+            return AuthorizeOutput(
                 status="approved", decision_id="intent-fixture", writ_id="writ-fixture"
             )
 
@@ -67,8 +68,6 @@ async def registered(config, builder):
 
 
 async def startup_failures():
-    from unittest.mock import patch
-
     from nomos.nat.delivery_trace import DeliverySink
     from nomos.nat.stateless_worker import MCPFrontEndPluginWorker
 
@@ -100,7 +99,10 @@ async def startup_failures():
                 raise _expected
 
         class MCP:
-            settings = SimpleNamespace(stateless_http=False)
+            settings = SimpleNamespace(stateless_http=False, streamable_http_path="/mcp")
+
+            def custom_route(self, *_args, **_kwargs):
+                return lambda handler: handler
 
             def streamable_http_app(self, _where=where, _expected=expected, _app=App):
                 if _where == "factory":
@@ -133,6 +135,22 @@ async def main():
         functions={"read_value": FixtureConfig()},
         workflow=FixtureConfig(),
     )
+
+    async def identify(token):
+        assert token == "CANARY_HEADER_SECRET"
+        return object()
+
+    async def get_registry_for_fixture(_catalog):
+        async def get():
+            return SimpleNamespace(authenticate_agent=identify)
+
+        return SimpleNamespace(get=get)
+
+    with patch("nomos.nat.registry.get_registry", get_registry_for_fixture):
+        await run_worker_fixture(config, startup_cases)
+
+
+async def run_worker_fixture(config, startup_cases):
     async with WorkflowBuilder.from_config(config=config) as builder:
         worker = StatelessMCPWorker(config)
         mcp = await worker.create_mcp_server()
@@ -153,7 +171,7 @@ async def main():
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         result = await session.call_tool("read_value", {})
-                        assert not result.isError
+                        assert not result.isError, result.content
                         assert json.loads(result.content[0].text) == {"ok": True}
 
         async with mcp.session_manager.run():

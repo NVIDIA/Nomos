@@ -55,10 +55,13 @@ async def test_grpc_proxy_client_sends_grpc_source_header(monkeypatch):
         "http://monitor:9901/mcp",
         headers={"X-Council-Source": "grpc"},
     )
-    await client.call_tool("anything", {})
+    await client.call_tool("anything", {"auth_token": "fixture-grpc-agent"})
 
     assert captured
-    assert captured[0]["headers"] == {"X-Council-Source": "grpc"}
+    assert captured[0]["headers"] == {
+        "X-Council-Source": "grpc",
+        "Authorization": "Bearer fixture-grpc-agent",
+    }
 
 
 @pytest.mark.asyncio
@@ -70,32 +73,15 @@ async def test_demo_council_client_sends_demo_source_header(monkeypatch):
     monkeypatch.setattr(council, "streamablehttp_client", _capture_streamable_client(captured))
     monkeypatch.setattr(council, "ClientSession", _FakeClientSession)
 
-    client = council.CouncilClient("http://monitor:9901/mcp")
-    await client.get_public_key()
-
-    assert captured
-    assert captured[0]["headers"] == {"X-Council-Source": "demo"}
-
-
-@pytest.mark.asyncio
-async def test_demo_council_client_authenticates_to_monitor_proxy(monkeypatch):
-    captured: list[dict] = []
-
-    import demo.server.council as council
-
-    monkeypatch.setattr(council, "streamablehttp_client", _capture_streamable_client(captured))
-    monkeypatch.setattr(council, "ClientSession", _FakeClientSession)
-
     client = council.CouncilClient(
-        "http://monitor:9901/mcp",
-        proxy_token="generated-proxy-token",  # pragma: allowlist secret
+        "http://council:9901/mcp", health_agent_token="fixture-demo-agent"
     )
     await client.get_public_key()
 
     assert captured
     assert captured[0]["headers"] == {
         "X-Council-Source": "demo",
-        "Authorization": "Bearer generated-proxy-token",  # pragma: allowlist secret
+        "Authorization": "Bearer fixture-demo-agent",
     }
 
 

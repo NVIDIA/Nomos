@@ -19,12 +19,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AGENT_ID="${AGENT_ID:-${NOMOS_AGENT_ID:-$(env_get NOMOS_AGENT_ID)}}"
 AGENT_ID="${AGENT_ID:-dev-agent}"
 AGENT_TOKEN="${AGENT_TOKEN:-$(env_get NOMOS_AUTH_TOKEN)}"
-PROXY_TOKEN="$(env_get MONITOR_MCP_PROXY_TOKEN)"
-MCP_AUTH_MODE="${COUNCIL_MCP_AUTH_MODE:-$(env_get COUNCIL_MCP_AUTH_MODE)}"
-GATEWAY_BEARER="$PROXY_TOKEN"
-if [[ "$MCP_AUTH_MODE" == agent ]]; then
-  GATEWAY_BEARER="$AGENT_TOKEN"
-fi
 
 PASS=0; FAIL=0
 pass() { ok "$1"; PASS=$((PASS + 1)); }
@@ -103,14 +97,13 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 GW = "http://nomos-council-gateway:8080/mcp"
 EXEC = "http://nomos-executor-openshell:9907/v1/writs/execute"
-TOKEN, BEARER = sys.argv[1], sys.argv[2]
-AUTH_ARGS = {} if os.environ.get("COUNCIL_MCP_AUTH_MODE") == "agent" else {"auth_token": TOKEN}
+TOKEN = sys.argv[1]
 async def main():
-    async with streamablehttp_client(GW, headers={"Authorization": "Bearer " + BEARER}) as (r, w, _):
+    async with streamablehttp_client(GW, headers={"Authorization": "Bearer " + TOKEN}) as (r, w, _):
         async with ClientSession(r, w) as s:
             await s.initialize()
             out = json.loads((await s.call_tool("council_authorize", arguments={
-                "agent_id": os.environ.get("AGENT_ID", "dev-agent"), **AUTH_ARGS,
+                "agent_id": os.environ.get("AGENT_ID", "dev-agent"),
                 "council_id": "council-prod", "command": "/bin/echo nomos-verify",
                 "working_directory": "/workspace",
                 "description": "Print a constant string to verify the execution path.",
@@ -129,7 +122,7 @@ asyncio.run(main())
 PY
   POD="$(kcn get pod -l app.kubernetes.io/component=council -o jsonpath='{.items[0].metadata.name}')"
   kcn cp /tmp/nomos_e2e.py "$POD":/tmp/nomos_e2e.py -c council >/dev/null 2>&1
-  if out="$(kcn exec "$POD" -c council -- env AGENT_ID="$AGENT_ID" python /tmp/nomos_e2e.py "$AGENT_TOKEN" "$GATEWAY_BEARER" 2>&1)"; then
+  if out="$(kcn exec "$POD" -c council -- env AGENT_ID="$AGENT_ID" python /tmp/nomos_e2e.py "$AGENT_TOKEN" 2>&1)"; then
     echo "$out" | grep -q "AUTHORIZE_OK" && pass "authorize approved + writ minted ($(echo "$out" | grep AUTHORIZE_OK))"
     echo "$out" | grep -q "EXECUTE_OK"   && pass "executed + signed evidence ($(echo "$out" | grep EXECUTE_OK))" || fail "execute/evidence failed: $(echo "$out" | tail -n1)"
   else

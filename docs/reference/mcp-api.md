@@ -16,20 +16,20 @@ see the proto for the exact list.
 The council exposes eighteen MCP tools via NVIDIA NeMo Agent Toolkit:
 authorization/status operations, explicit v1/v2 aliases for authorize and
 propose, signed-ledger reads, and first-class dynamic council management tools.
-The following client example uses the default shared gateway token. For
-a gateway configured to use per-agent tokens, see
+The client authenticates each HTTP request with its account token. See
 [Per-agent HTTP authentication](#per-agent-http-authentication).
 
 ```python
-from mcp.client.streamable_http import streamablehttp_client
-from mcp import ClientSession
+import os
 
-# Supply review_arguments with the tool's intent fields and the agent account token.
-# PROXY_TOKEN is MONITOR_MCP_PROXY_TOKEN from deploy/.env. Port 9900 is the
-# Council Gateway, which returns 401 without the Bearer header.
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+# Supply the intent fields in review_arguments.
+AUTH_TOKEN = os.environ["NOMOS_AUTH_TOKEN"]
 async with streamablehttp_client(
     "http://localhost:9900/mcp",
-    headers={"Authorization": f"Bearer {PROXY_TOKEN}"},
+    headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
     timeout=240,
     sse_read_timeout=240,  # response reads must outlast the upstream review
 ) as (r, w, _):
@@ -41,12 +41,12 @@ async with streamablehttp_client(
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
 | `council_authorize` | **Full authorization flow** — authenticate, evaluate, mint writ | common intent fields plus either `command` + `working_directory`, or structured `tool_call`; optional `certified_evidence` (earlier signed `ExecutionResult`s) and `evidence` (agent-asserted text, shown to reviewers as unverified; refused when `allow_uncertified_evidence` is off) |
-| `council_propose_intent` | Submit intent for evaluation (without minting writ) | `auth_token`, `agent_id`, `command`, `description`, `target_resource`, `justification` |
+| `council_propose_intent` | Submit intent for evaluation (without minting writ) | `agent_id`, `command`, `description`, `target_resource`, `justification` |
 | `council_v1_authorize` / `council_v1_propose_intent` | Explicit v1 aliases | Same as `council_authorize` / `council_propose_intent` |
 | `council_v2_authorize` / `council_v2_propose_intent` | Explicit multi-council tools | Same as above, with required `council_id` |
 | `council_check_status` | Check intent/workflow status | `intent_id`, optional `council_id` (pass the council the intent was submitted to; the default council is assumed otherwise) |
 | `council_get_public_key` | Get council's Ed25519 public key | optional `council_id` |
-| `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, `auth_token`, optional `council_id` |
+| `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, optional `council_id` |
 | `council_pending_approvals` | List intents awaiting approval | optional `council_id` |
 | `council_ledger_page` | Page through signed ledger entries, newest first | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
 | `council_ledger_get` | Get one signed ledger entry by sequence | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, `sequence` |
@@ -79,7 +79,6 @@ must name the `council_id`:
 
 ```json
 {
-  "auth_token": "<registered-agent-token>",
   "agent_id": "app-service",
   "council_id": "council-prod",
   "description": "Send the requested Slack message",
@@ -143,23 +142,22 @@ are refused whatever the token: manage the static catalog instead.
 
 ### Per-agent HTTP authentication
 
-The Council Gateway can require the agent's account credential on each
-Streamable HTTP request, including session initialization, notifications, and
-tool calls. It first makes a private authentication request to the Council
-Service. Only an authenticated request is proxied. The Council Service also
-validates the bearer header for direct access to its MCP endpoint and controls
-permissions for the requested tool.
+The Council Gateway verifies the account bearer on every Streamable HTTP
+request, including initialization, notifications, and tool calls. It asks
+the Council Service to check the credential over an internal route before
+forwarding. The Council Service also validates direct requests to its MCP
+endpoint and checks permissions for the selected tool and Council profile.
 
 ```http
 Authorization: Bearer <agent-account-token>
 ```
 
-In agent mode, omit `auth_token` from tool arguments that normally carry
-the agent credential. If the request includes a payload token, the Council
-Service uses the validated header identity. Any separate credential a tool
-requires, such as a `management_token` on a Council management tool, still
-belongs in that tool's arguments. The shared gateway token is accepted only
-in `proxy` mode.
+Omit the account credential from MCP tool arguments. The Council Service
+uses the header identity even if a request supplies `auth_token` in its body.
+Send any separate credential a tool requires, such as `management_token`,
+in that tool's arguments. For gRPC, use authorization metadata with the same
+bearer value. The bridge also accepts the existing per-call gRPC
+`auth_token` argument and moves it to the upstream HTTP header.
 
 ### Audit ledger access
 
@@ -171,17 +169,14 @@ grant audit access.
 
 For example, use these `tools/call` parameters to fetch the newest audit record.
 
-This example uses the tool argument for the reader credential in shared
-gateway mode. In [agent bearer mode](#per-agent-http-authentication), pass the
-same reader credential in the HTTP bearer header and omit `auth_token`.
+Use the reader account token in the [HTTP bearer header](#per-agent-http-authentication).
 
 ```json
 {
   "name": "council_ledger_page",
   "arguments": {
     "council_id": "council-prod",
-    "limit": 1,
-    "auth_token": "<monitor-agent-token>"
+    "limit": 1
   }
 }
 ```

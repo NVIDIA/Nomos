@@ -37,13 +37,11 @@ class CouncilClient:
     bake an identity into its constructor.
     """
 
-    # Sent on every MCP request so the monitor proxy can attribute demo
-    # traffic in its dashboard. Ignored by the council itself.
+    # Identify demo traffic independently of the account performing the request.
     _SOURCE_HEADERS: ClassVar[dict[str, str]] = {"X-Council-Source": "demo"}
 
-    def __init__(self, council_url: str, proxy_token: str = "", *, health_agent_token: str = ""):
+    def __init__(self, council_url: str, *, health_agent_token: str = ""):
         self.council_url = council_url
-        self.agent_bearer = os.environ.get("COUNCIL_MCP_AUTH_MODE", "proxy") == "agent"
         self.health_agent_token = health_agent_token
         self.tls = ClientTLSConfig.from_env("NOMOS_COUNCIL")
         require_secure_url(
@@ -52,18 +50,13 @@ class CouncilClient:
             label="NOMOS_COUNCIL_URL",
             strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
         )
-        self.headers = dict(self._SOURCE_HEADERS)
-        if proxy_token and not self.agent_bearer:
-            self.headers["Authorization"] = f"Bearer {proxy_token}"
 
     @asynccontextmanager
-    async def session(self, agent_token: str = ""):
+    async def session(self, agent_token: str):
         """Yield an initialized MCP ClientSession against the council."""
-        headers = (
-            {**self.headers, "Authorization": f"Bearer {agent_token}"}
-            if agent_token
-            else self.headers
-        )
+        if not agent_token:
+            raise ValueError("Provide an agent account token for Council MCP calls")
+        headers = {**self._SOURCE_HEADERS, "Authorization": f"Bearer {agent_token}"}
         async with streamablehttp_client(
             self.council_url,
             headers=headers,
@@ -82,36 +75,34 @@ class CouncilClient:
     ) -> dict[str, Any]:
         """Submit an intent to `council_authorize` and return the parsed result."""
         args = {
-            "auth_token": auth_token,
-            "agent_id": agent_id,
             **intent,
+            "agent_id": agent_id,
         }
-        result = await self._call_tool("council_authorize", args)
+        result = await self._call_tool("council_authorize", args, agent_token=auth_token)
         return _parse_tool_text(result)
 
     async def check_writ_status(
         self, agent_id: str, auth_token: str, writ_id: str
     ) -> dict[str, Any]:
         """Call `council_check_writ_status` and return the parsed result."""
-        args = {
-            "auth_token": auth_token,
-            "writ_id": writ_id,
-        }
-        result = await self._call_tool("council_check_writ_status", args)
+        result = await self._call_tool(
+            "council_check_writ_status", {"writ_id": writ_id}, agent_token=auth_token
+        )
         return _parse_tool_text(result)
 
     async def get_public_key(self) -> dict[str, Any]:
         """Call `council_get_public_key` — used to confirm the link is live."""
-        args = {"auth_token": self.health_agent_token} if self.agent_bearer else {}
-        result = await self._call_tool("council_get_public_key", args)
+        result = await self._call_tool(
+            "council_get_public_key", {}, agent_token=self.health_agent_token
+        )
         return _parse_tool_text(result)
 
-    async def _call_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+    async def _call_tool(
+        self, tool_name: str, arguments: dict[str, Any], *, agent_token: str
+    ) -> Any:
         try:
-            payload = dict(arguments)
-            agent_token = payload.pop("auth_token", "") if self.agent_bearer else ""
             async with self.session(agent_token) as session:
-                return await session.call_tool(tool_name, arguments=payload)
+                return await session.call_tool(tool_name, arguments=arguments)
         except Exception as exc:
             detail = _summarize_exception(exc)
             logger.exception("MCP tool call failed: %s: %s", tool_name, detail)

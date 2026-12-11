@@ -32,6 +32,14 @@ def live_stub():
         channel.close()
 
 
+@pytest.fixture
+def agent_metadata():
+    token = os.environ.get("NOMOS_AUTH_TOKEN")
+    if not token:
+        pytest.skip("set NOMOS_AUTH_TOKEN to run authenticated gRPC tool calls")
+    return (("authorization", f"Bearer {token}"),)
+
+
 def test_live_grpc_health(live_stub):
     result = live_stub.Health(council_pb2.HealthRequest(), timeout=10)
 
@@ -40,8 +48,10 @@ def test_live_grpc_health(live_stub):
     assert result.error == ""
 
 
-def test_live_grpc_get_public_key(live_stub):
-    result = live_stub.GetPublicKey(council_pb2.CouncilToolRequest(), timeout=10)
+def test_live_grpc_get_public_key(live_stub, agent_metadata):
+    result = live_stub.GetPublicKey(
+        council_pb2.CouncilToolRequest(), timeout=10, metadata=agent_metadata
+    )
     payload = json.loads(result.raw_json)
 
     assert result.tool_name == "council_get_public_key"
@@ -49,10 +59,11 @@ def test_live_grpc_get_public_key(live_stub):
     assert len(payload["fingerprint"]) == 64
 
 
-def test_live_grpc_generic_call_tool_get_public_key(live_stub):
+def test_live_grpc_generic_call_tool_get_public_key(live_stub, agent_metadata):
     result = live_stub.CallTool(
         council_pb2.CallToolRequest(tool_name="council_get_public_key"),
         timeout=10,
+        metadata=agent_metadata,
     )
 
     assert result.tool_name == "council_get_public_key"

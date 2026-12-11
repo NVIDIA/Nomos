@@ -58,8 +58,7 @@ idempotent and reuse `deploy/.env`. Add `-y` to skip all prompts (the LLM key mu
 2. **LLM key (required)** — prompts for `NVIDIA_API_KEY`; the council
    validates these NIM backends at boot. Stored in `deploy/.env`.
 3. **Dev secrets** — auto-generates and persists every secret (redis password, account
-   integrity key, dashboard/signup passwords, Postgres password, Vault dev root token, MCP
-   proxy token, …) to the gitignored `deploy/.env` (`0600`). Idempotent: existing values are
+   integrity key, dashboard/signup passwords, Postgres password, and Vault dev root token) to the gitignored `deploy/.env` (`0600`). Idempotent: existing values are
    reused. `--regenerate-secrets` rotates them.
 4. **Backends** — starts `postgres` + `vault`, then **bootstraps Vault** (transit engine,
    `nomos-council` / `nomos-executor` ed25519 keys, an `nomos-signer` AppRole) and writes the
@@ -73,7 +72,7 @@ On success it prints the published URLs + credentials (also in `deploy/.env`):
 
 | Service | URL | Auth |
 |---------|-----|------|
-| council `/mcp` (gateway) | `http://localhost:9900/mcp` | `Authorization: Bearer <MONITOR_MCP_PROXY_TOKEN>` |
+| council `/mcp` (gateway) | `http://localhost:9900/mcp` | `Authorization: Bearer <NOMOS_AUTH_TOKEN>` |
 | monitor dashboard | `http://localhost:9901/` | `MONITOR_DASHBOARD_USER` / `…_PASSWORD` |
 | agent-signup console | `https://localhost:9905/` | `NOMOS_SIGNUP_ADMIN_USER` / `…_PASSWORD` |
 | demo UI | `https://localhost:8000/` | — |
@@ -132,7 +131,7 @@ steps for Kind, see
   dev Vault is `server -dev` (in-memory) — its keys are **ephemeral**, so `compose-down.sh`
   clears the Postgres volume too, keeping the pair consistent.
 - **Gateway** — `council-gateway` (nginx, `nginx/council-gateway.conf.template`) is the
-  token-gated `/mcp` entrypoint: `Bearer <MONITOR_MCP_PROXY_TOKEN>` → council, anything else →
+  token-gated `/mcp` entrypoint: `Bearer <NOMOS_AUTH_TOKEN>` → council, anything else →
   `401`. The monitor remains the internal proxy + dashboard and reads the ledger via the council
   API (`MONITOR_LEDGER_SOURCE=api`).
 - **agent-signup** runs the service-mode (Postgres) console. If the service is not

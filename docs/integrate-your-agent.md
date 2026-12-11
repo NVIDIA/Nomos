@@ -20,8 +20,7 @@ never runs the action itself; your adapter carries the decision between services
 | Value | Used for |
 |---|---|
 | `NOMOS_COUNCIL_URL` | MCP endpoint, for example `http://127.0.0.1:9900/mcp` on a local stack |
-| `MONITOR_MCP_PROXY_TOKEN` | Shared HTTP bearer credential in the default `proxy` mode |
-| `NOMOS_AGENT_ID`, `NOMOS_AUTH_TOKEN` | The agent's ID and account token. In `proxy` mode, send the account token in review tool arguments. In `agent` mode, send it in the HTTP bearer header |
+| `NOMOS_AGENT_ID`, `NOMOS_AUTH_TOKEN` | The agent's ID and account token. Send the token in the HTTP bearer header |
 | `NOMOS_COUNCIL_ID` | The council to petition (the shipped default is `council-prod`) |
 | `NOMOS_EXECUTOR_URL` | The executor that will run approved commands, for example `http://127.0.0.1:9907` |
 
@@ -30,8 +29,7 @@ the council. On a local stack the operator creates one with
 `./scripts/agent_accounts.sh create my-agent --role readonly --council council-prod`
 (Compose) or `deploy/kubernetes/scripts/kind-register-agent.sh my-agent council-prod`
 (Kind); see [Getting started](getting-started.md#5-manage-agent-accounts).
-Ask the operator which mode the endpoint uses. For `agent` mode, set
-`COUNCIL_MCP_AUTH_MODE=agent` before running the example below. See
+See
 [how the Council Gateway verifies agent tokens](reference/mcp-api.md#per-agent-http-authentication).
 
 ## The five steps
@@ -76,7 +74,6 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
-AGENT_BEARER = os.environ.get("COUNCIL_MCP_AUTH_MODE") == "agent"
 
 async def nomos_action_adapter(session, action, receipts=()):  # 1. Intercept
     arguments = {
@@ -85,8 +82,6 @@ async def nomos_action_adapter(session, action, receipts=()):  # 1. Intercept
         "council_id": os.environ["NOMOS_COUNCIL_ID"],
         "certified_evidence": list(receipts),  # 5. Receipts from earlier actions
     }
-    if not AGENT_BEARER:
-        arguments["auth_token"] = os.environ["NOMOS_AUTH_TOKEN"]
     reply = await session.call_tool("council_authorize", arguments=arguments)  # 2. Authorize
     if reply.isError:
         raise RuntimeError(reply.content)
@@ -104,7 +99,7 @@ async def nomos_action_adapter(session, action, receipts=()):  # 1. Intercept
     return result  # caller checks success and verification_stage; failures may change state
 
 async def main():
-    bearer = os.environ["NOMOS_AUTH_TOKEN" if AGENT_BEARER else "MONITOR_MCP_PROXY_TOKEN"]
+    bearer = os.environ["NOMOS_AUTH_TOKEN"]
     async with streamablehttp_client(
         os.environ["NOMOS_COUNCIL_URL"],
         headers={"Authorization": f"Bearer {bearer}"},
@@ -138,7 +133,7 @@ asyncio.run(main())
 over MCP exposes the review tools, not execution. Give the agent one command it
 may run, a wrapper script that performs steps 2 to 4, and deny direct shell
 access in the IDE's settings. The wrapper lives in your project, not in Nomos,
-and needs both credentials (proxy token and agent token) and the executor URL.
+and needs the agent account token and the executor URL.
 The IDE's allowlist must match the whole
 invocation: allow the wrapper alone and reject anything appended to it (`|`,
 `>`, `&&`, `;`), or configure the IDE to call the wrapper without a shell.

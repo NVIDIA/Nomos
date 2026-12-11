@@ -137,7 +137,6 @@ services:
       - NVIDIA_API_KEY=${NVIDIA_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       # Redis is accessible via the Docker network hostname
-      - COUNCIL_MCP_AUTH_MODE=${COUNCIL_MCP_AUTH_MODE:-proxy}
       - COUNCIL_REDIS_HOST=redis
       - COUNCIL_REDIS_PORT=6379
       - COUNCIL_REDIS_PASSWORD=${REDIS_PASSWORD:-nomos-dev}
@@ -209,14 +208,11 @@ services:
     ports:
       - "${COUNCIL_GATEWAY_PORT:-9900}:8080"
     environment:
-      MCP_PROXY_TOKEN: ${MONITOR_MCP_PROXY_TOKEN:-}
       MCP_UPSTREAM: http://council:9901
       MCP_LISTEN_OPTIONS: ""
-      MCP_AUTH_MODE: ${COUNCIL_MCP_AUTH_MODE:-proxy}
-      NGINX_ENVSUBST_FILTER: "MCP_PROXY_TOKEN|MCP_UPSTREAM|MCP_LISTEN_OPTIONS|MCP_AUTH_MODE"
+      NGINX_ENVSUBST_FILTER: "MCP_UPSTREAM|MCP_LISTEN_OPTIONS"
     volumes:
       - ./nginx/council-gateway.conf.template:/etc/nginx/templates/default.conf.template:ro
-      - ./nginx/gateway-auth:/etc/nginx/gateway-auth:ro
     networks:
       - nomos-net
     healthcheck:
@@ -240,7 +236,6 @@ services:
       - "${MONITOR_PORT:-9901}:9901"
     environment:
       - NOMOS_DEPLOY_PROFILE=${NOMOS_DEPLOY_PROFILE:-dev}
-      - COUNCIL_MCP_AUTH_MODE=${COUNCIL_MCP_AUTH_MODE:-proxy}
       - MONITOR_UPSTREAM=http://council:9901/mcp
       - MONITOR_UPSTREAM_HEALTH=http://council:9901/debug/tools/list
       - MONITOR_INTERNAL_TOKEN=${MONITOR_INTERNAL_TOKEN:-nomos-dev-telemetry}
@@ -277,8 +272,6 @@ services:
       - "${COUNCIL_GRPC_BIND_ADDR:-0.0.0.0}:${COUNCIL_GRPC_PORT:-9904}:9904"
     environment:
       - COUNCIL_MCP_URL=http://council-gateway:8080/mcp
-      - COUNCIL_MCP_AUTH_MODE=${COUNCIL_MCP_AUTH_MODE:-proxy}
-      - COUNCIL_MCP_PROXY_TOKEN=${MONITOR_MCP_PROXY_TOKEN:-}
       - COUNCIL_GRPC_HOST=0.0.0.0
       - COUNCIL_GRPC_PORT=9904
     entrypoint: ["python", "-m", "nomos.grpc.server"]
@@ -346,8 +339,6 @@ services:
       - "${DEMO_PORT:-8000}:8000"
     environment:
       - NOMOS_COUNCIL_URL=http://council-gateway:8080/mcp
-      - COUNCIL_MCP_AUTH_MODE=${COUNCIL_MCP_AUTH_MODE:-proxy}
-      - MONITOR_MCP_PROXY_TOKEN=${MONITOR_MCP_PROXY_TOKEN:-}
       - NOMOS_EXECUTOR_URL=${NOMOS_EXECUTOR_URL:-http://executor-openshell:9906}
       - NOMOS_WORKSPACE=/workspace
       - DEMO_AUTH_USER=${DEMO_AUTH_USER:-demo}

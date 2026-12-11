@@ -70,13 +70,12 @@ async def test_serve_rejects_unknown_deployment_profile_before_transport_setup(
 
 
 @pytest.mark.asyncio
-async def test_serve_rejects_proxy_token_over_http_before_client_or_server_setup(
+async def test_serve_rejects_plaintext_before_client_or_server_setup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A strict profile must refuse plaintext before the token can be sent."""
     _isolate_transport_env(monkeypatch)
     monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
-    monkeypatch.setenv("COUNCIL_MCP_PROXY_TOKEN", "proxy-token")  # pragma: allowlist secret
 
     def unexpected_setup(*args, **kwargs):
         raise AssertionError("transport allocated before credential URL validation")
@@ -89,51 +88,9 @@ async def test_serve_rejects_proxy_token_over_http_before_client_or_server_setup
 
 
 @pytest.mark.asyncio
-async def test_serve_warns_but_starts_for_development_plaintext_proxy_token(
+async def test_serve_configures_https_without_a_service_bearer(
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The stock chart and Compose stack render http:// plus a proxy token.
-
-    Refusing to start there left the gRPC proxy in CrashLoopBackOff on the
-    default deployment path, so the development profile warns instead.
-    """
-    _isolate_transport_env(monkeypatch)
-    started: dict[str, object] = {}
-
-    class FakeServer:
-        def add_insecure_port(self, target):
-            started["bind_target"] = target
-            return 9902
-
-        async def start(self):
-            started["started"] = True
-
-        async def wait_for_termination(self):
-            return None
-
-    def fake_client(mcp_url, *, headers, tls, agent_bearer=False):
-        started["headers"] = headers
-        return RecordingMCPClient()
-
-    monkeypatch.setenv("COUNCIL_MCP_PROXY_TOKEN", "proxy-token")  # pragma: allowlist secret
-    monkeypatch.setattr("nomos.grpc.server.grpc.aio.server", FakeServer)
-    monkeypatch.setattr("nomos.grpc.server.StreamableHttpMCPClient", fake_client)
-    monkeypatch.setattr(
-        "nomos.grpc.server.council_pb2_grpc.add_CouncilProxyServicer_to_server",
-        lambda servicer, server: None,
-    )
-
-    with caplog.at_level("WARNING", logger="nomos.grpc.server"):
-        await serve(mcp_url="http://council:9901/mcp", host="127.0.0.1", port=9902)
-
-    assert started["started"] is True
-    assert started["headers"]["Authorization"] == "Bearer proxy-token"
-    assert any("cleartext" in record.message for record in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_serve_allows_proxy_token_over_https(monkeypatch: pytest.MonkeyPatch) -> None:
     _isolate_transport_env(monkeypatch)
     captured: dict[str, object] = {}
 
@@ -148,14 +105,12 @@ async def test_serve_allows_proxy_token_over_https(monkeypatch: pytest.MonkeyPat
         async def wait_for_termination(self):
             captured["terminated"] = True
 
-    def fake_client(mcp_url, *, headers, tls, agent_bearer=False):
+    def fake_client(mcp_url, *, headers, tls):
         captured["mcp_url"] = mcp_url
-        assert not agent_bearer
         captured["headers"] = headers
         captured["tls"] = tls
         return RecordingMCPClient()
 
-    monkeypatch.setenv("COUNCIL_MCP_PROXY_TOKEN", "proxy-token")  # pragma: allowlist secret
     monkeypatch.setattr("nomos.grpc.server.grpc.aio.server", FakeServer)
     monkeypatch.setattr("nomos.grpc.server.StreamableHttpMCPClient", fake_client)
     monkeypatch.setattr(
@@ -168,7 +123,6 @@ async def test_serve_allows_proxy_token_over_https(monkeypatch: pytest.MonkeyPat
     assert captured["mcp_url"] == "https://council:9901/mcp"
     assert captured["headers"] == {
         "X-Council-Source": "grpc",
-        "Authorization": "Bearer proxy-token",  # pragma: allowlist secret
     }
     assert captured["bind_target"] == "127.0.0.1:9902"
     assert captured["started"] is True
@@ -324,6 +278,17 @@ async def test_generic_call_tool_forwards_allowlisted_council_tool(mcp_client):
 
     assert mcp_client.calls == [("council_check_writ_status", arguments)]
     assert response.tool_name == "council_check_writ_status"
+
+
+@pytest.mark.asyncio
+async def test_grpc_bearer_metadata_takes_precedence_over_the_body_token(mcp_client):
+    async with grpc_proxy_stub(mcp_client) as stub:
+        await stub.GetPublicKey(
+            council_pb2.CouncilToolRequest(raw_json='{"auth_token": "body-account"}'),
+            metadata=(("authorization", "Bearer header-account"),),
+        )
+
+    assert mcp_client.calls == [("council_get_public_key", {"auth_token": "header-account"})]
 
 
 @pytest.mark.asyncio
