@@ -327,15 +327,19 @@ kubectl -n nomos create secret generic nomos-secrets --dry-run=client -o yaml \
       <div class="section-head"><h2 style="font-size:16px">Helm install</h2><span class="lab">single command</span></div>
 <pre class="code"><button class="copy" data-copy>copy</button>helm upgrade --install nomos deploy/kubernetes/nomos \
   --namespace nomos \
+  -f /absolute/path/mtls-values.yaml \
   --set <span class="var">secrets.create</span>=<span class="str">false</span> \
   --set <span class="var">secrets.existingSecret</span>=<span class="str">nomos-secrets</span> \
   --set <span class="var">deploymentProfile</span>=<span class="str">alpha</span> \
+  --set <span class="var">councilGateway.enabled</span>=<span class="str">true</span> \
   --set <span class="var">networkPolicy.enabled</span>=<span class="str">true</span></pre>
       <div class="card" style="margin-top:14px">
         <h3 style="font-size:14px">What each flag does</h3>
         <ul>
+          <li><strong>mtls-values.yaml</strong> supplies your workload TLS settings and Secret references. Follow the <a href="../mtls.md#kubernetes-and-private-pki">Helm mTLS guide</a> to prepare it for the <code>alpha</code> profile.</li>
           <li><strong>secrets.create=false</strong> — chart reads the pre-created Secret instead of building one from values (which would persist in Helm history).</li>
           <li><strong>deploymentProfile=alpha</strong> — every service runs a preflight; refuses to start if any required secret is unset or matches a known dev default.</li>
+          <li><strong>councilGateway.enabled=true</strong> enables the MCP entry point. Route external <code>/mcp</code> traffic to the gateway Service.</li>
           <li><strong>networkPolicy.enabled=true</strong> — applies the bundled NetworkPolicies. Only effective on a CNI that enforces them (kindnet does not; Calico/Cilium do).</li>
         </ul>
       </div>
@@ -414,7 +418,7 @@ code_review:
     <div class="card">
       <h3>gRPC</h3>
       <p>The gRPC service exposes the same MCP tools as a binary protocol on port 9904. Use this for high-rate IDE/CI clients that don't want JSON-RPC overhead.</p>
-      <p style="margin-top:10px">The gRPC bridge uses the Council Gateway for plaintext transport and the Council Service endpoint in mTLS deployments.</p>
+      <p style="margin-top:10px">The gRPC bridge uses the Council Gateway when it is enabled with plaintext transport. With mTLS, the bridge connects directly to the Council Service's mTLS endpoint.</p>
     </div>
     <div class="card">
       <h3>Same-cluster</h3>

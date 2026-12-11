@@ -219,7 +219,7 @@ For a Compose mTLS deployment, `deploy_stack.sh` prints loopback endpoints becau
 the generated certificates cover `127.0.0.1` but not a detected public host.
 For remote clients, provide certificates with the remote hostname or IP in
 their SANs and use URLs with that same host. Set
-`NOMOS_SIGNUP_COUNCIL_ENDPOINT` to the verified remote Monitor URL when
+`NOMOS_SIGNUP_COUNCIL_ENDPOINT` to the verified remote Council Gateway MCP URL when
 advertising that endpoint through the signup UI.
 
 The overlay is an executable example, not production PKI. It turns Redis and

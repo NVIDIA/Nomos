@@ -109,7 +109,7 @@ async def main():
         os.environ["NOMOS_COUNCIL_URL"],
         headers={"Authorization": f"Bearer {bearer}"},
         timeout=240,
-        sse_read_timeout=240,  # response reads must outlast the monitor proxy
+        sse_read_timeout=240,  # allow time for the Council Service to complete the review
     ) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()

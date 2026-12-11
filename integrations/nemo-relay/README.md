@@ -255,11 +255,11 @@ council_public_key_hex = { file = "/run/secrets/nomos/council_public_key" }
 
 This worker guards all routed application tools. After Council approval, the framework runs its own
 handler. To keep signed evidence, also supply a registered `signing_key`. Deployments that require a
-shared gateway token supply `connection.proxy_token`. If the gateway uses
+shared Council Gateway bearer token supply `connection.proxy_token`. If the gateway uses
 per-agent authentication, set `connection.auth_token_in_header = true` and
 omit `connection.proxy_token`. See the [connection example](docs/architecture/01-deployment-and-configuration.md#connect-to-a-council-gateway-that-requires-an-agent-bearer-token).
-To run a tool on the trusted Executor, configure
-its `tools.<name>` route, `connection.executor_url`, and the corresponding `trust.executors` key.
+To run a tool on the trusted Executor, configure its `tools.<name>` route,
+`connection.executor_url`, and the corresponding `trust.executors` key.
 
 ### Choose a harness
 

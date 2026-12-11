@@ -341,7 +341,7 @@ arguments.council_id: customer-git</pre>
       <div class="summary-strip">
         <article class="summary-card">
           <h3>One endpoint</h3>
-          <p>Clients keep using the same hosted MCP URL, usually through the monitor proxy.</p>
+          <p>Clients keep using the same MCP URL through the Council Gateway.</p>
         </article>
         <article class="summary-card">
           <h3>Many profiles</h3>
@@ -365,7 +365,7 @@ arguments.council_id: customer-git</pre>
         <div class="arch-arrow">→</div>
         <div class="arch-node">
           <h3>Same MCP URL</h3>
-          <p>The monitor forwards to the internal council server. No per-council port exists.</p>
+          <p>The Council Gateway forwards to the Council Service, which selects the Council profile from the request.</p>
         </div>
         <div class="arch-arrow">→</div>
         <div class="arch-node">
@@ -439,7 +439,7 @@ arguments.council_id: customer-git</pre>
         <article class="flow-item">
           <div>
             <h3>Client calls the shared MCP endpoint</h3>
-            <p>The endpoint is independent of council selection. A hosted deployment can expose one monitor URL for every council.</p>
+            <p>A hosted deployment can expose one Council Gateway URL for multiple Council profiles.</p>
           </div>
         </article>
         <article class="flow-item">

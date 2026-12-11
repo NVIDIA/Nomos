@@ -48,8 +48,8 @@ async with streamablehttp_client(
 | `council_get_public_key` | Get council's Ed25519 public key | optional `council_id` |
 | `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, `auth_token`, optional `council_id` |
 | `council_pending_approvals` | List intents awaiting approval | optional `council_id` |
-| `council_ledger_page` | Page through signed ledger entries, newest first | `auth_token`, `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
-| `council_ledger_get` | Get one signed ledger entry by sequence | `auth_token`, `council_id`, `sequence` |
+| `council_ledger_page` | Page through signed ledger entries, newest first | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
+| `council_ledger_get` | Get one signed ledger entry by sequence | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, `sequence` |
 | `council_list_councils` | List configured dynamic council profiles | optional `management_token` |
 | `council_show_council` | Describe one council profile | `council_id`, optional `management_token` |
 | `council_create_council` | Create a generated profile from a server-side template | `management_token`, `council_id`, optional `template` (default `strict-production`), `enabled` (default `false`) |
@@ -164,9 +164,12 @@ in `proxy` mode.
 ### Audit ledger access
 
 The Council Service requires an authenticated account with an explicit
-`ledger:read` grant and membership in the requested Council. The check applies
-to both ledger tools, including direct calls from inside the deployment.
-A worker's review permissions do not grant audit access.
+`ledger:read` grant and access to the requested Council. Omit `council_id`
+to use the default Council. Both ledger tools check the grant, including for
+direct calls from inside the deployment. A worker's review permissions do not
+grant audit access.
+
+For example, use these `tools/call` parameters to fetch the newest audit record.
 
 This example uses the tool argument for the reader credential in shared
 gateway mode. In [agent bearer mode](#per-agent-http-authentication), pass the

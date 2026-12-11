@@ -176,7 +176,7 @@ SPDX-License-Identifier: Apache-2.0
       },
       {
         title: "Start the council tier",
-        copy: "Start Redis, OPA, the internal council MCP server, the monitor proxy, and gRPC proxy.",
+        copy: "Start Redis, OPA, the Council Service, the Council Gateway, Monitor, and the gRPC bridge.",
         command: (s) => s.mode !== "manual"
           ? "# Already handled by deploy_stack.sh\ncurl -s http://127.0.0.1:9901/healthz | python3 -m json.tool"
           : "docker compose -f deploy/docker-compose.yml \\\n  -f deploy/docker-compose.redis-sentinel.yml \\\n  up -d redis redis-1 redis-2 redis-sentinel-1 redis-sentinel-2 redis-sentinel-3 opa council monitor council-grpc\ncurl -s http://127.0.0.1:9901/healthz | python3 -m json.tool",

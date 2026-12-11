@@ -88,13 +88,12 @@ uv run ./scripts/run_test_suite.py \
   --require-deployed
 ```
 
-Then run the low-risk live council MCP tests with the generated
-`NOMOS_AGENT_ID`, `NOMOS_AUTH_TOKEN`, and `MONITOR_MCP_PROXY_TOKEN`. These are
-two separate layers. The transport layer
-is the monitor's Bearer token: send `MONITOR_MCP_PROXY_TOKEN` as
-`Authorization: Bearer <token>` on `/mcp`, and without it every call is refused
-with `401` before any council behaviour runs. Above that, each tool supplies the credentials its own schema defines in `params.arguments`: `council_authorize` and `council_propose_intent` require both `agent_id` and `auth_token`; `council_check_writ_status` takes `auth_token` only; status and public-key reads take neither; and council-management tools use `management_token`. All three are written to `deploy/.env`. The
-full checklist is in [Council MCP Validation](council-mcp-validation.md).
+Then run the low-risk live MCP tests. The default gateway mode takes
+`MONITOR_MCP_PROXY_TOKEN` in the HTTP `Authorization: Bearer` header.
+For review tools such as `council_authorize`, also send the account credential
+`NOMOS_AUTH_TOKEN` as `auth_token` in the tool arguments. Use the tool-specific
+arguments in the [MCP API reference](reference/mcp-api.md). See
+[Council MCP validation](council-mcp-validation.md) for the full checklist.
 
 ## Mental Model
 
@@ -321,8 +320,8 @@ These are evaluated by `scripts/deploy_stack.sh`.
 - `redis-sentinel-2`
 - `redis-sentinel-3`
 
-Then it starts OPA, council, monitor, gRPC proxy, signup, executor, and demo
-based on the selected flags.
+Then it starts OPA, the Council Service, the Council Gateway, Monitor, and the
+selected gRPC, signup, executor, and demo workloads.
 
 ## Kind and Helm Controls
 
@@ -343,7 +342,7 @@ based on the selected flags.
 | `KIND_PORT_FORWARD_ADDRESS` | `127.0.0.1` | Shell | Bind address for kubectl port-forward. |
 | `KIND_PORT_FORWARD_DIR` | `/tmp/nomos-kind-$KIND_CLUSTER_NAME-port-forwards` | Shell | Port-forward pid/log directory. |
 | `KIND_PORT_FORWARD_TIMEOUT_SECONDS` | `20` | Shell | Port-forward wait timeout. |
-| `KIND_PORT_FORWARD_MONITOR` | `1` | Shell | Forward monitor/MCP. |
+| `KIND_PORT_FORWARD_MONITOR` | `1` | Shell | Forward the Monitor dashboard port. MCP uses the gateway ingress. |
 | `KIND_PORT_FORWARD_GRPC` | `1` | Shell | Forward council gRPC proxy. |
 | `KIND_PORT_FORWARD_AGENT_SIGNUP` | `1` | Shell | Forward signup UI/API. |
 | `KIND_PORT_FORWARD_DEMO` | `$WITH_DEMO` (so `0`) | Shell | Forward demo UI. |
@@ -512,7 +511,9 @@ Important volumes:
 
 The Council Gateway is the NGINX entry point for MCP. The Council Service runs
 the MCP tools and evaluates requests. Monitor serves the dashboard and ledger
-views. The default Compose ports are 9900 for MCP and 9901 for Monitor.
+views. Docker Compose publishes the Council Gateway on port 9900 and Monitor
+on port 9901 by default. In Helm deployments that enable the Council Gateway,
+route external MCP traffic to its Service.
 
 ```mermaid
 flowchart LR
@@ -520,13 +521,14 @@ flowchart LR
     Gateway --> Council["Council Service"]
     Council --> Redis["Redis decision telemetry"]
     Redis --> Monitor["Monitor"]
-    Monitor --> Council
+    Monitor -->|API-backed audit reads| Council
 ```
 
-For a Compose upgrade, move MCP clients from port 9901 to 9900
-(`COUNCIL_GATEWAY_PORT`). Keep browser dashboard links pointed at 9901
-(`MONITOR_PORT`). The Council Gateway still reads the existing
-`MONITOR_MCP_PROXY_TOKEN` secret for its gateway bearer check.
+For a Compose upgrade from Monitor's former MCP proxy, move clients from port
+9901 to the Council Gateway port (`COUNCIL_GATEWAY_PORT`, default 9900). Keep
+dashboard links on the Monitor port (`MONITOR_PORT`, default 9901). The gateway
+uses the existing `MONITOR_MCP_PROXY_TOKEN` secret for its bearer check. Helm
+clients already using the Council Gateway keep their existing MCP URL.
 
 In Compose mTLS mode, the Council Gateway authenticates client certificates and
 uses its own certificate to connect to the Council Service's mTLS sidecar. For
@@ -598,8 +600,11 @@ use the default shared gateway token.
 ### Provision an audit reader
 
 Create a dedicated account in the Council Service's account store for each
-API-backed reader. Grant `ledger:read` and membership in the Council it reads.
-Browser signup and preset roles do not grant this permission.
+API-backed reader, a component that fetches audit records through the
+Council Service's MCP tools. Grant `ledger:read` and access to the Council
+whose records it needs. Browser signup and preset roles do not grant this
+permission. Monitor installations that read local ledger files keep using
+those files.
 
 ```bash
 ./scripts/agent_accounts.sh create nomos-monitor --council council-prod --permission ledger:read
@@ -607,18 +612,22 @@ Browser signup and preset roles do not grant this permission.
 
 Run the CLI with the deployment's account-store settings and save the issued
 token in a secret manager. Set `MONITOR_LEDGER_AGENT_TOKEN` for Monitor when it
-calls the Council Service directly. If using the Assurance reader bridge,
-provision a separate scoped account and set `COUNCIL_SOURCE_LEDGER_AGENT_TOKEN`
-on the bridge. Monitor's `MONITOR_LEDGER_API_TOKEN` still authenticates to the
-bridge when configured. In Helm, place each token in the corresponding Monitor
-or Assurance Secret. Provision credentials before upgrading API-backed readers
-to a Council Service that enforces the scope.
+calls the Council Service directly. The optional [Assurance reader](assurance/DEPLOYMENT.md)
+is a read-only bridge that fetches signed records for the Assurance observer.
+Give the bridge its own scoped account and set
+`COUNCIL_SOURCE_LEDGER_AGENT_TOKEN` on it. The bridge's upstream Council token
+is separate from the `SOURCE_TOKEN` that the observer uses to reach it.
+Monitor uses `MONITOR_LEDGER_API_TOKEN` when it calls a bridge configured to
+require a bearer credential. In Helm, use the exact environment variable names
+as keys in the corresponding Monitor or Assurance Secret.
 
-The reader clients require verified HTTPS to the Council Service when
-their scoped token is configured. Enable the existing
-[Compose mTLS overlay](mtls.md) or the Helm mTLS profile before adding the
-reader Secrets. The Compose mTLS overlay points Monitor and the Assurance
-reader at `https://council:9443` and supplies their CA and client certificates.
+Provision the account and a verified HTTPS connection before switching an
+API-backed reader to this Council Service. An existing plaintext deployment
+needs a protected reader-to-Council connection before API audit reads can resume.
+Use the [Compose mTLS overlay](mtls.md#development-compose-deployment) or
+configure [Helm mTLS](mtls.md#kubernetes-and-private-pki). The Compose overlay
+points Monitor and the Assurance reader at `https://council:9443` and
+supplies their CA and client certificates.
 If Monitor cannot read the ledger, its dashboard reports it as unavailable.
 If Redis was unavailable when a Council Service instance initialized, restart
 that instance after Redis recovers so it can rebuild its authenticator.
@@ -738,7 +747,7 @@ Important secret keys:
 | Account integrity key | `COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY` |
 | Council management token | `COUNCIL_MANAGEMENT_TOKEN` |
 | Monitor internal token | `MONITOR_INTERNAL_TOKEN` |
-| Monitor MCP proxy token | `MONITOR_MCP_PROXY_TOKEN` |
+| Shared Council Gateway bearer token | `MONITOR_MCP_PROXY_TOKEN` |
 | Monitor dashboard user | `MONITOR_DASHBOARD_USER` |
 | Monitor dashboard password | `MONITOR_DASHBOARD_PASSWORD` |
 | Signup admin user | `NOMOS_SIGNUP_ADMIN_USER` |
@@ -827,17 +836,18 @@ Council OPA values:
 | `council.persistence.dynamicConfig.*` | enabled, `256Mi` | Dynamic council config PVC. |
 | `council.resources` | requests 100m / 256Mi, limits 1 / 1Gi | Resource requests/limits. |
 
-### Monitor, gRPC, Signup, Demo
+### Council Gateway, Monitor, gRPC, Signup, Demo
 
 | Helm value | Default | Effect |
 |---|---:|---|
+| `councilGateway.enabled` | `false` | Render the Council Gateway. The shipped Kind values enable it. |
 | `monitor.enabled` | `true` | Render monitor. |
 | `monitor.service.port` | `9901` | Monitor service port. |
 | `councilGrpc.enabled` | `true` | Render gRPC proxy. |
 | `councilGrpc.service.port` | `9904` | gRPC service port. |
 | `agentSignup.enabled` | `true` | Render signup UI/API. |
 | `agentSignup.service.port` | `9905` | Signup service port. |
-| `agentSignup.councilEndpoint` | internal monitor URL | Signup-displayed MCP endpoint. |
+| `agentSignup.councilEndpoint` | generated in-cluster MCP URL | Uses the gateway Service when enabled and the Council Service otherwise. Set this explicitly to advertise a URL reachable by external clients. |
 | `agentSignup.allowedCouncils` | `council-prod` | Signup allowed councils. |
 | `agentSignup.defaultRole` | `developer` | Signup default role. |
 | `agentSignup.allowedRoles` | `readonly,developer` | Signup allowed roles. |
@@ -1070,7 +1080,9 @@ Compose publishes these by default when the relevant service is enabled:
 | Redis | `$NOMOS_PUBLIC_HOST:6379` | Always published by base Compose. |
 | OPA | `http://$NOMOS_PUBLIC_HOST:8181` | `WITH_OPA=1` default. |
 
-Kind uses local port-forwards instead of host-published ports:
+In Kind, MCP uses the Council Gateway ingress at `http://mcp.nomos.local/mcp`.
+See [Kind endpoints](../deploy/kubernetes/README.md#access). Other
+services can use the local port-forwards below.
 
 | Port-forward | Default local URL | Gate |
 |---|---|---|

@@ -105,7 +105,7 @@ NVIDIA_API_KEY=nvapi-... DEPLOY_TARGET=compose WITH_DEMO=1 ./scripts/deploy_stac
 ```
 
 The script keeps `deploy/.env` at mode `600`. It creates the file if needed
-and, on every run, generates any missing Redis, dashboard, monitor proxy
+and, on every run, generates any missing Redis, dashboard, shared gateway
 (`MONITOR_MCP_PROXY_TOKEN`), signup, account-integrity, telemetry,
 council-management and demo secrets. If the agent account is new, it stores
 `NOMOS_AGENT_ID` and `NOMOS_AUTH_TOKEN` in `deploy/.env`.
@@ -309,17 +309,15 @@ from mcp import ClientSession
 AUTH_TOKEN  = os.environ["NOMOS_AUTH_TOKEN"]
 PROXY_TOKEN = os.environ["MONITOR_MCP_PROXY_TOKEN"]
 AGENT_ID    = os.environ["NOMOS_AGENT_ID"]  # the account that owns AUTH_TOKEN
+MCP_URL     = os.environ.get("NOMOS_MCP_LIVE_URL", "http://127.0.0.1:9900/mcp")
 
 async def authorize_and_execute():
     # The Council Gateway checks the bearer token before forwarding to the Council Service.
     # Use the credentials exported in step 4, including the Secret-only Kind path.
     async with streamablehttp_client(
-        "http://127.0.0.1:9900/mcp",
+        MCP_URL,
         headers={"Authorization": f"Bearer {PROXY_TOKEN}"},
-        # Above the monitor proxy deadline (180s), which is above the council's
-        # retry budget (150s). The client default is 30s, so a healthy council
-        # response -- measured up to 47s -- can arrive after this call has
-        # already hung up.
+        # Allow time for configured Council reviews and model retries.
         timeout=240,
         sse_read_timeout=240,
     ) as (r, w, _):
@@ -464,16 +462,18 @@ only for local single-Redis runs that explicitly do not need failover.
 |---------|------------------|---------|
 | **redis** | Compose publishes `6379`; Kind keeps it in-cluster | Nonce store, accounts, rate limiting |
 | **opa** | Compose publishes `8181`; Kind keeps it in-cluster | Default front-door OPA policy filter |
-| **monitor** | `9901` | External MCP reverse proxy, dashboard, and metrics |
+| **council-gateway** | Compose `9900`; Kind ingress | MCP entry point for clients |
+| **monitor** | `9901` | Dashboard, review telemetry, and audit views |
 | **council** | Internal `9901` only | MCP server with LLM council members |
-| **council-grpc** | `9904` | gRPC proxy that forwards to MCP through the monitor |
+| **council-grpc** | `9904` | gRPC adapter for Council Service MCP tools |
 | **agent-signup** | `9905` | Dev-only self-service account console |
 | **demo** | `8000` | Council Chamber demo UI |
 | **executor-openshell** | `9907` | Default trusted executor; isolated OpenShell-backed sandbox |
 | **executor-default** | `9902` | Legacy restrictive Docker executor |
 | **executor-dev** | `9903` | Dev executor with extended tools and host bind mounts |
 
-Redis, OPA, council, monitor, the gRPC proxy, agent-signup, and the demo are
+Redis, OPA, the Council Service, the Council Gateway, Monitor, the gRPC proxy,
+agent-signup, and the demo are
 no-profile Compose services — a bare `docker compose up` starts all of them.
 Executors are profile-gated; choose the executor profile you want to run.
 `scripts/deploy_stack.sh` starts the no-profile services selectively, so
