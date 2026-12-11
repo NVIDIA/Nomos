@@ -578,6 +578,11 @@ existing gRPC tool arguments and puts it in the upstream HTTP header. A Relay
 worker sets `connection.auth_token_in_header = true` and omits
 `connection.proxy_token`. See [MCP per-agent HTTP authentication](reference/mcp-api.md#per-agent-http-authentication).
 
+Set `COUNCIL_MCP_AUTH_MODE=agent` for the live validation tools when testing
+against an agent-authenticated Council Service. The tools use the review
+token for authorization and open a separate MCP session with the
+`NOMOS_LEDGER_READ_TOKEN` for audit readback.
+
 ### Provision an audit reader
 
 Create a dedicated account in the Council Service's account store for each

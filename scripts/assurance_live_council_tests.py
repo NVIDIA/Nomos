@@ -50,6 +50,7 @@ class Config:
     council_key_hex: str
     executor_keys: dict[str, list[str]]
     timeout_seconds: float = 240
+    agent_bearer: bool = False
 
 
 def load_config(env_file: Path, trust_file: Path) -> Config:
@@ -62,15 +63,18 @@ def load_config(env_file: Path, trust_file: Path) -> Config:
         executor_url=values["NOMOS_EXECUTOR_URL"],
         agent_id=values["NOMOS_AGENT_ID"],
         auth_token=values["NOMOS_AUTH_TOKEN"],
-        proxy_token=values["MONITOR_MCP_PROXY_TOKEN"],
+        proxy_token=values.get("MONITOR_MCP_PROXY_TOKEN") or "",
         ledger_read_token=values.get("NOMOS_LEDGER_READ_TOKEN") or "",
         council_id=values["NOMOS_COUNCIL_ID"],
         working_directory=values.get("NOMOS_WORKING_DIRECTORY", "/workspace"),
         council_key_hex=trust["council_public_key_hex"],
         executor_keys=trust["executors"],
+        agent_bearer=values.get("COUNCIL_MCP_AUTH_MODE") == "agent",
     )
-    if not all((config.agent_id, config.auth_token, config.council_id, config.proxy_token)):
-        raise ValueError("Agent and proxy credentials are required")
+    if not all((config.agent_id, config.auth_token, config.council_id)):
+        raise ValueError("Agent credentials and Council ID are required")
+    if not config.agent_bearer and not config.proxy_token:
+        raise ValueError("A shared proxy credential is required in proxy mode")
     if not config.ledger_read_token or config.ledger_read_token == config.auth_token:
         raise ValueError("Set NOMOS_LEDGER_READ_TOKEN to a dedicated ledger reader credential")
     require_secure_url(
@@ -100,7 +104,7 @@ class Council:
     def __init__(self, config: Config, client: httpx.AsyncClient):
         self.config, self.client = config, client
 
-    async def _rpc(self, message: dict) -> dict:
+    async def _rpc(self, message: dict, bearer: str) -> dict:
         async with self.client.stream(
             "POST",
             self.config.mcp_url,
@@ -108,7 +112,7 @@ class Council:
             headers={
                 "Accept": "application/json, text/event-stream",
                 "MCP-Protocol-Version": PROTOCOL_VERSION,
-                "Authorization": f"Bearer {self.config.proxy_token}",
+                "Authorization": f"Bearer {bearer}",
             },
             timeout=self.config.timeout_seconds,
             follow_redirects=False,
@@ -130,8 +134,14 @@ class Council:
     async def call(self, tool: str, arguments: dict) -> dict:
         if tool not in {"council_propose_intent", "council_authorize", "council_ledger_page"}:
             raise ValueError("Tool is outside the live validation contract")
-        if tool == "council_ledger_page":
-            arguments = {**arguments, "auth_token": self.config.ledger_read_token}
+        reading_ledger = tool == "council_ledger_page"
+        bearer = self.config.proxy_token
+        arguments = dict(arguments)
+        if self.config.agent_bearer:
+            bearer = self.config.ledger_read_token if reading_ledger else self.config.auth_token
+            arguments.pop("auth_token", None)
+        elif reading_ledger:
+            arguments["auth_token"] = self.config.ledger_read_token
         async with asyncio.timeout(self.config.timeout_seconds):
             initialized = await self._rpc(
                 {
@@ -142,13 +152,15 @@ class Council:
                         "capabilities": {},
                         "clientInfo": {"name": "nomos-assurance-live-validation", "version": "1"},
                     },
-                }
+                },
+                bearer,
             )
             if initialized.get("protocolVersion") != PROTOCOL_VERSION:
                 raise ValueError("Unsupported MCP protocol")
-            await self._rpc({"method": "notifications/initialized"})
+            await self._rpc({"method": "notifications/initialized"}, bearer)
             result = await self._rpc(
-                {"id": 2, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+                {"id": 2, "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+                bearer,
             )
         content = result.get("content", [])
         if result.get("isError") or len(content) != 1 or content[0].get("type") != "text":

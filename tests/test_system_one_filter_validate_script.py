@@ -242,15 +242,19 @@ def _run_e2e(
     """Run the Tier 2 script against a council that answers with these payloads."""
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))  # for its sibling helper module
     e2e = _load_script("system_one_filter_e2e.py")
+    agent_bearer = e2e.os.environ.get("COUNCIL_MCP_AUTH_MODE") == "agent"
     calls: list[str] = []
 
     @contextlib.asynccontextmanager
-    async def _transport(url, headers=None):
-        yield None, None, None
+    async def _transport(url, headers=None, httpx_client_factory=None):
+        if httpx_client_factory is not None:
+            async with httpx_client_factory() as client:
+                assert not client.follow_redirects
+        yield (headers or {}).get("Authorization"), None, None
 
     class _Session:
         def __init__(self, read, write) -> None:
-            pass
+            self.authorization = read
 
         async def __aenter__(self):
             return self
@@ -263,7 +267,11 @@ def _run_e2e(
 
         async def call_tool(self, name: str, arguments: dict):
             calls.append(name)
-            if name == "council_ledger_page":
+            if agent_bearer:
+                token = "fixture-reader" if name == "council_ledger_page" else e2e.AUTH_TOKEN
+                assert self.authorization == f"Bearer {token}"
+                assert "auth_token" not in arguments
+            elif name == "council_ledger_page":
                 assert arguments["auth_token"] == "fixture-reader"
             payload = submitted if name == "council_propose_intent" else {"entries": entries}
             return SimpleNamespace(content=[SimpleNamespace(text=json.dumps(payload))])
@@ -287,9 +295,13 @@ def test_e2e_fails_without_reading_the_ledger_when_the_submission_returns_no_int
     assert calls == ["council_propose_intent"]
 
 
+@pytest.mark.parametrize("agent_bearer", [False, True])
 def test_e2e_reads_only_the_record_of_the_intent_it_submitted(
     monkeypatch: pytest.MonkeyPatch,
+    agent_bearer: bool,
 ) -> None:
+    monkeypatch.setenv("COUNCIL_MCP_AUTH_MODE", "agent" if agent_bearer else "proxy")
+    monkeypatch.setenv("NOMOS_AUTH_TOKEN", "fixture-reviewer")
     submitted = {"success": True, "intent_id": "intent-submitted", "state": "rejected"}
 
     exit_code, _ = _run_e2e(monkeypatch, submitted, [_ledger_entry("intent-earlier", 0.95)])

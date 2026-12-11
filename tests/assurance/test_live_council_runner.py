@@ -124,14 +124,24 @@ def test_receipt_must_bind_the_pinned_executor_writ_and_output(fixture, tamper):
 
 
 @pytest.mark.asyncio
-async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_redacted(fixture):
+@pytest.mark.parametrize("agent_bearer", [False, True])
+async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_redacted(
+    fixture, agent_bearer
+):
     config, council, _ = fixture
+    config.agent_bearer = agent_bearer
     chain = LedgerChain(signer=Signer(council), chain_id="ledger-council-test")
     chain.initialize("test")
     dispatches = []
 
     async def transport(request):
         assert request.url.host == "council"
+        expected_bearer = (
+            (config.ledger_read_token if not dispatches else config.auth_token)
+            if agent_bearer
+            else config.proxy_token
+        )
+        assert request.headers["Authorization"] == f"Bearer {expected_bearer}"
         data = json.loads(request.content)
         if data["method"] == "initialize":
             result = {"protocolVersion": "2025-03-26"}
@@ -140,8 +150,11 @@ async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_r
         else:
             params = data["params"]
             dispatches.append(params["name"])
+            if agent_bearer:
+                assert "auth_token" not in params["arguments"]
             if params["name"] == "council_ledger_page":
-                assert params["arguments"]["auth_token"] == "test-ledger-reader"
+                if not agent_bearer:
+                    assert params["arguments"]["auth_token"] == "test-ledger-reader"
                 body = {
                     "chain_id": chain.chain_id,
                     "head_sequence": 0,

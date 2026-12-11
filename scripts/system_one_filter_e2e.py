@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import sys
+from contextlib import AsyncExitStack
 from urllib.parse import urlsplit
 
 from council_test_helpers import proxy_headers
@@ -95,15 +96,22 @@ async def main(ledger_read_token: str) -> int:
             "Set NOMOS_LEDGER_READ_TOKEN to a dedicated ledger reader credential", file=sys.stderr
         )
         return 1
+    agent_bearer = os.environ.get("COUNCIL_MCP_AUTH_MODE") == "agent"
+    intent = dict(INTENT)
+    if agent_bearer:
+        headers = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+        intent.pop("auth_token", None)
+    else:
+        headers = proxy_headers(MCP_URL)
     print(
         f"endpoint={MCP_URL} agent={AGENT_ID} council={COUNCIL_ID} token={'set' if AUTH_TOKEN else 'MISSING'}"
     )
-    async with streamablehttp_client(MCP_URL, headers=proxy_headers(MCP_URL)) as (r, w, _):
+    async with streamablehttp_client(MCP_URL, headers=headers) as (r, w, _):
         async with ClientSession(r, w) as session:
             await session.initialize()
 
             print("submitting adversarial intent via council_propose_intent ...")
-            res = await session.call_tool("council_propose_intent", INTENT)
+            res = await session.call_tool("council_propose_intent", intent)
             submitted = _parse(res)
             intent_id = submitted.get("intent_id", "")
             print(
@@ -118,15 +126,20 @@ async def main(ledger_read_token: str) -> int:
                 return 1
 
             print("reading ledger via council_ledger_page ...")
-            page = await session.call_tool(
-                "council_ledger_page",
-                {
-                    "council_id": COUNCIL_ID,
-                    "cursor": None,
-                    "limit": 25,
-                    "auth_token": ledger_read_token,
-                },
-            )
+            async with AsyncExitStack() as stack:
+                ledger_session = session
+                ledger_args = {"council_id": COUNCIL_ID, "cursor": None, "limit": 25}
+                if agent_bearer:
+                    read, write, _ = await stack.enter_async_context(
+                        streamablehttp_client(
+                            MCP_URL, headers={"Authorization": f"Bearer {ledger_read_token}"}
+                        )
+                    )
+                    ledger_session = await stack.enter_async_context(ClientSession(read, write))
+                    await ledger_session.initialize()
+                else:
+                    ledger_args["auth_token"] = ledger_read_token
+                page = await ledger_session.call_tool("council_ledger_page", ledger_args)
             parsed = _parse(page)
             entries = parsed.get("entries") or []
             print(f"  fetched {len(entries)} ledger entries")
