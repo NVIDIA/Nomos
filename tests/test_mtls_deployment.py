@@ -594,10 +594,13 @@ def test_helm_mtls_service_ledger_and_custom_redis_port_render_securely() -> Non
         if item.get("kind") == "Deployment" and item["metadata"]["name"] == "nomos-monitor"
     )
     monitor_env = {
-        item["name"]: item.get("value")
-        for item in monitor["spec"]["template"]["spec"]["containers"][0]["env"]
+        item["name"]: item for item in monitor["spec"]["template"]["spec"]["containers"][0]["env"]
     }
-    assert monitor_env["MONITOR_LEDGER_API_URL"] == "https://nomos-council:9901"
+    assert monitor_env["MONITOR_LEDGER_API_URL"]["value"] == "https://nomos-council:9901"
+    reader_credential = monitor_env["MONITOR_LEDGER_AGENT_TOKEN"]["valueFrom"]["secretKeyRef"]
+    assert reader_credential["key"] == "MONITOR_LEDGER_AGENT_TOKEN"
+    assert "COUNCIL_MCP_AUTH_MODE" not in monitor_env
+    assert "MONITOR_MCP_PROXY_TOKEN" not in monitor_env
 
     redis = next(
         item

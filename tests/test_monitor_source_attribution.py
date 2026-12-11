@@ -1,88 +1,87 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify source-attribution headers are passed to the MCP client.
-
-Both the gRPC proxy and the demo's CouncilClient should pass
-`X-Council-Source` upstream so the monitor proxy can attribute traffic.
-"""
+"""Exercise Council MCP authentication and source attribution for bundled clients."""
 
 from __future__ import annotations
 
-import contextlib
+import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
-
-class _FakeClientSession:
-    def __init__(self, read, write):
-        self.read = read
-        self.write = write
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return None
-
-    async def initialize(self):
-        return None
-
-    async def call_tool(self, tool_name, arguments):
-        return SimpleNamespace(content=[SimpleNamespace(text='{"ok": true}')])
-
-
-def _capture_streamable_client(captured: list[dict]):
-    @contextlib.asynccontextmanager
-    async def fake_streamablehttp_client(url, *, headers=None, **kwargs):
-        captured.append({"url": url, "headers": dict(headers or {})})
-        yield object(), object(), None
-
-    return fake_streamablehttp_client
+from nomos_runtime import ClientTLSConfig
 
 
 @pytest.mark.asyncio
-async def test_grpc_proxy_client_sends_grpc_source_header(monkeypatch):
-    captured: list[dict] = []
+@pytest.mark.parametrize("source", ["demo", "grpc"])
+@pytest.mark.parametrize("reject", [False, True])
+async def test_client_uses_agent_bearer_from_mcp_initialization(monkeypatch, source, reject):
+    from demo.server.council import CouncilClient
+    from nomos.grpc.mcp_client import StreamableHttpMCPClient
 
-    import nomos.grpc.mcp_client as mcp_client
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+    endpoint = "https://council.test/mcp"
+    credential = f"fixture-{source}-agent"
+    calls = []
 
-    monkeypatch.setattr(mcp_client, "streamablehttp_client", _capture_streamable_client(captured))
-    monkeypatch.setattr(mcp_client, "ClientSession", _FakeClientSession)
+    def handle(request):
+        assert str(request.url) == endpoint
+        assert request.headers["X-Council-Source"] == source
+        assert request.headers["Authorization"] == f"Bearer {credential}"
+        if request.method == "GET":
+            return httpx.Response(405)
+        body = json.loads(request.content)
+        calls.append(body)
+        if reject:
+            return httpx.Response(401)
+        if body["method"] == "initialize":
+            result = {
+                "protocolVersion": body["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fixture", "version": "1"},
+            }
+        elif body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        elif body["method"] == "tools/list":
+            result = {"tools": [{"name": "council_authorize", "inputSchema": {"type": "object"}}]}
+        else:
+            assert body["method"] == "tools/call"
+            result = {"content": [{"type": "text", "text": '{"ok": true}'}]}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
 
-    client = mcp_client.StreamableHttpMCPClient(
-        "http://monitor:9901/mcp",
-        headers={"X-Council-Source": "grpc"},
-    )
-    await client.call_tool("anything", {"auth_token": "fixture-grpc-agent"})
+    def transport_factory(_tls):
+        return lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handle), **kwargs)
 
-    assert captured
-    assert captured[0]["headers"] == {
-        "X-Council-Source": "grpc",
-        "Authorization": "Bearer fixture-grpc-agent",
-    }
+    monkeypatch.setattr(ClientTLSConfig, "mcp_http_client_factory", transport_factory)
+    intent = {"description": "Review the proposed call"}
+    arguments = {**intent, "agent_id": "fixture-agent"}
+    if source == "demo":
+        call = CouncilClient(endpoint).authorize("fixture-agent", credential, intent)
+        rejected = pytest.raises(RuntimeError, match="401")
+    else:
+        call = StreamableHttpMCPClient(endpoint, headers={"X-Council-Source": source}).call_tool(
+            "council_authorize", {**arguments, "auth_token": credential}
+        )
+        rejected = pytest.RaisesGroup(
+            pytest.RaisesExc(httpx.HTTPStatusError, match="401"), flatten_subgroups=True
+        )
 
-
-@pytest.mark.asyncio
-async def test_demo_council_client_sends_demo_source_header(monkeypatch):
-    captured: list[dict] = []
-
-    import demo.server.council as council
-
-    monkeypatch.setattr(council, "streamablehttp_client", _capture_streamable_client(captured))
-    monkeypatch.setattr(council, "ClientSession", _FakeClientSession)
-
-    client = council.CouncilClient(
-        "http://council:9901/mcp", health_agent_token="fixture-demo-agent"
-    )
-    await client.get_public_key()
-
-    assert captured
-    assert captured[0]["headers"] == {
-        "X-Council-Source": "demo",
-        "Authorization": "Bearer fixture-demo-agent",
-    }
+    if reject:
+        with rejected:
+            await call
+        assert [body["method"] for body in calls] == ["initialize"]
+    else:
+        result = await call
+        assert (result if source == "demo" else result.data) == {"ok": True}
+        session_calls = [body for body in calls if body["method"] != "tools/list"]
+        assert [body["method"] for body in session_calls] == [
+            "initialize",
+            "notifications/initialized",
+            "tools/call",
+        ]
+        assert session_calls[-1]["params"] == {"name": "council_authorize", "arguments": arguments}
 
 
 def test_demo_council_client_summarizes_exception_groups():

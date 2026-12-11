@@ -50,7 +50,7 @@ def tool_response(payload=PAGE, *, sse=True):
 
 
 @asynccontextmanager
-async def gateway(handler, *, upstream_url="https://council:9443"):
+async def gateway(handler, *, upstream_url="https://council:9443", reject_initialize=False):
     calls = []
 
     async def transport(request):
@@ -60,6 +60,8 @@ async def gateway(handler, *, upstream_url="https://council:9443"):
         body = json.loads(request.content)
         calls.append(body)
         if body["method"] == "initialize":
+            if reject_initialize:
+                return httpx.Response(401)
             return rpc_response({"protocolVersion": "2025-03-26"}, request_id=1)
         if body["method"] == "notifications/initialized":
             return httpx.Response(202)
@@ -109,6 +111,16 @@ async def test_reader_account_is_separate_from_the_bridge_token(monkeypatch, den
         assert "fixture-council-reader" not in response.text
     else:
         assert response.json() == PAGE
+
+
+@pytest.mark.asyncio
+async def test_rejected_council_reader_token_stops_before_the_ledger_call():
+    async with gateway(lambda _: None, reject_initialize=True) as (client, calls):
+        response = await client.post(PAGE_PATH, json={"limit": 1}, headers=AUTH)
+
+    assert response.status_code == 502
+    assert [call["method"] for call in calls] == ["initialize"]
+    assert "fixture-council-reader" not in response.text
 
 
 @pytest.mark.asyncio

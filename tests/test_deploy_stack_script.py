@@ -4007,6 +4007,8 @@ def test_compose_up_creates_a_missing_account_then_recreates_the_demo(tmp_path: 
     env_text = paths["env"].read_text()
     assert "NOMOS_AGENT_ID=dev-agent\n" in env_text
     assert "NOMOS_AUTH_TOKEN=deadbeef\n" in env_text
+    assert "MONITOR_MCP_PROXY_TOKEN=" not in env_text
+    assert "COUNCIL_MCP_AUTH_MODE=" not in env_text
     assert paths["verify"].read_text() == "deadbeef\n"
 
     assert _cli_calls(paths["args"], "create") == [

@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from nomos.grpc.mcp_client import MCPResponseError, parse_mcp_tool_result
+from nomos.grpc.mcp_client import MCPResponseError, StreamableHttpMCPClient, parse_mcp_tool_result
 
 
 class _TextContent:
@@ -16,6 +16,20 @@ class _TextContent:
 class _ToolResult:
     def __init__(self, text: str):
         self.content = [_TextContent(text)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [{}, {"auth_token": ""}, {"auth_token": 123}])
+async def test_client_rejects_missing_or_invalid_token_before_mcp_initialization(
+    monkeypatch, arguments
+):
+    def unexpected_transport(*args, **kwargs):
+        pytest.fail("Missing or invalid credentials must not reach the MCP transport")
+
+    monkeypatch.setattr("nomos.grpc.mcp_client.streamablehttp_client", unexpected_transport)
+    client = StreamableHttpMCPClient("https://council.test/mcp")
+    with pytest.raises(ValueError, match="Agent credentials are required"):
+        await client.call_tool("council_authorize", arguments)
 
 
 def test_parse_mcp_tool_result_preserves_json_object_and_raw_text():
