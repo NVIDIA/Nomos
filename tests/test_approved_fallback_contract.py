@@ -503,7 +503,7 @@ async def test_shared_endpoint_caps_and_distinct_endpoint_independence():
 @pytest.mark.asyncio
 async def test_code_review_execution_survives_vote_conversion_without_entering_prompts(tmp_path):
     from nomos.config.settings import CouncilSettings
-    from nomos.nat.functions import CouncilService
+    from nomos.service.council_service import CouncilService
 
     request = intent(packaged=True)
     primary = ScriptBackend("primary", [LLMTimeoutError()])
@@ -549,7 +549,7 @@ async def test_primary_endpoint_permit_is_released_before_backup_starts():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["failed", "cancelled"])
 async def test_actor_attribution_uses_that_calls_failed_or_cancelled_last_attempt(state):
-    from nomos.nat.functions import CouncilService
+    from nomos.service.council_service import CouncilService
 
     primary = ScriptBackend("primary", [LLMTimeoutError()])
 

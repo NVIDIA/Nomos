@@ -18,7 +18,29 @@ from __future__ import annotations
 
 from typing import Any
 
+from nomos.level_1.ledger import LedgerAppendError
+
 SCHEMA_VERSION = 1
+
+
+class _ReviewRecordedDifferentlyError(LedgerAppendError):
+    """The ledger holds an intact review record for the intent, and it is another one."""
+
+
+def _is_duplicate_review_violation(exc: BaseException) -> bool:
+    """Recognize only the review idempotency constraint, including wrapped errors."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if (
+            getattr(cur, "sqlstate", None) == "23505"
+            and getattr(getattr(cur, "diag", None), "constraint_name", None)
+            == "ledger_entries_review_idem_idx"
+        ):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def build_intent_review_ledger_payload(

@@ -35,14 +35,14 @@ from nomos.llm.council_agent import (
     format_debate_context,
 )
 from nomos.llm.limiter import EndpointLimiter
-from nomos.nat.functions import (
+from nomos.opa import OPAPolicyDecision
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import (
     AuthorizeInput,
-    CouncilService,
     IntentStatusInput,
     ProposeIntentInput,
     WritStatusInput,
 )
-from nomos.opa import OPAPolicyDecision
 from trusted_executor_contract import ExecutionResult, WritOfExecution
 
 # ── Mock Backend ───────────────────────────────────────────────────────
@@ -2247,19 +2247,19 @@ class TestAllAgree:
         assert CouncilService._all_agree([]) is False
 
     def test_all_approve(self):
-        from nomos.nat.functions import MemberVote
+        from nomos.service.schemas import MemberVote
 
         votes = [MemberVote(decision="approve"), MemberVote(decision="approve")]
         assert CouncilService._all_agree(votes) is True
 
     def test_all_deny(self):
-        from nomos.nat.functions import MemberVote
+        from nomos.service.schemas import MemberVote
 
         votes = [MemberVote(decision="deny"), MemberVote(decision="deny")]
         assert CouncilService._all_agree(votes) is True
 
     def test_split_not_unanimous(self):
-        from nomos.nat.functions import MemberVote
+        from nomos.service.schemas import MemberVote
 
         votes = [MemberVote(decision="approve"), MemberVote(decision="deny")]
         assert CouncilService._all_agree(votes) is False

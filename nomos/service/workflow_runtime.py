@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Loop-owned, bounded immutable workflow outbox. No worker sees live state."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack
 from functools import partial
 from typing import Any
 
@@ -47,31 +49,46 @@ async def drain(future):
 
 
 class WorkflowRuntime:
-    """One write lane, one read lane; coalesce only snapshots not yet started.
+    """Bounded concurrent read pool and per-intent serialized write lanes.
 
     enqueue is synchronous and must run on the owning loop. flush waits for the
     requested version's attempt, not unrelated intents. A false receipt is never
     sufficient for eviction: a rejected CAS is reconciled against exact content.
     """
 
-    def __init__(self, store: Any, *, capacity: int):
+    def __init__(
+        self,
+        store: Any,
+        *,
+        capacity: int,
+        read_workers: int = 4,
+        write_workers: int = 4,
+    ):
         if capacity < 1:
             raise ValueError("workflow capacity must be positive")
+        if read_workers < 1:
+            raise ValueError("workflow read_workers must be positive")
+        if write_workers < 1:
+            raise ValueError("workflow write_workers must be positive")
         self.store = store
         self.capacity = capacity
+        self._read_workers = read_workers
+        self._write_workers = write_workers
         self._pending: dict[str, WorkflowSnapshot] = {}
         self._scheduled: set[str] = set()
-        self._queue: deque[str] = deque()
+        self._lanes: dict[str, asyncio.Task[None]] = {}
         self._events: dict[str, asyncio.Event] = {}
         self._latest: dict[str, int] = {}
         self._attempted: dict[str, int] = {}
         self._durable: dict[str, int] = {}
-        self._writer: asyncio.Task | None = None
         self._write_executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="workflow-write"
+            max_workers=write_workers, thread_name_prefix="workflow-write"
         )
-        self._read_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="workflow-read")
-        self._read_gate = asyncio.Semaphore(1)
+        self._write_gate = asyncio.Semaphore(write_workers)
+        self._read_executor = ThreadPoolExecutor(
+            max_workers=read_workers, thread_name_prefix="workflow-read"
+        )
+        self._read_gate = asyncio.Semaphore(read_workers)
         self._read_waiters = 0
         self._closed = False
         self._close_task: asyncio.Task | None = None
@@ -86,14 +103,16 @@ class WorkflowRuntime:
             if len(self._scheduled) >= self.capacity:
                 raise RuntimeError("workflow outbox capacity exceeded")
             self._scheduled.add(key)
-            self._queue.append(key)
         self._latest[key] = snapshot.logical_version
         previous = self._pending.get(key)
         if previous is None or snapshot.logical_version > previous.logical_version:
             self._pending[key] = snapshot
         self._events.setdefault(key, asyncio.Event()).clear()
-        if self._writer is None or self._writer.done():
-            self._writer = asyncio.create_task(self._write_loop(), name="workflow-outbox")
+        lane = self._lanes.get(key)
+        if lane is None or lane.done():
+            self._lanes[key] = asyncio.create_task(
+                self._run_lane(key), name=f"workflow-outbox-{key}"
+            )
 
     def _write(self, snapshot: WorkflowSnapshot) -> bool:
         if self.store is None:
@@ -109,27 +128,36 @@ class WorkflowRuntime:
             == snapshot.payload_json
         )
 
-    async def _write_loop(self) -> None:
-        while self._queue:
-            key = self._queue.popleft()
-            snapshot = self._pending.pop(key)
-            try:
-                saved = await drain(
-                    asyncio.get_running_loop().run_in_executor(
-                        self._write_executor, self._write, snapshot
-                    )
+    async def _run_lane(self, key: str) -> None:
+        try:
+            while key in self._pending:
+                async with self._write_gate:
+                    snapshot = self._pending.pop(key, None)
+                    if snapshot is None:
+                        break
+                    try:
+                        saved = await drain(
+                            asyncio.get_running_loop().run_in_executor(
+                                self._write_executor, self._write, snapshot
+                            )
+                        )
+                    except Exception:
+                        logger.warning("workflow snapshot persistence failed")
+                        saved = False
+                    self._attempted[key] = snapshot.logical_version
+                    if saved:
+                        self._durable[key] = snapshot.logical_version
+                    event = self._events.get(key)
+                    if event is not None:
+                        event.set()
+        finally:
+            self._lanes.pop(key, None)
+            if key not in self._pending:
+                self._scheduled.discard(key)
+            elif not self._closed:
+                self._lanes[key] = asyncio.create_task(
+                    self._run_lane(key), name=f"workflow-outbox-{key}"
                 )
-            except Exception:
-                logger.warning("workflow snapshot persistence failed")
-                saved = False
-            self._attempted[key] = snapshot.logical_version
-            if saved:
-                self._durable[key] = snapshot.logical_version
-            self._events[key].set()
-            if key in self._pending:
-                self._queue.append(key)
-            else:
-                self._scheduled.remove(key)
 
     async def flush(self, intent_id: str, version: int) -> bool:
         while self._attempted.get(intent_id, 0) < version:
@@ -180,10 +208,12 @@ class WorkflowRuntime:
         await drain(self._close_task)
 
     async def _close(self) -> None:
-        if self._writer is not None:
-            await self._writer
-        # Requests queued before close recheck _closed after acquiring the gate.
-        async with self._read_gate:
-            pass
+        while self._lanes:
+            await asyncio.gather(*tuple(self._lanes.values()), return_exceptions=True)
+        # Requests queued before close recheck _closed after acquiring a gate permit;
+        # holding all read_workers permits simultaneously ensures every in-flight read finished.
+        async with AsyncExitStack() as stack:
+            for _ in range(self._read_workers):
+                await stack.enter_async_context(self._read_gate)
         self._write_executor.shutdown(wait=True)
         self._read_executor.shutdown(wait=True)

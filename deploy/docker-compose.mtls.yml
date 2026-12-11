@@ -69,7 +69,7 @@ services:
       - ./mtls/opa.key:/run/nomos/tls/tls.key:ro
 
   council:
-    entrypoint: ["nat", "mcp", "serve", "--config_file", "configs/council_nat_workflow.yaml", "--host", "127.0.0.1"]
+    entrypoint: ["python", "-m", "nomos.mcp_server", "--host", "127.0.0.1"]
     environment:
       - COUNCIL_REDIS_TLS_ENABLED=true
       - COUNCIL_REDIS_TLS_CA_FILE=/run/nomos/tls/ca.crt
