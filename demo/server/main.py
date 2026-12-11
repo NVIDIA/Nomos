@@ -41,7 +41,7 @@ logger = logging.getLogger("council-chamber")
 
 # ── Config (all overridable by env) ──────────────────────────────────
 
-COUNCIL_URL = os.environ.get("NOMOS_COUNCIL_URL", "http://localhost:9901/mcp")
+COUNCIL_URL = os.environ.get("NOMOS_COUNCIL_URL", "http://localhost:9900/mcp")
 COUNCIL_PROXY_TOKEN = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "")
 EXECUTOR_URL = os.environ.get("NOMOS_EXECUTOR_URL", "http://localhost:9907")
 WORKSPACE = os.environ.get("NOMOS_WORKSPACE", "/workspace")

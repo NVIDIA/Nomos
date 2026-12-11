@@ -353,7 +353,7 @@ def _load_deploy_env(env: dict[str, str]) -> None:
 
 def _set_default_live_env(env: dict[str, str]) -> None:
     if _http_ok("http://127.0.0.1:9901/healthz"):
-        env.setdefault("NOMOS_MCP_LIVE_URL", "http://127.0.0.1:9901/mcp")
+        env.setdefault("NOMOS_MCP_LIVE_URL", "http://127.0.0.1:9900/mcp")
     if _tcp_hint_ok("127.0.0.1", 9904):
         env.setdefault("NOMOS_GRPC_SMOKE_ADDR", "127.0.0.1:9904")
 

@@ -273,7 +273,7 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
       </div>
       <div class="card sec">
         <h3>A.2 — Two credentials, two purposes</h3>
-        <p><strong>Transport (Bearer):</strong> the monitor's <code>/mcp</code> proxy token. Gates whether you can reach the council at all. One value per deployment.</p>
+        <p><strong>Transport (Bearer):</strong> the Council Gateway <code>/mcp</code> token. Gates whether you can reach the council at all. One value per deployment.</p>
         <p><strong>Identity (auth_token):</strong> the agent's own token, sent inside each MCP tool's <code>arguments</code>. The council looks it up to know <em>which</em> agent is calling and what permissions to apply.</p>
         <p><strong>Executor binding (X-Agent-ID):</strong> sent on the executor call so it can verify the writ's <code>target_agent_id</code> matches.</p>
       </div>

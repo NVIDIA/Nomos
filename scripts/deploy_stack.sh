@@ -1190,7 +1190,7 @@ EOF
 
   # Without this the chart's committed placeholder (values.yaml
   # secrets.stringData.monitorMcpProxyToken) becomes the live credential for the
-  # monitor's /mcp proxy -- a token anyone with the repository already knows.
+  # Council Gateway -- a token anyone with the repository already knows.
   # Generating it here also puts it in deploy/.env, which is where README's
   # end-to-end example tells the reader their credentials live.
   local monitor_mcp_proxy_token

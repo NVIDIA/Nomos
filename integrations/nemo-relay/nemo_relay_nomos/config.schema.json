@@ -369,7 +369,7 @@
       "properties": {
         "mcp_url": {
           "description": "Council MCP endpoint (streamable HTTP).",
-          "default": "http://127.0.0.1:9901/mcp",
+          "default": "http://127.0.0.1:9900/mcp",
           "anyOf": [
             {
               "type": "string"

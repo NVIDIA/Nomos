@@ -288,7 +288,7 @@ The legacy `native` table remains supported for dedicated CLI workers.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `connection.mcp_url` | `http://127.0.0.1:9901/mcp` | Council MCP endpoint (streamable HTTP) |
+| `connection.mcp_url` | `http://127.0.0.1:9900/mcp` | Council MCP endpoint (streamable HTTP) |
 | `connection.executor_url` | `http://127.0.0.1:9907` | Trusted Executor base URL |
 | `connection.agent_id`, `connection.council_id` | required | The agent's Nomos identity; never taken from the model |
 | `connection.auth_token`, `connection.proxy_token` | `""` | Nomos agent token; Monitor proxy bearer token. **Use file references.** |
