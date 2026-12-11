@@ -227,7 +227,7 @@ SCHEMA: dict[str, Any] = {
         "connection": _object(
             "How to reach the Nomos Council and trusted Executor, and who this agent is.",
             {
-                "mcp_url": _string("Council MCP endpoint (streamable HTTP).", "http://127.0.0.1:9901/mcp"),
+                "mcp_url": _string("Council MCP endpoint (streamable HTTP).", "http://127.0.0.1:9900/mcp"),
                 "executor_url": _string("Trusted Executor base URL.", "http://127.0.0.1:9907"),
                 "agent_id": _string("Nomos agent account id.", minLength=1),
                 "council_id": _string("Council that authorizes this agent's calls.", minLength=1),
@@ -481,7 +481,7 @@ class SettingsError(ValueError):
 class Connection:
     agent_id: str
     council_id: str
-    mcp_url: str = "http://127.0.0.1:9901/mcp"
+    mcp_url: str = "http://127.0.0.1:9900/mcp"
     executor_url: str = "http://127.0.0.1:9907"
     auth_token: str = field(default="", repr=False)
     proxy_token: str = field(default="", repr=False)
@@ -875,7 +875,7 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
             )
         )
     connection = cfg.get("connection", {})
-    for key, default in (("mcp_url", "http://127.0.0.1:9901/mcp"), ("executor_url", "http://127.0.0.1:9907")):
+    for key, default in (("mcp_url", "http://127.0.0.1:9900/mcp"), ("executor_url", "http://127.0.0.1:9907")):
         url = urlsplit(connection.get(key, default))
         if url.scheme not in ("https", "http") or not url.hostname:
             out.append(Diagnostic(f"connection.{key}", "must be an http(s) URL with a host"))
@@ -913,7 +913,7 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
                     "'council' fetches the Council's key; remove trust.council_public_key_hex, or pin it instead",
                 )
             )
-        url = urlsplit(connection.get("mcp_url", "http://127.0.0.1:9901/mcp"))
+        url = urlsplit(connection.get("mcp_url", "http://127.0.0.1:9900/mcp"))
         if url.scheme != "https" and url.hostname not in LOOPBACK:
             out.append(
                 Diagnostic(

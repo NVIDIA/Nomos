@@ -228,7 +228,7 @@ def main() -> None:
     )
     asyncio.run(
         serve(
-            mcp_url=os.environ.get("COUNCIL_MCP_URL", "http://localhost:9901/mcp"),
+            mcp_url=os.environ.get("COUNCIL_MCP_URL", "http://localhost:9900/mcp"),
             host=os.environ.get("COUNCIL_GRPC_HOST", "127.0.0.1"),
             port=_env_int("COUNCIL_GRPC_PORT", 9904),
         )

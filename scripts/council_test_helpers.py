@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 MCP_URL = os.environ.get(
     "NOMOS_MCP_URL",
-    os.environ.get("NOMOS_COUNCIL_URL", "http://localhost:9901/mcp"),
+    os.environ.get("NOMOS_COUNCIL_URL", "http://localhost:9900/mcp"),
 )
 
 
@@ -28,17 +28,17 @@ def _endpoint(url: str) -> tuple[str, str, int | None]:
 
 
 def proxy_headers(url: str | None = None) -> dict[str, str]:
-    """Bearer header for the monitor's /mcp proxy, when one is configured.
+    """Bearer header for the Council Gateway, when one is configured.
 
-    The deploy scripts generate MONITOR_MCP_PROXY_TOKEN and the monitor rejects
+    The deploy scripts generate MONITOR_MCP_PROXY_TOKEN and the gateway rejects
     unauthenticated requests once it is set, so a live probe that never sends the
     header cannot reach its own deployment -- it fails with 401 before any product
     behaviour is exercised. Empty when unset, which keeps an unauthenticated dev
     proxy working unchanged. deploy/.env carries the token; run_test_suite.py and
     `uv run --env-file deploy/.env` both load it.
 
-    The header is sent only when ``url`` targets the configured monitor endpoint
-    (MCP_URL: NOMOS_MCP_URL / NOMOS_COUNCIL_URL / localhost:9901). A URL supplied
+    The header is sent only when ``url`` targets the configured Council Gateway
+    (MCP_URL: NOMOS_MCP_URL / NOMOS_COUNCIL_URL / localhost:9900). A URL supplied
     some other way -- test_council.py --url, a typo -- gets no credential, so the
     token cannot be handed to an unintended host.
     """

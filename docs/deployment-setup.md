@@ -411,7 +411,8 @@ Optional values commonly added to `deploy/.env`:
 | `OPA_IMAGE` | `openpolicyagent/opa:latest` | Compose OPA | OPA image. |
 | `OPA_POLICY_DIR` | `../policies` | Compose OPA | Policy directory mounted into OPA. |
 | `OPA_LOG_LEVEL` | `info` | Compose OPA | OPA log level. |
-| `MONITOR_PORT` | `9901` | Compose, deploy output, signup | Public monitor/MCP port. |
+| `MONITOR_PORT` | `9901` | Compose, deploy output | Monitor dashboard port. |
+| `COUNCIL_GATEWAY_PORT` | `9900` | Compose, deploy output, signup | Council Gateway port. |
 | `MONITOR_LEDGER_PATHS` | `/app/ledger/*.jsonl` | Monitor | Ledger files used by dashboard. |
 | `REDIS_BIND_ADDR` | `0.0.0.0` | Compose Redis | Host bind address. |
 | `REDIS_PORT` | `6379` | Compose Redis, output | Host Redis port. |
@@ -575,7 +576,7 @@ Compose service: `agent-signup`
 - Uses `NOMOS_ACCOUNT_INTEGRITY_KEY` from
   `COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY`.
 - Advertises `NOMOS_SIGNUP_COUNCIL_ENDPOINT` as
-  `http://${NOMOS_PUBLIC_HOST:-localhost}:${MONITOR_PORT:-9901}/mcp`.
+  `http://${NOMOS_PUBLIC_HOST:-localhost}:${COUNCIL_GATEWAY_PORT:-9900}/mcp`.
 - Controlled by `WITH_AGENT_SIGNUP`.
 
 ### Demo
