@@ -13,7 +13,7 @@ services:
     image: ${ASSURANCE_IMAGE:-nomos-assurance:local}
     profiles: [assurance]
     environment:
-      COUNCIL_SOURCE_URL: https://council:9443
+      COUNCIL_SOURCE_URL: ${COUNCIL_SOURCE_URL:-https://council:9443}
       COUNCIL_SOURCE_TLS_ENABLED: "true"
       COUNCIL_SOURCE_TLS_CA_FILE: /run/nomos/tls/ca.crt
       COUNCIL_SOURCE_TLS_CERT_FILE: /run/nomos/tls/tls.crt
@@ -129,6 +129,7 @@ services:
     environment:
       - MONITOR_UPSTREAM=https://council:9443/mcp
       - MONITOR_UPSTREAM_HEALTH=https://council:9443/debug/tools/list
+      - MONITOR_LEDGER_API_URL=${MONITOR_LEDGER_API_URL:-https://council:9443}
       - MONITOR_UPSTREAM_TLS_ENABLED=true
       - MONITOR_UPSTREAM_TLS_CA_FILE=/run/nomos/tls/ca.crt
       - MONITOR_UPSTREAM_TLS_CERT_FILE=/run/nomos/tls/tls.crt

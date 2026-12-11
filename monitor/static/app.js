@@ -674,6 +674,11 @@ async function fetchLedgerPage({ cursor, pageIndex }) {
     renderLedgerPage(page, pageIndex);
   } catch (err) {
     if (els.ledgerSub) els.ledgerSub.textContent = "ledger unavailable";
+    els.ledgerChainCount.textContent = "—";
+    els.ledgerEntryCount.textContent = "—";
+    els.ledgerIntegrity.textContent = "unavailable";
+    els.ledgerIntegrity.className = "";
+    els.ledgerSignedCount.textContent = "—";
     if (els.ledgerList) {
       els.ledgerList.innerHTML = '<div class="ledger-empty">ledger unavailable</div>';
     }
