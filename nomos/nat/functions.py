@@ -19,7 +19,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal, TypeVar, cast
 
@@ -107,7 +107,7 @@ from nomos.llm.council_agent import (
 from nomos.llm.limiter import EndpointLimiter, LimitedBackend, LimiterPool
 from nomos.nat.dependency_errors import DEPENDENCY_TRANSPORT_ERRORS, DependencyUnavailableError
 from nomos.nat.review_audit import build_intent_review_ledger_payload
-from nomos.nat.telemetry_sink import RedisTelemetrySink
+from nomos.nat.telemetry_sink import RedisTelemetrySink, request_source
 from nomos.nat.workflow_runtime import WorkflowRuntime, drain
 from nomos.opa import (
     OPAEvaluationError,
@@ -184,6 +184,19 @@ class PendingReviewAudit:
 
 _workflow_request: ContextVar[dict[str, Intent] | None] = ContextVar(
     "workflow_request", default=None
+)
+
+
+@dataclass
+class _ReviewTelemetry:
+    """Dashboard fields collected for one review and sent with its existing timing record."""
+
+    agent_id: str = ""
+    records: list[dict[str, Any]] = field(default_factory=list)
+
+
+_review_telemetry: ContextVar[_ReviewTelemetry | None] = ContextVar(
+    "review_telemetry", default=None
 )
 
 
@@ -1586,7 +1599,7 @@ class CouncilService:
         failures and keep their existing behaviour.
         """
         try:
-            return await self._resolve_request_agent(requested_agent_id, auth_token)
+            identity, error = await self._resolve_request_agent(requested_agent_id, auth_token)
         except DEPENDENCY_TRANSPORT_ERRORS as exc:
             # Driver messages can carry DSNs or hosts; log the class only.
             logger.warning(
@@ -1594,6 +1607,10 @@ class CouncilService:
                 type(exc).__name__,
             )
             raise DependencyUnavailableError("Authentication") from exc
+        telemetry = _review_telemetry.get()
+        if telemetry is not None and identity is not None and error is None:
+            telemetry.agent_id = identity.agent_id[:96]
+        return identity, error
 
     def _validate_request_metadata(self, api_version: str, council_id: str) -> str | None:
         """Validate API/council routing metadata for this service."""
@@ -2263,9 +2280,13 @@ class CouncilService:
         owned: dict[str, Intent] = {}
         token = _workflow_request.set(owned)
         self.start_workflow_maintenance()
+        review = _ReviewTelemetry()
+        review_token = _review_telemetry.set(review)
         interrupted = False
+        result: _TaskResultT | None = None
         try:
-            return await call
+            result = await call
+            return result
         except BaseException:
             interrupted = True
             raise
@@ -2318,8 +2339,12 @@ class CouncilService:
                 self._council.maintain_local_workflows()
 
             try:
-                await drain(asyncio.create_task(finish()))
+                try:
+                    self._publish_review_telemetry(review, result)
+                finally:
+                    await drain(asyncio.create_task(finish()))
             finally:
+                _review_telemetry.reset(review_token)
                 _workflow_request.reset(token)
 
     async def _maintain_workflows(self) -> None:
@@ -3236,7 +3261,35 @@ class CouncilService:
             payload["stage_intervals"] = stage_intervals
         if timing_model is not None:
             payload["timing_model"] = timing_model
-        self._telemetry.publish_later(payload)
+        review = _review_telemetry.get()
+        if review is None:
+            self._telemetry.publish_later(payload)
+        else:
+            review.records.append(payload)
+
+    def _publish_review_telemetry(self, review: _ReviewTelemetry, result: object) -> None:
+        """Enrich existing timing records using only bounded dashboard metadata."""
+        if not review.records:
+            return
+        summary: dict[str, Any] = {"source": request_source.get()}
+        if review.agent_id:
+            summary["agent_id"] = review.agent_id
+        if isinstance(result, (AuthorizeOutput, ProposeIntentOutput)):
+            if result.chairman:
+                if result.chairman.risk_level in {"low", "medium", "high", "critical"}:
+                    summary["risk_level"] = result.chairman.risk_level
+                if result.chairman.threshold in {"quorum", "unanimous"}:
+                    summary["threshold"] = result.chairman.threshold
+            votes = result.council_members
+            summary.update(
+                approval_votes=sum(vote.decision == "approve" for vote in votes),
+                denial_votes=sum(vote.decision == "deny" for vote in votes),
+                abstain_votes=sum(vote.decision == "abstain" for vote in votes),
+                changed_votes=sum(vote.changed_vote for vote in votes),
+                debate_rounds=result.debate_rounds,
+            )
+        for record in review.records:
+            self._telemetry.publish_later({**record, "dashboard": summary})
 
     @asynccontextmanager
     async def _record_cancelled_actor(

@@ -8,6 +8,25 @@ import subprocess
 from scripts import run_test_suite
 
 
+def test_live_mcp_detection_checks_the_gateway_port(monkeypatch) -> None:
+    calls = []
+
+    def http_ok(url):
+        calls.append(url)
+        return url == "http://127.0.0.1:19900/healthz"
+
+    monkeypatch.setattr(run_test_suite, "_http_ok", http_ok)
+    monkeypatch.setattr(run_test_suite, "_tcp_hint_ok", lambda *_: False)
+    unavailable = {}
+    run_test_suite._set_default_live_env(unavailable)
+    assert "NOMOS_MCP_LIVE_URL" not in unavailable
+
+    env = {"COUNCIL_GATEWAY_PORT": "19900"}
+    run_test_suite._set_default_live_env(env)
+    assert env["NOMOS_MCP_LIVE_URL"] == "http://127.0.0.1:19900/mcp"
+    assert calls == ["http://127.0.0.1:9900/healthz", "http://127.0.0.1:19900/healthz"]
+
+
 def test_run_suite_decodes_timeout_output(monkeypatch, tmp_path) -> None:
     spec = run_test_suite.SuiteSpec(
         key="timeout",

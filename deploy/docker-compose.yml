@@ -208,7 +208,7 @@ services:
     ports:
       - "${COUNCIL_GATEWAY_PORT:-9900}:8080"
     environment:
-      MCP_PROXY_TOKEN: ${MONITOR_MCP_PROXY_TOKEN:-}
+      MCP_PROXY_TOKEN: "${MONITOR_MCP_PROXY_TOKEN:?Set an operator-generated gateway credential in MONITOR_MCP_PROXY_TOKEN}"
       MCP_UPSTREAM: http://council:9901
       MCP_LISTEN_OPTIONS: ""
       NGINX_ENVSUBST_FILTER: "MCP_PROXY_TOKEN|MCP_UPSTREAM|MCP_LISTEN_OPTIONS"
@@ -245,7 +245,7 @@ services:
       - MONITOR_STATS_SOURCE=redis
       - MONITOR_REDIS_HOST=redis
       - MONITOR_REDIS_PASSWORD=${REDIS_PASSWORD:-nomos-dev}
-      - MONITOR_STATS_STREAM=${NOMOS_REDIS_PREFIX:-nomos:}council:telemetry
+      - MONITOR_STATS_STREAM=${MONITOR_STATS_STREAM:-nomos:council:telemetry}
       - MONITOR_LEDGER_PATHS=${MONITOR_LEDGER_PATHS:-/app/ledger/*.jsonl}
     volumes:
       - council-ledger:/app/ledger:ro

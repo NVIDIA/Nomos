@@ -319,6 +319,7 @@ async def test_getting_started_walkthrough_reports_each_outcome(
         "AUTH_TOKEN": "test-token",
         "PROXY_TOKEN": "test-proxy",
         "AGENT_ID": "test-agent",
+        "MCP_URL": "http://127.0.0.1:9900/mcp",
     }
     exec(compile(ast.Module(body=[definition], type_ignores=[]), page, "exec"), namespace)  # noqa: S102
     await namespace["authorize_and_execute"]()

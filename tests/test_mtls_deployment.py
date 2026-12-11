@@ -25,6 +25,11 @@ def _tool(name: str) -> str:
     return path
 
 
+@pytest.fixture(autouse=True)
+def compose_gateway_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "fixture-gateway-value")
+
+
 def test_compose_mtls_overlay_renders_protected_edges() -> None:
     result = subprocess.run(
         [
@@ -303,6 +308,42 @@ def test_redis_cold_start_uses_authoritative_persisted_sentinel_quorum(
             assert "replicaof " not in text
         else:
             assert f"replicaof {expected_master} 6379" in text
+
+
+def test_helm_monitor_can_reach_sentinel_without_the_gateway() -> None:
+    result = subprocess.run(
+        [
+            _tool("helm"),
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "--set",
+            "networkPolicy.enabled=true",
+            "--set",
+            "councilGateway.enabled=false",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    policies = {
+        item["metadata"]["name"]: item["spec"]
+        for item in yaml.safe_load_all(result.stdout)
+        if item and item.get("kind") == "NetworkPolicy"
+    }
+    sentinel_peers = policies["nomos-redis-sentinel"]["ingress"][0]["from"]
+    assert any(
+        peer.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component")
+        == "monitor"
+        for peer in sentinel_peers
+    )
+    assert any(
+        peer.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component")
+        == "redis-sentinel"
+        for rule in policies["nomos-monitor"]["egress"]
+        for peer in rule.get("to", [])
+    )
 
 
 def test_helm_mtls_values_render_sidecar_and_projected_identities() -> None:

@@ -181,11 +181,12 @@ test -n "$NOMOS_AGENT_ID" && test -n "$NOMOS_AUTH_TOKEN"
 ```
 
 For a Kind deployment that uses only the Kubernetes Secret, read credentials
-from `nomos-secrets`. Use the
-[Kind ingress hostname](../deploy/kubernetes/README.md#access).
+from `nomos-secrets`. The standard bootstrap forwards the Gateway on
+localhost. If you deployed with ingress instead, use the
+[Kind ingress endpoint](../deploy/kubernetes/README.md#access).
 
 ```bash
-export NOMOS_MCP_LIVE_URL=http://mcp.nomos.local/mcp
+export NOMOS_MCP_LIVE_URL=http://127.0.0.1:9900/mcp
 export NOMOS_GRPC_SMOKE_ADDR=127.0.0.1:9904
 export NOMOS_EXECUTOR_URL=http://127.0.0.1:9907
 export NOMOS_AGENT_ID="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.NOMOS_AGENT_ID}' | base64 -d)"

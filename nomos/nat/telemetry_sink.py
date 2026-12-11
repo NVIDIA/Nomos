@@ -17,12 +17,17 @@ from __future__ import annotations
 
 import json
 import logging
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import redis.asyncio as aioredis
 
 logger = logging.getLogger(__name__)
+
+
+# This client-supplied category is dashboard metadata, never an identity.
+request_source: ContextVar[str] = ContextVar("council_request_source", default="direct")
 
 
 class RedisTelemetrySink:

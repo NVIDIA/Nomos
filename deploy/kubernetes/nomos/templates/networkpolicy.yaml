@@ -471,6 +471,12 @@ spec:
             matchLabels:
               {{- include "nomos.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: agent-signup
+        {{- if eq (include "nomos.monitorStatsSource" .) "redis" }}
+        - podSelector:
+            matchLabels:
+              {{- include "nomos.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: monitor
+        {{- end }}
         - podSelector:
             matchLabels:
               {{- include "nomos.selectorLabels" . | nindent 14 }}

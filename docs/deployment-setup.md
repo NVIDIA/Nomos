@@ -342,7 +342,8 @@ selected gRPC, signup, executor, and demo workloads.
 | `KIND_PORT_FORWARD_ADDRESS` | `127.0.0.1` | Shell | Bind address for kubectl port-forward. |
 | `KIND_PORT_FORWARD_DIR` | `/tmp/nomos-kind-$KIND_CLUSTER_NAME-port-forwards` | Shell | Port-forward pid/log directory. |
 | `KIND_PORT_FORWARD_TIMEOUT_SECONDS` | `20` | Shell | Port-forward wait timeout. |
-| `KIND_PORT_FORWARD_MONITOR` | `1` | Shell | Forward the Monitor dashboard port. MCP uses the gateway ingress. |
+| `KIND_PORT_FORWARD_GATEWAY` | `1` | Shell | Forward the Council Gateway MCP port. |
+| `KIND_PORT_FORWARD_MONITOR` | `1` | Shell | Forward the Monitor dashboard port. |
 | `KIND_PORT_FORWARD_GRPC` | `1` | Shell | Forward council gRPC proxy. |
 | `KIND_PORT_FORWARD_AGENT_SIGNUP` | `1` | Shell | Forward signup UI/API. |
 | `KIND_PORT_FORWARD_DEMO` | `$WITH_DEMO` (so `0`) | Shell | Forward demo UI. |
@@ -411,7 +412,7 @@ Optional values commonly added to `deploy/.env`:
 | `OPA_POLICY_DIR` | `../policies` | Compose OPA | Policy directory mounted into OPA. |
 | `OPA_LOG_LEVEL` | `info` | Compose OPA | OPA log level. |
 | `MONITOR_PORT` | `9901` | Compose, deploy output | Monitor dashboard port. |
-| `COUNCIL_GATEWAY_PORT` | `9900` | Compose, deploy output, signup | Council Gateway port. |
+| `COUNCIL_GATEWAY_PORT` | `9900` | Compose, Kind port-forward, signup | Published or forwarded Council Gateway port. |
 | `MONITOR_LEDGER_PATHS` | `/app/ledger/*.jsonl` | Monitor | Ledger files used by dashboard. |
 | `REDIS_BIND_ADDR` | `0.0.0.0` | Compose Redis | Host bind address. |
 | `REDIS_PORT` | `6379` | Compose Redis, output | Host Redis port. |
@@ -538,8 +539,16 @@ preserve peer verification. Set the signup endpoint explicitly when clients
 use an external ingress hostname.
 
 Monitor uses the Council telemetry stream for completed-review counts, outcomes,
-and latency. The stream covers reviews handled
-by the Council Service.
+and latency. Each review record can also include the authenticated account ID,
+the client category (direct, gRPC, or demo), and the decision's risk, threshold,
+and vote counts. The source label comes from the client and does not prove
+identity. Older records still count toward throughput and latency.
+The Compose reader defaults to the full stream key `nomos:council:telemetry`.
+If you customize the Council Service's `redis.key_prefix` or
+`telemetry.redis_stream`, set Compose's `MONITOR_STATS_STREAM` to their
+concatenation. For example, `redis.key_prefix: "operations:"` and
+`telemetry.redis_stream: "council:telemetry"` use
+`MONITOR_STATS_STREAM=operations:council:telemetry`.
 
 ### Provision an audit reader
 
@@ -1024,12 +1033,13 @@ Compose publishes these by default when the relevant service is enabled:
 | Redis | `$NOMOS_PUBLIC_HOST:6379` | Always published by base Compose. |
 | OPA | `http://$NOMOS_PUBLIC_HOST:8181` | `WITH_OPA=1` default. |
 
-In Kind, MCP uses the Council Gateway ingress at `http://mcp.nomos.local/mcp`.
-See [Kind endpoints](../deploy/kubernetes/README.md#access). Other
-services can use the local port-forwards below.
+The standard Kind bootstrap forwards the Council Gateway and Monitor
+separately. The ingress bootstrap also supports the
+[Kind Gateway hostname](../deploy/kubernetes/README.md#access).
 
 | Port-forward | Default local URL | Gate |
 |---|---|---|
+| Council MCP | `http://127.0.0.1:9900/mcp` | `KIND_PORT_FORWARD_GATEWAY=1`. |
 | Monitor dashboard | `http://127.0.0.1:9901` | `KIND_PORT_FORWARD_MONITOR=1`. |
 | Council gRPC | `127.0.0.1:9904` | `KIND_PORT_FORWARD_GRPC=1`. |
 | Signup | `https://127.0.0.1:9905` | `KIND_PORT_FORWARD_AGENT_SIGNUP=1`. |

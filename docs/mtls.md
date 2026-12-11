@@ -131,7 +131,7 @@ mode for local development.
 | Connection | Client prefix | Listener prefix / server control |
 | --- | --- | --- |
 | Assurance reader to Council MCP sidecar | `COUNCIL_SOURCE` | nginx Council sidecar |
-| Council Gateway to Council Service sidecar (Compose) | `MCP_UPSTREAM` | NGINX Council sidecar |
+| Council Gateway to Council Service sidecar (Compose) | [Gateway NGINX upstream TLS configuration](../deploy/nginx/council-gateway-upstream-mtls.conf). `MCP_UPSTREAM` selects the upstream URL. | NGINX Council sidecar |
 | Monitor to Council MCP sidecar | `MONITOR_UPSTREAM` | nginx Council sidecar |
 | gRPC proxy to Monitor MCP | `COUNCIL_MCP` | `MONITOR_LISTENER` |
 | Demo to Monitor MCP | `NOMOS_COUNCIL` | `MONITOR_LISTENER` |
@@ -171,7 +171,13 @@ authorization mechanism.
 
 ## Development Compose deployment
 
-Generate throwaway development material and apply the overlay:
+Generate throwaway development material and apply the overlay. When running
+Compose directly, first set the gateway credential in the environment. Use a
+stable value from your private environment file when restarting an existing stack.
+
+```bash
+export MONITOR_MCP_PROXY_TOKEN="$(openssl rand -hex 32)"
+```
 
 ```bash
 .venv/bin/python scripts/generate_dev_mtls_pki.py deploy/mtls

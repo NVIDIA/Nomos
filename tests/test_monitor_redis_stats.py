@@ -48,6 +48,35 @@ async def test_ingest_record_builds_completion_and_outcome():
 
 
 @pytest.mark.asyncio
+async def test_replay_preserves_dashboard_attribution_with_older_records():
+    reg = MetricsRegistry(window_seconds=60.0)
+    now = 1_000_000.0
+    await reg.ingest_council_record(_rec("council_authorize", "denied", 40.0), entry_ts=now - 1)
+    record = {
+        **_rec("council_authorize", "approved", 120.0),
+        "dashboard": {
+            "source": "demo",
+            "agent_id": "demo-agent",
+            "risk_level": "medium",
+            "threshold": "quorum",
+            "approval_votes": 2,
+            "denial_votes": 1,
+        },
+    }
+    await reg.ingest_council_record(record, entry_ts=now)
+
+    snap = (await reg.snapshot(now=now)).to_dict()
+    assert snap["completed_in_window"] == 2
+    assert snap["by_source"] == {"council": 1, "demo": 1}
+    assert snap["by_agent"] == {"demo-agent": 1}
+    assert snap["by_risk"] == {"medium": 1}
+    assert snap["council_stage_latency"]
+    entries = await reg.recent(now=now)
+    assert entries[0].decision.approval_votes == 2
+    assert entries[0].decision.denial_votes == 1
+
+
+@pytest.mark.asyncio
 async def test_window_excludes_old_entries():
     reg = MetricsRegistry(window_seconds=60.0)
     now = 1_000_000.0

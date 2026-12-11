@@ -36,6 +36,10 @@ from mcp.server.fastmcp import FastMCP
 from nat.plugins.mcp.server.front_end_plugin_worker import MCPFrontEndPluginWorker
 from nat.runtime.session import SessionManager
 from pydantic import BaseModel
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from nomos.nat.telemetry_sink import request_source
 
 if TYPE_CHECKING:
     from nomos.nat.delivery_trace import DeliverySink
@@ -44,6 +48,24 @@ logger = logging.getLogger(__name__)
 
 WORKFLOW_MAX_CONCURRENCY_ENV = "COUNCIL_WORKFLOW_MAX_CONCURRENCY"
 _NAT_DEFAULT_MAX_CONCURRENCY = 8
+
+
+class _RequestSourceMiddleware:
+    """Keep the client category local to this HTTP request and its review tasks."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        source = Headers(scope=scope).get("x-council-source", "").lower()
+        marker = request_source.set(source if source in {"demo", "grpc"} else "direct")
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            request_source.reset(marker)
 
 
 def workflow_max_concurrency() -> int:
@@ -232,17 +254,18 @@ class StatelessMCPWorker(MCPFrontEndPluginWorker):
         from nomos.nat.delivery_trace import DeliveryASGI, configured_sink
 
         self._delivery_sink = configured_sink()
-        if self._delivery_sink is not None:
-            app_factory = mcp.streamable_http_app
+        app_factory = mcp.streamable_http_app
 
-            def traced_app():
-                try:
-                    app = app_factory()
+        def configured_app():
+            try:
+                app = app_factory()
+                if self._delivery_sink is not None:
                     app.add_middleware(DeliveryASGI, sink=self._delivery_sink)
-                    return app
-                except BaseException:
-                    self._close_delivery_sink()
-                    raise
+                app.add_middleware(_RequestSourceMiddleware)
+                return app
+            except BaseException:
+                self._close_delivery_sink()
+                raise
 
-            mcp.streamable_http_app = traced_app  # type: ignore[method-assign]
+        mcp.streamable_http_app = configured_app  # type: ignore[method-assign]
         return mcp

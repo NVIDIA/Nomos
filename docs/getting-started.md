@@ -185,7 +185,7 @@ The deploy script prints the active URLs at the end.
 | Service | Kind default | Compose default |
 |---|---|---|
 | Monitor UI | `http://127.0.0.1:9901/` | `http://$NOMOS_PUBLIC_HOST:9901/` |
-| Council MCP | `http://mcp.nomos.local/mcp` | `http://$NOMOS_PUBLIC_HOST:9900/mcp` |
+| Council MCP | `http://127.0.0.1:9900/mcp` | `http://$NOMOS_PUBLIC_HOST:9900/mcp` |
 | Council gRPC | `127.0.0.1:9904` | `$NOMOS_PUBLIC_HOST:9904` |
 | Agent signup | `https://127.0.0.1:9905/` | `https://$NOMOS_PUBLIC_HOST:9905/` |
 | Demo UI | not deployed (the Kind chart has no demo) | `https://$NOMOS_PUBLIC_HOST:8000/` when `WITH_DEMO=1` |
@@ -225,7 +225,7 @@ For Kind deployments that use only `nomos-secrets`, load live-test credentials
 from the Kubernetes Secret instead of sourcing `deploy/.env`:
 
 ```bash
-export NOMOS_MCP_LIVE_URL=http://mcp.nomos.local/mcp
+export NOMOS_MCP_LIVE_URL=http://127.0.0.1:9900/mcp
 export NOMOS_GRPC_SMOKE_ADDR=127.0.0.1:9904
 export NOMOS_AGENT_ID="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.NOMOS_AGENT_ID}' | base64 -d)"
 export NOMOS_AUTH_TOKEN="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.NOMOS_AUTH_TOKEN}' | base64 -d)"
@@ -462,7 +462,7 @@ only for local single-Redis runs that explicitly do not need failover.
 |---------|------------------|---------|
 | **redis** | Compose publishes `6379`; Kind keeps it in-cluster | Nonce store, accounts, rate limiting |
 | **opa** | Compose publishes `8181`; Kind keeps it in-cluster | Default front-door OPA policy filter |
-| **council-gateway** | Compose `9900`; Kind ingress | MCP entry point for clients |
+| **council-gateway** | Compose and forwarded Kind `9900` | MCP entry point for clients |
 | **monitor** | `9901` | Dashboard, review telemetry, and audit views |
 | **council** | Internal `9901` only | MCP server with LLM council members |
 | **council-grpc** | `9904` | gRPC adapter for Council Service MCP tools |

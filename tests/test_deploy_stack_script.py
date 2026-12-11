@@ -833,6 +833,7 @@ def test_kind_port_forward_specs_use_default_services_and_env_ports(tmp_path: Pa
     env_file.write_text(
         "\n".join(
             [
+                "COUNCIL_GATEWAY_PORT=19900",
                 "MONITOR_PORT=19901",
                 "COUNCIL_GRPC_PORT=19904",
                 "AGENT_SIGNUP_PORT=19905",
@@ -851,6 +852,7 @@ def test_kind_port_forward_specs_use_default_services_and_env_ports(tmp_path: Pa
     env = {
         **os.environ,
         "ENV_FILE": str(env_file),
+        "COUNCIL_GATEWAY_PORT": "",
         "MONITOR_PORT": "",
         "COUNCIL_GRPC_PORT": "",
         "AGENT_SIGNUP_PORT": "",
@@ -873,6 +875,14 @@ def test_kind_port_forward_specs_use_default_services_and_env_ports(tmp_path: Pa
 
     lines = [line.split("\t") for line in result.stdout.strip().splitlines()]
     assert lines == [
+        [
+            "council-gateway",
+            "nomos-council-gateway",
+            "19900",
+            "8080",
+            "http://127.0.0.1:19900/mcp",
+            "http://127.0.0.1:19900/healthz",
+        ],
         [
             "monitor",
             "nomos-monitor",
@@ -985,8 +995,11 @@ def test_kind_mtls_port_forward_verification_uses_cluster_certificates(
         services.append(("nomos-agent-signup", "9905", "/healthz"))
     if forward_executor == "1":
         services.append(("nomos-executor-openshell", "9907", "/v1/health"))
-    assert len(calls) == len(services) + 1
-    for (service, port, path), call in zip(services, calls[1:], strict=True):
+    assert "Council MCP:     http://127.0.0.1:9900/mcp" in result.stdout
+    assert len(calls) == len(services) + 2
+    assert "http://127.0.0.1:9900/healthz" in calls[1]
+    assert "--cacert" not in calls[1]
+    for (service, port, path), call in zip(services, calls[2:], strict=True):
         assert f"--resolve\n{service}:{port}:127.0.0.1\n" in call
         assert f"https://{service}:{port}{path}" in call
         assert "--cacert\n" in call
@@ -1057,6 +1070,33 @@ def _run_compose_summary(
     return result.stdout
 
 
+def test_runtime_permissions_cover_gateway_templates_and_preserve_env_privacy(
+    tmp_path: Path,
+) -> None:
+    template = tmp_path / "deploy/nginx/council-gateway.conf.template"
+    template.parent.mkdir(parents=True)
+    template.write_text("# gateway fixture")
+    template.chmod(0o640)
+    env_file = tmp_path / "deploy/.env"
+    env_file.touch()
+
+    subprocess.run(
+        [
+            "bash",
+            "-ec",
+            'source "$1"; ROOT_DIR="$2"; ENV_FILE="$3"; '
+            'DYNAMIC_CONFIG_DIR="$2/absent"; ensure_runtime_read_permissions',
+            "nomos-test",
+            str(ROOT / "scripts/deploy_stack.sh"),
+            str(tmp_path),
+            str(env_file),
+        ],
+        check=True,
+    )
+    assert template.stat().st_mode & 0o777 == 0o644
+    assert env_file.stat().st_mode & 0o777 == 0o600
+
+
 def test_compose_summary_uses_https_for_browser_services(tmp_path: Path) -> None:
     output = _run_compose_summary(
         tmp_path,
@@ -1109,7 +1149,12 @@ def test_compose_mtls_summary_uses_generated_certificate_loopback_san(tmp_path: 
             "json",
         ],
         cwd=ROOT,
-        env={**os.environ, "NOMOS_PUBLIC_HOST": "192.0.2.10", "NOMOS_SIGNUP_COUNCIL_ENDPOINT": ""},
+        env={
+            **os.environ,
+            "NOMOS_PUBLIC_HOST": "192.0.2.10",
+            "NOMOS_SIGNUP_COUNCIL_ENDPOINT": "",
+            "MONITOR_MCP_PROXY_TOKEN": "fixture-gateway-value",
+        },
         check=True,
         capture_output=True,
         text=True,

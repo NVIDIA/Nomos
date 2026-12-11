@@ -30,8 +30,7 @@ DEFAULT_HISTORY_LIMIT = 5000
 # for the life of the process.
 LATENCY_SAMPLES_PER_REQUEST = 16
 
-# Source values we recognize. The proxy accepts any string but the dashboard
-# colors these three. Anything else is rendered under "other".
+# Source categories shown separately in the dashboard.
 KNOWN_SOURCES = ("direct", "grpc", "demo")
 COUNCIL_TOOLS = frozenset(
     {
@@ -526,10 +525,8 @@ class MetricsRegistry:
         completion (throughput / by-tool / by-outcome / latency) plus the
         stage/actor/limiter samples. `entry_ts` is the stream entry's timestamp.
 
-        MVP fidelity: the council telemetry payload carries tool/outcome/stages/
-        actors/limiters but not the request's agent_id or the full vote/risk facts
-        (those were parsed inline by the proxy). So by-agent and by-risk stay empty
-        here; outcome/throughput/latency are exact. See proposal 13.
+        Older records may lack dashboard metadata. They still contribute to
+        completion and latency totals.
         """
         tool = _clean_label(record.get("tool"))
         outcome = _clean_label(record.get("outcome"))
@@ -537,16 +534,32 @@ class MetricsRegistry:
         total_ms = _float_or_none(stages.get("total")) if isinstance(stages, dict) else None
         duration_ms = total_ms if total_ms is not None else 0.0
         ok = outcome != "error"
+        dashboard = record.get("dashboard")
+        dashboard = dashboard if isinstance(dashboard, dict) else {}
+        source = _clean_label(dashboard.get("source"))
+        agent_id = _clean_label(dashboard.get("agent_id"))
+        request = (
+            RequestSummary(
+                agent_id=agent_id,
+                command_hash="",
+                command_executable="",
+                packaged_file_count=0,
+                evidence_count=0,
+                env_key_count=0,
+            )
+            if agent_id
+            else None
+        )
         decision = DecisionSummary(
             outcome=outcome,
             error_class="",
-            risk_level="",
-            threshold="",
-            approval_votes=0,
-            denial_votes=0,
-            abstain_votes=0,
-            debate_rounds=0,
-            changed_votes=0,
+            risk_level=_clean_label(dashboard.get("risk_level")),
+            threshold=_clean_label(dashboard.get("threshold")),
+            approval_votes=_nonnegative_int(dashboard.get("approval_votes")),
+            denial_votes=_nonnegative_int(dashboard.get("denial_votes")),
+            abstain_votes=_nonnegative_int(dashboard.get("abstain_votes")),
+            debate_rounds=_nonnegative_int(dashboard.get("debate_rounds")),
+            changed_votes=_nonnegative_int(dashboard.get("changed_votes")),
             code_review="",
         )
         async with self._lock:
@@ -557,10 +570,10 @@ class MetricsRegistry:
                     duration_ms=duration_ms,
                     method="tools/call",
                     tool=tool,
-                    source="council",
+                    source=source if source in KNOWN_SOURCES else "council",
                     status_code=200 if ok else 500,
                     ok=ok,
-                    request=None,
+                    request=request,
                     decision=decision,
                 )
             )
@@ -1061,6 +1074,10 @@ def _float_or_none(value: Any) -> float | None:
         numeric = float(value)
         return numeric if math.isfinite(numeric) and numeric >= 0 else None
     return None
+
+
+def _nonnegative_int(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
 
 
 def _clean_label(value: Any) -> str:

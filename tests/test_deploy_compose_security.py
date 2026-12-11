@@ -33,6 +33,9 @@ def _run_service_compose_config(
     *,
     password: str | None,
     encoded_password: str | None,
+    gateway_token: str = "fixture-gateway-value",  # noqa: S107
+    redis_prefix: str = "nomos:",
+    monitor_stream: str = "",
 ) -> subprocess.CompletedProcess[str]:
     docker = shutil.which("docker")
     if docker is None:
@@ -49,7 +52,12 @@ def _run_service_compose_config(
 
     env_file = tmp_path / "compose.env"
     env_file.write_text("")
-    env = os.environ.copy()
+    env = {
+        **os.environ,
+        "MONITOR_MCP_PROXY_TOKEN": gateway_token,
+        "NOMOS_REDIS_PREFIX": redis_prefix,
+        "MONITOR_STATS_STREAM": monitor_stream,
+    }
     env.pop("POSTGRES_PASSWORD", None)  # pragma: allowlist secret
     env.pop("POSTGRES_PASSWORD_URLENCODED", None)  # pragma: allowlist secret
     if password is not None:
@@ -75,6 +83,35 @@ def _run_service_compose_config(
         text=True,
         capture_output=True,
     )
+
+
+def test_compose_requires_the_shared_gateway_token(tmp_path: Path) -> None:
+    db_fixture = "fixture-db-value"
+    result = _run_service_compose_config(
+        tmp_path, password=db_fixture, encoded_password=db_fixture, gateway_token=""
+    )
+    assert result.returncode != 0
+    assert "MONITOR_MCP_PROXY_TOKEN" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [("", "nomos:council:telemetry"), ("custom:reviews", "custom:reviews")],
+)
+def test_compose_monitor_stream_uses_the_council_default_or_override(
+    tmp_path: Path, override: str, expected: str
+) -> None:
+    db_fixture = "fixture-db-value"
+    result = _run_service_compose_config(
+        tmp_path,
+        password=db_fixture,
+        encoded_password=db_fixture,
+        redis_prefix="unrelated-sandbox:",
+        monitor_stream=override,
+    )
+    assert result.returncode == 0, result.stderr
+    monitor = yaml.safe_load(result.stdout)["services"]["monitor"]
+    assert monitor["environment"]["MONITOR_STATS_STREAM"] == expected
 
 
 def test_service_compose_requires_an_explicit_postgres_password() -> None:

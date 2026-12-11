@@ -29,15 +29,16 @@ def test_proxy_headers_sends_bearer_when_token_configured(monkeypatch: pytest.Mo
 
 
 @pytest.mark.parametrize("value", [None, "", "   "])
-def test_proxy_headers_empty_without_token(
+def test_proxy_headers_requires_token_for_the_gateway(
     monkeypatch: pytest.MonkeyPatch, value: str | None
 ) -> None:
-    """An unauthenticated dev proxy keeps working: no header at all, not an empty Bearer."""
+    """A missing gateway credential fails before attempting an authenticated probe."""
     if value is None:
         monkeypatch.delenv("MONITOR_MCP_PROXY_TOKEN", raising=False)
     else:
         monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", value)
-    assert helpers.proxy_headers() == {}
+    with pytest.raises(ValueError, match="MONITOR_MCP_PROXY_TOKEN"):
+        helpers.proxy_headers()
 
 
 def test_proxy_headers_only_for_the_configured_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
