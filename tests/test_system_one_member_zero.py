@@ -847,6 +847,26 @@ def _review_record(service: CouncilService) -> dict:
 
 class TestServiceFastPath:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("fast_path", [True, False])
+    async def test_authorize_records_mint_attempt_separately_from_review(
+        self, tmp_path, monkeypatch, fast_path
+    ):
+        service, _ = _service(tmp_path, monkeypatch, vector=_vector(), fast_path=fast_path)
+        result = await service.authorize(_request())
+
+        assert result.status == "approved", result.error
+        ledger = service.council.ledger
+        tracked = [
+            entry
+            for entry in ledger.query_by_intent(result.decision_id)
+            if entry.entry_type == LedgerEntryType.WRIT_ISSUANCE_RECORDED
+        ]
+        assert [entry.payload["outcome"] for entry in tracked] == ["started", "completed"]
+        assert all(entry.payload["writ_id"] == result.writ_id for entry in tracked)
+        assert tracked[0].sequence > ledger.get_review_by_intent(result.decision_id).sequence
+        assert ledger.validate()
+
+    @pytest.mark.asyncio
     async def test_eligible_read_mints_without_the_council(self, tmp_path, monkeypatch):
         service, reviewed = _service(tmp_path, monkeypatch, vector=_vector(), fast_path=True)
         result = await service.authorize(_request())

@@ -7,7 +7,9 @@ Tests for WritFactory — Phase 3.1.
 Tests minting, signing, serialization, and risk-level TTL mapping.
 """
 
+import asyncio
 import base64
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -43,6 +45,88 @@ def _make_factory(key_pair: KeyPair = None) -> tuple:
     kp = key_pair or KeyPair.generate(key_id="council-test")
     factory = WritFactory(council_key_pair=kp, council_id="council-test")
     return factory, kp
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "storage", "link"),
+    [
+        (None, "acknowledged", "acknowledged"),
+        ("signing", "not_attempted", "not_attempted"),
+        ("store_writ", "uncertain", "not_attempted"),
+        ("link_intent", "acknowledged", "uncertain"),
+    ],
+)
+async def test_audit_distinguishes_writ_issuance_outcomes(failure, storage, link):
+    intent = _make_intent()
+    key = KeyPair.generate(key_id="council-test")
+    store = AsyncMock()
+    auditor = AsyncMock()
+    if failure == "store_writ":
+        store.store_writ.side_effect = TimeoutError("private provider error")
+    elif failure == "link_intent":
+        store.store_intent.side_effect = TimeoutError("private provider error")
+
+    factory = WritFactory(
+        council_key_pair=key,
+        store=store,
+        sign_async=AsyncMock(side_effect=OSError("private signer error"))
+        if failure == "signing"
+        else None,
+        audit_issuance=auditor,
+    )
+    if failure == "signing":
+        with pytest.raises(OSError):
+            await factory.mint_writ(intent, "agent-dev", "quorum", [], "low")
+        writ = None
+    else:
+        writ = await factory.mint_writ(intent, "agent-dev", "quorum", [], "low")
+
+    started, outcome = (call.args[0] for call in auditor.await_args_list)
+    assert started["outcome"] == "started"
+    assert outcome["outcome"] == ("failed" if failure == "signing" else "completed")
+    assert started["writ_id"] == outcome["writ_id"]
+    assert outcome["intent_id"] == intent.intent_id
+    assert outcome["signature_confirmed"] is (failure != "signing")
+    assert outcome["writ_storage"] == storage
+    assert outcome["intent_link"] == link
+    assert outcome["stage"] == (failure or "complete")
+    assert "private" not in str(outcome)
+    if writ is not None:
+        assert outcome["writ_id"] == writ.writ_id
+
+
+@pytest.mark.asyncio
+async def test_cancelled_write_leaves_mint_outcome_unresolved():
+    auditor = AsyncMock()
+    store = AsyncMock()
+    store.store_writ.side_effect = asyncio.CancelledError
+    factory = WritFactory(
+        council_key_pair=KeyPair.generate(key_id="council-test"),
+        store=store,
+        audit_issuance=auditor,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await factory.mint_writ(_make_intent(), "agent-dev", "quorum", [], "low")
+
+    assert [call.args[0]["outcome"] for call in auditor.await_args_list] == ["started"]
+    store.store_intent.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ordinary_mint_still_succeeds_if_audit_is_unavailable():
+    auditor = AsyncMock(side_effect=TimeoutError)
+    factory = WritFactory(
+        council_key_pair=KeyPair.generate(key_id="council-test"),
+        audit_issuance=auditor,
+    )
+
+    writ = await factory.mint_writ(_make_intent(), "agent-dev", "quorum", [], "low")
+
+    assert writ.signature
+    assert auditor.await_count == 2
+    assert auditor.await_args.args[0]["writ_storage"] == "not_attempted"
 
 
 class TestMintWrit:

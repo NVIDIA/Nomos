@@ -23,7 +23,7 @@ from nomos.auth.signing_executor import (
     SigningCapacityError,
     WritSigningExecutor,
 )
-from nomos.auth.writ_factory import WritFactory, WritSigningExpiredError
+from nomos.auth.writ_factory import WritFactory, WritIssuanceEvent, WritSigningExpiredError
 from nomos.config.settings import (
     CouncilSettings,
     LLMBackendConfig,
@@ -1334,6 +1334,7 @@ class CouncilService:
             council_id=self._settings.council_id,
             store=self._durable(),
             sign_async=self._writ_signing.sign,
+            audit_issuance=self._record_writ_issuance,
         )
         try:
             writ = await factory.mint_writ(
@@ -2221,6 +2222,18 @@ class CouncilService:
             workflow.record_ledger_sequence(sequence)
             workflow.metadata["audit_committed"] = True
             self._council._persist_workflow(workflow)
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _record_writ_issuance(self, event: WritIssuanceEvent) -> None:
+        """Commit a mint observation to the same audit chain as the approving review."""
+        append = asyncio.get_running_loop().run_in_executor(
+            self._ledger_executor,
+            self._council.ledger.append,
+            LedgerEntryType.WRIT_ISSUANCE_RECORDED,
+            dict(event),
+        )
+        _, cancelled = await self._shield_and_drain(append)
         if cancelled:
             raise asyncio.CancelledError
 
@@ -4702,6 +4715,7 @@ class CouncilService:
             council_id=self._settings.council_id,
             store=self._durable(),
             sign_async=self._writ_signing.sign,
+            audit_issuance=self._record_writ_issuance,
         )
 
         workflow = self._council.get_workflow(intent.intent_id)

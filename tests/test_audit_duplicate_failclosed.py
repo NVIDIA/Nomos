@@ -131,7 +131,13 @@ async def test_authorize_requires_matching_committed_audit(mode, monkeypatch):
             with pytest.raises(error):
                 await service.authorize(request)
             assert not minted
-        assert ledger.length() - before == (1 if mode in ("matching", "conflicting") else 0)
+        appended = [ledger.get(i).entry_type for i in range(before, ledger.length())]
+        expected = []
+        if mode in ("matching", "conflicting"):
+            expected.append(LedgerEntryType.INTENT_REVIEW_RECORDED)
+        if mode == "matching":
+            expected.extend([LedgerEntryType.WRIT_ISSUANCE_RECORDED] * 2)
+        assert appended == expected
     finally:
         service._ledger_executor.shutdown(wait=True)
 
