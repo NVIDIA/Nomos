@@ -499,7 +499,7 @@ async def test_pre_normalized_timeout_releases_primary_before_backup():
 
 @pytest.mark.asyncio
 async def test_service_cancelled_debate_actor_uses_backup_execution():
-    from nomos.nat.functions import CouncilService
+    from nomos.service.council_service import CouncilService
 
     started = asyncio.Event()
 

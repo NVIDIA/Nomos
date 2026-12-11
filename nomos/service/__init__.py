@@ -1,4 +1,4 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""NAT (NeMo Agent Toolkit) integration for Nomos."""
+"""Transport-neutral Nomos council application and service layer."""

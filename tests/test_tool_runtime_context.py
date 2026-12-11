@@ -20,8 +20,9 @@ from nomos.llm.council_agent import (
     _format_intent_for_review,
     _review_system_prompt,
 )
-from nomos.nat.functions import AuthorizeInput, CouncilService
 from nomos.opa.client import build_intent_filter_input
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput
 
 
 def context(**overrides):

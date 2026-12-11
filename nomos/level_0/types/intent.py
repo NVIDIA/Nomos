@@ -191,7 +191,7 @@ class Intent(BaseModel):
         pattern=r"^[a-zA-Z0-9_-]*$",
         description="ID of the council selected to review this intent",
     )
-    # Internal only — no longer supplied by agents in NAT inputs. Kept on the
+    # Internal only — no longer supplied by agents in tool inputs. Kept on the
     # stored Intent for legacy call sites (ledger entries, pattern-matchers
     # that fall back when there's no command). The Chairman will eventually
     # derive required permissions via RBAC lookup instead of reading this.

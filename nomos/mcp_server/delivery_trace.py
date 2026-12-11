@@ -15,7 +15,9 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 CLIENT_ID = re.compile(rb"[a-f0-9]{12}:[1-9][0-9]{0,9}\Z")
@@ -43,7 +45,7 @@ def safe_id(value: object) -> str | None:
     return value if isinstance(value, str) and SAFE_ID.fullmatch(value) else None
 
 
-def logical_id(headers: list) -> tuple[str | None, str]:
+def logical_id(headers: list[Any]) -> tuple[str | None, str]:
     values = [v for k, v in headers if k.lower() == b"x-nomos-stress-request-id"]
     if not values:
         return None, "absent"
@@ -55,12 +57,22 @@ def logical_id(headers: list) -> tuple[str | None, str]:
     return value.decode("ascii"), "valid"
 
 
+def _compute_source_hash() -> str:
+    source = Path(__file__).parent
+    parts: list[bytes] = []
+    for rel_path in ("delivery_trace.py", "app.py", "tools.py", "../service/council_service.py"):
+        candidate = source / rel_path
+        if candidate.is_file():
+            parts.append(candidate.read_bytes())
+    return hashlib.sha256(b"".join(parts)).hexdigest()
+
+
 class DeliverySink:
     """Bounded nonblocking producer; one daemon writer owns the file."""
 
     def __init__(
         self, directory: str, *, capacity: int = QUEUE_CAPACITY, max_bytes: int = MAX_BYTES
-    ):
+    ) -> None:
         if type(capacity) is not int or not 1 <= capacity <= QUEUE_CAPACITY:
             raise ValueError("delivery sink capacity out of range")
         if type(max_bytes) is not int or not 8192 <= max_bytes <= MAX_BYTES:
@@ -71,19 +83,13 @@ class DeliverySink:
         self.limit_reached = False
         self.accepting = True
         self.boot_id = uuid.uuid4().hex
-        self.queue: queue.Queue[dict] = queue.Queue(maxsize=capacity)
+        self.queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=capacity)
         self.capacity = capacity
         self.closed = threading.Event()
         self.offered = self.written = self.dropped = self.write_failures = self.abandoned = 0
         self.lock = threading.Lock()
         self.path = Path(directory) / f"delivery-{self.boot_id}.jsonl"
-        source = Path(__file__).parent
-        self.source_hash = hashlib.sha256(
-            b"".join(
-                (source / name).read_bytes()
-                for name in ("delivery_trace.py", "stateless_worker.py", "functions.py")
-            )
-        ).hexdigest()
+        self.source_hash = _compute_source_hash()
         self.base = {
             "boot_id": self.boot_id,
             "pid": os.getpid(),
@@ -93,7 +99,7 @@ class DeliverySink:
         }
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            self.file = os.fdopen(fd, "w", encoding="utf-8")
+            self.file: Any = os.fdopen(fd, "w", encoding="utf-8")
         except BaseException:
             try:
                 os.close(fd)
@@ -113,9 +119,9 @@ class DeliverySink:
             raise
         self.emit({"event": "sink_started", "queue_capacity": capacity, "event_limit": EVENT_LIMIT})
 
-    def counters(self) -> dict:
+    def counters(self) -> dict[str, Any]:
         with self.lock:
-            counts = {
+            counts: dict[str, Any] = {
                 k: getattr(self, k)
                 for k in ("offered", "written", "dropped", "write_failures", "abandoned")
             }
@@ -132,7 +138,7 @@ class DeliverySink:
         with self.lock:
             self.trace_capped += 1
 
-    def emit(self, record: dict) -> bool:
+    def emit(self, record: dict[str, Any]) -> bool:
         # Only observer-created primitive dictionaries reach this internal API.
         record = {**self.base, **record, "at_ns": time.time_ns(), "mono_ns": time.monotonic_ns()}
         with self.lock:
@@ -199,7 +205,7 @@ class DeliverySink:
                     self.write_failures += 1
                 logger.error("delivery_trace_close_failed")
 
-    def close(self) -> dict:
+    def close(self) -> dict[str, Any]:
         self.closed.set()
         self.thread.join(timeout=2.0)
         result = {**self.counters(), "writer_alive": self.thread.is_alive()}
@@ -222,7 +228,7 @@ def configured_sink() -> DeliverySink | None:
 
 
 class RequestTrace:
-    def __init__(self, sink, scope: dict):
+    def __init__(self, sink: Any, scope: Mapping[str, Any]) -> None:
         self.sink = sink
         self.http_id = uuid.uuid4().hex
         self.sequence = self.dropped = self.body_count = self.body_bytes = 0
@@ -237,7 +243,7 @@ class RequestTrace:
             correlation=category,
         )
 
-    def record(self, event: str, *, final: bool = False, **fields) -> None:
+    def record(self, event: str, *, final: bool = False, **fields: Any) -> None:
         if self.sequence >= EVENT_LIMIT - 1 and not final:
             self.dropped += 1
             note = getattr(self.sink, "note_trace_drop", None)
@@ -266,13 +272,18 @@ class RequestTrace:
 
 
 class DeliveryASGI:
-    def __init__(self, app, sink):
+    def __init__(self, app: Any, sink: Any) -> None:
         self.app, self.sink = app, sink
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(
+        self,
+        scope: MutableMapping[str, Any],
+        receive: Callable[[], Awaitable[MutableMapping[str, Any]]],
+        send: Callable[[MutableMapping[str, Any]], Awaitable[None]],
+    ) -> None:
         if scope["type"] != "http":
             try:
-                return await self.app(scope, receive, send)
+                await self.app(scope, receive, send)
             finally:
                 if scope["type"] == "lifespan":
                     try:
@@ -281,19 +292,21 @@ class DeliveryASGI:
                         self.sink.close()
                     except Exception:
                         logger.error("delivery_trace_shutdown_failed")
+            return
+
         trace = RequestTrace(self.sink, scope)
         scope.setdefault("state", {})[SCOPE_KEY] = trace
 
-        async def observed_receive():
+        async def observed_receive() -> MutableMapping[str, Any]:
             message = await receive()
             if message["type"] == "http.disconnect" and not trace.disconnect:
                 trace.disconnect = True
                 trace.record("http_disconnect")
             return message
 
-        async def observed_send(message):
+        async def observed_send(message: MutableMapping[str, Any]) -> None:
             kind = message["type"]
-            fields = {
+            fields: dict[str, Any] = {
                 "kind": kind if kind in {"http.response.start", "http.response.body"} else "other"
             }
             if kind == "http.response.start":
@@ -338,11 +351,9 @@ class DeliveryASGI:
                 observer_failures=trace.observer_failures,
             )
             trace.http_finished = True
-            # Scope owns this descriptor: no global retention. Keep it available
-            # if a handler reports an outcome while transport cancellation unwinds.
 
 
-def current_trace():
+def current_trace() -> RequestTrace | None:
     """Follow the request object carried across SDK task boundaries explicitly."""
     try:
         from mcp.server.lowlevel.server import request_ctx
@@ -355,7 +366,7 @@ def current_trace():
         return None
 
 
-def observe_authorize_output(result) -> None:
+def observe_authorize_output(result: Any) -> None:
     if os.environ.get("NOMOS_DELIVERY_TRACE") != "1":
         return
     trace = current_trace()
@@ -370,20 +381,21 @@ def observe_authorize_output(result) -> None:
     )
 
 
-def install_handler_observers(mcp) -> None:
+def install_handler_observers(server: Any) -> None:
     from mcp import types
 
+    lowlevel = getattr(server, "_mcp_server", server)
     for request_type, method in (
         (types.CallToolRequest, "tools/call"),
         (types.ListToolsRequest, "tools/list"),
     ):
-        handler = mcp._mcp_server.request_handlers.get(request_type)
+        handler = lowlevel.request_handlers.get(request_type)
         if handler is None:
             continue
 
-        async def observed(request, _handler=handler, _method=method):
+        async def observed(request: Any, _handler: Any = handler, _method: str = method) -> Any:
             trace = current_trace()
-            method = (
+            effective_method = (
                 "internal/tools/list" if _method == "tools/list" and request is None else _method
             )
             rpc_id = None
@@ -392,20 +404,20 @@ def install_handler_observers(mcp) -> None:
 
                 value = request_ctx.get().request_id
                 rpc_id = value if type(value) is int and abs(value) <= 2**53 else None
-                trace.record("mcp_handler_enter", method=method, rpc_id=rpc_id)
+                trace.record("mcp_handler_enter", method=effective_method, rpc_id=rpc_id)
             try:
                 result = await _handler(request)
             except BaseException as exc:
                 if trace is not None:
                     trace.record(
                         "mcp_handler_failed",
-                        method=method,
+                        method=effective_method,
                         rpc_id=rpc_id,
                         outcome=error_category(exc),
                     )
                 raise
             if trace is not None:
-                trace.record("mcp_handler_return", method=method, rpc_id=rpc_id)
+                trace.record("mcp_handler_return", method=effective_method, rpc_id=rpc_id)
             return result
 
-        mcp._mcp_server.request_handlers[request_type] = observed
+        lowlevel.request_handlers[request_type] = observed

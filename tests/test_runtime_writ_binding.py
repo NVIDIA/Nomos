@@ -20,7 +20,8 @@ from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_0.types.tool_call import ToolCallRequest
 from nomos.level_0.types.writ import ToolCallWrit, ToolCallWritPayload, WritOfExecution
 from nomos.llm.council_agent import IntentEvaluation
-from nomos.nat.functions import AuthorizeInput, CouncilService
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput
 from nomos.system_one.router import FastPathResult
 
 

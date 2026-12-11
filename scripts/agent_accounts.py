@@ -653,7 +653,7 @@ def validate_executor_id(executor_id: str) -> str:
 
 def fingerprint_from_pubkey_hex(public_key_hex: str) -> tuple[str, str]:
     """Return (normalized_hex, key_fingerprint). Fingerprint = sha256(raw 32B key),
-    matching the council's recompute in nomos/nat/functions.py and the executor's
+    matching the council's recompute in nomos/service/council_service.py and the executor's
     ExecutorIdentity.key_fingerprint."""
     cleaned = public_key_hex.strip().lower()
     try:
