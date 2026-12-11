@@ -32,22 +32,28 @@ except ModuleNotFoundError as exc:
 if not _has_nat_mcp:
     pytest.skip("nvidia-nat[mcp] not installed", allow_module_level=True)
 
+from nat.data_models.config import Config, GeneralConfig  # noqa: E402
+from nat.plugins.mcp.server.front_end_config import MCPFrontEndConfig  # noqa: E402
+
 from nomos.nat.stateless_worker import MCPFrontEndPluginWorker, StatelessMCPWorker  # noqa: E402
 
 
+@pytest.fixture
+def worker():
+    return StatelessMCPWorker(Config(general=GeneralConfig(front_end=MCPFrontEndConfig())))
+
+
 @pytest.mark.asyncio
-async def test_stateless_worker_enables_stateless_http(monkeypatch):
+async def test_stateless_worker_enables_stateless_http(monkeypatch, worker):
     """The worker flips the FastMCP transport to stateless so any council
     replica can serve any request (horizontal scale-out, no session affinity)."""
 
     async def fake_base_create(self):
         return FastMCP(name="test-council")
 
-    # super().create_mcp_server() resolves to the base worker; stub it so we
-    # don't need a full NAT config to build the FastMCP instance.
+    # Stub the base factory so the test controls the FastMCP instance.
     monkeypatch.setattr(MCPFrontEndPluginWorker, "create_mcp_server", fake_base_create)
 
-    worker = StatelessMCPWorker.__new__(StatelessMCPWorker)  # __init__ needs full NAT config
     mcp = await worker.create_mcp_server()
 
     assert mcp.settings.stateless_http is True
@@ -61,7 +67,9 @@ async def test_stateless_worker_enables_stateless_http(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
-async def test_delivery_sink_closed_when_route_registration_fails(monkeypatch, tmp_path, failure):
+async def test_delivery_sink_closed_when_route_registration_fails(
+    monkeypatch, tmp_path, failure, worker
+):
     from nomos.nat.delivery_trace import DeliverySink
 
     expected = failure("controlled route failure")
@@ -70,7 +78,6 @@ async def test_delivery_sink_closed_when_route_registration_fails(monkeypatch, t
         raise expected
 
     monkeypatch.setattr(MCPFrontEndPluginWorker, "add_routes", bad_routes)
-    worker = StatelessMCPWorker.__new__(StatelessMCPWorker)
     sink = DeliverySink(str(tmp_path))
     worker._delivery_sink = sink
     with pytest.raises(failure) as caught:
@@ -82,7 +89,9 @@ async def test_delivery_sink_closed_when_route_registration_fails(monkeypatch, t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("where", ["factory", "middleware"])
-async def test_delivery_sink_closed_before_lifespan_factory_failure(monkeypatch, tmp_path, where):
+async def test_delivery_sink_closed_before_lifespan_factory_failure(
+    monkeypatch, tmp_path, where, worker
+):
     expected = RuntimeError("controlled app setup failure")
 
     class App:
@@ -106,7 +115,6 @@ async def test_delivery_sink_closed_before_lifespan_factory_failure(monkeypatch,
     monkeypatch.setattr(MCPFrontEndPluginWorker, "create_mcp_server", create)
     monkeypatch.setenv("NOMOS_DELIVERY_TRACE", "1")
     monkeypatch.setenv("NOMOS_DELIVERY_TRACE_DIRECTORY", str(tmp_path))
-    worker = StatelessMCPWorker.__new__(StatelessMCPWorker)
     mcp = await worker.create_mcp_server()
     sink = worker._delivery_sink
     with pytest.raises(RuntimeError) as caught:

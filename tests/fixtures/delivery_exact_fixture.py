@@ -67,7 +67,7 @@ async def registered(config, builder):
     )
 
 
-async def startup_failures():
+async def startup_failures(config: Config):
     from nomos.nat.delivery_trace import DeliverySink
     from nomos.nat.stateless_worker import MCPFrontEndPluginWorker
 
@@ -78,7 +78,7 @@ async def startup_failures():
         async def bad_routes(*args, _expected=expected):
             raise _expected
 
-        worker = StatelessMCPWorker.__new__(StatelessMCPWorker)
+        worker = StatelessMCPWorker(config)
         sink = DeliverySink(os.environ["NOMOS_DELIVERY_TRACE_DIRECTORY"])
         worker._delivery_sink = sink
         with patch.object(MCPFrontEndPluginWorker, "add_routes", bad_routes):
@@ -112,7 +112,7 @@ async def startup_failures():
         async def create(*args, _mcp=MCP):
             return _mcp()
 
-        worker = StatelessMCPWorker.__new__(StatelessMCPWorker)
+        worker = StatelessMCPWorker(config)
         with patch.object(MCPFrontEndPluginWorker, "create_mcp_server", create):
             mcp = await worker.create_mcp_server()
         sink = worker._delivery_sink
@@ -129,12 +129,12 @@ async def startup_failures():
 
 
 async def main():
-    startup_cases = await startup_failures()
     config = Config(
         general=GeneralConfig(front_end=MCPFrontEndConfig(host="127.0.0.1", port=8000)),
         functions={"read_value": FixtureConfig()},
         workflow=FixtureConfig(),
     )
+    startup_cases = await startup_failures(config)
 
     async def identify(token):
         assert token == "CANARY_HEADER_SECRET"
