@@ -2504,40 +2504,41 @@ Call `council_authorize` with arguments like:
 
 def _skill_mcp(agent_id: str, council_id: str, endpoint: str) -> str:
     example = (
-        (
-            "```python\n"
-            "import os\n\n"
-            "from mcp import ClientSession\n"
-            "from mcp.client.streamable_http import streamablehttp_client\n"
-            "\n"
-            'token = os.environ["NOMOS_AUTH_TOKEN"]\n'
-            "async with streamablehttp_client(\n"
-            '    "__ENDPOINT__", headers={"Authorization": f"Bearer {token}"}\n'
-            ") as (read, write, _):\n"
-            "    async with ClientSession(read, write) as session:\n"
-            "        await session.initialize()\n"
-            '        result = await session.call_tool("council_authorize", arguments={\n'
-            '            "agent_id": "__AGENT__",\n'
-            '            "council_id": "__COUNCIL__",\n'
-            '            "command": "…",\n'
-            '            "working_directory": "/home/agent",\n'
-            '            "description": "…",\n'
-            '            "target_resource": "…",\n'
-            "        })\n"
-            "```"
-        )
-        .replace("__ENDPOINT__", endpoint)
-        .replace("__AGENT__", agent_id)
-        .replace("__COUNCIL__", council_id)
+        "```python\n"
+        "import os\n\n"
+        "import httpx\n"
+        "from mcp import ClientSession\n"
+        "from mcp.client.streamable_http import streamable_http_client\n\n"
+        'token = os.environ["NOMOS_AUTH_TOKEN"]\n'
+        'headers = {"Authorization": f"Bearer {token}"}\n'
+        "async with (\n"
+        "    httpx.AsyncClient(headers=headers, follow_redirects=False) as client,\n"
+        f"    streamable_http_client({endpoint!r}, http_client=client) as (read, write, _),\n"
+        "    ClientSession(read, write) as session,\n"
+        "):\n"
+        "    await session.initialize()\n"
+        '    result = await session.call_tool("council_authorize", arguments={\n'
+        f'        "agent_id": {agent_id!r},\n'
+        f'        "council_id": {council_id!r},\n'
+        '        "command": "…",\n'
+        '        "working_directory": "/home/agent",\n'
+        '        "description": "…",\n'
+        '        "target_resource": "…",\n'
+        "    })\n"
+        "```"
     )
     return f"""## Mode B — direct MCP
 
 Open a streamable-HTTP MCP session to the council `/mcp` endpoint (`{endpoint}`) and call
 its tools directly. `council_id` (`{council_id}`) is required by the v2 tools.
 
+Load `NOMOS_AUTH_TOKEN` in your local environment. Send it as the HTTP bearer
+credential from MCP initialization onward. The Council Service uses the account
+from the header for tool permission checks.
+
 1. `initialize` the session.
 2. `tools/list` — `council_propose_intent`, `council_authorize`, `council_check_status`, …
-3. `tools/call` with the same argument object as Mode A.
+3. `tools/call` with the arguments shown below.
 
 {example}
 """

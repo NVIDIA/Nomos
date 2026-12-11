@@ -340,7 +340,7 @@ selected gRPC, signup, executor, and demo workloads.
 | `KIND_PORT_FORWARD_ADDRESS` | `127.0.0.1` | Shell | Bind address for kubectl port-forward. |
 | `KIND_PORT_FORWARD_DIR` | `/tmp/nomos-kind-$KIND_CLUSTER_NAME-port-forwards` | Shell | Port-forward pid/log directory. |
 | `KIND_PORT_FORWARD_TIMEOUT_SECONDS` | `20` | Shell | Port-forward wait timeout. |
-| `KIND_PORT_FORWARD_GATEWAY` | `1` | Shell | Forward the Council Gateway MCP port. |
+| `KIND_PORT_FORWARD_GATEWAY` | `1` | Shell | Forward MCP on `COUNCIL_GATEWAY_PORT`, through the Gateway when deployed or through the Council Service otherwise. |
 | `KIND_PORT_FORWARD_MONITOR` | `1` | Shell | Forward the Monitor dashboard port. |
 | `KIND_PORT_FORWARD_GRPC` | `1` | Shell | Forward council gRPC proxy. |
 | `KIND_PORT_FORWARD_AGENT_SIGNUP` | `1` | Shell | Forward signup UI/API. |
@@ -1093,13 +1093,17 @@ Compose publishes these by default when the relevant service is enabled:
 | Redis | `$NOMOS_PUBLIC_HOST:6379` | Always published by base Compose. |
 | OPA | `http://$NOMOS_PUBLIC_HOST:8181` | `WITH_OPA=1` default. |
 
-The standard Kind bootstrap forwards the Council Gateway and Monitor
-separately. The ingress bootstrap also supports the
+The standard Kind bootstrap forwards Council MCP and Monitor separately. If the
+Gateway Service is disabled, bootstrap forwards the Council Service's named `mcp`
+port instead. For a direct mTLS listener, use the printed HTTPS hostname and the
+deployment CA and client certificate. If bootstrap has no client certificate for
+its local check, it verifies the TCP forward and prints the authenticated probe
+command for the operator. The ingress bootstrap also supports the
 [Kind Gateway hostname](../deploy/kubernetes/README.md#access).
 
 | Port-forward | Default local URL | Gate |
 |---|---|---|
-| Council MCP | `http://127.0.0.1:9900/mcp` | `KIND_PORT_FORWARD_GATEWAY=1`. |
+| Council MCP | `http://127.0.0.1:9900/mcp` or the printed direct mTLS URL | `KIND_PORT_FORWARD_GATEWAY=1`. |
 | Monitor dashboard | `http://127.0.0.1:9901` | `KIND_PORT_FORWARD_MONITOR=1`. |
 | Council gRPC | `127.0.0.1:9904` | `KIND_PORT_FORWARD_GRPC=1`. |
 | Signup | `https://127.0.0.1:9905` | `KIND_PORT_FORWARD_AGENT_SIGNUP=1`. |
