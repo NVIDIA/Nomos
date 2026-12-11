@@ -658,6 +658,8 @@ monitor:
   # api            — read via the council ledger API (REQUIRED in service mode;
   #                  monitor never receives database credentials).
   ledgerSource: file
+  # Additional upstream Councils visible to users of this Monitor.
+  ledgerCouncils: []
   podDisruptionBudget:
     enabled: false
     minAvailable: 1

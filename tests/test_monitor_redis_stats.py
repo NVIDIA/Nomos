@@ -48,6 +48,31 @@ async def test_ingest_record_builds_completion_and_outcome():
 
 
 @pytest.mark.asyncio
+async def test_unverified_caller_does_not_change_authenticated_agent_totals():
+    reg = MetricsRegistry(window_seconds=60.0)
+    now = 1_000_000.0
+    approved = _rec("council_authorize", "approved", 50.0)
+    approved.update(agent_id="agent-1", agent_authenticated=True, decision={})
+    refused = _rec("council_authorize", "error", 5.0)
+    refused.update(agent_id="agent-1", agent_authenticated=False, intent_id="", error_class="auth")
+    await reg.ingest_council_record(approved, entry_ts=now)
+    await reg.ingest_council_record(refused, entry_ts=now + 1)
+
+    snapshot = (await reg.snapshot(now=now + 1)).to_dict()
+    assert snapshot["by_agent_total"] == {"agent-1": 1}
+    assert snapshot["by_agent"] == {"agent-1": 1}
+    agent = snapshot["agent_activity"]["agent-1"]
+    assert agent["last_seen_ms"] == int(now * 1000)
+    assert agent["error_total"] == 0
+    assert snapshot["completed_total"] == 2
+    assert snapshot["error_total"] == 1
+    recent = await reg.recent(now=now + 1, limit=2)
+    assert recent[0].request is not None
+    assert recent[0].request.agent_id == "agent-1"
+    assert recent[0].request.agent_authenticated is False
+
+
+@pytest.mark.asyncio
 async def test_window_excludes_old_entries():
     reg = MetricsRegistry(window_seconds=60.0)
     now = 1_000_000.0
@@ -67,6 +92,8 @@ class FakeRedisStream:
     async def xrevrange(self, stream, count=None):
         if self._fail:
             raise ConnectionError("redis down")
+        if stream.endswith(":preauth"):
+            return []
         return list(reversed(self._entries))[:count]  # newest first
 
 
@@ -90,6 +117,33 @@ async def test_reader_rebuilds_snapshot_from_stream():
     assert snap["completed_in_window"] == 3
     assert snap["by_tool"] == {"council_propose_intent": 2, "council_authorize": 1}
     assert snap["by_decision_outcome"] == {"approved": 2, "denied": 1}
+
+
+@pytest.mark.asyncio
+async def test_reader_keeps_decisions_and_refusals_on_separate_replay_budgets():
+    reads = []
+
+    class Streams:
+        async def xrevrange(self, stream, count):
+            reads.append((stream, count))
+            refused = stream.endswith(":preauth")
+            outcome = "error" if refused else "approved"
+            first = 200 if refused else 100
+            return [
+                _entry(first + i, _rec("council_authorize", outcome, 1))
+                for i in reversed(range(count))
+            ]
+
+    reader = RedisStatsReader(Streams(), stream="main", history_limit=2)
+    registry = await reader.registry()
+    assert reads == [("main", 2), ("main:preauth", 2)]
+    assert (await registry.snapshot(now=1)).by_decision_outcome_total == {"approved": 2, "error": 2}
+    assert [r.decision.outcome for r in await registry.recent(now=1, limit=5)] == [
+        "error",
+        "error",
+        "approved",
+        "approved",
+    ]
 
 
 @pytest.mark.asyncio

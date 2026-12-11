@@ -64,6 +64,45 @@ async def test_sink_xadds_payload_with_cap():
 
 
 @pytest.mark.asyncio
+async def test_pre_auth_refusals_do_not_consume_decision_admission_or_retention(monkeypatch):
+    from nomos.config.settings import CouncilSettings
+    from nomos.service.telemetry import CouncilTelemetryPublisher
+
+    publisher = CouncilTelemetryPublisher(
+        CouncilSettings(
+            telemetry={
+                "enabled": True,
+                "url": "http://unused",
+                "token": "test",
+                "http_capacity": 1,
+                "redis_capacity": 1,
+                "http_concurrency": 1,
+                "redis_concurrency": 1,
+            }
+        )
+    )
+    client = FakeRedis()
+    publisher.attach_redis(client)
+    posted = []
+
+    async def record(payload):
+        posted.append(payload)
+
+    monkeypatch.setattr(publisher, "_post", record)
+    refused = {**PAYLOAD, "intent_id": "", "error_class": "auth", "pre_auth_refusal": True}
+    publisher.publish_later(refused)
+    publisher.publish_later(refused)
+    publisher.publish_later(PAYLOAD)
+    await publisher.aclose()
+    assert publisher.dropped_by_sink == {"http": 1, "redis": 1}
+    assert posted == [refused, PAYLOAD]
+    assert len(client.calls) == 2
+    refusal, decision = client.calls
+    assert refusal["stream"] == decision["stream"] + ":preauth"
+    assert json.loads(decision["fields"]["data"]) == PAYLOAD
+
+
+@pytest.mark.asyncio
 async def test_sink_swallows_redis_errors():
     sink = RedisTelemetrySink(stream="s", maxlen=100)
     sink.attach(FakeRedis(fail=True))
