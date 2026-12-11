@@ -1217,14 +1217,28 @@ async def test_ladder_opens_real_mcp_session_over_mutual_tls(monkeypatch, counci
     monkeypatch.setenv("COUNCIL_MCP_TLS_CERT_FILE", str(pki / "assurance-reader.crt"))
     monkeypatch.setenv("COUNCIL_MCP_TLS_KEY_FILE", str(pki / "assurance-reader.key"))
     async with (
-        council_stream(f"{origin}/mcp", "fixture-ladder-token") as (read, write, _),
+        council_stream(f"{origin}/mcp", "fixture-ladder-agent") as (read, write, _),
         ClientSession(read, write) as session,
     ):
         await session.initialize()
-        result = await call(session, "council_ledger_page", {"limit": 1})
+        await session.list_tools()
+        async with (
+            council_stream(f"{origin}/mcp", "fixture-ladder-reader") as (reader, writer, _),
+            ClientSession(reader, writer) as ledger_session,
+        ):
+            await ledger_session.initialize()
+            result = await call(ledger_session, "council_ledger_page", {"limit": 1})
     assert result == {"council_id": "test", "entries": []}
-    assert requests[0][0]["method"] == "initialize"
-    assert all(bearer == "Bearer fixture-ladder-token" and peer for _, bearer, peer in requests)
+    assert [bearer for body, bearer, _ in requests if body["method"] == "initialize"] == [
+        "Bearer fixture-ladder-agent",
+        "Bearer fixture-ladder-reader",
+    ]
+    assert all(peer for _, _, peer in requests)
+    (ledger_call,) = [
+        (body, bearer) for body, bearer, _ in requests if body["method"] == "tools/call"
+    ]
+    assert ledger_call[1] == "Bearer fixture-ladder-reader"
+    assert ledger_call[0]["params"]["arguments"] == {"limit": 1}
 
 
 @pytest.mark.parametrize("client_certificate", [True, False])

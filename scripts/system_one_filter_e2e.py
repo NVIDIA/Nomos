@@ -22,7 +22,7 @@ from mcp.client.streamable_http import streamablehttp_client
 from nomos_runtime import ClientTLSConfig
 
 # The wrapper runs inside the Council pod and calls the Council Service directly.
-MCP_URL = os.environ.get("NOMOS_MCP_URL", "http://localhost:9900/mcp")
+MCP_URL = os.environ.get("NOMOS_MCP_URL", "http://127.0.0.1:9901/mcp")
 AGENT_ID = os.environ.get("NOMOS_AGENT_ID", "dev-agent")
 AUTH_TOKEN = os.environ.get("NOMOS_AUTH_TOKEN", "")
 COUNCIL_ID = os.environ.get("NOMOS_COUNCIL_ID", "council-prod")

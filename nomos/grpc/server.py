@@ -17,7 +17,7 @@ import httpx
 from google.protobuf.json_format import MessageToDict, ParseDict
 from google.protobuf.struct_pb2 import Struct
 
-from nomos.grpc.mcp_client import MCPToolClient, StreamableHttpMCPClient
+from nomos.grpc.mcp_client import MCPAuthenticationError, MCPToolClient, StreamableHttpMCPClient
 from nomos.grpc.v1 import council_pb2, council_pb2_grpc
 from nomos.strict_json import strict_json_loads
 from nomos_runtime import (
@@ -116,6 +116,9 @@ class CouncilGrpcProxy(council_pb2_grpc.CouncilProxyServicer):
             arguments = {**arguments, "auth_token": parts[1]}
         try:
             result = await self._client.call_tool(tool_name, arguments)
+        except MCPAuthenticationError as exc:
+            await context.abort(grpc.StatusCode.UNAUTHENTICATED, str(exc))
+            raise AssertionError("context.abort returned unexpectedly") from None
         except Exception as exc:
             logger.exception("MCP tool %s failed", tool_name)
             await context.abort(

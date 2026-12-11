@@ -14,9 +14,10 @@ import pytest_asyncio
 from google.protobuf.json_format import MessageToDict, ParseDict
 from google.protobuf.struct_pb2 import Struct
 
-from nomos.grpc.mcp_client import MCPToolResult
+from nomos.grpc.mcp_client import MCPToolClient, MCPToolResult, StreamableHttpMCPClient
 from nomos.grpc.server import CouncilGrpcProxy, serve
 from nomos.grpc.v1 import council_pb2, council_pb2_grpc
+from nomos_runtime import ClientTLSConfig
 
 
 class RecordingMCPClient:
@@ -154,7 +155,7 @@ async def test_serve_probes_council_over_https_without_a_service_bearer(
 
 
 @asynccontextmanager
-async def grpc_proxy_stub(client: RecordingMCPClient):
+async def grpc_proxy_stub(client: MCPToolClient):
     server = grpc.aio.server()
     council_pb2_grpc.add_CouncilProxyServicer_to_server(
         CouncilGrpcProxy(client, mcp_url="http://council.test/mcp"),
@@ -313,6 +314,54 @@ async def test_grpc_bearer_metadata_takes_precedence_over_the_body_token(mcp_cli
         )
 
     assert mcp_client.calls == [("council_get_public_key", {"auth_token": "header-account"})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [{}, {"auth_token": ""}, {"auth_token": 123}])
+async def test_missing_or_invalid_grpc_credentials_are_unauthenticated(monkeypatch, arguments):
+    def no_upstream_connection(*_args, **_kwargs):
+        pytest.fail("Missing or invalid credentials must not reach Council MCP")
+
+    monkeypatch.setattr("nomos.grpc.mcp_client.streamablehttp_client", no_upstream_connection)
+    async with grpc_proxy_stub(StreamableHttpMCPClient("https://council.test/mcp")) as stub:
+        with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+            await stub.GetPublicKey(council_pb2.CouncilToolRequest(raw_json=json.dumps(arguments)))
+    assert exc_info.value.code() == grpc.StatusCode.UNAUTHENTICATED
+    assert exc_info.value.details() == "Agent credentials are required for the MCP call"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential_source", ["metadata", "arguments"])
+@pytest.mark.parametrize(
+    ("http_status", "grpc_status"),
+    [(401, grpc.StatusCode.UNAUTHENTICATED), (503, grpc.StatusCode.UNAVAILABLE)],
+)
+async def test_grpc_distinguishes_rejected_credentials_from_council_unavailability(
+    monkeypatch, credential_source, http_status, grpc_status
+):
+    calls = []
+
+    def handle(request):
+        assert request.headers["Authorization"] == "Bearer fixture-account"
+        calls.append(json.loads(request.content)["method"])
+        return httpx.Response(http_status, json={"detail": "private upstream detail"})
+
+    def transport_factory(_tls):
+        return lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handle), **kwargs)
+
+    monkeypatch.setattr(ClientTLSConfig, "mcp_http_client_factory", transport_factory)
+    if credential_source == "metadata":
+        request = council_pb2.CouncilToolRequest()
+        metadata = (("authorization", "Bearer fixture-account"),)
+    else:
+        request = council_pb2.CouncilToolRequest(raw_json='{"auth_token":"fixture-account"}')
+        metadata = ()
+    async with grpc_proxy_stub(StreamableHttpMCPClient("https://council.test/mcp")) as stub:
+        with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+            await stub.GetPublicKey(request, metadata=metadata)
+    assert exc_info.value.code() == grpc_status
+    assert "private upstream detail" not in exc_info.value.details()
+    assert calls == ["initialize"]
 
 
 @pytest.mark.asyncio

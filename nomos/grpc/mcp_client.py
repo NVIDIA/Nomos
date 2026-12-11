@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
@@ -34,6 +35,17 @@ class MCPToolClient(Protocol):
 
 class MCPResponseError(RuntimeError):
     """Raised when the MCP service returns a response the proxy cannot expose."""
+
+
+class MCPAuthenticationError(ValueError):
+    """An agent credential is missing, malformed, or rejected by Council MCP."""
+
+
+def _authentication_rejected(error: BaseException) -> bool:
+    # The MCP SDK runs requests inside AnyIO task groups, which can wrap HTTP errors.
+    if isinstance(error, BaseExceptionGroup):
+        return all(_authentication_rejected(cause) for cause in error.exceptions)
+    return isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 401
 
 
 class StreamableHttpMCPClient:
@@ -75,10 +87,15 @@ class StreamableHttpMCPClient:
         payload = dict(arguments)
         token = payload.pop("auth_token", None)
         if not isinstance(token, str) or not token:
-            raise ValueError("Agent credentials are required for the MCP call")
+            raise MCPAuthenticationError("Agent credentials are required for the MCP call")
         headers = {**(self._headers or {}), "Authorization": f"Bearer {token}"}
-        async with self._session(headers) as session:
-            result = await session.call_tool(tool_name, arguments=payload)
+        try:
+            async with self._session(headers) as session:
+                result = await session.call_tool(tool_name, arguments=payload)
+        except Exception as exc:
+            if _authentication_rejected(exc):
+                raise MCPAuthenticationError("Council MCP rejected the agent credentials") from None
+            raise
         return parse_mcp_tool_result(result)
 
 

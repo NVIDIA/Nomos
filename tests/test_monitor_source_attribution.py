@@ -19,7 +19,7 @@ from nomos_runtime import ClientTLSConfig
 @pytest.mark.parametrize("reject", [False, True])
 async def test_client_uses_agent_bearer_from_mcp_initialization(monkeypatch, source, reject):
     from demo.server.council import CouncilClient
-    from nomos.grpc.mcp_client import StreamableHttpMCPClient
+    from nomos.grpc.mcp_client import MCPAuthenticationError, StreamableHttpMCPClient
 
     monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
     endpoint = "https://council.test/mcp"
@@ -64,9 +64,7 @@ async def test_client_uses_agent_bearer_from_mcp_initialization(monkeypatch, sou
         call = StreamableHttpMCPClient(endpoint, headers={"X-Council-Source": source}).call_tool(
             "council_authorize", {**arguments, "auth_token": credential}
         )
-        rejected = pytest.RaisesGroup(
-            pytest.RaisesExc(httpx.HTTPStatusError, match="401"), flatten_subgroups=True
-        )
+        rejected = pytest.raises(MCPAuthenticationError, match="rejected the agent credentials")
 
     if reject:
         with rejected:

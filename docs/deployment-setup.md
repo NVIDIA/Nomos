@@ -651,8 +651,8 @@ set `COUNCIL_MCP_TLS_ENABLED=true` and supply the local paths in
 `COUNCIL_MCP_TLS_CA_FILE`, `COUNCIL_MCP_TLS_CERT_FILE`, and
 `COUNCIL_MCP_TLS_KEY_FILE`. Export these for the QA ladder. The Assurance
 validator also accepts them in its private `--env-file`. The System One wrapper
-invokes its check inside the Council pod and supplies its reader token over
-kubectl's stdin.
+invokes its check against `http://127.0.0.1:9901/mcp` inside the Council pod and
+supplies its reader token over kubectl's stdin.
 
 ### Council gRPC Proxy
 
@@ -661,6 +661,8 @@ Compose service: `council-grpc`
 - Publishes `${COUNCIL_GRPC_BIND_ADDR:-0.0.0.0}:${COUNCIL_GRPC_PORT:-9904}:9904`.
 - Uses `COUNCIL_MCP_URL=http://council-gateway:8080/mcp`.
 - Sends tool calls through the Council Gateway. Completed reviews appear in Monitor's Council Service telemetry.
+- Returns `UNAUTHENTICATED` for missing or rejected credentials. An upstream
+  transport failure such as an unreachable Council returns `UNAVAILABLE`.
 
 ### Agent Signup
 
