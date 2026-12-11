@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import sys
+from urllib.parse import urlsplit
 
 from council_test_helpers import proxy_headers
 from mcp import ClientSession
@@ -82,7 +83,18 @@ def _find_attestation(entries: list, intent_id: str):
     return None
 
 
-async def main() -> int:
+async def main(ledger_read_token: str) -> int:
+    endpoint = urlsplit(MCP_URL)
+    if endpoint.scheme != "https" and not (
+        endpoint.scheme == "http" and endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
+    ):
+        print("NOMOS_MCP_URL must use HTTPS or the in-pod loopback endpoint", file=sys.stderr)
+        return 1
+    if not ledger_read_token or ledger_read_token == AUTH_TOKEN:
+        print(
+            "Set NOMOS_LEDGER_READ_TOKEN to a dedicated ledger reader credential", file=sys.stderr
+        )
+        return 1
     print(
         f"endpoint={MCP_URL} agent={AGENT_ID} council={COUNCIL_ID} token={'set' if AUTH_TOKEN else 'MISSING'}"
     )
@@ -107,7 +119,13 @@ async def main() -> int:
 
             print("reading ledger via council_ledger_page ...")
             page = await session.call_tool(
-                "council_ledger_page", _auth({"cursor": None, "limit": 25})
+                "council_ledger_page",
+                {
+                    "council_id": COUNCIL_ID,
+                    "cursor": None,
+                    "limit": 25,
+                    "auth_token": ledger_read_token,
+                },
             )
             parsed = _parse(page)
             entries = parsed.get("entries") or []
@@ -155,4 +173,9 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    ledger_token = (
+        sys.stdin.read().strip()
+        if sys.argv[1:] == ["--ledger-token-stdin"]
+        else os.environ.get("NOMOS_LEDGER_READ_TOKEN", "")
+    )
+    sys.exit(asyncio.run(main(ledger_token)))

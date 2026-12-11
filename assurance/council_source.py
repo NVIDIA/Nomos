@@ -96,6 +96,7 @@ def create_app(
         tls=tls,
         label="COUNCIL_SOURCE_URL",
         strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
+        require_verified_https=bool(ledger_token),
     )
     tls_kwargs = tls.httpx_kwargs()
     endpoint = upstream_url.rstrip("/") + "/mcp"

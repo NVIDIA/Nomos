@@ -542,6 +542,20 @@ bridge when configured. In Helm, place each token in the corresponding Monitor
 or Assurance Secret. Provision credentials before upgrading API-backed readers
 to a Council Service that enforces the scope.
 
+The reader clients require verified HTTPS to the Council Service when
+their scoped token is configured. Enable the existing
+[Compose mTLS overlay](mtls.md) or the Helm mTLS profile before adding the
+reader Secrets. The Compose mTLS overlay points Monitor and the Assurance
+reader at `https://council:9443` and supplies their CA and client certificates.
+If Monitor cannot read the ledger, its dashboard reports it as unavailable.
+
+The Assurance live Council validator, QA ladder, and System One validation
+use `NOMOS_LEDGER_READ_TOKEN` for ledger reads. Set it to a dedicated scoped
+reader credential alongside the existing review credentials in the private
+environment or validator environment file. Use an HTTPS MCP endpoint for the
+live Assurance and QA ladder runs. The System One wrapper invokes its check
+inside the Council pod and supplies its reader token over kubectl's stdin.
+
 ### Council gRPC Proxy
 
 Compose service: `council-grpc`
