@@ -2067,7 +2067,7 @@ class CouncilService:
         return self._intent_with_attestation(intent, vector), vector
 
     async def _run_system_one_screening(
-        self, intent: Intent, *, policy_only: bool = False
+        self, intent: Intent, *, policy_only: bool = False, skip_overloaded_shadow: bool = False
     ) -> tuple[Intent, AttestationVector | None, ScreeningResult]:
         """Screen an operation, selecting only effective deny rules on replay.
 
@@ -2079,7 +2079,7 @@ class CouncilService:
         config = self._settings.system_one.screening
         vector = None
         selected = selected_screening_rules(config, policy_only=policy_only)
-        if selected:
+        if selected and not skip_overloaded_shadow:
             if policy_only:
                 try:
                     if self._system_one_client is not None:
@@ -2094,7 +2094,11 @@ class CouncilService:
                     )
             else:
                 intent, vector = await self._run_pre_council_filter(intent)
-        result = evaluate_screening(vector, config, policy_only=policy_only)
+        result = (
+            ScreeningResult(decision="error", mode="shadow", error="model_overloaded")
+            if skip_overloaded_shadow
+            else evaluate_screening(vector, config, policy_only=policy_only)
+        )
         metadata = dict(intent.metadata)
         metadata["attestation"] = {
             **metadata.get("attestation", {}),
@@ -4726,15 +4730,18 @@ class CouncilService:
                 error_code="untrusted_runtime_context",
             )
 
-        # A replay with effective-deny screening still calls the decision model,
-        # even in shadow mode. Only model-free policy inspections skip shedding.
+        # Enforced screening needs model capacity to complete a policy inspection.
+        # Ordinary authorization also needs model capacity for its Council review.
         screening_settings = self._settings.system_one.screening
         needs_model = not input_data.policy_only or (
             screening_settings.enabled
             and bool(selected_screening_rules(screening_settings, policy_only=True))
         )
         overload = self._overload_rejection() if needs_model else None
-        if overload is not None:
+        skip_overloaded_shadow = (
+            overload is not None and input_data.policy_only and screening_settings.mode == "shadow"
+        )
+        if overload is not None and not skip_overloaded_shadow:
             error, guidance = overload
             _stage(stages, tool, "total", total_start)
             return AuthorizeOutput(
@@ -4892,12 +4899,17 @@ class CouncilService:
             and opa_decision.decision == "requires_human_approval"
             and opa_decision.evaluation_state == "evaluated"
         )
-        if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
+        if screening_config.enabled and (
+            skip_overloaded_shadow or opa_decision is None or opa_decision.allow or opa_asks
+        ):
             stage_start = time.perf_counter()
             intent, attestation_vector, screening = await self._run_system_one_screening(
-                intent, policy_only=input_data.policy_only
+                intent,
+                policy_only=input_data.policy_only,
+                skip_overloaded_shadow=skip_overloaded_shadow,
             )
-            _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
+            if not skip_overloaded_shadow:
+                _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
             if screening.enforced_decision != "continue":
                 reason = await self._record_screening_outcome(
                     intent,
@@ -4963,7 +4975,8 @@ class CouncilService:
                 stages=stages,
                 actors=actors,
                 # OPA's human-review result can follow denial-only model screening.
-                include_in_model_latency=not input_data.policy_only or (opa_asks and needs_model),
+                include_in_model_latency=not input_data.policy_only
+                or (opa_asks and needs_model and not skip_overloaded_shadow),
             )
             return AuthorizeOutput(
                 opa_evaluation=intent._opa_evaluation,
@@ -4999,7 +5012,7 @@ class CouncilService:
                 stages=stages,
                 actors=actors,
                 # A successful replay can include denial-only model screening.
-                include_in_model_latency=needs_model,
+                include_in_model_latency=needs_model and not skip_overloaded_shadow,
             )
             return AuthorizeOutput(
                 opa_evaluation=intent._opa_evaluation,

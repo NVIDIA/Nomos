@@ -231,10 +231,12 @@ verified approval for the exact operation treats that requirement as satisfied,
 not as a request to create another card. A current denial or screening error
 still stops replay.
 
-Model-overload admission checks also apply to replay when effective-deny
-questions require a decision-model call, including in shadow mode. A policy-only
-inspection with no selected model questions can still reach OPA while models
-are saturated; it does not consume model capacity.
+When the decision model is overloaded, policy-only inspection in `shadow` mode
+skips any selected model questions and returns the current OPA decision. The
+ledger records `error: model_overloaded` for the missed screening observation,
+with `enforced_decision: continue`. In `enforce` mode, inspection returns a
+retryable overload error when it needs a denial-screening answer. Inspections
+with no selected model questions can reach OPA in either mode.
 
 ## Missing answers and audit records
 

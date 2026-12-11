@@ -297,28 +297,53 @@ async def test_approved_replay_only_requests_effective_denial_questions(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["shadow", "enforce"])
 @pytest.mark.parametrize("deny_rules", [False, True])
+@pytest.mark.parametrize(
+    ("opa_verdict", "expected"),
+    [
+        ("allow", "policy_allowed"),
+        ("deny", "denied"),
+        ("requires_human_approval", "requires_human_approval"),
+    ],
+)
 async def test_replay_model_overload_applies_only_with_denial_questions(
-    tmp_path, monkeypatch, mode, deny_rules
+    tmp_path, monkeypatch, mode, deny_rules, opa_verdict, expected
 ):
     rules = RULES if deny_rules else {ASK: RULES[ASK]}
-    service, client = _service(tmp_path, mode=mode, rules=rules)
+    service, client = _service(
+        tmp_path,
+        mode=mode,
+        rules=rules,
+        opa=OPAPolicyDecision(allow=opa_verdict == "allow", decision=opa_verdict),
+    )
     _no_council(monkeypatch, service)
     limiter = EndpointLimiter(max_concurrent=1, overload_latency_threshold=1)
     limiter.waiting = 1
     service._limiters.append(limiter)
     assert service._overload_rejection() is not None
+    telemetry = []
+    monkeypatch.setattr(service._telemetry, "publish_later", telemetry.append)
     try:
         result = await service.authorize(_request(policy_only=True))
         assert result.writ is None
         assert client.calls == []
-        if deny_rules:
+        if mode == "enforce" and deny_rules:
             assert result.status == "error"
             assert result.retryable is True
             assert "council_overloaded" in result.error
             assert service._opa_client.calls == []
         else:
-            assert result.status == "policy_allowed"
+            assert result.status == expected
             assert len(service._opa_client.calls) == 1
+            assert service._intent_latency_ewma_s is None
+            assert len(telemetry) == 1
+            if mode == "shadow" and deny_rules:
+                assert "system_one" not in telemetry[0]["stages"]
+                entry = service.council.ledger.get_review_by_intent(result.decision_id)
+                audit = entry.payload["attestation"]["screening"]
+                assert audit["decision"] == "error"
+                assert audit["enforced_decision"] == "continue"
+                assert audit["error"] == "model_overloaded"
+                assert set(audit["selected_rules"]) == {DENY}
     finally:
         await service.aclose()
 
