@@ -10,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from nomos.auth.authenticator import AgentIdentity
+from nomos.auth.permissions import permissions_for_role
 from nomos.config.settings import CouncilSettings, OPAConfig
 from nomos.level_0.types import CouncilMember, Intent
 from nomos.level_0.types.runtime_context import ToolRuntimeContext
@@ -19,8 +20,9 @@ from nomos.llm.council_agent import (
     _format_intent_for_review,
     _review_system_prompt,
 )
-from nomos.nat.functions import AuthorizeInput, CouncilService
 from nomos.opa.client import build_intent_filter_input
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput
 
 
 def context(**overrides):
@@ -82,7 +84,7 @@ def test_runtime_attestation_permission_needs_no_council_allowlist(tmp_path):
     svc = CouncilService(
         CouncilSettings(require_auth=False, members=[], council_key_path=str(tmp_path / "keys"))
     )
-    actor = identity("another-account")
+    actor = identity("another-account", permissions=set(permissions_for_role("admin")))
     actor.permissions.add("runtime_context:attest")
     admitted, error = svc._trusted_runtime_context(request(source="another.application"), actor)
     assert error is None
@@ -278,12 +280,11 @@ def test_only_admitted_live_context_reaches_review_and_opa(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_untrusted_context_stops_before_opa_or_members(tmp_path, monkeypatch):
+async def test_admin_preset_runtime_context_stops_before_opa(tmp_path, monkeypatch):
     svc = service(tmp_path)
-    monkeypatch.setattr(
-        svc, "_resolve_pre_intent_agent", AsyncMock(return_value=(identity(attest=False), None))
-    )
-    opa = AsyncMock()
+    actor = identity(permissions=set(permissions_for_role("admin")))
+    monkeypatch.setattr(svc, "_resolve_pre_intent_agent", AsyncMock(return_value=(actor, None)))
+    opa = AsyncMock(side_effect=AssertionError("Untrusted runtime context reached OPA"))
     monkeypatch.setattr(svc, "_evaluate_opa_filter", opa)
     result = await svc.authorize(request())
     assert result.status == "error"

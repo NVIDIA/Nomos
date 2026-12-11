@@ -4,14 +4,15 @@
 """
 Standalone council runner.
 
-Starts the council service without NAT, useful for:
+Starts the council service directly, useful for:
   - Local development and testing
-  - Environments where nvidia-nat is not installed
   - Direct Python integration
 
 Usage:
-    python -m nomos.nat.run --config configs/council.yaml
+    python -m nomos.service.cli --config configs/council.yaml
 """
+
+from __future__ import annotations
 
 import argparse
 import asyncio
@@ -20,7 +21,8 @@ import logging
 import sys
 
 from nomos.config.settings import load_config
-from nomos.nat.functions import CouncilService, ProposeIntentInput
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import IntentStatusInput, ProposeIntentInput
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -50,8 +52,6 @@ async def interactive_session(service: CouncilService) -> None:
             print(json.dumps(result.model_dump(), indent=2))
             continue
         if line.lower().startswith("status "):
-            from nomos.nat.functions import IntentStatusInput
-
             intent_id = line.split(" ", 1)[1].strip()
             result = await service.check_intent_status_async(IntentStatusInput(intent_id=intent_id))  # type: ignore[assignment]
             print(json.dumps(result.model_dump(), indent=2))
