@@ -1,163 +1,170 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""In-process exact NAT/MCP fixture; HTTPX ASGI transport, no sockets."""
+"""In-process native MCP fixture; HTTPX ASGI transport, no sockets."""
 
 import asyncio
 import importlib.metadata as md
 import json
 import logging
 import os
+from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
+import anyio
 import httpx
 import uvloop
+import yaml
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from nat.builder.function_info import FunctionInfo
-from nat.builder.workflow_builder import WorkflowBuilder
-from nat.cli.register_workflow import register_function
-from nat.data_models.config import Config, GeneralConfig
-from nat.data_models.function import FunctionBaseConfig
-from nat.plugins.mcp.server.front_end_config import MCPFrontEndConfig
-from nat.runtime.loader import PluginTypes, discover_and_register_plugins
-from pydantic import BaseModel
 
-from nomos.nat.delivery_trace import current_trace
-from nomos.nat.functions import AuthorizeOutput, CouncilService
-from nomos.nat.stateless_worker import StatelessMCPWorker
+from nomos.mcp_server import app as mcp_app
+from nomos.mcp_server.delivery_trace import DeliverySink, current_trace
+from nomos.service import registry as service_registry
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeOutput
+from tests.fixtures.mcp_account import init_test_account
 
 logging.disable(logging.CRITICAL)
-discover_and_register_plugins(PluginTypes.FRONT_END)
-seen = []
+seen: list[str] = []
 
 
-class Input(BaseModel):
-    probe: bool = True
-
-
-class FixtureConfig(FunctionBaseConfig, name="delivery_scope_fixture"):
-    pass
-
-
-@register_function(config_type=FixtureConfig)
-async def registered(config, builder):
-    async def fixture(input_data: Input) -> str:
-        trace = current_trace()
-        assert trace is not None
-        seen.append(trace.http_id)
-
-        async def fake_authorize(*args):
-            return AuthorizeOutput(
-                status="approved", decision_id="intent-fixture", writ_id="writ-fixture"
-            )
-
-        async def run(call, kind):
-            return await call
-
-        service = SimpleNamespace(_authorize=fake_authorize, _run_workflow_request=run)
-        result = await CouncilService.authorize(service, input_data)
-        assert result.status == "approved"
-        return '{"ok":true}'
-
-    yield FunctionInfo.from_fn(
-        fixture, input_schema=Input, description="Controlled in-process fixture"
+def _write_catalog(directory: Path) -> str:
+    catalog_path = directory / "fixture-catalog.yaml"
+    catalog_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "shared": {
+                    "require_auth": False,
+                    "require_council_membership": False,
+                    "llm_backends": {},
+                    "members": [],
+                    "opa": {"enabled": False},
+                    "council_key_path": "",
+                    "ledger_path": "",
+                    "redis": {"host": ""},
+                    "storage": {"mode": "redis"},
+                },
+                "councils": {"council-a": {}},
+            }
+        ),
+        encoding="utf-8",
     )
+    return str(catalog_path)
 
 
-async def startup_failures(config: Config):
-    from nomos.nat.delivery_trace import DeliverySink
-    from nomos.nat.stateless_worker import MCPFrontEndPluginWorker
+@asynccontextmanager
+async def _run_asgi_lifespan(app):
+    """Drive ASGI lifespan startup/shutdown around in-process HTTPX tests."""
+    startup_complete = anyio.Event()
+    shutdown_trigger = anyio.Event()
+    startup_error: BaseException | None = None
 
+    async def receive():
+        if not startup_complete.is_set():
+            return {"type": "lifespan.startup"}
+        await shutdown_trigger.wait()
+        return {"type": "lifespan.shutdown"}
+
+    async def send(message):
+        nonlocal startup_error
+        msg_type = message["type"]
+        if msg_type == "lifespan.startup.complete":
+            startup_complete.set()
+        elif msg_type == "lifespan.startup.failed":
+            startup_error = RuntimeError(message.get("message", "lifespan startup failed"))
+            startup_complete.set()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(app, {"type": "lifespan"}, receive, send)
+        await startup_complete.wait()
+        if startup_error is not None:
+            raise startup_error
+        try:
+            yield
+        finally:
+            shutdown_trigger.set()
+
+
+async def startup_failures(catalog_path: str) -> int:
     cases = 0
+    trace_dir = os.environ["NOMOS_DELIVERY_TRACE_DIRECTORY"]
     for failure in (RuntimeError, asyncio.CancelledError):
         expected = failure("controlled route setup failure")
+        sink = DeliverySink(trace_dir)
 
-        async def bad_routes(*args, _expected=expected):
+        def bad_handlers(*args, _expected=expected, **kwargs):
             raise _expected
 
-        worker = StatelessMCPWorker(config)
-        sink = DeliverySink(os.environ["NOMOS_DELIVERY_TRACE_DIRECTORY"])
-        worker._delivery_sink = sink
-        with patch.object(MCPFrontEndPluginWorker, "add_routes", bad_routes):
+        with patch.object(mcp_app, "register_server_handlers", bad_handlers):
             try:
-                await worker.add_routes(None, None)
+                mcp_app.create_asgi_app(catalog_path, host="127.0.0.1", delivery_sink=sink)
             except BaseException as exc:
                 assert exc is expected
             else:
-                raise AssertionError("route failure was lost")
+                raise AssertionError("handler registration failure was lost")
         assert sink.closed.is_set() and sink.file.closed and not sink.thread.is_alive()
-        assert worker._delivery_sink is None
         cases += 1
-    for where in ("factory", "middleware"):
+
+    for target in ("create_mcp_server", "BodySizeLimitMiddleware"):
         expected = RuntimeError("controlled app setup failure")
+        sink = DeliverySink(trace_dir)
 
-        class App:
-            def add_middleware(self, *args, _expected=expected, **kwargs):
-                raise _expected
+        def bad_setup(*args, _expected=expected, **kwargs):
+            raise _expected
 
-        class MCP:
-            settings = SimpleNamespace(stateless_http=False, streamable_http_path="/mcp")
-
-            def custom_route(self, *_args, **_kwargs):
-                return lambda handler: handler
-
-            def streamable_http_app(self, _where=where, _expected=expected, _app=App):
-                if _where == "factory":
-                    raise _expected
-                return _app()
-
-        async def create(*args, _mcp=MCP):
-            return _mcp()
-
-        worker = StatelessMCPWorker(config)
-        with patch.object(MCPFrontEndPluginWorker, "create_mcp_server", create):
-            mcp = await worker.create_mcp_server()
-        sink = worker._delivery_sink
-        try:
-            mcp.streamable_http_app()
-        except BaseException as exc:
-            assert exc is expected
-        else:
-            raise AssertionError("app setup failure was lost")
+        with patch.object(mcp_app, target, bad_setup):
+            try:
+                mcp_app.create_asgi_app(catalog_path, host="127.0.0.1", delivery_sink=sink)
+            except BaseException as exc:
+                assert exc is expected
+            else:
+                raise AssertionError("app setup failure was lost")
         assert sink.closed.is_set() and sink.file.closed and not sink.thread.is_alive()
-        assert worker._delivery_sink is None
         cases += 1
+
     return cases
 
 
-async def main():
-    config = Config(
-        general=GeneralConfig(front_end=MCPFrontEndConfig(host="127.0.0.1", port=8000)),
-        functions={"read_value": FixtureConfig()},
-        workflow=FixtureConfig(),
-    )
-    startup_cases = await startup_failures(config)
+async def main() -> None:
+    trace_dir = Path(os.environ["NOMOS_DELIVERY_TRACE_DIRECTORY"])
+    catalog_path = _write_catalog(trace_dir)
+    startup_cases = await startup_failures(catalog_path)
 
-    async def identify(token):
-        assert token == "CANARY_HEADER_SECRET"
-        return object()
+    service_registry._registries.clear()
+    sink = DeliverySink(str(trace_dir))
 
-    async def get_registry_for_fixture(_catalog):
-        async def get():
-            return SimpleNamespace(authenticate_agent=identify)
+    async def fake_authorize(self, input_data, enable_debate=False, max_debate_rounds=1):
+        trace = current_trace()
+        assert trace is not None
+        seen.append(trace.http_id)
+        return AuthorizeOutput(
+            api_version=input_data.api_version,
+            council_id=input_data.council_id or "council-a",
+            status="approved",
+            decision_id="intent-fixture",
+            writ_id="writ-fixture",
+        )
 
-        return SimpleNamespace(get=get)
+    with (
+        patch.object(CouncilService, "_authorize", fake_authorize),
+        patch.object(
+            CouncilService,
+            "init_stores",
+            partial(init_test_account, expected_token="CANARY_HEADER_SECRET"),
+        ),
+    ):
+        app = mcp_app.create_asgi_app(
+            catalog_path,
+            host="127.0.0.1",
+            port=8000,
+            delivery_sink=sink,
+        )
 
-    with patch("nomos.nat.registry.get_registry", get_registry_for_fixture):
-        await run_worker_fixture(config, startup_cases)
-
-
-async def run_worker_fixture(config, startup_cases):
-    async with WorkflowBuilder.from_config(config=config) as builder:
-        worker = StatelessMCPWorker(config)
-        mcp = await worker.create_mcp_server()
-        await worker.add_routes(mcp, builder)
-        app = mcp.streamable_http_app()
-
-        async def request():
+        async def request() -> None:
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
                 headers={
@@ -166,18 +173,28 @@ async def run_worker_fixture(config, startup_cases):
                 },
             ) as client:
                 async with streamable_http_client(
-                    "http://localhost:8000/mcp", http_client=client
+                    "http://127.0.0.1:8000/mcp", http_client=client
                 ) as (read, write, _):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
-                        result = await session.call_tool("read_value", {})
-                        assert not result.isError, result.content
-                        assert json.loads(result.content[0].text) == {"ok": True}
+                        result = await session.call_tool(
+                            "council_authorize",
+                            {
+                                "agent_id": "agent-fixture",
+                                "command": "/bin/echo ok",
+                                "working_directory": "/workspace",
+                            },
+                        )
+                        assert not result.isError
+                        payload = json.loads(result.content[0].text)
+                        assert payload["status"] == "approved"
+                        assert payload["writ_id"] == "writ-fixture"
 
-        async with mcp.session_manager.run():
+        async with _run_asgi_lifespan(app):
             await asyncio.wait_for(asyncio.gather(request(), request()), timeout=10)
-        counts = worker._delivery_sink.close()
-        events = [json.loads(line) for line in worker._delivery_sink.path.read_text().splitlines()]
+
+    counts = sink.close()
+    events = [json.loads(line) for line in sink.path.read_text(encoding="utf-8").splitlines()]
     approved = [e for e in events if e["event"] == "authorize_output_ready"]
     assert len(approved) == 2 and len(set(seen)) == 2
     assert {e["http_trace_id"] for e in approved} == set(seen)
@@ -203,9 +220,9 @@ async def run_worker_fixture(config, startup_cases):
         "total_http_traces": len(
             {e["http_trace_id"] for e in events if e["event"] == "http_enter"}
         ),
-        "trace_file": worker._delivery_sink.path.name,
+        "trace_file": sink.path.name,
         "startup_failure_cases": startup_cases,
-        "actual_nat_registration": True,
+        "native_mcp_server": True,
         "public_authorize_boundary": True,
         "business_implementation": "controlled fixture",
         "network": "none; HTTPX ASGITransport only",
@@ -213,8 +230,7 @@ async def run_worker_fixture(config, startup_cases):
             name: md.version(name)
             for name in [
                 "mcp",
-                "nvidia-nat-core",
-                "nvidia-nat-mcp",
+                "starlette",
                 "httpx",
                 "sse-starlette",
                 "uvicorn",
@@ -225,10 +241,11 @@ async def run_worker_fixture(config, startup_cases):
         + type(asyncio.get_running_loop()).__name__,
         "sink": counts,
     }
-    Path(os.environ["NOMOS_DELIVERY_TRACE_DIRECTORY"], "fixture-result.json").write_text(
-        json.dumps(report, indent=2) + "\n"
+    (trace_dir / "fixture-result.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )
     print(json.dumps(report))
 
 
-uvloop.run(main())
+if __name__ == "__main__":
+    uvloop.run(main())

@@ -18,7 +18,7 @@ from nomos.config.settings import load_council_catalog
 from nomos.level_0.types import Intent
 from nomos.system_one import SystemOneClient
 
-# The profile the council serves from; the same default as configs/council_nat_workflow.yaml.
+# The profile the council serves from; the same default as nomos.mcp_server.
 COUNCIL_CATALOG = os.environ.get("COUNCIL_CATALOG_PATH") or "configs/local_council_catalog.yaml"
 # Blank probes the catalog's default council.
 COUNCIL_ID = os.environ.get("NOMOS_COUNCIL_ID") or None

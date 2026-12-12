@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import logging
 import os
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -23,36 +24,89 @@ from nomos.config.settings import (
     load_council_catalog,
 )
 from nomos.llm.limiter import LimiterPool
-from nomos.nat.functions import (
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import (
     API_VERSION_V2,
     AuthorizeInput,
-    CouncilService,
+    AuthorizeOutput,
     ProposeIntentInput,
 )
 
+logger = logging.getLogger(__name__)
+_default_load_council_catalog = load_council_catalog
 
-def _catalog_fingerprint(path: Path) -> str:
-    """Return a stable hash of the catalog and referenced profile files."""
+StatEntry = tuple[str, str, bool, tuple[int, int, int, int, int] | None]
+StatSignature = tuple[StatEntry, ...]
+
+
+def _anchor_path(path: Path) -> Path:
+    """Make a path absolute without lexically collapsing '..' across symlinks."""
+    return path if path.is_absolute() else Path.cwd() / path
+
+
+def _entry_stat(path: Path) -> StatEntry:
+    """Capture unresolved path, realpath, existence, and POSIX stat fields."""
+    unresolved = os.fspath(_anchor_path(path))
+    try:
+        realpath = os.path.realpath(unresolved)
+        st = os.stat(unresolved)
+        return (
+            unresolved,
+            realpath,
+            True,
+            (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size),
+        )
+    except OSError:
+        return (unresolved, "", False, None)
+
+
+def _extract_ref_paths(path: Path, raw: Any) -> tuple[Path, ...]:
+    """Return sorted referenced profile paths matching load_council_catalog resolution."""
+    if not isinstance(raw, dict):
+        return ()
+    councils = raw.get("councils")
+    if not isinstance(councils, dict):
+        return ()
+    base_dir = path.resolve().parent
+    refs: dict[str, Path] = {}
+    for entry in councils.values():
+        if not isinstance(entry, dict):
+            continue
+        config_file = entry.get("config_file")
+        if not isinstance(config_file, str) or not config_file:
+            continue
+        ref = Path(config_file)
+        if ref.is_absolute():
+            refs[config_file] = _anchor_path(ref)
+        else:
+            refs[config_file] = _anchor_path(base_dir / ref)
+    return tuple(ref_path for _, ref_path in sorted(refs.items()))
+
+
+def _stat_signature(path: Path, ref_paths: tuple[Path, ...] = ()) -> StatSignature:
+    """Compute a lock-free stat signature over the catalog and referenced profiles."""
+    return (_entry_stat(path), *(_entry_stat(ref_path) for ref_path in ref_paths))
+
+
+def _fingerprint_from_raw(
+    path: Path,
+    raw_bytes: bytes,
+    raw: Any,
+    ref_paths: tuple[Path, ...],
+    *,
+    base_dir_override: Path | None = None,
+) -> str:
+    """Compute stable SHA-256 fingerprint from already-read catalog bytes and profiles."""
     hasher = hashlib.sha256()
-    raw_bytes = path.read_bytes()
     # The path as configured, not where its symlinks lead today: a ConfigMap
     # mount moves to a new directory on every update, changed or not.
     hasher.update(str(path).encode())
     hasher.update(raw_bytes)
-
-    try:
-        raw = yaml.safe_load(raw_bytes)
-    except Exception:
-        return hasher.hexdigest()
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or not isinstance(raw.get("councils"), dict):
         return hasher.hexdigest()
 
-    councils = raw.get("councils")
-    if not isinstance(councils, dict):
-        return hasher.hexdigest()
-
-    # Relative profiles sit beside the real catalog file, as load_council_catalog reads them.
-    base_dir = path.resolve().parent
+    councils = raw["councils"]
+    base_dir = base_dir_override if base_dir_override is not None else path.resolve().parent
     refs: dict[str, Path] = {}
     for entry in councils.values():
         if not isinstance(entry, dict):
@@ -65,6 +119,7 @@ def _catalog_fingerprint(path: Path) -> str:
             ref_path = base_dir / ref_path
         refs[config_file] = ref_path
 
+    # Hash in sorted config_file order, matching legacy _catalog_fingerprint.
     for name, ref_path in sorted(refs.items()):
         hasher.update(name.encode())
         if ref_path.exists():
@@ -74,7 +129,56 @@ def _catalog_fingerprint(path: Path) -> str:
     return hasher.hexdigest()
 
 
-logger = logging.getLogger(__name__)
+def _catalog_fingerprint(path: Path) -> str:
+    """Return a stable hash of the catalog and referenced profile files."""
+    raw_bytes = path.read_bytes()
+    try:
+        raw = yaml.safe_load(raw_bytes)
+    except Exception:
+        hasher = hashlib.sha256()
+        hasher.update(str(path).encode())
+        hasher.update(raw_bytes)
+        return hasher.hexdigest()
+    ref_paths = _extract_ref_paths(path, raw)
+    return _fingerprint_from_raw(path, raw_bytes, raw, ref_paths)
+
+
+_default_catalog_fingerprint = _catalog_fingerprint
+
+
+def _read_candidate_state(
+    path: Path,
+    *,
+    strict_yaml: bool = False,
+    read_path: Path | None = None,
+) -> tuple[StatSignature, tuple[Path, ...], str]:
+    """Stat first, then read raw bytes once and compute ref_paths + fingerprint."""
+    target = read_path or path
+    cat_stat = _entry_stat(path)
+    raw_bytes = target.read_bytes()
+    try:
+        raw = yaml.safe_load(raw_bytes)
+    except Exception:
+        if strict_yaml:
+            raise
+        hasher = hashlib.sha256()
+        hasher.update(str(path).encode())
+        hasher.update(raw_bytes)
+        return (cat_stat,), (), hasher.hexdigest()
+    ref_paths = _extract_ref_paths(target, raw)
+    ref_stats = tuple(_entry_stat(ref_path) for ref_path in ref_paths)
+    stat_sig: StatSignature = (cat_stat, *ref_stats)
+    if _catalog_fingerprint is _default_catalog_fingerprint:
+        fingerprint = _fingerprint_from_raw(
+            path,
+            raw_bytes,
+            raw,
+            ref_paths,
+            base_dir_override=target.resolve().parent,
+        )
+    else:
+        fingerprint = _catalog_fingerprint(target)
+    return stat_sig, ref_paths, fingerprint
 
 
 class _RequestScope:
@@ -133,13 +237,26 @@ class CouncilRegistry:
         catalog: CouncilCatalogSettings,
         catalog_path: Path | None = None,
         fingerprint: str | None = None,
+        stat_signature: StatSignature | None = None,
+        ref_paths: tuple[Path, ...] | None = None,
+        on_authorize_output: Callable[[AuthorizeOutput], None] | None = None,
     ):
         self._catalog = catalog
         self._catalog_path = catalog_path
-        if fingerprint is not None:
+        self._on_authorize_output = on_authorize_output
+        if catalog_path is None:
+            self._fingerprint = fingerprint or ""
+            self._stat_signature: StatSignature | None = None
+            self._ref_paths: tuple[Path, ...] = ()
+        elif fingerprint is not None:
             self._fingerprint = fingerprint
+            self._stat_signature = stat_signature
+            self._ref_paths = ref_paths or ()
         else:
-            self._fingerprint = _catalog_fingerprint(catalog_path) if catalog_path else ""
+            sig, refs, fp = _read_candidate_state(catalog_path)
+            self._stat_signature = sig
+            self._ref_paths = refs
+            self._fingerprint = fp
         self._services: dict[str, CouncilService] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._reload_lock = asyncio.Lock()
@@ -273,20 +390,57 @@ class CouncilRegistry:
             raise ValueError(f"Council {council_id!r} is disabled")
         return council_id
 
+    def _load_candidate_snapshot(
+        self,
+    ) -> tuple[StatSignature, tuple[Path, ...], str, CouncilCatalogSettings | None]:
+        assert self._catalog_path is not None
+        stat_sig, ref_paths, fingerprint, catalog = _read_pinned_catalog_snapshot(
+            self._catalog_path,
+            strict_yaml=True,
+            current_fingerprint=self._fingerprint,
+        )
+        assert stat_sig is not None
+        return stat_sig, ref_paths, fingerprint, catalog
+
     async def reload_if_changed(self) -> bool:
-        """Reload the catalog when the backing file or referenced profiles changed."""
+        """Reload the catalog when stat metadata and content changed."""
         if self._closed:
             raise RuntimeError("Council registry is closed")
         if self._catalog_path is None:
             return False
+
+        # Lock-free steady-state stat check: avoids lock contention and YAML/SHA-256 work.
+        if (
+            self._stat_signature is not None
+            and _stat_signature(self._catalog_path, self._ref_paths) == self._stat_signature
+        ):
+            return False
+
         async with self._reload_lock:
             if self._closed:
                 raise RuntimeError("Council registry is closed")
-            fingerprint = _catalog_fingerprint(self._catalog_path)
-            if fingerprint == self._fingerprint:
+            if (
+                self._stat_signature is not None
+                and _stat_signature(self._catalog_path, self._ref_paths) == self._stat_signature
+            ):
                 return False
-            self._catalog = load_council_catalog(str(self._catalog_path))
+
+            stat_sig, ref_paths, fingerprint, catalog = await asyncio.to_thread(
+                self._load_candidate_snapshot
+            )
+            if self._closed:
+                raise RuntimeError("Council registry is closed")
+            if catalog is None:
+                # Identical remount (stat/realpath changed, content identical):
+                # refresh stat signature only.
+                self._stat_signature = stat_sig
+                self._ref_paths = ref_paths
+                return False
+
+            self._catalog = catalog
             self._fingerprint = fingerprint
+            self._stat_signature = stat_sig
+            self._ref_paths = ref_paths
             # Future requests should use fresh CouncilService instances. In-flight
             # requests retain their existing object references.
             self._generation += 1
@@ -319,6 +473,20 @@ class CouncilRegistry:
         await self.reload_if_changed()
         return await self._get_current(council_id)
 
+    def set_authorize_observer(
+        self,
+        observer: Callable[[AuthorizeOutput], None] | None,
+    ) -> None:
+        if observer is not None and self._on_authorize_output is None:
+            self._on_authorize_output = observer
+            for service in (*self._services.values(), *self._initializing):
+                service._on_authorize_output = self._dispatch_authorize_output
+
+    def _dispatch_authorize_output(self, output: AuthorizeOutput) -> None:
+        observer = self._on_authorize_output
+        if observer is not None:
+            observer(output)
+
     async def _get_current(self, council_id: str) -> CouncilService:
         """Select after the caller's reload check, rechecking generations on awaits."""
         while True:
@@ -332,9 +500,10 @@ class CouncilRegistry:
                     continue
                 service = self._services.get(selected)
                 if service is None:
-                    service = CouncilService(
-                        self._catalog.get(selected), limiter_pool=self._limiter_pool
-                    )
+                    service_kwargs: dict[str, Any] = {"limiter_pool": self._limiter_pool}
+                    if self._on_authorize_output is not None:
+                        service_kwargs["on_authorize_output"] = self._dispatch_authorize_output
+                    service = CouncilService(self._catalog.get(selected), **service_kwargs)
                     self._initializing.add(service)
                     try:
                         await service.init_redis()
@@ -403,23 +572,92 @@ def _get_registry_lock() -> asyncio.Lock:
     return _registry_lock
 
 
-def council_catalog_path(config_file: str) -> Path:
-    """Normalize a catalog reference without following rotating mount symlinks."""
+def _read_pinned_catalog_snapshot(
+    path: Path,
+    *,
+    strict_yaml: bool,
+    current_fingerprint: str | None = None,
+) -> tuple[StatSignature | None, tuple[Path, ...], str, CouncilCatalogSettings | None]:
+    """Pin symlink target and retry transient OSError across ConfigMap rotations."""
+    if load_council_catalog is not _default_load_council_catalog:
+        if current_fingerprint is None:
+            stat_sig, ref_paths, fingerprint = _read_candidate_state(path, strict_yaml=strict_yaml)
+            return stat_sig, ref_paths, fingerprint, load_council_catalog(str(path))
+        for _ in range(3):
+            stat_sig, ref_paths, fingerprint = _read_candidate_state(path, strict_yaml=strict_yaml)
+            if fingerprint == current_fingerprint:
+                if _stat_signature(path, ref_paths) == stat_sig:
+                    return stat_sig, ref_paths, fingerprint, None
+                continue
+            catalog = load_council_catalog(str(path))
+            if _stat_signature(path, ref_paths) == stat_sig:
+                return stat_sig, ref_paths, fingerprint, catalog
+        raise RuntimeError("Catalog changed concurrently during reload")
+
+    last_catalog: CouncilCatalogSettings | None = None
+    for attempt in range(3):
+        cat_stat = _entry_stat(path)
+        pinned = Path(cat_stat[1]) if cat_stat[2] and cat_stat[1] else path
+        try:
+            stat_sig, ref_paths, fingerprint = _read_candidate_state(
+                path,
+                strict_yaml=strict_yaml,
+                read_path=pinned,
+            )
+            if current_fingerprint is not None and fingerprint == current_fingerprint:
+                if stat_sig[0] == cat_stat and _stat_signature(path, ref_paths) == stat_sig:
+                    return stat_sig, ref_paths, fingerprint, None
+                continue
+            catalog = load_council_catalog(str(pinned))
+            last_catalog = catalog
+        except OSError:
+            if attempt == 2:
+                raise
+            continue
+        if stat_sig[0] == cat_stat and _stat_signature(path, ref_paths) == stat_sig:
+            return stat_sig, ref_paths, fingerprint, catalog
+
+    if current_fingerprint is None and last_catalog is not None:
+        return None, (), "", last_catalog
+    raise RuntimeError("Catalog changed concurrently during reload")
+
+
+def _load_initial_catalog_state(
+    path: Path,
+) -> tuple[CouncilCatalogSettings, StatSignature | None, tuple[Path, ...], str]:
+    """Load initial catalog and matching stat/fingerprint without A->B->A symlink skew."""
+    stat_sig, ref_paths, fingerprint, catalog = _read_pinned_catalog_snapshot(
+        path,
+        strict_yaml=False,
+        current_fingerprint=None,
+    )
+    assert catalog is not None
+    return catalog, stat_sig, ref_paths, fingerprint
+
+
+async def get_registry(
+    config_file: str,
+    *,
+    on_authorize_output: Callable[[AuthorizeOutput], None] | None = None,
+) -> CouncilRegistry:
+    """Load and cache a registry for a council config path."""
     config_file = str(_resolve_env_reference(config_file, default=config_file))
     # Kept unresolved. On a Kubernetes ConfigMap mount the file is reached
     # through a `..data` symlink that an update repoints before deleting the
     # directory it named; a path resolved once names that deleted directory
     # for the rest of the process's life. Each read resolves it afresh.
-    return Path(os.path.abspath(config_file))
-
-
-async def get_registry(config_file: str) -> CouncilRegistry:
-    """Load and cache a registry for a council config path."""
-    path = council_catalog_path(config_file)
+    path = _anchor_path(Path(config_file))
     async with _get_registry_lock():
         if path not in _registries or _registries[path]._closed:
-            # Fingerprint first, as reload_if_changed does: an update between
-            # the two reads then leaves an older fingerprint, and is reloaded.
-            fingerprint = _catalog_fingerprint(path)
-            _registries[path] = CouncilRegistry(load_council_catalog(str(path)), path, fingerprint)
+            catalog, stat_sig, ref_paths, fingerprint = _load_initial_catalog_state(path)
+            _registries[path] = CouncilRegistry(
+                catalog,
+                path,
+                fingerprint=fingerprint,
+                stat_signature=stat_sig,
+                ref_paths=ref_paths,
+                on_authorize_output=on_authorize_output,
+            )
+        else:
+            _registries[path].set_authorize_observer(on_authorize_output)
         return _registries[path]

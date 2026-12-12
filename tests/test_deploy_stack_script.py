@@ -27,6 +27,48 @@ from scripts.generate_dev_mtls_pki import generate
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_standalone_kind_preserves_its_monitor_redis_password(tmp_path: Path) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the Kind Secret")
+
+    kind_script = (ROOT / "deploy/kubernetes/scripts/kind-up.sh").read_text()
+    secrets_step = kind_script.split("# ── 3. dev secrets", 1)[1].split("# ── 4. cluster", 1)[0]
+    commands = secrets_step.split("\n", 1)[1]
+    env_file = tmp_path / "deploy.env"
+    env = {**os.environ, "ENV_FILE": str(env_file), "REGENERATE_SECRETS": "0"}
+
+    def render_secrets() -> dict[str, str]:
+        result = subprocess.run(
+            [
+                "bash",
+                "-ec",
+                'source "$1"\n' + commands + '\n"$2" template nomos "$3" -f "$4" -f "$OVERRIDE" '
+                "--show-only templates/secret.yaml",
+                "kind-secrets",
+                str(ROOT / "deploy/scripts/dev-lib.sh"),
+                helm,
+                str(ROOT / "deploy/kubernetes/nomos"),
+                str(ROOT / "deploy/kubernetes/kind-values.yaml"),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        manifest = result.stdout[result.stdout.index("---\n") :]
+        return yaml.safe_load(manifest)["stringData"]
+
+    fresh = render_secrets()
+    persisted = dict(
+        line.split("=", 1) for line in env_file.read_text().splitlines() if "=" in line
+    )
+    assert fresh["MONITOR_REDIS_PASSWORD"] == persisted["MONITOR_REDIS_PASSWORD"]
+    assert len(fresh["MONITOR_REDIS_PASSWORD"]) == 48
+    assert fresh["MONITOR_REDIS_PASSWORD"] != fresh["REDIS_PASSWORD"]
+    assert render_secrets()["MONITOR_REDIS_PASSWORD"] == fresh["MONITOR_REDIS_PASSWORD"]
+
+
 def _compose_account_provision_source() -> str:
     shell = (ROOT / "scripts/deploy_stack.sh").read_text()
     match = re.search(r"--entrypoint python council - <<'PY'\n(.*?)\nPY", shell, re.DOTALL)

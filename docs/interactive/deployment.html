@@ -127,7 +127,7 @@ SPDX-License-Identifier: Apache-2.0
         <tbody>
           <tr><td><code>council-gateway</code></td><td>MCP entry point</td><td>Host port <code>${COUNCIL_GATEWAY_PORT:-9900}</code></td></tr>
           <tr><td><code>monitor</code></td><td>Dashboard, review telemetry, and audit views</td><td>Host port <code>${MONITOR_PORT:-9901}</code></td></tr>
-          <tr><td><code>council</code></td><td>Internal NAT MCP server and council runtime</td><td>Docker network only</td></tr>
+          <tr><td><code>council</code></td><td>Internal MCP server and council runtime</td><td>Docker network only</td></tr>
           <tr><td><code>council-grpc</code></td><td>gRPC adapter for Council Service MCP tools</td><td>Host port <code>${COUNCIL_GRPC_PORT:-9904}</code></td></tr>
           <tr><td><code>agent-signup</code></td><td>Bootstrap UI/API for Redis-backed agent accounts</td><td>Bind to <code>127.0.0.1:${AGENT_SIGNUP_PORT:-9905}</code>; never expose <code>0.0.0.0:9905</code> directly</td></tr>
           <tr><td><code>opa</code></td><td>Deterministic intent policy</td><td>Host port <code>${OPA_PORT:-8181}</code> for bundled sidecar</td></tr>

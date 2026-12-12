@@ -16,9 +16,9 @@ from nomos.auth.writ_factory import WritFactory
 from nomos.level_0.types import Attestation, AttestationVector, CouncilMember, Intent
 from nomos.level_1.ledger import LedgerEntryType
 from nomos.llm.council_agent import IntentEvaluation
-from nomos.nat.functions import AuthorizeInput, ProposeIntentInput
 from nomos.opa import OPAEvaluationError
 from nomos.opa.client import describe_opa_evaluation, parse_opa_decision
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 from nomos.system_one.router import FastPathResult
 from tests.opa_test_support import RecordingOPAClient, make_opa_service
 

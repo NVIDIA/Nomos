@@ -26,7 +26,8 @@ from nomos.llm.council_agent import (
     CouncilMemberAgent,
     IntentEvaluation,
 )
-from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
 
 class FakeMember:
@@ -2155,8 +2156,8 @@ async def test_authorize_cancelled_while_storing_a_denial_records_the_denial(par
 
 @pytest.mark.asyncio
 async def test_council_telemetry_records_only_dashboard_metadata(monkeypatch):
-    from nomos.nat.stateless_worker import _RequestSourceMiddleware
-    from nomos.nat.telemetry_sink import request_source
+    from nomos.mcp_server.app import _RequestSourceMiddleware
+    from nomos.service.telemetry import request_source
 
     service = _service()
     records = []

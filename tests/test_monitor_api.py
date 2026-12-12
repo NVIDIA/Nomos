@@ -411,3 +411,36 @@ async def test_ledger_api_lists_chains_and_entries(upstream_app, monkeypatch, tm
     assert payload["entries"][0]["sequence"] == 1
     assert detail.status_code == 200
     assert detail.json()["payload"]["auth_token"] == "[redacted]"
+
+
+@pytest.mark.asyncio
+async def test_dashboard_reports_decision_metrics_from_council_telemetry(monitor_app):
+    import time
+
+    await monitor_app.state.metrics.ingest_council_record(
+        {
+            "tool": "council_authorize",
+            "outcome": "approved",
+            "stages": {"total": 120},
+            "dashboard": {
+                "agent_id": "agent-demo",
+                "source": "demo",
+                "risk_level": "low",
+                "threshold": "unanimous",
+                "approval_votes": 2,
+            },
+        },
+        entry_ts=time.time(),
+    )
+
+    transport = httpx.ASGITransport(app=monitor_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
+        metrics = (await client.get("/api/metrics")).json()
+        recent = (await client.get("/api/recent")).json()["rows"]
+
+    assert metrics["decisions_total"] == 1
+    assert metrics["by_decision_outcome"] == {"approved": 1}
+    assert metrics["by_risk"] == {"low": 1}
+    assert recent[0]["source"] == "demo"
+    assert recent[0]["request"]["agent_id"] == "agent-demo"
+    assert recent[0]["decision"]["approval_votes"] == 2

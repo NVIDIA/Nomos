@@ -1,14 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import json
-from contextlib import asynccontextmanager
 
 import httpx
 import pytest
 
 from monitor.server.ledger_api import LedgerUnavailableError, _call_tool, load_ledger_page_from_api
 from monitor.server.main import build_app
-from nomos.nat.mcp_auth import MCPAgentAuth
+from nomos.mcp_server.agent_auth import MCPAgentAuth
 
 
 @pytest.mark.asyncio
@@ -48,7 +47,6 @@ async def test_monitor_propagates_rejected_reader_credential(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reject", [False, True])
 async def test_monitor_scoped_account_calls_council_over_mcp(monkeypatch, reject):
-    from mcp.client.streamable_http import streamable_http_client
     from mcp.server.fastmcp import FastMCP
 
     monkeypatch.setenv("MONITOR_LEDGER_AGENT_TOKEN", "scoped-monitor")
@@ -72,23 +70,11 @@ async def test_monitor_scoped_account_calls_council_over_mcp(monkeypatch, reject
     app = council.streamable_http_app()
     app.add_middleware(MCPAgentAuth, authenticate=authenticate, mcp_path="/mcp")
 
-    @asynccontextmanager
-    async def in_process_transport(url, *, headers, httpx_client_factory):
-        assert headers == {"Authorization": "Bearer scoped-monitor"}
-        async with (
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app),
-                headers=headers,
-                event_hooks={"request": [record]},
-            ) as mcp_http,
-            streamable_http_client(url, http_client=mcp_http) as streams,
-        ):
-            yield streams
-
-    monkeypatch.setattr("monitor.server.ledger_api.streamablehttp_client", in_process_transport)
     async with (
         council.session_manager.run(),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), event_hooks={"request": [record]}
+        ) as client,
     ):
         if reject:
             with pytest.raises(LedgerUnavailableError, match="council ledger API unavailable"):

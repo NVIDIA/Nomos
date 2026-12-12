@@ -202,29 +202,32 @@ async def serve(
                 response = await http.get(base + "/debug/tools/list")
             response.raise_for_status()
 
-    council_pb2_grpc.add_CouncilProxyServicer_to_server(
-        CouncilGrpcProxy(client, mcp_url=mcp_url, health_probe=check_http_health),
-        server,
-    )
-    bind_target = f"{host}:{port}"
-    if listener_tls.enabled:
-        bound_port = server.add_secure_port(
-            bind_target,
-            listener_tls.grpc_server_credentials(),
+    try:
+        council_pb2_grpc.add_CouncilProxyServicer_to_server(
+            CouncilGrpcProxy(client, mcp_url=mcp_url, health_probe=check_http_health),
+            server,
         )
-    else:
-        bound_port = server.add_insecure_port(bind_target)
-    if bound_port == 0:
-        raise RuntimeError(f"failed to bind gRPC council proxy on {bind_target}")
+        bind_target = f"{host}:{port}"
+        if listener_tls.enabled:
+            bound_port = server.add_secure_port(
+                bind_target,
+                listener_tls.grpc_server_credentials(),
+            )
+        else:
+            bound_port = server.add_insecure_port(bind_target)
+        if bound_port == 0:
+            raise RuntimeError(f"failed to bind gRPC council proxy on {bind_target}")
 
-    await server.start()
-    logger.info(
-        "Council gRPC proxy listening on %s (%s); forwarding to %s",
-        bind_target,
-        listener_tls_mode(listener_tls),
-        mcp_url,
-    )
-    await server.wait_for_termination()
+        await server.start()
+        logger.info(
+            "Council gRPC proxy listening on %s (%s); forwarding to %s",
+            bind_target,
+            listener_tls_mode(listener_tls),
+            mcp_url,
+        )
+        await server.wait_for_termination()
+    finally:
+        await client.aclose()
 
 
 def _env_int(name: str, default: int) -> int:

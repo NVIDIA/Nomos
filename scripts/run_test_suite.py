@@ -111,6 +111,7 @@ SUITES: dict[str, SuiteSpec] = {
             "tests/test_key_manager.py",
             "tests/test_key_rotation.py",
             "tests/test_nv_inference_backend.py",
+            "tests/test_mcp_server.py",
             "tests/test_stateless_worker.py",
             "tests/test_writ_factory.py",
         ],
@@ -139,8 +140,8 @@ SUITES: dict[str, SuiteSpec] = {
             "tests/test_opa_policy.py",
             "tests/test_grpc_mcp_client.py",
             "tests/test_grpc_proxy.py",
+            "tests/test_mcp_agent_auth.py",
             "tests/test_monitor_api.py",
-            "tests/test_monitor_proxy.py",
             "tests/test_monitor_metrics.py",
             "tests/test_monitor_ledger.py",
             "tests/test_monitor_source_attribution.py",
@@ -151,7 +152,7 @@ SUITES: dict[str, SuiteSpec] = {
         (
             "Dynamic councils",
             "CouncilRegistry",
-            "NAT/MCP",
+            "MCP server",
             "OPA",
             "gRPC proxy",
             "Monitor",
@@ -159,7 +160,7 @@ SUITES: dict[str, SuiteSpec] = {
             "Writ lifecycle",
         ),
         "In-process integration tests for routing, dynamic catalog management, "
-        "MCP/NAT adapters, OPA, monitor proxying, executor checks, and writ lifecycle.",
+        "MCP server, OPA, Monitor, executor checks, and writ lifecycle.",
     ),
     "redis": _pytest_suite(
         "redis",
@@ -217,6 +218,7 @@ SUITES: dict[str, SuiteSpec] = {
         ("MCP", "Redis", "OPA", "Council", "Executor"),
         "End-to-end deployed smoke script for account setup, council calls, and executor paths.",
         deployed=True,
+        needs_env=("NOMOS_MCP_LIVE_URL",),
     ),
 }
 
@@ -248,7 +250,7 @@ COMPONENTS = (
     "Config",
     "Dynamic councils",
     "CouncilRegistry",
-    "NAT/MCP",
+    "MCP server",
     "Authentication",
     "Redis",
     "OPA",
@@ -452,12 +454,8 @@ def _run_suite(
         suite_env.setdefault("NOMOS_MCP_LIVE_MUTATE", "1")
 
     missing_env = [key for key in spec.needs_env if not suite_env.get(key)]
-    if spec.deployed and (missing_env or not _http_ok("http://127.0.0.1:9901/healthz")):
-        reason = (
-            "missing " + ", ".join(missing_env) if missing_env else "deployed stack unavailable"
-        )
-        if not require_deployed:
-            return SuiteResult(spec=spec, status="skipped", reason=reason)
+    if spec.deployed and missing_env and not require_deployed:
+        return SuiteResult(spec=spec, status="skipped", reason="missing " + ", ".join(missing_env))
 
     command = list(spec.command)
     junit_path: Path | None = None

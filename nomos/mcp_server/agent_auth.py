@@ -9,8 +9,8 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from nomos.nat.dependency_errors import DEPENDENCY_TRANSPORT_ERRORS
-from nomos.nat.functions import request_agent_token
+from nomos.service.council_service import request_agent_token
+from nomos.service.errors import DEPENDENCY_TRANSPORT_ERRORS, DependencyUnavailableError
 
 TokenVerifier = Callable[[str], Awaitable[bool]]
 
@@ -31,6 +31,8 @@ async def check_agent_token(token: str, authenticate: TokenVerifier) -> Response
     try:
         if token and await authenticate(token):
             return Response(status_code=204, headers=headers)
+    except DependencyUnavailableError:
+        return Response(status_code=503, headers=headers)
     except DEPENDENCY_TRANSPORT_ERRORS:
         return Response(status_code=503, headers=headers)
     return Response(status_code=401, headers={**headers, "WWW-Authenticate": "Bearer"})

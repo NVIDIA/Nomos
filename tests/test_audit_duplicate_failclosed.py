@@ -15,7 +15,8 @@ from nomos.level_0.crypto import KeyPair
 from nomos.level_0.types import CouncilMember
 from nomos.level_1.ledger import LedgerAppendError, LedgerEntryType
 from nomos.llm.council_agent import IntentEvaluation
-from nomos.nat.functions import AuthorizeInput, CouncilService
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput
 from tests.postgres_test_support import postgres_unavailable_reason
 from tests.test_postgres_ledger import pool as pool
 

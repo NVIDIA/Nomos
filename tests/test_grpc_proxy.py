@@ -122,11 +122,15 @@ async def test_serve_probes_council_over_https_without_a_service_bearer(
         async def wait_for_termination(self):
             captured["terminated"] = True
 
+    class ClosableMCPClient(RecordingMCPClient):
+        async def aclose(self):
+            captured["client_closed"] = True
+
     def fake_client(mcp_url, *, headers, tls):
         captured["mcp_url"] = mcp_url
         captured["headers"] = headers
         captured["tls"] = tls
-        return RecordingMCPClient()
+        return ClosableMCPClient()
 
     servicers: list[CouncilGrpcProxy] = []
     monkeypatch.setattr("nomos.grpc.server.grpc.aio.server", FakeServer)
@@ -144,6 +148,7 @@ async def test_serve_probes_council_over_https_without_a_service_bearer(
     response = await servicers[0].Health(council_pb2.HealthRequest(), None)
 
     assert response.ok is expected_ok
+    assert captured["client_closed"] is True
     assert paths == (["/health", "/debug/tools/list"] if health_status == 404 else ["/health"])
     assert captured["mcp_url"] == "https://council:9901/mcp"
     assert captured["headers"] == {
@@ -322,7 +327,7 @@ async def test_missing_or_invalid_grpc_credentials_are_unauthenticated(monkeypat
     def no_upstream_connection(*_args, **_kwargs):
         pytest.fail("Missing or invalid credentials must not reach Council MCP")
 
-    monkeypatch.setattr("nomos.grpc.mcp_client.streamablehttp_client", no_upstream_connection)
+    monkeypatch.setattr("nomos.grpc.mcp_client.call_mcp_tool_http", no_upstream_connection)
     async with grpc_proxy_stub(StreamableHttpMCPClient("https://council.test/mcp")) as stub:
         with pytest.raises(grpc.aio.AioRpcError) as exc_info:
             await stub.GetPublicKey(council_pb2.CouncilToolRequest(raw_json=json.dumps(arguments)))

@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Registry lifecycle through the actual registered NAT callback surface."""
+"""Registry lifecycle through the native MCP tool dispatch surface."""
 
 import asyncio
-import inspect
 import json
 import threading
 from types import SimpleNamespace
@@ -12,13 +11,18 @@ from typing import ClassVar
 
 import pytest
 import yaml
+from mcp import types
+from mcp.server.lowlevel import Server
+from redis.exceptions import ConnectionError as RedisConnectionError
 
-pytest.importorskip("nat", reason="nvidia-nat not installed")
-
+from nomos.auth.authenticator import AgentIdentity
 from nomos.config.settings import load_council_catalog
-from nomos.nat import plugin
-from nomos.nat.functions import AuthorizeInput, LedgerPageInput, ProposeIntentInput
-from nomos.nat.registry import CouncilRegistry
+from nomos.mcp_server import app as mcp_app
+from nomos.mcp_server import tools as mcp_tools
+from nomos.service import management as service_management
+from nomos.service.council_service import CouncilService
+from nomos.service.registry import CouncilRegistry
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 from tests.test_council_registry import _write_catalog
 
 
@@ -27,7 +31,7 @@ class FakeService:
     init_release = None
     init_entered = None
 
-    def __init__(self, settings, limiter_pool=None):
+    def __init__(self, settings, limiter_pool=None, **kwargs):
         self.settings = settings
         self.closed = asyncio.Event()
         self.entered = asyncio.Event()
@@ -82,15 +86,16 @@ class FakeService:
 def registry(tmp_path, monkeypatch):
     FakeService.instances = []
     FakeService.init_release = FakeService.init_entered = None
-    monkeypatch.setattr("nomos.nat.registry.CouncilService", FakeService)
+    monkeypatch.setattr("nomos.service.registry.CouncilService", FakeService)
     path = _write_catalog(tmp_path)
-    registry = CouncilRegistry(load_council_catalog(str(path)), path)
+    reg = CouncilRegistry(load_council_catalog(str(path)), path)
 
-    async def get_registry(_):
-        return registry
+    async def fake_get_registry(*args, **kwargs):
+        return reg
 
-    monkeypatch.setattr(plugin, "_get_registry", get_registry)
-    return registry
+    monkeypatch.setattr(mcp_tools, "get_registry", fake_get_registry)
+    monkeypatch.setattr(mcp_app, "get_registry", fake_get_registry)
+    return reg
 
 
 def _change(registry):
@@ -100,74 +105,88 @@ def _change(registry):
     path.write_text(yaml.safe_dump(data))
 
 
-def _request(authorize):
-    common = dict(
-        agent_id="agent",
-        council_id="council-a",
-        description="Read workspace for test",
-        target_resource="/workspace",
-        justification="lifecycle test",
-    )
-    return (
-        AuthorizeInput(**common, command="pwd", working_directory="/workspace")
-        if authorize
-        else ProposeIntentInput(**common)
-    )
+def _request_args(authorize: bool) -> dict:
+    common = {
+        "agent_id": "agent",
+        "council_id": "council-a",
+        "description": "Read workspace for test",
+        "target_resource": "/workspace",
+        "justification": "lifecycle test",
+    }
+    if authorize:
+        return {**common, "command": "pwd", "working_directory": "/workspace"}
+    return common
+
+
+def _call_tool_task(server: Server, name: str, arguments: dict) -> asyncio.Task:
+    handler = server.request_handlers[types.CallToolRequest]
+    req = types.CallToolRequest(params=types.CallToolRequestParams(name=name, arguments=arguments))
+    return asyncio.create_task(handler(req))
+
+
+async def _wait_until(predicate, *, timeout: float = 2.0) -> None:
+    async def _poll() -> None:
+        while not predicate():
+            await asyncio.sleep(0.001)
+
+    await asyncio.wait_for(_poll(), timeout=timeout)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "name,config,authorize",
+    "name,authorize",
     [
-        ("council_authorize", plugin.AuthorizeConfig, True),
-        ("council_v1_authorize", plugin.AuthorizeV1Config, True),
-        ("council_v2_authorize", plugin.AuthorizeV2Config, True),
-        ("council_propose_intent", plugin.ProposeIntentConfig, False),
-        ("council_v1_propose_intent", plugin.ProposeIntentV1Config, False),
-        ("council_v2_propose_intent", plugin.ProposeIntentV2Config, False),
+        ("council_authorize", True),
+        ("council_v1_authorize", True),
+        ("council_v2_authorize", True),
+        ("council_propose_intent", False),
+        ("council_v1_propose_intent", False),
+        ("council_v2_propose_intent", False),
     ],
 )
-async def test_registered_alias_holds_old_service_across_reload(registry, name, config, authorize):
-    factory = getattr(plugin, name)
-    assert inspect.isasyncgenfunction(factory.__wrapped__)
-    async with factory(config(council_config_file="ignored"), None) as callback:
-        assert list(inspect.signature(callback).parameters) == ["input_data"]
-        request = asyncio.create_task(callback(_request(authorize)))
-        while not FakeService.instances:
-            await asyncio.sleep(0)
-        old = FakeService.instances[0]
-        try:
-            await asyncio.wait_for(old.entered.wait(), 2)
-        except TimeoutError:
-            if request.done():
-                request.result()
-            request.cancel()
-            raise
-        assert registry._lease_counts[old] == 1
-        _change(registry)
-        assert await registry.reload_if_changed()
-        new = await registry.get("council-a")
-        assert new is not old and not old.closed.is_set()
-        old.release.set()
-        assert json.loads(await request) == {"done": True}
-        await asyncio.wait_for(old.closed.wait(), 1)
+async def test_registered_alias_holds_old_service_across_reload(registry, name, authorize):
+    registry.retain_owner()
+    server = Server("test-council")
+    mcp_tools.register_server_handlers(server, config_file="ignored")
+
+    request = _call_tool_task(server, name, _request_args(authorize))
+    await _wait_until(lambda: bool(FakeService.instances))
+    old = FakeService.instances[0]
+    try:
+        await asyncio.wait_for(old.entered.wait(), 2)
+    except TimeoutError:
+        if request.done():
+            request.result()
+        request.cancel()
+        raise
+    assert registry._lease_counts[old] == 1
+    _change(registry)
+    assert await registry.reload_if_changed()
+    new = await registry.get("council-a")
+    assert new is not old and not old.closed.is_set()
+    old.release.set()
+    result = await request
+    assert not result.root.isError
+    assert json.loads(result.root.content[0].text) == {"done": True}
+    await asyncio.wait_for(old.closed.wait(), 1)
+    await registry.release_owner()
     assert new.closed.is_set()
 
 
 @pytest.mark.asyncio
 async def test_multiple_tool_owners_drain_callback_before_shutdown(registry):
-    first = plugin.council_authorize(plugin.AuthorizeConfig(), None)
-    second = plugin.council_v1_authorize(plugin.AuthorizeV1Config(), None)
-    callback = await first.__aenter__()
-    await second.__aenter__()
-    request = asyncio.create_task(callback(_request(True)))
-    while not FakeService.instances:
-        await asyncio.sleep(0)
+    registry.retain_owner()
+    registry.retain_owner()
+    server = Server("test-council")
+    mcp_tools.register_server_handlers(server, config_file="ignored")
+
+    request = _call_tool_task(server, "council_authorize", _request_args(True))
+    await _wait_until(lambda: bool(FakeService.instances))
     service = FakeService.instances[0]
     await service.entered.wait()
-    await first.__aexit__(None, None, None)
+    await registry.release_owner()
     assert not registry._closed
-    close = asyncio.create_task(second.__aexit__(None, None, None))
+    close = asyncio.create_task(registry.release_owner())
     await asyncio.sleep(0)
     close.cancel()
     await asyncio.sleep(0)
@@ -182,18 +201,18 @@ async def test_multiple_tool_owners_drain_callback_before_shutdown(registry):
 
 @pytest.mark.asyncio
 async def test_cancelled_registered_read_keeps_lease_until_thread_returns(registry):
-    context = plugin.council_ledger_page(plugin.LedgerPageConfig(), None)
-    callback = await context.__aenter__()
-    request = asyncio.create_task(callback(LedgerPageInput(council_id="council-a")))
-    while not FakeService.instances:
-        await asyncio.sleep(0)
+    registry.retain_owner()
+    server = Server("test-council")
+    mcp_tools.register_server_handlers(server, config_file="ignored")
+
+    request = _call_tool_task(server, "council_ledger_page", {"council_id": "council-a"})
+    await _wait_until(lambda: bool(FakeService.instances))
     service = FakeService.instances[0]
-    while not service.read_entered.is_set():
-        await asyncio.sleep(0.001)
+    await _wait_until(service.read_entered.is_set)
     request.cancel()
     await asyncio.sleep(0)
     request.cancel()
-    close = asyncio.create_task(context.__aexit__(None, None, None))
+    close = asyncio.create_task(registry.release_owner())
     await asyncio.sleep(0.01)
     assert not request.done() and not service.closed.is_set()
     service.read_release.set()
@@ -205,47 +224,67 @@ async def test_cancelled_registered_read_keeps_lease_until_thread_returns(regist
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "tool_name,config_name,input_name,storage_method",
+    ("tool_name", "storage_method"),
     [
-        ("council_ledger_page", "LedgerPageConfig", "LedgerPageInput", "get_ledger_page"),
-        ("council_ledger_get", "LedgerEntryConfig", "LedgerEntryInput", "get_ledger_entry"),
+        ("council_ledger_page", "get_ledger_page"),
+        ("council_ledger_get", "get_ledger_entry"),
     ],
 )
-@pytest.mark.parametrize("auth_unavailable", [False, True])
-async def test_registered_ledger_denial_never_reads_storage(
-    registry, monkeypatch, tool_name, config_name, input_name, storage_method, auth_unavailable
+@pytest.mark.parametrize(
+    ("identity", "auth_unavailable", "expected_error"),
+    [
+        (None, False, "Ledger authentication required"),
+        (None, True, "Ledger authentication service unavailable"),
+        (
+            AgentIdentity("worker", "", {"tool:write"}, {"council-a"}),
+            False,
+            "Ledger read permission required for this Council",
+        ),
+        (
+            AgentIdentity("reader", "", {"ledger:read"}, {"council-b"}),
+            False,
+            "Ledger read permission required for this Council",
+        ),
+        (AgentIdentity("reader", "", {"ledger:read"}, {"council-a"}), False, ""),
+    ],
+    ids=["missing-identity", "store-unavailable", "missing-grant", "wrong-council", "reader"],
+)
+async def test_registered_ledger_tools_authorize_before_reading(
+    registry, monkeypatch, tool_name, storage_method, identity, auth_unavailable, expected_error
 ):
-    from redis.exceptions import ConnectionError as RedisConnectionError
-
-    from nomos.nat import functions
+    reads = []
 
     async def authenticate(service, token):
         assert token == "fixture-reader"
         if auth_unavailable:
             raise RedisConnectionError("fixture store offline")
-        return None
+        return identity
 
-    def forbidden_read(*args):
-        pytest.fail("Ledger storage was reached before authorization")
+    def read(service, request):
+        reads.append(request)
+        return SimpleNamespace(model_dump_json=lambda: '{"read":true}')
 
     monkeypatch.setattr(FakeService, "_authenticate", authenticate, raising=False)
     monkeypatch.setattr(FakeService, "council_id", "council-a", raising=False)
-    monkeypatch.setattr(
-        FakeService, "ledger_read_error", functions.CouncilService.ledger_read_error
-    )
-    monkeypatch.setattr(FakeService, storage_method, forbidden_read, raising=False)
+    monkeypatch.setattr(FakeService, "ledger_read_error", CouncilService.ledger_read_error)
+    monkeypatch.setattr(FakeService, storage_method, read, raising=False)
     args = {"council_id": "council-a", "auth_token": "fixture-reader"}
     if tool_name == "council_ledger_get":
         args["sequence"] = 0
-    async with getattr(plugin, tool_name)(getattr(plugin, config_name)(), None) as callback:
-        result = json.loads(await callback(getattr(functions, input_name)(**args)))
-
-    expected = (
-        "Ledger authentication service unavailable"
-        if auth_unavailable
-        else "Ledger authentication required"
-    )
-    assert result["error"] == expected
+    server = Server("test-council")
+    mcp_tools.register_server_handlers(server, config_file="ignored")
+    try:
+        response = await _call_tool_task(server, tool_name, args)
+        assert not response.root.isError
+        result = json.loads(response.root.content[0].text)
+        if expected_error:
+            assert result["error"] == expected_error
+            assert reads == []
+        else:
+            assert result == {"read": True}
+            assert len(reads) == 1
+    finally:
+        await registry.aclose()
 
 
 @pytest.mark.asyncio
@@ -296,54 +335,59 @@ async def test_nested_and_inherited_closed_scopes_do_not_lose_leases(registry):
     await registry.aclose()
 
 
-def test_every_registered_tool_preserves_generator_wrapping():
-    names = [
-        name
-        for name, value in vars(plugin).items()
-        if name.startswith("council_") and callable(value) and hasattr(value, "__wrapped__")
-    ]
-    assert len(names) == 18
-    for name in names:
-        factory = getattr(plugin, name)
-        assert inspect.isasyncgenfunction(factory.__wrapped__)
-        assert inspect.isasyncgenfunction(factory.__wrapped__.__wrapped__)
-        assert inspect.signature(factory) == inspect.signature(factory.__wrapped__.__wrapped__)
+@pytest.mark.asyncio
+async def test_every_registered_tool_exposes_metadata_and_dispatch_handler(tmp_path):
+    assert len(mcp_tools.TOOL_SPECS) == 18
+    metadata = mcp_tools.list_tool_metadata()
+    assert len(metadata) == 18
+    assert all(spec.name.startswith("council_") for spec in mcp_tools.TOOL_SPECS)
+    assert all(spec.is_workflow for spec in mcp_tools.TOOL_SPECS)
+
+    server, _ = mcp_app.create_mcp_server(str(_write_catalog(tmp_path)), host="127.0.0.1")
+    list_handler = server.request_handlers[types.ListToolsRequest]
+    listed = await list_handler(types.ListToolsRequest())
+    assert [tool.name for tool in listed.root.tools] == [spec.name for spec in mcp_tools.TOOL_SPECS]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "name,config_name,input_name,method,asynchronous",
+    "name,arguments,method,asynchronous",
     [
         (
             "council_check_status",
-            "CheckStatusConfig",
-            "IntentStatusInput",
+            {"council_id": "council-a", "intent_id": "intent-test"},
             "check_intent_status_async",
             True,
         ),
         (
             "council_pending_approvals",
-            "PendingApprovalsConfig",
-            "PendingApprovalsInput",
+            {"council_id": "council-a"},
             "read_pending_approvals",
             True,
         ),
-        ("council_get_public_key", "PublicKeyConfig", "PublicKeyInput", "get_public_key", False),
-        ("council_ledger_get", "LedgerEntryConfig", "LedgerEntryInput", "get_ledger_entry", False),
+        (
+            "council_get_public_key",
+            {"council_id": "council-a"},
+            "get_public_key",
+            False,
+        ),
+        (
+            "council_ledger_get",
+            {"council_id": "council-a", "sequence": 0},
+            "get_ledger_entry",
+            False,
+        ),
         (
             "council_check_writ_status",
-            "WritStatusConfig",
-            "WritStatusInput",
+            {"council_id": "council-a", "writ_id": "writ-test"},
             "check_writ_status",
             True,
         ),
     ],
 )
 async def test_registered_read_status_paths_hold_request_lease(
-    registry, monkeypatch, name, config_name, input_name, method, asynchronous
+    registry, monkeypatch, name, arguments, method, asynchronous
 ):
-    from nomos.nat import functions
-
     def result(service, *args):
         assert registry._lease_counts[service] == 1
         return SimpleNamespace(model_dump_json=lambda: '{"leased":true}')
@@ -355,39 +399,42 @@ async def test_registered_read_status_paths_hold_request_lease(
     monkeypatch.setattr(
         FakeService, method, async_result if asynchronous else result, raising=False
     )
-    request = getattr(functions, input_name).model_construct(
-        council_id="council-a", intent_id="intent-test", writ_id="writ-test", sequence=0
-    )
-    factory = getattr(plugin, name)
-    async with factory(getattr(plugin, config_name)(), None) as callback:
-        assert json.loads(await callback(request)) == {"leased": True}
+    registry.retain_owner()
+    server = Server("test-council")
+    mcp_tools.register_server_handlers(server, config_file="ignored")
+
+    response = await _call_tool_task(server, name, arguments)
+    assert not response.root.isError
+    assert json.loads(response.root.content[0].text) == {"leased": True}
+    await registry.release_owner()
     assert FakeService.instances[0].closed.is_set()
 
 
 @pytest.mark.asyncio
-async def test_registered_management_callback_has_scope_and_owner(registry, monkeypatch):
-    from nomos.nat.functions import CouncilListInput
-    from nomos.nat.registry import _request_scope
-
+async def test_registered_management_tool_does_not_load_runtime_registry(registry, monkeypatch):
     observed = []
 
     def catalog():
-        observed.append(_request_scope.get().active)
+        observed.append(True)
         return registry._catalog
 
     monkeypatch.setattr(
-        plugin,
-        "_store_for_config",
-        lambda _: SimpleNamespace(load_catalog=catalog, list_councils=lambda: []),
+        service_management,
+        "store_for_config",
+        lambda _: SimpleNamespace(load_catalog=catalog, list_councils=lambda **_: []),
     )
 
-    async def forbidden(_):
+    async def forbidden(*args, **kwargs):
         raise AssertionError("management eagerly loaded runtime registry")
 
-    monkeypatch.setattr(plugin, "_get_registry", forbidden)
-    async with plugin.council_list_councils(plugin.CouncilListConfig(), None) as callback:
-        await callback(CouncilListInput())
-        assert observed == [True] and registry._owners == 0
+    monkeypatch.setattr(mcp_tools, "get_registry", forbidden)
+    server = Server("test-council")
+    mcp_tools.register_server_handlers(server, config_file="ignored")
+
+    response = await _call_tool_task(server, "council_list_councils", {})
+    assert not response.root.isError
+    assert json.loads(response.root.content[0].text)["success"] is True
+    assert observed == [True] and registry._owners == 0
     await registry.aclose()
 
 
@@ -473,3 +520,11 @@ async def test_failed_service_close_remains_owned_and_can_retry(registry, monkey
     assert service in registry._retired and not service.closed.is_set()
     await registry.aclose()
     assert service.closed.is_set() and service not in registry._retired
+
+
+def test_request_schemas_construct_for_v1_and_v2():
+    # Keep direct import usage of AuthorizeInput / ProposeIntentInput tested.
+    auth = AuthorizeInput(**_request_args(True))
+    propose = ProposeIntentInput(**_request_args(False))
+    assert auth.command == "pwd"
+    assert propose.council_id == "council-a"

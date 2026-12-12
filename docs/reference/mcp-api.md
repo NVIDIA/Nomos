@@ -13,7 +13,7 @@ see the proto for the exact list.
 
 ## MCP Tools Reference
 
-The council exposes eighteen MCP tools via NVIDIA NeMo Agent Toolkit:
+The council exposes eighteen MCP tools via `nomos.mcp_server` (Streamable-HTTP):
 authorization/status operations, explicit v1/v2 aliases for authorize and
 propose, signed-ledger reads, and first-class dynamic council management tools.
 The client authenticates each HTTP request with its account token. See
@@ -136,8 +136,9 @@ requests and trusted-executor writs retain their current command contract.
 Mutating dynamic-council tools are fail-closed unless the service environment
 sets `COUNCIL_MANAGEMENT_TOKEN` or `NOMOS_COUNCIL_MANAGEMENT_TOKEN`. To require
 that token for `council_list_councils`, `council_show_council`, and
-`council_validate_catalog`, set `allow_unauthenticated_read: false` on each
-corresponding tool configuration. In PostgreSQL storage mode the mutating tools
+`council_validate_catalog`, set `COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ=false`
+in the service environment or `server.allow_unauthenticated_management_read: false`
+in the council catalog. In PostgreSQL storage mode the mutating tools
 are refused whatever the token: manage the static catalog instead.
 
 ### Per-agent HTTP authentication
@@ -159,11 +160,12 @@ in that tool's arguments. For gRPC, use authorization metadata with the same
 bearer value. The bridge also accepts the existing per-call gRPC
 `auth_token` argument and moves it to the upstream HTTP header.
 
-For a custom NAT workflow, point all Council tools and the Council workflow
-at the same `council_config_file`. The Council Service uses that catalog for
-both HTTP bearer authentication and tool calls. It refuses to start an MCP
-worker with mixed Council catalogs. The bundled workflow uses
-`COUNCIL_CATALOG_PATH` in its shared catalog reference.
+The native Council Service uses the same catalog for HTTP admission and tool
+dispatch. Start it with `nomos-mcp-server --config-file <catalog>` or set
+`COUNCIL_CATALOG_PATH`. The default Council's account store verifies the
+bearer. The selected Council still checks the tool's permissions. An MCP
+HTTP request always needs a valid bearer, including in a development
+deployment that permits unauthenticated calls to in-process service methods.
 
 The Council Service checks the account's membership in the selected Council
 before returning its pending approvals. If `council_id` is omitted, the check

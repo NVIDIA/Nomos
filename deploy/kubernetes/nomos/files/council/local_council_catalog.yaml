@@ -11,7 +11,7 @@ default_council_id: council-prod
 
 # Process-level listener. All councils below share this MCP server; callers
 # select the review profile per request with council_id.
-nat:
+server:
   host: "0.0.0.0"
   port: 9901
   transport: "streamable-http"

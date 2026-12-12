@@ -19,6 +19,7 @@ import os
 import secrets
 import time
 from base64 import b64decode
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -244,7 +245,16 @@ class ExecuteRequest(BaseModel):
 
 # ── App ──────────────────────────────────────────────────────────────
 
-app = FastAPI(title="Council Chamber", docs_url=None, redoc_url=None)
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        await council.aclose()
+
+
+app = FastAPI(title="Council Chamber", docs_url=None, redoc_url=None, lifespan=_lifespan)
 
 
 class DemoAuthMiddleware(BaseHTTPMiddleware):

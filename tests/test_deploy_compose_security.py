@@ -182,6 +182,28 @@ def test_service_compose_requires_an_explicit_postgres_password() -> None:
     )
 
 
+def test_council_entrypoints_use_native_mcp_server() -> None:
+    """Council image, Compose mTLS override, and Helm chart must launch nomos.mcp_server."""
+    native_tokens = ("nomos.mcp_server", "nomos-mcp-server")
+    dockerfile = (ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+    assert "--extra nat" not in dockerfile
+    entrypoints = [
+        line.strip() for line in dockerfile.splitlines() if line.strip().startswith("ENTRYPOINT ")
+    ]
+    assert entrypoints, "deploy/Dockerfile must declare an ENTRYPOINT"
+    effective_entrypoint = entrypoints[-1]
+    assert any(token in effective_entrypoint for token in native_tokens)
+    assert "nomos.nat" not in effective_entrypoint and "nat " not in effective_entrypoint
+
+    mtls_compose = (ROOT / "deploy" / "docker-compose.mtls.yml").read_text(encoding="utf-8")
+    assert any(token in mtls_compose for token in native_tokens)
+
+    helm_council = (
+        ROOT / "deploy" / "kubernetes" / "nomos" / "templates" / "council.yaml"
+    ).read_text(encoding="utf-8")
+    assert any(token in helm_council for token in native_tokens)
+
+
 @pytest.mark.parametrize(
     ("password", "encoded_password", "expected_error"),
     [
@@ -464,7 +486,7 @@ def test_council_image_installs_backends_the_default_config_needs() -> None:
     call failed and executors never started.
 
     This is the third dependency-drift defect of the same shape (psycopg,
-    nvidia-nat-mcp, openai), so the check is written against the *config*
+    mcp extras, openai), so the check is written against the *config*
     rather than pinning one extra: whatever providers the default config
     selects, the image must install the matching extras.
     """

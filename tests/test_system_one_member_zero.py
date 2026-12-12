@@ -36,8 +36,9 @@ from nomos.level_0.types import Attestation, AttestationVector, CouncilMember, I
 from nomos.level_1.ledger import LedgerEntryType
 from nomos.level_1.policy import DecisionType, PolicyRule
 from nomos.llm.council_agent import IntentEvaluation, _format_intent_for_review
-from nomos.nat.functions import AuthorizeInput, CouncilService
 from nomos.opa import OPAEvaluationError, OPAPolicyDecision
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput
 from nomos.system_one import (
     SystemOneChairmanAgent,
     SystemOneClient,

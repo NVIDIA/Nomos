@@ -31,8 +31,10 @@ from nomos.level_0.types import (
 )
 from nomos.level_1.ledger import LedgerEntryType
 from nomos.llm.council_agent import IntentEvaluation
-from nomos.nat.functions import AuthorizeInput, CouncilService
 from nomos.opa import parse_opa_decision
+from nomos.service import council_service
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput
 from tests.opa_test_support import evaluate_policy_input
 
 
@@ -241,9 +243,7 @@ async def test_bound_analysis_completeness_controls_both_real_fast_paths(
         arguments["fully_parsed"] = True
         arguments["shell_analysis"] = {"fully_parsed": True}
     if case in ("missing_analysis", "malformed_analysis"):
-        from nomos.nat import functions
-
-        original = functions.build_intent_filter_input
+        original = council_service.build_intent_filter_input
 
         def missing(*args, **kwargs):
             document = original(*args, **kwargs)
@@ -253,7 +253,7 @@ async def test_bound_analysis_completeness_controls_both_real_fast_paths(
                 document["intent"]["shell_analysis"]["fully_parsed"] = 1
             return document
 
-        monkeypatch.setattr(functions, "build_intent_filter_input", missing)
+        monkeypatch.setattr(council_service, "build_intent_filter_input", missing)
     tool_name = "catalog.lookup" if case == "unbound" else "shell.run"
     result = await service.authorize(_request(arguments, tool_name=tool_name))
     (actual,) = service._opa_client.calls

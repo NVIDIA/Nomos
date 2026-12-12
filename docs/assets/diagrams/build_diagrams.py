@@ -141,7 +141,7 @@ def lane(s: Svg, x, y, w, h, title, subtitle):
 
 
 # ── 1. Request lifecycle ────────────────────────────────────────────────────
-# Order follows council_authorize in nomos/nat/functions.py (authenticate,
+# Order follows council_authorize in nomos/service/council_service.py (authenticate,
 # certified evidence, permissions, OPA, chairman + members, mint) and the
 # executor in executors/docker/{api,enforcer}.py (agent binding, signature,
 # expiry, nonce claim, local checks, files, run, signed result).
@@ -643,7 +643,7 @@ def modularity(theme: dict[str, str]) -> Svg:
 
 
 # ── 4. System one ───────────────────────────────────────────────────────────
-# Follows _run_system_one and the fast-path checks in nomos/nat/functions.py,
+# Follows _run_system_one and the fast-path checks in nomos/service/council_service.py,
 # nomos/system_one/{router,chairman}.py, and the system_one and chairman blocks
 # of configs/council.yaml.
 

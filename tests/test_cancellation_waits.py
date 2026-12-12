@@ -19,8 +19,8 @@ import anyio
 import pytest
 
 from nomos.auth.signing_executor import drain_signing
-from nomos.nat.workflow_runtime import drain
 from nomos.opa.client import OPAHttpClient
+from nomos.service.workflow_runtime import drain
 from nomos.store.postgres_store import PostgresStore
 from nomos.store.redis_store import RedisStore
 
@@ -146,7 +146,7 @@ async def test_opa_close_does_not_spin_in_a_cancelled_scope():
 @pytest.mark.asyncio
 async def test_registry_close_does_not_spin_in_a_cancelled_scope(tmp_path):
     from nomos.config.settings import load_council_catalog
-    from nomos.nat.registry import CouncilRegistry
+    from nomos.service.registry import CouncilRegistry
     from tests.test_council_registry import _write_catalog
 
     path = _write_catalog(tmp_path)
