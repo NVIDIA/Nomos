@@ -1024,7 +1024,7 @@ class _NativeWorkerFactory:
             or str(readiness) in protected
         ):
             _join_fail("invalid_native_configuration")
-        limits = NativeLimits(**options.limits)
+        limits = NativeLimits(**(asdict(NativeLimits.for_profile(activation.profile)) | options.limits))
         broker = _NativeCancellationBroker(
             BrokerClient(str(socket_path), "relay", credential.encode("utf-8"), activation, limits)
         )

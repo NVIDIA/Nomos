@@ -9,6 +9,20 @@ Run the stock Claude Code terminal inside a network-isolated container. A second
 
 The example uses Linux x86-64, Docker, Python 3.11 or newer on the host, NeMo Relay 0.11.2 and Claude Code 2.1.318. Claude support is experimental. Synchronous hooks mediate cooperative execution by the configured Claude process. A signed post-tool receipt records Claude's reported result. See the [native governance contract](../../docs/native-governance-integrator.md) for the trust model.
 
+## Choose whether to enable System 1
+
+Ask the operator whether they want System 1 prefiltering and read-only short circuits. It is off by default. If enabled, configure a separate System 1 endpoint, pinned model ID and provider credential on the **Council**. For NVIDIA-hosted Nemotron, set `system_one.enabled` and `system_one.fast_path.enabled` to `true` in the active Council profile. Keep `system_one.mutation_fast_path.enabled` at `false` for read-only routing.
+
+| Council setting | NVIDIA-hosted example |
+| --- | --- |
+| `system_one.provider` | `nemotron` |
+| `system_one.base_url` | `https://inference-api.nvidia.com` |
+| `system_one.endpoint_path` | `/v1/systemone` |
+| `system_one.model_version` | `nvidia/nemotron-deciffusion/nemotron-deciffusion-8b` |
+| Council credential | `NVIDIA_API_KEY` in the deployment secret |
+
+Verify an eligible read in the signed Council ledger. An approved writ with `chairman.threshold` equal to `fast_path` confirms the short circuit. If the endpoint fails or the read misses the thresholds, the Council can deliberate normally. For other endpoints, credentials, and the attestation catalog, see the [System 1 deployment guide](../../../../docs/system-one.md).
+
 ## Connect an existing deployment
 
 Run as an unprivileged Linux user with Docker access. Set `NOMOS_REPO` to this checkout and `RUN_DIR` to a private directory outside it. Use the Council Monitor's loopback HTTP port-forward. Enroll an agent with the necessary permissions and register the broker's Ed25519 public key using the [account and broker instructions](../../docs/native-governance-integrator.md#configure-the-broker-and-worker). Store these assignments in an owner-only regular file at `$RUN_DIR/private/nomos.env`.

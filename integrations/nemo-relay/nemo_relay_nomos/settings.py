@@ -130,6 +130,30 @@ _NATIVE_LIMIT_CAPS = {
     "retention_seconds": ("integer", 3600),
 }
 
+# Native Claude holds the complete Messages response and, when needed, one
+# correction. Keep enough time inside the container forwarder's 180-second wait
+# for cancellation, stream closure, exact terminal binding and client delivery.
+CLAUDE_RESPONSE_SECONDS = 120.0
+CLAUDE_COUNCIL_SECONDS = 120.0
+
+
+def _native_limits_schema(*, claude: bool) -> dict:
+    caps = dict(_NATIVE_LIMIT_CAPS)
+    if claude:
+        caps.update(
+            response_seconds=("number", CLAUDE_RESPONSE_SECONDS),
+            council_seconds=("number", CLAUDE_COUNCIL_SECONDS),
+        )
+    return _object(
+        "Native bounds; overrides may only lower the frozen hard caps.",
+        {
+            name: _number("Upper bound for " + name + ".", None, kind, exclusiveMinimum=0, maximum=cap)
+            for name, (kind, cap) in caps.items()
+        },
+        default={},
+    )
+
+
 SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$comment": (
@@ -211,16 +235,7 @@ SCHEMA: dict[str, Any] = {
                     ),
                     "default": [],
                 },
-                "limits": _object(
-                    "Native bounds; overrides may only lower the frozen hard caps.",
-                    {
-                        name: _number(
-                            "Upper bound for " + name + ".", None, kind, exclusiveMinimum=0, maximum=cap
-                        )
-                        for name, (kind, cap) in _NATIVE_LIMIT_CAPS.items()
-                    },
-                    default={},
-                ),
+                "limits": _native_limits_schema(claude=True),
             },
             default={"enabled": False, "acknowledge_cooperative_limits": False},
         ),
@@ -441,7 +456,7 @@ def _native_harness_schema(name: str) -> dict:
             default="disabled",
         ),
         **{key: {**native[key], "default": value} for key, value in defaults.items() if key != "mode"},
-        "limits": native["limits"],
+        "limits": _native_limits_schema(claude=name == "claude"),
     }
     if name == "codex":
         properties["excluded_offers"] = native["excluded_offers"]
@@ -791,6 +806,13 @@ def _coerce(value: Any, schema: dict) -> Any:
 def _semantic(cfg: dict) -> list[Diagnostic]:
     out: list[Diagnostic] = []
     native = cfg.get("native", {})
+    # The legacy native table covers both profiles. Its JSON schema accepts
+    # their union; validate the selected profile before constructing a worker.
+    if native.get("profile") != NATIVE_HARNESSES["claude"]:
+        for field_name in ("response_seconds", "council_seconds"):
+            cap = _NATIVE_LIMIT_CAPS[field_name][1]
+            if native.get("limits", {}).get(field_name, 0) > cap:
+                out.append(Diagnostic("native.limits." + field_name, f"must be at most {cap}"))
     try:
         exclusions = checked_excluded_offers(
             tuple(ExcludedToolOffer(**row) for row in native.get("excluded_offers", []))

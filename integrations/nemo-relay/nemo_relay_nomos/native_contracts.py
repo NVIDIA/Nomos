@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Literal, Protocol, TypeAlias
 
+from .settings import CLAUDE_COUNCIL_SECONDS, CLAUDE_RESPONSE_SECONDS
 from .settings import Limits as StoreLimits
 from .values import ExcludedToolOffer
 
@@ -112,7 +113,11 @@ class NativeLimits:
     @classmethod
     def for_profile(cls, profile: str) -> NativeLimits:
         # The shipped Council configuration allows a two-minute LLM review.
-        return cls(council_seconds=120.0) if profile == CLAUDE_PROFILE else cls()
+        return (
+            cls(response_seconds=CLAUDE_RESPONSE_SECONDS, council_seconds=CLAUDE_COUNCIL_SECONDS)
+            if profile == CLAUDE_PROFILE
+            else cls()
+        )
 
     def rpc_timeout(self, method: str) -> float:
         if method == "call.authorize" and self.council_seconds > NativeLimits.council_seconds:

@@ -201,6 +201,10 @@ class _CorrectableProposal(Exception):
         self.proposals = proposals
 
 
+class _ExpiredClaudeRequest(Exception):
+    """The resolver expired the exact Claude admission before release."""
+
+
 class _UnverifiedProviderAttempt(Exception):
     """The SDK could not deliver a complete optional correction from its execution continuation."""
 
@@ -315,10 +319,14 @@ def _correction_request(
     return corrected
 
 
-def _withheld_message(handle: RequestHandle, *, stream: bool, unverified: bool = False) -> dict | list[dict]:
+def _withheld_message(
+    handle: RequestHandle, *, stream: bool, unverified: bool = False, expired: bool = False
+) -> dict | list[dict]:
     # A wrapper-authored status, with its own identity and no provider content.
     text = "Nomos withheld the proposed tool calls because Claude did not provide valid oversight details. No tool from that proposal ran."
-    if unverified:
+    if expired:
+        text = "Nomos reached the time limit for this model response. No local tool call from this response was released."
+    elif unverified:
         text = (
             "Nomos could not verify the model correction. No local tool call from this proposal was released."
         )
@@ -1099,17 +1107,44 @@ def register_native_relay(
         adapter._check_route(handle)
         return handle, cast(Api, api)
 
+    observed_claude = adapter.profile == CLAUDE_PROFILE and adapter.policy.observed_tool_inventory
+
     async def retire(handle, phase):
         try:
             scope = await _scope(context, phase)
             scope["request"] = _record(handle)
-            if await adapter.bindings.resolve(scope) != handle.binding:
+            try:
+                binding = await adapter.bindings.resolve(scope)
+            except NativeError as exc:
+                if (
+                    observed_claude
+                    and phase == "finished"
+                    and exc.code == "native_binding_expired"
+                    and exc.execution_status == "not_executed"
+                ):
+                    # The resolver can expire at its H1 deadline after H2 buffered
+                    # the response. Check cancellation and exact terminal binding
+                    # separately; the expired response itself must never escape.
+                    raise _ExpiredClaudeRequest from None
+                raise
+            if binding != handle.binding:
                 raise refuse("native_binding_unavailable")
+        except _ExpiredClaudeRequest:
+            raise
         except BaseException:
             adapter._closed = True
             if phase != "cancelled":
                 await adapter._cancel(handle, "binding_retirement_failed")
             raise
+
+    async def finish_expired(handle, *, stream):
+        if not await adapter._cancel(
+            handle, "response_refused:response_deadline_exceeded:response_deadline_exceeded"
+        ):
+            raise refuse("native_route_closed")
+        await retire(handle, "cancelled")
+        adapter._check_route()
+        return _withheld_message(handle, stream=stream, expired=True)
 
     async def reviewed(handle, api, request, attempt, *, stream):
         repair = adapter.profile == CLAUDE_PROFILE and api == "anthropic_messages"
@@ -1156,15 +1191,20 @@ def register_native_relay(
 
     async def h2(model_name, request, execution_context, next_call):
         handle, api = await bound(request, execution_context, "complete")
+        budget = asyncio.timeout(adapter.limits.response_seconds)
+        received_response = False
         try:
 
             async def attempt(provider_request, *, allow_correction, expected=(), strict_attempt=False):
+                nonlocal received_response
+                received_response = False
                 try:
                     response = await next_call.call(provider_request)
                 except WorkerSdkError:
                     if strict_attempt:
                         raise _UnverifiedProviderAttempt from None
                     raise
+                received_response = True
                 clean = await adapter.strip_complete(
                     handle,
                     ProviderResponse(api, obj(response)),
@@ -1173,11 +1213,20 @@ def register_native_relay(
                 )
                 return clean.body
 
-            async with asyncio.timeout(adapter.limits.response_seconds):
+            async with budget:
                 body, phase = await reviewed(handle, api, request, attempt, stream=False)
                 await retire(handle, phase)
                 return body
+        except _ExpiredClaudeRequest:
+            return await finish_expired(handle, stream=False)
         except BaseException as exc:
+            if (
+                observed_claude
+                and isinstance(exc, TimeoutError)
+                and budget.expired()
+                and not received_response
+            ):
+                return await finish_expired(handle, stream=False)
             # strip_* already cancels on capture/codec failure. A second broker
             # cancellation is a replay, not another cleanup acknowledgment.
             if adapter._requests.get(handle.binding) is handle:
@@ -1195,16 +1244,27 @@ def register_native_relay(
         handle, api = await bound(request, execution_context, "stream")
         upstream = None
         capture_complete = False
+        received_frame = False
         deadline = asyncio.get_running_loop().time() + adapter.limits.response_seconds
 
-        async def close_upstream():
+        budget = asyncio.timeout_at(deadline)
+
+        async def close_upstream(*, after_failure=False):
             try:
                 try:
                     close = upstream.aclose
                 except AttributeError:
                     close = None
                 if close is not None:
-                    async with asyncio.timeout_at(deadline):
+                    # Response generation may already have spent the entire deadline.
+                    # Give an observed Claude transport a separate, finite cleanup
+                    # interval after a local timeout. Unconfirmed closure still fails closed.
+                    cleanup_deadline = deadline
+                    if after_failure and observed_claude and budget.expired():
+                        cleanup_deadline = asyncio.get_running_loop().time() + min(
+                            adapter.limits.rpc_seconds, adapter.limits.response_seconds
+                        )
+                    async with asyncio.timeout_at(cleanup_deadline):
                         await close()
             except BaseException as exc:
                 # Unconfirmed transport cleanup cannot leave this route reusable.
@@ -1218,8 +1278,9 @@ def register_native_relay(
                 raise refuse("native_stream_close_failed") from None
 
         async def read_attempt(provider_request, *, allow_correction, expected=(), strict_attempt=False):
-            nonlocal upstream, capture_complete
+            nonlocal upstream, capture_complete, received_frame
             upstream = None
+            received_frame = False
             try:
                 async with asyncio.timeout_at(deadline):
                     try:
@@ -1251,7 +1312,9 @@ def register_native_relay(
                             yield chunk
 
                     async def frames():
+                        nonlocal received_frame
                         async for chunk in chunks():
+                            received_frame = True
                             chunk = obj(chunk)
                             if api == "openai_chat":
                                 yield ProviderFrame(api, "chunk", chunk)
@@ -1269,7 +1332,7 @@ def register_native_relay(
                     capture_complete = True
             except BaseException as exc:
                 try:
-                    await close_upstream()
+                    await close_upstream(after_failure=True)
                 except BaseException:
                     if not isinstance(exc, asyncio.CancelledError | GeneratorExit):
                         raise
@@ -1278,22 +1341,25 @@ def register_native_relay(
             return result
 
         try:
-            async with asyncio.timeout_at(deadline):
+            async with budget:
                 cleaned, phase = await reviewed(handle, api, request, read_attempt, stream=True)
                 await retire(handle, phase)
+        except _ExpiredClaudeRequest:
+            cleaned = await finish_expired(handle, stream=True)
         except BaseException as exc:
-            # strip_* already cancels on capture/codec failure. A second broker
-            # cancellation is a replay, not another cleanup acknowledgment.
-            if adapter._requests.get(handle.binding) is handle:
-                await adapter._cancel(handle, "execution_failed")
-            try:
-                await retire(handle, "cancelled")
-            except BaseException:
-                if not isinstance(exc, asyncio.CancelledError | GeneratorExit):
+            if observed_claude and isinstance(exc, TimeoutError) and budget.expired() and not received_frame:
+                cleaned = await finish_expired(handle, stream=True)
+            else:
+                if adapter._requests.get(handle.binding) is handle:
+                    await adapter._cancel(handle, "execution_failed")
+                try:
+                    await retire(handle, "cancelled")
+                except BaseException:
+                    if not isinstance(exc, asyncio.CancelledError | GeneratorExit):
+                        raise
+                if isinstance(exc, asyncio.CancelledError | NativeError | GeneratorExit):
                     raise
-            if isinstance(exc, asyncio.CancelledError | NativeError | GeneratorExit):
-                raise
-            raise refuse("native_execution_failed") from None
+                raise refuse("native_execution_failed") from None
         for body in cleaned:
             yield body
 

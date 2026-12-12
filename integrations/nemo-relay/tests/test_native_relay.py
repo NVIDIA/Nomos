@@ -2280,13 +2280,15 @@ class ExecutionCodec:
         }
 
 
-async def registered(profile, *, followup=False, observed=False, strict_recovery=False, tool_free=False):
+async def registered(
+    profile, *, followup=False, observed=False, strict_recovery=False, tool_free=False, limits=None
+):
     context = RealisticRegistration()
     broker = CatalogBroker()
     relay = NativeRelayAdapter(
         broker,
         Resolver(),
-        NativeLimits(),
+        limits or NativeLimits(),
         RelayPolicy(("Bash",), (), ("Bash",), True, (API,), observed_tool_inventory=observed),
         lambda: 0.0,
         profile=profile,
@@ -2901,3 +2903,222 @@ async def test_waiter_cancellation_does_not_erase_or_repeat_the_owner_ack(interr
     await asyncio.sleep(0)
     gc.collect()
     assert marker() is None and not relay._cancelled
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("terminal", ["acknowledged", "broker_refused", "retirement_lost"])
+async def test_observed_claude_expiry_at_real_terminal_join_preserves_only_a_confirmed_route(
+    stream, terminal
+):
+    from uuid import uuid4
+
+    from nemo_relay_nomos.native_contracts import Activation
+    from nemo_relay_nomos.worker import _NativeBindingResolver, _NativeCancellationBroker
+
+    class Held(Broker):
+        def __init__(self):
+            super().__init__()
+            self.opens = 0
+
+        async def call(self, method, payload):
+            value = await super().call(method, payload)
+            if method == "request.open":
+                self.opens += 1
+                value["request"]["binding"] = payload["binding"]
+                value["request"]["turn_token"] = "nt_" + f"{self.opens:032x}"
+            if method == "request.cancel" and terminal == "broker_refused":
+                return {"cancelled": False}
+            return value
+
+    now = 0.0
+    real_broker = Held()
+    broker = _NativeCancellationBroker(real_broker)
+    limits = NativeLimits(response_seconds=1)
+    session = binding().session
+    policy = RelayPolicy(("Bash",), (), ("Bash",), False, (API,), observed_tool_inventory=True)
+
+    class FinalJoin(_NativeBindingResolver):
+        async def resolve(self, scope):
+            if terminal == "retirement_lost" and scope["phase"] == "cancelled":
+                raise NativeError("native_binding_unavailable", "unknown", "unconfirmed retirement")
+            return await super().resolve(scope)
+
+    resolver = FinalJoin(
+        broker,
+        activation=Activation(session.activation_id, session.epoch, CLAUDE_PROFILE, "cooperative"),
+        session=session,
+        route_id="route",
+        limits=limits,
+        policy=policy,
+        clock=lambda: now,
+        random_id=lambda: str(uuid4()),
+    )
+    relay = NativeRelayAdapter(broker, resolver, limits, policy, lambda: now, profile=CLAUDE_PROFILE)
+    context = RealisticRegistration()
+    register_native_relay(context, relay)
+    codec = ExecutionCodec()
+    execution_context = SimpleNamespace(request_codec=codec, response_codec=codec)
+
+    async def turn(expire):
+        request = {
+            "headers": {},
+            "content": {
+                "model": "test",
+                "messages": [{"role": "user", "content": "Read."}],
+                "tools": [
+                    {
+                        "name": "Bash",
+                        "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}},
+                    }
+                ],
+            },
+        }
+        effective = await context.hooks["native-intent-h1"][0]("test", request, await codec.decode(request))
+        encoded = codec.sdk.encode(
+            AnnotatedLLMRequest(**effective.annotated_request),
+            LLMRequest(request["headers"], request["content"]),
+        )
+
+        class Provider(Proposals):
+            def call(self, request):
+                nonlocal now
+                if expire:
+                    # H2 entered on time but H1's resolver admission expires while
+                    # the model is preparing its otherwise-valid governed proposal.
+                    now += limits.response_seconds
+                return super().call(request)
+
+        call = {"command": "pwd", "nomos": {**intent(), "turn": "nt_" + f"{real_broker.opens:032x}"}}
+        return await invoke(
+            context,
+            execution_context,
+            {"headers": encoded.headers, "content": encoded.content},
+            Provider(stream, [call]),
+        )
+
+    if terminal == "acknowledged":
+        reply = json.dumps(await turn(True))
+        assert "reached the time limit" in reply and "tool_use" not in reply and not relay._closed
+        fresh = json.dumps(await turn(False))
+        assert "tool_use" in fresh and "nomos" not in fresh
+    else:
+        with pytest.raises(NativeError):
+            await turn(True)
+        assert relay._closed
+        with pytest.raises(NativeError):
+            await turn(False)
+    assert len([entry for method, entry in real_broker.calls if method == "request.cancel"]) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_observed_claude_generation_timeout_before_response_confirms_no_release(stream):
+    context, broker, execution, request = await registered(
+        CLAUDE_PROFILE, observed=True, limits=NativeLimits(response_seconds=0.05)
+    )
+
+    class Slow:
+        def __init__(self):
+            self.stream = stream
+            self.closed = False
+
+        def call(self, request):
+            async def wait():
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    self.closed = True
+
+            if stream:
+
+                async def first_frame():
+                    await wait()
+                    yield {}
+
+                return first_frame()
+            return wait()
+
+    provider = Slow()
+    reply = await asyncio.wait_for(invoke(context, execution, request, provider), 1)
+    assert (
+        provider.closed
+        and "reached the time limit" in json.dumps(reply)
+        and "tool_use" not in json.dumps(reply)
+    )
+    assert [m for m, _ in broker.calls].count("request.cancel") == 1
+    assert all(m != "intent.capture_batch" for m, _ in broker.calls)
+
+
+@pytest.mark.parametrize("partial, close_fails", [(False, False), (True, False), (True, True)])
+async def test_timed_out_claude_stream_does_not_poison_followup_after_confirmed_close(partial, close_fails):
+    context, broker, execution, request = await registered(
+        CLAUDE_PROFILE, observed=True, limits=NativeLimits(response_seconds=0.05)
+    )
+
+    class SlowProvider:
+        stream = True
+        returned_frame = False
+        closed = False
+
+        def call(self, request):
+            return self
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if partial and not self.returned_frame:
+                self.returned_frame = True
+                return {"type": "message_start", "message": {"id": "msg_partial", "content": []}}
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            # Closing this transport requires an event-loop turn after expiry.
+            await asyncio.sleep(0)
+            if close_fails:
+                raise RuntimeError("fixture transport cleanup failed")
+            self.closed = True
+
+    provider = SlowProvider()
+    if partial:
+        with pytest.raises(NativeError):
+            await asyncio.wait_for(invoke(context, execution, request, provider), 1)
+    else:
+        out = await asyncio.wait_for(invoke(context, execution, request, provider), 1)
+        assert "reached the time limit" in json.dumps(out) and "tool_use" not in json.dumps(out)
+    assert provider.closed is not close_fails
+    assert [m for m, _ in broker.calls].count("request.cancel") == 1
+    assert all(m != "intent.capture_batch" for m, _ in broker.calls)
+
+    raw = {
+        "headers": {},
+        "content": {
+            "model": "test",
+            "messages": [{"role": "user", "content": "Fresh request " + " ".join(IDS)}],
+            "tools": [
+                {
+                    "name": "Bash",
+                    "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}},
+                }
+            ],
+        },
+    }
+    codec = execution.request_codec
+    annotated = await codec.decode(raw)
+    hook = context.hooks["native-intent-h1"][0]
+    if close_fails:
+        with pytest.raises(NativeError, match="native_route_closed"):
+            await hook("test", raw, annotated)
+        assert [m for m, _ in broker.calls].count("request.open") == 1
+    else:
+        entry = await hook("test", raw, annotated)
+        encoded = codec.sdk.encode(
+            AnnotatedLLMRequest(**entry.annotated_request), LLMRequest(raw["headers"], raw["content"])
+        )
+        actual = await invoke(
+            context,
+            execution,
+            {"headers": encoded.headers, "content": encoded.content},
+            Proposals(True, [{"command": "pwd", "nomos": intent()}]),
+        )
+        assert "tool_use" in json.dumps(actual)
+        assert [m for m, _ in broker.calls].count("request.open") == 2

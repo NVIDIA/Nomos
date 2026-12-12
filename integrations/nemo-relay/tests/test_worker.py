@@ -869,6 +869,10 @@ def test_worker_composes_actual_rpc_adapter_and_writes_only_registration(operato
     assert adapter.broker is factory._broker is factory._resolver._broker
     assert isinstance(adapter.broker._broker, BrokerClient)
     assert adapter.broker._broker.role == "relay"
+    expected = NativeLimits.for_profile(record["activation"]["profile"])
+    assert adapter.limits == adapter.bindings._limits == expected
+    assert adapter.limits.response_seconds == (30 if harness == "codex" else 120)
+    assert adapter.limits.council_seconds == (10 if harness == "codex" else 120)
     assert not (root / "registration.json").exists()
     assert not (root / "ready.json").exists()
     manifest = RegistrationManifest(
@@ -1878,3 +1882,44 @@ async def test_observed_inventory_worker_admits_promoted_local_schema_only(chang
     else:
         with pytest.raises(NativeError):
             await resolver.resolve(scope("request", original_schemas=[row]))
+
+
+@pytest.mark.parametrize(
+    "harness,response_seconds,council_seconds,valid",
+    [
+        ("claude", 75, 95, True),
+        ("claude", 120, 120, True),
+        ("claude", 121, 120, False),
+        ("codex", 30, 10, True),
+        ("codex", 31, 10, False),
+        ("codex", 30, 11, False),
+    ],
+)
+def test_native_harness_explicit_budgets_match_the_profile_cap(
+    operator_files, harness, response_seconds, council_seconds, valid
+):
+    from nemo_relay_nomos.settings import SettingsError
+
+    _, record, config, settings, _ = operator_files
+    native = config.pop("native")
+    config["harnesses"] = {
+        harness: {
+            **{
+                key: native[key]
+                for key in ("broker_socket", "broker_auth", "activation_manifest", "supported_tools")
+            },
+            "mode": "cooperative",
+            "limits": {"response_seconds": response_seconds, "council_seconds": council_seconds},
+        }
+    }
+    if harness == "codex":
+        record["activation"]["profile"] = "native-codex-0.166-cooperative-v1"
+    if not valid:
+        with pytest.raises(SettingsError):
+            settings()
+        return
+    adapter = worker._NativeWorkerFactory().create(settings())
+    assert (
+        adapter.limits.response_seconds == response_seconds
+        and adapter.limits.council_seconds == council_seconds
+    )
