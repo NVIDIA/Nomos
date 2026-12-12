@@ -18,9 +18,10 @@ from nomos.level_0.clock import MockClock
 from nomos.level_0.types import Intent
 from nomos.level_1.ledger import LedgerEntryType
 from nomos.level_4.council.workflow import WorkflowState
-from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
-from nomos.nat.review_audit import build_intent_review_ledger_payload
 from nomos.opa.client import OPAPolicyDecision
+from nomos.service.audit import build_intent_review_ledger_payload
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
 
 class Screen:
@@ -102,6 +103,7 @@ async def test_enforce_denies_before_downstream_review(tmp_path, route, outcome)
     assert review.entry_type == LedgerEntryType.INTENT_REVIEW_RECORDED
     assert review.payload["guardrails"]["status"] == outcome
     assert review.payload["guardrails"]["allow"] is False
+    assert result.opa_evaluation.state == "disabled"
     assert len(screen.texts) == 1
     assert "/bin/echo status" not in screen.texts[0]
     assert "REMOTE_PRIVATE_MARKER" not in (result.error or "")

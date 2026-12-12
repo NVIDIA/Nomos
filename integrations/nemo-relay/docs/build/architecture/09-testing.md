@@ -11,7 +11,7 @@ SPDX-License-Identifier: Apache-2.0
 flowchart TB
   subgraph T1["Offline · tests/ (make test)"]
     unit["Implementation tests<br/>test_plugin.py · test_verification.py · test_security.py<br/>H1/H3 flows, journal, quarantine, store lifetime,<br/>trust revocation, tampering in the store, audit triggers"]
-    qa["Spec suite · tests/qa<br/>written from DESIGN.md only, by an<br/>independent agent that never read the code"]
+    qa["Spec suite · tests/qa<br/>direct-mode contract checks<br/>derived from DESIGN.md"]
     inst["Installed worker · test_installed_worker.py<br/>the real Relay CLI installs the bundle,<br/>the real host runs the worker, loopback Nomos"]
     e2e["End to end · test_e2e_evidence.py<br/>the installed worker, with Nomos's own signer<br/>and certified-evidence check on the loopback side"]
   end
@@ -34,12 +34,14 @@ flowchart TB
 | Live | the worker against a real Council and Executor | nothing on the Nomos side | `NOMOS_TEST_LIVE_CONFIG=<config> make test-live` |
 | Catalog | the catalog's own build, packaging and smoke harness, at a pinned source commit | provider (fixture) | `uv run python -m scripts.plugins run nomos-plugin` |
 
-An unchanged agent driving the plugin through Relay, the dashboard, and the cluster-level live tests live in the
-integration test bed (`nomos_relay_playground`), which installs this package.
+These tiers exercise direct mode. Native module tests cover the cooperative adapters,
+broker and Relay hooks. Native readiness also requires operator-run canaries, native
+path-conformance evidence and live Council acceptance of the observer key.
+The [native test report](../native-testing.md#container-evaluation-with-relay-0112) covers both pinned CLIs against a mock Council. The [live native trials](../native-testing.md#hosted-claude-with-a-real-council) cover Claude Code. [Native readiness requirements](../native-governance-integrator.md)
 
 | Also | |
 |---|---|
-| independent spec suite | `tests/qa`, written from `DESIGN.md` by an agent that never read the code; found 5 defects and 12 spec gaps (resolved); changed only to apply spec changes |
+| independent spec suite | `tests/qa`, exercises the direct-mode contract described in `DESIGN.md` |
 | coverage | `make test` measures branch coverage of `nemo_relay_nomos` and fails under the floor in `pyproject.toml` |
 | pre-commit | file hygiene, ruff, mypy, codespell, manifest digest = artifact, `config.schema.json` = `settings.SCHEMA`, SPDX and manifest conventions, a current `uv.lock`, rendered docs current, Markdown links resolve, no private keys |
 

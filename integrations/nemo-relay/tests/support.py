@@ -105,10 +105,10 @@ def make_writ(fields):
     return writ
 
 
-def make_tool_call_writ(fields):
+def make_tool_call_writ(fields, *, now=None, lifetime=300.0):
     """Mint the strict v2 envelope used by structured local-tool tests."""
 
-    now = time.time()
+    now = time.time() if now is None else now
     request = fields["tool_call"]
     operation = {
         "kind": TOOL_CALL_KIND,
@@ -125,7 +125,7 @@ def make_tool_call_writ(fields):
         "operation": operation,
         "target_agent_id": fields["agent_id"],
         "issued_at": now,
-        "expires_at": now + 300.0,
+        "expires_at": now + lifetime,
         "max_executions": 1,
         "nonce": uuid.uuid4().hex + uuid.uuid4().hex,
         "council_id": fields["council_id"],

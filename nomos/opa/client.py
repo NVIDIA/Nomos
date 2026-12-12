@@ -12,9 +12,11 @@ import os
 import re
 import ssl
 import time
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from pathlib import PurePosixPath, PureWindowsPath
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import anyio
@@ -22,8 +24,10 @@ import httpx
 
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent
+from nomos.level_0.types.opa_evaluation import OPAEvaluationSummary
 from nomos.level_1.policy.paths import normalized_path_references
 from nomos.level_1.policy.shell import extract_shell_command_words
+from nomos.opa.shell_analysis import analyze_shell_command
 from nomos_runtime import (
     ClientTLSConfig,
     TLSConfigurationError,
@@ -40,13 +44,43 @@ class OPAEvaluationError(RuntimeError):
 
 @dataclass(frozen=True)
 class OPAPolicyDecision:
-    """Normalized OPA policy decision."""
+    """Normalized OPA policy decision, distinct from authorization API status.
+
+    Only an explicit ``decision="requires_human_approval"`` requests a human.
+    Legacy boolean-only policies leave ``decision`` unset and cannot request one.
+    """
 
     allow: bool
     reasons: list[str] = field(default_factory=list)
     guidance: list[str] = field(default_factory=list)
     decision_id: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    decision: Literal["allow", "deny", "requires_human_approval"] | None = None
+    # Set by transport/service code, never inferred from policy-owned metadata.
+    evaluation_state: Literal["evaluated", "undefined", "error"] = "evaluated"
+
+
+def describe_opa_evaluation(
+    decision: OPAPolicyDecision | None, *, policy_id: str
+) -> OPAEvaluationSummary:
+    """Project a completed OPA stage into diagnostics, never execution permission.
+
+    Call only after evaluation returns: ``None`` then means disabled. Before the
+    stage is reached, keep the request's summary unset instead of inventing one.
+    Policy metadata cannot manufacture this service-owned evaluation state.
+    """
+    if decision is None:
+        return OPAEvaluationSummary(state="disabled", policy_id=policy_id)
+    state = decision.evaluation_state
+    return OPAEvaluationSummary(
+        state=state,
+        policy_id=policy_id,
+        effective_allow=decision.allow,
+        decision=(decision.decision or ("allow" if decision.allow else "deny"))
+        if state == "evaluated"
+        else None,
+        reason="; ".join(decision.reasons),
+    )
 
 
 class OPAHttpClient:
@@ -71,6 +105,13 @@ class OPAHttpClient:
             strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
         )
         target = urlparse(self._url)
+        if config.forward_tool_arguments and (
+            target.scheme.lower() != "https" or not self._tls.verify_hostname
+        ):
+            raise TLSConfigurationError(
+                "OPA forward_tool_arguments requires https:// with certificate "
+                "and hostname verification"
+            )
         if target.scheme.lower() != "https" and (target.username or target.password):
             # The HTTP client sends credentials found in the URL as Basic
             # authentication with every request.
@@ -299,7 +340,12 @@ def _timing_error_details(error: BaseException | None, phase: str) -> dict[str, 
 
 
 def parse_opa_decision(payload: Mapping[str, Any]) -> OPAPolicyDecision:
-    """Normalize OPA Data API responses into the council's decision shape."""
+    """Normalize legacy booleans or explicitly versioned Nomos policy results.
+
+    Unversioned objects use ``allow`` (or ``allowed`` when absent), preserving
+    custom fields without interpreting them. ``nomos_result_version: 1`` opts
+    into a required decision and strict consistency checks on optional booleans.
+    """
     decision_id = _string_or_empty(payload.get("decision_id"))
     result = payload.get("result")
 
@@ -309,6 +355,8 @@ def parse_opa_decision(payload: Mapping[str, Any]) -> OPAPolicyDecision:
             reasons=["OPA decision was undefined"],
             guidance=["Check that the configured OPA decision path returns a result object."],
             decision_id=decision_id,
+            metadata={"undefined": True},
+            evaluation_state="undefined",
         )
 
     if isinstance(result, bool):
@@ -321,16 +369,42 @@ def parse_opa_decision(payload: Mapping[str, Any]) -> OPAPolicyDecision:
     if not isinstance(result, Mapping):
         raise OPAEvaluationError("OPA result must be a boolean or object")
 
+    # Unversioned custom policies retain the original boolean contract. Extra
+    # fields may have application-specific meanings and are not discriminators.
+    decision = None
     allow = result.get("allow", result.get("allowed"))
-    if not isinstance(allow, bool):
-        raise OPAEvaluationError("OPA result object must include boolean 'allow'")
+    if "nomos_result_version" not in result:
+        if not isinstance(allow, bool):
+            raise OPAEvaluationError("OPA result object must include boolean 'allow'")
+    else:
+        # Only an explicit opt-in gives Nomos ownership of the decision field.
+        # Reject unknown versions rather than interpreting a newer schema as v1.
+        version = result["nomos_result_version"]
+        if type(version) is not int or version != 1:
+            raise OPAEvaluationError("Unsupported OPA nomos_result_version")
+        if "policy_decision" in result:
+            raise OPAEvaluationError("OPA policy_decision is obsolete; use decision")
+        decision = result.get("decision")
+        if decision not in ("allow", "deny", "requires_human_approval"):
+            raise OPAEvaluationError("OPA decision is invalid")
+        for key in ("allow", "allowed"):
+            if key in result:
+                if not isinstance(result[key], bool):
+                    raise OPAEvaluationError(f"OPA {key} must be boolean")
+                if result[key] != (decision == "allow"):
+                    raise OPAEvaluationError(f"OPA {key} contradicts decision")
+        allow = decision == "allow"
 
     reasons = _string_list(result.get("reasons"))
     reason = result.get("reason")
     if isinstance(reason, str) and reason.strip():
         reasons.append(reason.strip())
     if not allow and not reasons:
-        reasons.append("OPA policy denied the intent")
+        reasons.append(
+            "OPA policy requires human approval"
+            if decision == "requires_human_approval"
+            else "OPA policy denied the intent"
+        )
 
     guidance = _string_list(result.get("guidance"))
     metadata = result.get("metadata", {})
@@ -343,7 +417,28 @@ def parse_opa_decision(payload: Mapping[str, Any]) -> OPAPolicyDecision:
         guidance=guidance,
         decision_id=decision_id,
         metadata=metadata,
+        decision=decision,
     )
+
+
+def _workspace_root(value: Any) -> str | None:
+    """Accept a literal absolute host path without probing or rewriting it.
+
+    The Council service may run on a different machine or operating system.
+    Accept POSIX and Windows roots, but do not expand variables, resolve symlinks
+    or claim containment. Null means a configured argument is missing/invalid;
+    a policy requiring workspace context must handle that explicitly.
+    """
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or any(unicodedata.category(char) == "Cc" for char in value)
+    ):
+        return None
+    if PurePosixPath(value).is_absolute() or PureWindowsPath(value).is_absolute():
+        return value
+    return None
 
 
 def build_intent_filter_input(
@@ -356,9 +451,38 @@ def build_intent_filter_input(
     agent_councils: Iterable[str] = (),
     required_permissions: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """Build the structured input document sent to OPA for intent filtering."""
+    """Build metadata input, expanding private review material only on operator opt-in.
+
+    This projection does not change the held material used by Council or System
+    One. Argument bindings and the local-bash profile require forwarding rather
+    than silently losing inputs their policies need.
+    """
     if opa_config is None:
         opa_config = OPAConfig()
+    material = getattr(intent, "_tool_review_material", None)
+    runtime_context = intent._trusted_runtime_context if opa_config.forward_tool_arguments else None
+    working_directory = (
+        runtime_context.runtime.working_directory
+        if runtime_context is not None and runtime_context.runtime.working_directory is not None
+        else intent.working_directory
+    )
+    tool_input: dict[str, Any] = {}
+    if runtime_context is not None:
+        tool_input["runtime_context"] = runtime_context.model_dump(mode="json")
+    if opa_config.forward_tool_arguments and material is not None and intent.operation is not None:
+        # Use the held, validated request, never a model description or digest lookup.
+        # Keep this live input out of Intent serialization and the signed operation.
+        tool_input["tool_arguments"] = json.loads(material.canonical_arguments())
+        workspace_key = opa_config.workspace_arguments.get(material.tool_name)
+        if workspace_key is not None:
+            tool_input["workspace"] = _workspace_root(
+                tool_input["tool_arguments"].get(workspace_key)
+            )
+        command_key = opa_config.shell_command_arguments.get(material.tool_name)
+        if command_key is not None:
+            tool_input["shell_analysis"] = analyze_shell_command(
+                tool_input["tool_arguments"].get(command_key)
+            )
     return {
         "request": {
             "type": request_type,
@@ -367,6 +491,19 @@ def build_intent_filter_input(
         "council": {
             "id": intent.council_id,
             "opa_policy_id": opa_config.policy_id,
+            # Only local-bash adds these fields; existing policies keep their
+            # legacy council input shape, even when argument forwarding is on.
+            **(
+                {
+                    # Compatibility metadata, not authentication: older producers
+                    # must not silently omit bound-command checks during rollout.
+                    "opa_tool_input_version": 1,
+                    # Operator-owned prohibitions cannot come from tool arguments.
+                    "opa_denied_shell_commands": sorted(set(opa_config.denied_shell_commands)),
+                }
+                if opa_config.policy_id == "local-bash"
+                else {}
+            ),
             "opa_relaxed_bare_command_words": sorted(set(opa_config.relaxed_bare_command_words)),
             "opa_relaxed_working_dir_prefixes": sorted(
                 set(opa_config.relaxed_working_dir_prefixes)
@@ -379,6 +516,7 @@ def build_intent_filter_input(
         },
         "required_permissions": sorted(set(required_permissions)),
         "intent": {
+            **tool_input,
             "intent_id": intent.intent_id,
             "agent_id": intent.agent_id,
             "council_id": intent.council_id,
@@ -392,10 +530,10 @@ def build_intent_filter_input(
             else [],
             "normalized_path_refs": normalized_path_references(
                 intent.command,
-                working_directory=intent.working_directory,
+                working_directory=working_directory,
                 target_resource=intent.target_resource,
             ),
-            "working_directory": intent.working_directory,
+            "working_directory": working_directory,
             "target_host": intent.target_host,
             "target_environment": str(intent.target_environment or ""),
             "target_cluster": intent.target_cluster,

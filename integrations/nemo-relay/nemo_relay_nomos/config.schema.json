@@ -91,6 +91,277 @@
     }
   },
   "properties": {
+    "native": {
+      "type": "object",
+      "description": "Legacy configuration for the experimental Claude Code and Codex profiles. Select new workers under harnesses. Codex cannot guarantee approval and a terminal record for every tool action.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "description": "Enable the dedicated native-route worker.",
+          "default": false,
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        },
+        "profile": {
+          "description": "Select one native profile when enabling this worker: native-codex-0.166-cooperative-v1, native-claude-2.1.318-cooperative-v1",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        },
+        "acknowledge_cooperative_limits": {
+          "description": "Explicitly accept cooperative hooks and a trusted same-UID host. Codex may dispatch if a hook fails, and an approved call may finish without a reported outcome.",
+          "default": false,
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        },
+        "broker_socket": {
+          "description": "Absolute broker Unix socket path (at most100 UTF-8 bytes).",
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^/[^\\x00]*$"
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        },
+        "broker_auth": {
+          "description": "Relay capture capability, supplied only by a protected file reference. Secret: supply it as a file reference rather than inline.",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        },
+        "activation_manifest": {
+          "description": "Supervisor activation manifest, supplied only by a protected file reference.",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        },
+        "supported_tools": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Complete reviewed provider tool inventory for this native worker, including control tools."
+        },
+        "excluded_offers": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "description": "Exact full provider tool definition excluded before dispatch; grants no execution.",
+            "additionalProperties": false,
+            "properties": {
+              "api": {
+                "const": "openai_responses"
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "definition_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "required": [
+              "api",
+              "name",
+              "definition_sha256"
+            ]
+          },
+          "default": []
+        },
+        "limits": {
+          "type": "object",
+          "description": "Native bounds; overrides may only lower the frozen hard caps.",
+          "additionalProperties": false,
+          "properties": {
+            "rpc_bytes": {
+              "description": "Upper bound for rpc_bytes.",
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 1048576
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ]
+            },
+            "schema_bytes": {
+              "description": "Upper bound for schema_bytes.",
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 262144
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ]
+            },
+            "response_bytes": {
+              "description": "Upper bound for response_bytes.",
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 2097152
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ]
+            },
+            "response_seconds": {
+              "description": "Upper bound for response_seconds.",
+              "anyOf": [
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 30.0
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ]
+            },
+            "calls_per_response": {
+              "description": "Upper bound for calls_per_response.",
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 64
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ]
+            },
+            "council_bytes": {
+              "description": "Upper bound for council_bytes.",
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 262144
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ]
+            },
+            "feedback_bytes": {
+              "description": "Upper bound for feedback_bytes.",
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 24576
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ]
+            },
+            "observation_bytes": {
+              "description": "Upper bound for observation_bytes.",
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 262144
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ]
+            },
+            "rpc_seconds": {
+              "description": "Upper bound for rpc_seconds.",
+              "anyOf": [
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 15.0
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ]
+            },
+            "council_seconds": {
+              "description": "Upper bound for council_seconds.",
+              "anyOf": [
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 10.0
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ]
+            },
+            "retention_seconds": {
+              "description": "Upper bound for retention_seconds.",
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 3600
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ]
+            }
+          },
+          "default": {}
+        }
+      },
+      "default": {
+        "enabled": false,
+        "acknowledge_cooperative_limits": false
+      }
+    },
     "connection": {
       "type": "object",
       "description": "How to reach the Nomos Council and trusted Executor, and who this agent is.",
@@ -231,10 +502,7 @@
               }
             ]
           },
-          "description": "Tool names or shell-style patterns.",
-          "default": [
-            "run_shell"
-          ]
+          "description": "Tool names or shell-style patterns. Defaults to all tools for a CLI profile and run_shell for generic direct dispatch."
         },
         "exclude": {
           "type": "array",
@@ -252,17 +520,11 @@
           "description": "Tool names or patterns never guarded.",
           "default": []
         }
-      },
-      "default": {
-        "include": [
-          "run_shell"
-        ],
-        "exclude": []
       }
     },
     "tools": {
       "type": "object",
-      "description": "Per-tool execution policy. Unlisted guarded tools use default_executor.",
+      "description": "Per-tool execution policy. CLI profiles use default_executor for unlisted guarded tools. Generic direct dispatch defaults run_shell to nomos_http when tools is omitted.",
       "additionalProperties": {
         "type": "object",
         "description": "Execution policy for one tool.",
@@ -295,12 +557,6 @@
               }
             ]
           }
-        }
-      },
-      "default": {
-        "run_shell": {
-          "executor": "nomos_http",
-          "command_argument": "command"
         }
       }
     },
@@ -465,6 +721,22 @@
         "max_argument_chars": 400
       }
     },
+    "tool_result_format": {
+      "description": "Direct mode handles plain and Relay-encoded tool results automatically. Pin a format only for a strict consumer.",
+      "default": "auto",
+      "anyOf": [
+        {
+          "enum": [
+            "auto",
+            "json",
+            "langchain"
+          ]
+        },
+        {
+          "$ref": "#/$defs/reference"
+        }
+      ]
+    },
     "tool_definitions": {
       "description": "Send the Council the tool definitions the model was offered, as H1 saw them in the model request, as one certified evidence item: a Nomos ExecutionResult signed with signing_key, which the Council certifies once the operator registers that key as a trusted executor (executor id nomos-relay-plugin:<first 16 hex of the key fingerprint>). off: none. called: the called tool's definition and a digest of the whole list. all: every definition (the Council shows the first 4000 characters). When on, the model may cite one item fewer (19). Needs signing_key; ignored without one.",
       "default": "off",
@@ -570,7 +842,8 @@
         },
         "executors": {
           "type": "object",
-          "description": "Executor id to its trusted public keys (raw, hex); several allow rotation. May be empty for local-only execution.",
+          "description": "Executor id to its pinned public keys (raw, hex). Required for nomos_http execution.",
+          "default": {},
           "additionalProperties": {
             "type": "array",
             "minItems": 1,
@@ -591,8 +864,7 @@
       },
       "required": [
         "policy_version",
-        "valid_until",
-        "executors"
+        "valid_until"
       ]
     },
     "limits": {
@@ -722,6 +994,557 @@
         "max_citation_bytes": 4194304,
         "max_output_chars": 65536,
         "conversation_share_percent": 25
+      }
+    },
+    "harnesses": {
+      "type": "object",
+      "description": "Direct serves Relay-integrated applications. A single CLI section selects that CLI. Set active when supplying multiple sections.",
+      "additionalProperties": false,
+      "properties": {
+        "active": {
+          "description": "Worker dispatch mode.",
+          "default": "direct",
+          "anyOf": [
+            {
+              "enum": [
+                "direct",
+                "codex",
+                "claude"
+              ]
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        },
+        "codex": {
+          "type": "object",
+          "description": "Experimental cooperative worker for native-codex-0.166-cooperative-v1.",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "description": "Select cooperative to explicitly accept hook delivery and observation limits.",
+              "default": "disabled",
+              "anyOf": [
+                {
+                  "enum": [
+                    "disabled",
+                    "cooperative"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ]
+            },
+            "broker_socket": {
+              "description": "Absolute broker Unix socket path (at most100 UTF-8 bytes).",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^/[^\\x00]*$"
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ],
+              "default": "/run/nomos/codex/broker.sock"
+            },
+            "broker_auth": {
+              "description": "Relay capture capability, supplied only by a protected file reference. Secret: supply it as a file reference rather than inline.",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ],
+              "default": {
+                "file": "/run/nomos/codex/relay-role"
+              }
+            },
+            "activation_manifest": {
+              "description": "Supervisor activation manifest, supplied only by a protected file reference.",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ],
+              "default": {
+                "file": "/run/nomos/codex/activation.json"
+              }
+            },
+            "supported_tools": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true,
+              "description": "Complete reviewed provider tool inventory for this native worker, including control tools.",
+              "default": []
+            },
+            "limits": {
+              "type": "object",
+              "description": "Native bounds; overrides may only lower the frozen hard caps.",
+              "additionalProperties": false,
+              "properties": {
+                "rpc_bytes": {
+                  "description": "Upper bound for rpc_bytes.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 1048576
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "schema_bytes": {
+                  "description": "Upper bound for schema_bytes.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 262144
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "response_bytes": {
+                  "description": "Upper bound for response_bytes.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 2097152
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "response_seconds": {
+                  "description": "Upper bound for response_seconds.",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0,
+                      "maximum": 30.0
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "calls_per_response": {
+                  "description": "Upper bound for calls_per_response.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 64
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "council_bytes": {
+                  "description": "Upper bound for council_bytes.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 262144
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "feedback_bytes": {
+                  "description": "Upper bound for feedback_bytes.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 24576
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "observation_bytes": {
+                  "description": "Upper bound for observation_bytes.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 262144
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "rpc_seconds": {
+                  "description": "Upper bound for rpc_seconds.",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0,
+                      "maximum": 15.0
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "council_seconds": {
+                  "description": "Upper bound for council_seconds.",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0,
+                      "maximum": 10.0
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "retention_seconds": {
+                  "description": "Upper bound for retention_seconds.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 3600
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                }
+              },
+              "default": {}
+            },
+            "excluded_offers": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "object",
+                "description": "Exact full provider tool definition excluded before dispatch; grants no execution.",
+                "additionalProperties": false,
+                "properties": {
+                  "api": {
+                    "const": "openai_responses"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "definition_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
+                },
+                "required": [
+                  "api",
+                  "name",
+                  "definition_sha256"
+                ]
+              },
+              "default": []
+            }
+          },
+          "default": {
+            "mode": "disabled",
+            "broker_socket": "/run/nomos/codex/broker.sock",
+            "broker_auth": {
+              "file": "/run/nomos/codex/relay-role"
+            },
+            "activation_manifest": {
+              "file": "/run/nomos/codex/activation.json"
+            },
+            "supported_tools": []
+          }
+        },
+        "claude": {
+          "type": "object",
+          "description": "Experimental cooperative worker for native-claude-2.1.318-cooperative-v1.",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "description": "Select cooperative to explicitly accept hook delivery and observation limits.",
+              "default": "disabled",
+              "anyOf": [
+                {
+                  "enum": [
+                    "disabled",
+                    "cooperative"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ]
+            },
+            "broker_socket": {
+              "description": "Absolute broker Unix socket path (at most100 UTF-8 bytes).",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^/[^\\x00]*$"
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ],
+              "default": "/run/nomos/claude/broker.sock"
+            },
+            "broker_auth": {
+              "description": "Relay capture capability, supplied only by a protected file reference. Secret: supply it as a file reference rather than inline.",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ],
+              "default": {
+                "file": "/run/nomos/claude/relay-role"
+              }
+            },
+            "activation_manifest": {
+              "description": "Supervisor activation manifest, supplied only by a protected file reference.",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "$ref": "#/$defs/reference"
+                }
+              ],
+              "default": {
+                "file": "/run/nomos/claude/activation.json"
+              }
+            },
+            "supported_tools": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true,
+              "description": "Complete reviewed provider tool inventory for this native worker, including control tools.",
+              "default": []
+            },
+            "limits": {
+              "type": "object",
+              "description": "Native bounds; overrides may only lower the frozen hard caps.",
+              "additionalProperties": false,
+              "properties": {
+                "rpc_bytes": {
+                  "description": "Upper bound for rpc_bytes.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 1048576
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "schema_bytes": {
+                  "description": "Upper bound for schema_bytes.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 262144
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "response_bytes": {
+                  "description": "Upper bound for response_bytes.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 2097152
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "response_seconds": {
+                  "description": "Upper bound for response_seconds.",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0,
+                      "maximum": 30.0
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "calls_per_response": {
+                  "description": "Upper bound for calls_per_response.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 64
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "council_bytes": {
+                  "description": "Upper bound for council_bytes.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 262144
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "feedback_bytes": {
+                  "description": "Upper bound for feedback_bytes.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 24576
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "observation_bytes": {
+                  "description": "Upper bound for observation_bytes.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 262144
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "rpc_seconds": {
+                  "description": "Upper bound for rpc_seconds.",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0,
+                      "maximum": 15.0
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "council_seconds": {
+                  "description": "Upper bound for council_seconds.",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0,
+                      "maximum": 10.0
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                },
+                "retention_seconds": {
+                  "description": "Upper bound for retention_seconds.",
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 3600
+                    },
+                    {
+                      "$ref": "#/$defs/reference"
+                    }
+                  ]
+                }
+              },
+              "default": {}
+            }
+          },
+          "default": {
+            "mode": "disabled",
+            "broker_socket": "/run/nomos/claude/broker.sock",
+            "broker_auth": {
+              "file": "/run/nomos/claude/relay-role"
+            },
+            "activation_manifest": {
+              "file": "/run/nomos/claude/activation.json"
+            },
+            "supported_tools": []
+          }
+        }
+      },
+      "default": {
+        "active": "direct",
+        "codex": {
+          "mode": "disabled",
+          "broker_socket": "/run/nomos/codex/broker.sock",
+          "broker_auth": {
+            "file": "/run/nomos/codex/relay-role"
+          },
+          "activation_manifest": {
+            "file": "/run/nomos/codex/activation.json"
+          },
+          "supported_tools": []
+        },
+        "claude": {
+          "mode": "disabled",
+          "broker_socket": "/run/nomos/claude/broker.sock",
+          "broker_auth": {
+            "file": "/run/nomos/claude/relay-role"
+          },
+          "activation_manifest": {
+            "file": "/run/nomos/claude/activation.json"
+          },
+          "supported_tools": []
+        }
       }
     }
   }

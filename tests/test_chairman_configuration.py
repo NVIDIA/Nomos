@@ -382,8 +382,8 @@ def test_shipped_yaml_preserves_enabled_unanimous_mode_and_all_parsed_values(rel
     canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     digest = hashlib.sha256(canonical.encode()).hexdigest()
     # Public pinned YAML semantic SHA-256, not a credential; retain the full literal.
-    # Re-pinned after adding the disabled-by-default Guardrails block alongside System One.
-    expected = "323a09211ade4f3a0a1d6ff1358b94e4271838c5f1f2785b430cca7f7df079a7"  # pragma: allowlist secret  # noqa: E501
+    # Pin the native OPA command bindings and the disabled Guardrails profile.
+    expected = "52740609aa49740e9417f59d648802ea0de67bb7f02b681daced50ac2318b0f0"  # pragma: allowlist secret  # noqa: E501
     assert digest == expected, (
         f"given={relative_path!r}: all parsed release-template values must match pinned base; "
         f"expected semantic SHA-256 {expected}, got {digest}"

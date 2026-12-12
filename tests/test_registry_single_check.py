@@ -3,13 +3,70 @@
 """A route checks current config once without weakening reload or lease safety."""
 
 import asyncio
+from typing import ClassVar
 
 import pytest
 import yaml
 
-import nomos.nat.registry as registry_module
-from tests.test_registry_lifecycle import FakeService, _change, _request
-from tests.test_registry_lifecycle import registry as registry
+import nomos.service.registry as registry_module
+from nomos.config.settings import load_council_catalog
+from nomos.service.registry import CouncilRegistry
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
+from tests.test_council_registry import _write_catalog
+
+
+class FakeService:
+    """Minimal CouncilService stand-in for stat-gated registry reload tests."""
+
+    instances: ClassVar[list] = []
+    init_release = None
+    init_entered = None
+
+    def __init__(self, settings, limiter_pool=None):
+        self.settings = settings
+        self.closed = asyncio.Event()
+        self.initialized = False
+        type(self).instances.append(self)
+
+    async def init_redis(self):
+        if len(type(self).instances) == 1 and type(self).init_release is not None:
+            type(self).init_entered.set()
+            await type(self).init_release.wait()
+        self.initialized = True
+
+    async def aclose(self):
+        self.closed.set()
+
+
+@pytest.fixture
+def registry(tmp_path, monkeypatch):
+    FakeService.instances = []
+    FakeService.init_release = FakeService.init_entered = None
+    monkeypatch.setattr("nomos.service.registry.CouncilService", FakeService)
+    path = _write_catalog(tmp_path)
+    return CouncilRegistry(load_council_catalog(str(path)), path)
+
+
+def _change(registry):
+    path = registry._catalog_path
+    data = yaml.safe_load(path.read_text())
+    data["shared"]["metadata"] = {"changed": True}
+    path.write_text(yaml.safe_dump(data))
+
+
+def _request(authorize):
+    common = dict(
+        agent_id="agent",
+        council_id="council-a",
+        description="Read workspace for test",
+        target_resource="/workspace",
+        justification="single-check test",
+    )
+    return (
+        AuthorizeInput(**common, command="pwd", working_directory="/workspace")
+        if authorize
+        else ProposeIntentInput(**common)
+    )
 
 
 async def select(registry, operation):
@@ -23,22 +80,31 @@ async def select(registry, operation):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["get", "authorize", "propose"])
-async def test_one_fingerprint_per_routed_selection(registry, monkeypatch, operation):
-    original = registry_module._catalog_fingerprint
-    calls = []
+async def test_one_stat_check_per_routed_selection(registry, monkeypatch, operation):
+    original_stat = registry_module._stat_signature
+    original_read = registry_module._read_candidate_state
+    stat_calls = []
+    read_calls = []
 
-    def counted(path):
-        calls.append(path)
-        return original(path)
+    def counted_stat(path, ref_paths=()):
+        stat_calls.append((path, ref_paths))
+        return original_stat(path, ref_paths)
 
-    monkeypatch.setattr(registry_module, "_catalog_fingerprint", counted)
+    def counted_read(path, *, strict_yaml=False):
+        read_calls.append(path)
+        return original_read(path, strict_yaml=strict_yaml)
+
+    monkeypatch.setattr(registry_module, "_stat_signature", counted_stat)
+    monkeypatch.setattr(registry_module, "_read_candidate_state", counted_read)
     async with registry.request_scope():
         first = await select(registry, operation)
-        assert calls == [registry._catalog_path]
+        assert stat_calls == [(registry._catalog_path, registry._ref_paths)]
+        assert read_calls == []
         assert registry._lease_counts[first] == 1
-        calls.clear()
+        stat_calls.clear()
         assert await select(registry, operation) is first
-        assert calls == [registry._catalog_path]
+        assert stat_calls == [(registry._catalog_path, registry._ref_paths)]
+        assert read_calls == []
     await registry.aclose()
 
 

@@ -18,7 +18,8 @@ Both `authorize` and `propose_intent`, including parallel-chairman mode, follow:
 1. Resolve the council and apply its existing route-specific authentication,
    membership, and permission checks.
 2. Evaluate OPA. A denial stops here; disabled OPA is a no-op.
-3. Evaluate that council's optional Guardrails screen.
+3. A standalone `policy_only` inspection returns the OPA result here. For a
+   full authorization or a proposal, evaluate that council's optional Guardrails screen.
 4. Run the existing policy, model review, approval, and writ pipeline.
 
 This feature preserves each route's existing authorization semantics: it does
@@ -131,8 +132,9 @@ error and this pre-workflow path has no pending workflow to retry the append.
 
 ## Sidecar protocol and deployment
 
-The council needs the optional HTTP extra (`uv sync --extra guardrails`), not the
-NeMo SDK, GPU, or provider credentials. The separate sidecar image pins
+The native Council already includes HTTPX for the screening client. The
+`guardrails` install extra also selects HTTPX. The NeMo SDK runs in the
+separate sidecar image, which pins
 `nemoguardrails[server]==0.24.0` and the tested `yara-python==4.5.4`.
 The `python:3.12-slim` base tag remains floating, so image rebuilds are not
 fully reproducible; production deployments should review and pin an approved

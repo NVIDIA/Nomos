@@ -183,10 +183,14 @@ def test_plugin_id_is_nomos_council():
     assert NomosPlugin.plugin_id == "nomos.council", f"plugin_id {NomosPlugin.plugin_id!r}"
 
 
-async def test_register_installs_h1_at_10_and_h3_at_90(harness):
-    # Spec change (2026-10-30): h3 runs at 90, before Relay's caches and guardrails.
+async def test_register_installs_h1_at_10_and_h3_at_90_before_default_tool_cache(harness):
+    from nemo_relay.adaptive import ToolCacheConfig
+
     assert harness.ctx.only("llm_request")["priority"] == 10, f"registrations {harness.ctx.registrations!r}"
-    assert harness.ctx.only("tool_execution")["priority"] == 90, (
+    priority = harness.ctx.only("tool_execution")["priority"]
+    cache_priority = ToolCacheConfig().priority
+    assert priority == 90 and priority < cache_priority, (
+        f"H3 priority={priority!r} must run before default tool cache priority={cache_priority!r}; "
         f"registrations {harness.ctx.registrations!r}"
     )
 

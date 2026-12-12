@@ -198,7 +198,7 @@ def parse_screen_response(
 class GuardrailsHttpClient:
     """Per-council bounded, cancellation-safe input-only HTTP adapter.
 
-    httpx is optional and imported only during enabled evaluation. Each call
+    The adapter imports HTTPX during the first enabled evaluation. Each call
     closes its own client/stream; a service's semaphore bounds concurrent calls.
     """
 
