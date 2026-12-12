@@ -99,8 +99,8 @@ of every deployment's ask/deny list.
 A human may approve after the original model turn has ended. The application
 must authenticate the person and validate its saved approval, expiry and exact
 final operation. Nomos's inspection API does not do that work for the host.
-After that validation, the integration can inspect current policy without
-repeating decision-model questions or Council voting:
+After that validation, the integration can inspect current policy with
+`policy_only`.
 
 ```python
 # An application-owned client wrapper around the council_authorize MCP tool.
@@ -119,8 +119,12 @@ still validates the request, authenticates the caller and checks permissions.
 A valid Council account token is required even when `require_auth: false`
 allows ordinary development requests without authentication. Inspections are
 recorded under the account identified by that token, not a caller-supplied identity.
-It evaluates OPA and returns before decision-model screening, Council review
-or Writ issuance. Each status describes the current policy check.
+It evaluates OPA and, when screening is configured, selects only questions
+whose effective action is `deny`. An enforced screening denial or error stops
+the request.
+Inspection returns before Council voting or Writ issuance. Each status
+describes the current policy check. See
+[denial-only screening on replay](decision-model-screening.md#recheck-only-hard-denial-questions-after-human-approval).
 
 | Current policy | Inspection `status` | What the application learns |
 | --- | --- | --- |
@@ -176,8 +180,9 @@ including installations using the legacy review-audit mode. The opt-in
 requirements in both audit modes. Ordinary requests use `request_type: authorize`;
 inspections use `request_type: policy_only`. These records contain the
 privacy-minimized operation, policy outcome and reason, not fabricated Council
-votes or execution authorization. Policy-only timings do not count as model
-latency for model-overload protection.
+votes or execution authorization. Policy inspections are excluded from the
+ordinary Council latency average. An inspection that needs a denial-screening
+answer checks current model queue pressure after OPA permits further review.
 
 Update consumers to recognize `requires_human_approval` before enabling this
 flow. Ordinary authorization clients must execute only explicit `approved`

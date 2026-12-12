@@ -346,7 +346,8 @@ class AuthorizeInput(DuplicateSafeJsonModel):
         default=False,
         strict=True,
         description=(
-            "Evaluate authenticated policy only, without model review or a writ. "
+            "Inspect authenticated policy without voting-member review or a writ. "
+            "Enabled screening rechecks only hard-denial questions. "
             "A policy_allowed result is not execution authorization."
         ),
     )
@@ -462,15 +463,16 @@ _DENIAL_RETRY_GUIDANCE = (
 
 
 class PolicyFeedback(BaseModel):
-    """Service-owned OPA attribution, never execution authority.
+    """Service-owned explanation for a policy outcome, never execution authority.
 
-    The configured policy identifier and reason let clients explain the outcome
-    without guessing its source from prose.
+    OPA names its configured policy; decision-model screening names the matched
+    questions. Consumers must not infer either source by parsing reason text.
     """
 
-    source: Literal["opa"]
+    source: Literal["opa", "decision_model"]
     reason: str
     policy_id: str | None = None
+    question_ids: list[str] = Field(default_factory=list)
 
 
 class AuthorizeOutput(_LoadSheddingOutput):

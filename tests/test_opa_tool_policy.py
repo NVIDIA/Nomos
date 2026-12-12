@@ -258,6 +258,7 @@ async def test_policy_denial_blocks_models_and_attributes_the_reason(tmp_path, m
         "source": "opa",
         "policy_id": service._settings.opa.policy_id,
         "reason": result.error,
+        "question_ids": [],
     }
     assert result.error.startswith("Denied by OPA policy:")
     assert service.council.get_workflow(result.decision_id) is None

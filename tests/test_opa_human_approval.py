@@ -223,6 +223,7 @@ async def test_policy_blocks_before_models_and_never_mints_writ(
         "source": "opa",
         "policy_id": service._settings.opa.policy_id,
         "reason": result.error,
+        "question_ids": [],
     }
     if decision == "requires_human_approval":
         assert result.error.startswith("Human approval required by OPA policy:")

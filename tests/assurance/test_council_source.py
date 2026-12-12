@@ -247,6 +247,36 @@ async def test_initialization_failures_never_attempt_a_tool_call(failure):
             assert calls == ["initialize"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_method", ["initialize", "notifications/initialized", "tools/call"])
+async def test_raw_tls_errors_return_a_sanitized_gateway_failure(failed_method):
+    """A late TLS alert must fail closed at any stage of the MCP read."""
+    calls = []
+
+    async def transport(request):
+        method = json.loads(request.content)["method"]
+        calls.append(method)
+        if method == failed_method:
+            raise ssl.SSLError(ssl.SSL_ERROR_SSL, "private TLS alert details")
+        if method == "initialize":
+            return rpc_response({"protocolVersion": "2025-03-26"}, request_id=1)
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as upstream:
+        app = create_app(
+            upstream_url="http://council", council_id=COUNCIL, token="test-reader", client=upstream
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://bridge"
+        ) as client:
+            result = await client.post(PAGE_PATH, json={}, headers=AUTH)
+    assert result.status_code == 502
+    assert result.json() == {"detail": "Council ledger read failed"}
+    assert result.headers["cache-control"] == "no-store"
+    methods = ["initialize", "notifications/initialized", "tools/call"]
+    assert calls == methods[: methods.index(failed_method) + 1]
+
+
 @pytest.mark.parametrize(
     "url",
     [

@@ -13,6 +13,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from nomos.config.council_catalog_store import CouncilCatalogStore, CouncilCatalogStoreError
 from nomos.config.settings import (
     ChairmanConfig,
     CouncilMemberConfig,
@@ -22,6 +23,7 @@ from nomos.config.settings import (
     OPAConfig,
     RedisConfig,
     StorageConfig,
+    SystemOneConfig,
     load_config,
     load_council_catalog,
 )
@@ -454,6 +456,53 @@ class TestRedisConfig:
 
 class TestLoadConfig:
     """Tests for YAML config loading."""
+
+    @pytest.mark.parametrize("load_path", ["standalone", "referenced", "managed"])
+    def test_duplicate_screening_rules_rejected_before_overlay(self, tmp_path, load_path):
+        profile = tmp_path / "council.yaml"
+        profile.write_text(
+            "system_one:\n"
+            "  enabled: true\n"
+            "  screening:\n"
+            "    enabled: true\n"
+            "    rules: {disclosure: {threshold: 0.9}}\n"
+            "    rules: {installation: {threshold: 0.8}}\n"
+        )
+        catalog = tmp_path / "catalog.yaml"
+        catalog.write_text("councils: {example: {config_file: council.yaml}}\n")
+        duplicate_error = r"duplicate YAML key at .*council\.yaml:6"
+        if load_path == "managed":
+            store = CouncilCatalogStore(catalog, tmp_path / "profiles")
+            with pytest.raises(CouncilCatalogStoreError, match=duplicate_error):
+                store.update_council_from_file("example", profile)
+        else:
+            with pytest.raises(ValueError, match=duplicate_error):
+                load_council_catalog(str(catalog if load_path == "referenced" else profile))
+
+    def test_council_yaml_keeps_explicit_overrides_of_merged_values(self, tmp_path):
+        settings_file = tmp_path / "council.yaml"
+        settings_file.write_text(
+            "defaults: &defaults {package_installation: {threshold: 0.7}}\n"
+            "system_one:\n"
+            "  enabled: true\n"
+            "  screening:\n"
+            "    enabled: true\n"
+            "    rules:\n"
+            "      <<: *defaults\n"
+            "      package_installation: {threshold: 0.9}\n"
+        )
+        settings = load_config(str(settings_file))
+        assert settings.system_one.screening.rules["package_installation"].threshold == 0.9
+
+    @pytest.mark.parametrize("mode", ["shadow", "enforce"])
+    def test_screening_rejects_plaintext_in_development(self, monkeypatch, mode):
+        monkeypatch.delenv("NOMOS_DEPLOY_PROFILE", raising=False)
+        with pytest.raises(ValidationError, match="must use https:// when screening is enabled"):
+            SystemOneConfig(
+                enabled=True,
+                base_url="http://provider.example",
+                screening={"enabled": True, "mode": mode, "rules": {"q": {"threshold": 0.8}}},
+            )
 
     def test_load_valid_yaml(self):
         config_data = {
