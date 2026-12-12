@@ -553,7 +553,9 @@ class WritStatusOutput(BaseModel):
     status: str = Field(default="unknown", description="'valid', 'expired', 'used', 'not_found'")
     expires_at: float = 0.0
     issued_at: float = 0.0
-    command: str = ""
+    command: str = Field(
+        default="", description="Authorized shell command, visible to the authenticated recipient"
+    )
     error: str = ""
 
 

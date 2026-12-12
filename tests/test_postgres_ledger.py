@@ -85,6 +85,23 @@ class TestPostgresLedgerRoundTrip:
         assert len(chain.query_by_type(LedgerEntryType.INTENT_SUBMITTED)) == 2
         assert len(chain.query_by_intent("i-2")) == 1
 
+    def test_mint_observations_can_share_a_review_intent_id(self, pool):
+        chain = _chain(pool)
+        chain.initialize(creator_id="c")
+        chain.append(LedgerEntryType.INTENT_REVIEW_RECORDED, {"intent_id": "i-1"})
+        for outcome in ("started", "completed"):
+            chain.append(
+                LedgerEntryType.WRIT_ISSUANCE_RECORDED,
+                {"intent_id": "i-1", "writ_id": "w-1", "outcome": outcome},
+            )
+
+        read_back = _chain(pool).query_by_intent("i-1")
+        assert [entry.payload.get("outcome") for entry in read_back] == [
+            None,
+            "started",
+            "completed",
+        ]
+
 
 class TestIdempotentGenesis:
     def test_two_replicas_share_one_genesis(self, pool):

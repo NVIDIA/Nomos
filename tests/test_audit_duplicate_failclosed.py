@@ -3,12 +3,15 @@
 
 """Audit idempotency must never turn an unrecorded approval into a writ."""
 
+import asyncio
 import copy
+import threading
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from nomos.auth.writ_factory import WritFactory
+from nomos.auth.writ_factory import WritFactory, WritIssuanceEvent
 from nomos.config.settings import CouncilSettings
 from nomos.crypto.signer_provider import InMemorySigner
 from nomos.level_0.crypto import KeyPair
@@ -19,6 +22,7 @@ from nomos.service.council_service import CouncilService
 from nomos.service.schemas import AuthorizeInput
 from tests.postgres_test_support import postgres_unavailable_reason
 from tests.test_postgres_ledger import pool as pool
+from tests.test_writ_factory import _make_intent
 
 _PG_SKIP = postgres_unavailable_reason()
 
@@ -28,6 +32,47 @@ class ReviewConflictError(Exception):
 
     def __init__(self, constraint="ledger_entries_review_idem_idx"):
         self.diag = SimpleNamespace(constraint_name=constraint)
+
+
+@pytest.mark.asyncio
+async def test_failed_writ_audit_preserves_cancellation_before_signing(monkeypatch):
+    service = _approving_service()
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    append = service.council.ledger.append
+
+    def fail_start(entry_type, payload, **kwargs):
+        if entry_type is LedgerEntryType.WRIT_ISSUANCE_RECORDED and payload["outcome"] == "started":
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(3):
+                raise AssertionError("test did not release the pending audit append")
+            raise OSError("audit append failed")
+        return append(entry_type, payload, **kwargs)
+
+    monkeypatch.setattr(service.council.ledger, "append", fail_start)
+    signer = AsyncMock(wraps=service._writ_signing.sign)
+    store = AsyncMock()
+    factory = WritFactory(
+        signer=service._active_signer(),
+        sign_async=signer,
+        store=store,
+        audit_issuance=service._record_writ_issuance,
+    )
+    attempt = asyncio.create_task(factory.mint_writ(_make_intent(), "probe", "quorum", [], "low"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        attempt.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(attempt, timeout=3)
+        signer.assert_not_awaited()
+        store.store_writ.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.gather(attempt, return_exceptions=True)
+        await service.aclose()
 
 
 def _approving_service():
@@ -131,9 +176,71 @@ async def test_authorize_requires_matching_committed_audit(mode, monkeypatch):
             with pytest.raises(error):
                 await service.authorize(request)
             assert not minted
-        assert ledger.length() - before == (1 if mode in ("matching", "conflicting") else 0)
+        appended = [ledger.get(i).entry_type for i in range(before, ledger.length())]
+        expected = []
+        if mode in ("matching", "conflicting"):
+            expected.append(LedgerEntryType.INTENT_REVIEW_RECORDED)
+        if mode == "matching":
+            expected.extend([LedgerEntryType.WRIT_ISSUANCE_RECORDED] * 2)
+        assert appended == expected
     finally:
         service._ledger_executor.shutdown(wait=True)
+
+
+@pytest.mark.skipif(_PG_SKIP is not None, reason=_PG_SKIP or "")
+@pytest.mark.asyncio
+async def test_writ_audit_reconciles_lost_postgres_commit_ack(pool, monkeypatch):
+    import psycopg
+
+    from tests.test_postgres_ledger import _chain
+
+    service = _approving_service()
+    ledger = _chain(pool, service._active_signer())
+    ledger.initialize("test")
+    monkeypatch.setattr(service, "_council", SimpleNamespace(ledger=ledger))
+    storage = ledger._storage
+    original = storage._append_once
+    attempts = 0
+
+    def lost_reply(build):
+        nonlocal attempts
+        attempts += 1
+        entry = original(build)
+        if attempts == 1:
+            raise psycopg.OperationalError("lost COMMIT reply")
+        return entry
+
+    monkeypatch.setattr(storage, "_append_once", lost_reply)
+    event: WritIssuanceEvent = {
+        "intent_id": "review-id",
+        "writ_id": "writ-id",
+        "outcome": "started",
+        "stage": "signing",
+        "threshold_used": "quorum",
+        "signature_confirmed": False,
+        "writ_storage": "not_attempted",
+        "intent_link": "not_attempted",
+    }
+    try:
+        await service._record_writ_issuance(event)
+        assert attempts == 2
+        (record,) = ledger.query_by_intent(event["intent_id"])
+        assert record.payload == {**event, "event_id": "writ-id:started"}
+        with pytest.raises(LedgerAppendError, match="no matching committed event"):
+            await service._record_writ_issuance({**event, "intent_id": "different-intent"})
+        assert ledger.length() == 2
+        await service._record_writ_issuance(
+            {**event, "outcome": "completed", "stage": "complete", "signature_confirmed": True}
+        )
+        assert [
+            entry.payload["event_id"] for entry in ledger.query_by_intent(event["intent_id"])
+        ] == [
+            "writ-id:started",
+            "writ-id:completed",
+        ]
+        assert ledger.validate()
+    finally:
+        await service.aclose()
 
 
 @pytest.mark.skipif(_PG_SKIP is not None, reason=_PG_SKIP or "")

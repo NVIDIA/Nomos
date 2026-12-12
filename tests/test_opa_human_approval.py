@@ -328,6 +328,7 @@ async def test_policy_only_allow_is_not_an_execution_authorization(tmp_path, mon
     assert "policy_decision" not in result.model_dump()
     assert result.writ is None
     assert service.council.get_workflow(result.decision_id) is None
+    assert service.council.ledger.query_by_type(LedgerEntryType.WRIT_ISSUANCE_RECORDED) == []
 
 
 @pytest.mark.asyncio

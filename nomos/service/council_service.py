@@ -23,7 +23,7 @@ from nomos.auth.signing_executor import (
     SigningCapacityError,
     WritSigningExecutor,
 )
-from nomos.auth.writ_factory import WritFactory, WritSigningExpiredError
+from nomos.auth.writ_factory import WritFactory, WritIssuanceEvent, WritSigningExpiredError
 from nomos.config.settings import (
     CouncilSettings,
     LLMBackendConfig,
@@ -84,6 +84,7 @@ from nomos.opa import (
 from nomos.opa.client import describe_opa_evaluation
 from nomos.service.audit import (
     _is_duplicate_review_violation,
+    _is_unique_constraint_violation,
     _ReviewRecordedDifferentlyError,
     build_intent_review_ledger_payload,
 )
@@ -1334,6 +1335,7 @@ class CouncilService:
             council_id=self._settings.council_id,
             store=self._durable(),
             sign_async=self._writ_signing.sign,
+            audit_issuance=self._record_writ_issuance,
         )
         try:
             writ = await factory.mint_writ(
@@ -1661,22 +1663,27 @@ class CouncilService:
 
     @staticmethod
     async def _shield_and_drain(
-        task: asyncio.Future[_TaskResultT],
+        task: asyncio.Future[_TaskResultT], *, preserve_cancellation: bool = False
     ) -> tuple[_TaskResultT, bool]:
-        """Wait for critical work to finish despite repeated caller cancellation."""
+        """Drain critical work. Optionally prioritize caller cancellation over its error."""
         cancelled = False
-        while True:
-            try:
-                # MCP request handlers run inside anyio cancel scopes, and a
-                # cancelled scope raises again at every await. Left unshielded
-                # after the first cancellation, this loop would spin a core
-                # until the work finished.
-                with anyio.CancelScope(shield=cancelled):
-                    return await asyncio.shield(task), cancelled
-            except asyncio.CancelledError:
-                cancelled = True
-                if task.done():
-                    return task.result(), cancelled
+        try:
+            while True:
+                try:
+                    # MCP request handlers run inside anyio cancel scopes, and a
+                    # cancelled scope raises again at every await. Left unshielded
+                    # after the first cancellation, this loop would spin a core
+                    # until the work finished.
+                    with anyio.CancelScope(shield=cancelled):
+                        return await asyncio.shield(task), cancelled
+                except asyncio.CancelledError:
+                    cancelled = True
+                    if task.done():
+                        return task.result(), cancelled
+        except Exception as exc:
+            if cancelled and preserve_cancellation:
+                raise asyncio.CancelledError from exc
+            raise
 
     def _approval_still_stands(self, intent_id: str) -> bool:
         workflow = self._council.get_workflow(intent_id)
@@ -2223,6 +2230,38 @@ class CouncilService:
             self._council._persist_workflow(workflow)
         if cancelled:
             raise asyncio.CancelledError
+
+    async def _record_writ_issuance(self, event: WritIssuanceEvent) -> None:
+        """Commit a mint observation to the same audit chain as the approving review."""
+        append = asyncio.get_running_loop().run_in_executor(
+            self._ledger_executor,
+            self._append_writ_issuance_event,
+            event,
+        )
+        # Ordinary minting treats audit errors as best-effort. Preserve
+        # cancellation even when the append fails so it cannot reach signing.
+        _, cancelled = await self._shield_and_drain(append, preserve_cancellation=True)
+        if cancelled:
+            raise asyncio.CancelledError
+
+    def _append_writ_issuance_event(self, event: WritIssuanceEvent) -> None:
+        """Append one mint observation or verify the exact committed receipt."""
+        event_id = f"{event['writ_id']}:{event['outcome']}"
+        payload = {**event, "event_id": event_id}
+        try:
+            self._council.ledger.append(LedgerEntryType.WRIT_ISSUANCE_RECORDED, payload)
+        except Exception as exc:
+            if not _is_unique_constraint_violation(exc, "ledger_entries_writ_event_idem_idx"):
+                raise
+            existing = self._council.ledger.get_writ_issuance_event(event_id)
+            hasher = ContentHasher()
+            if (
+                existing is None
+                or existing.entry_type is not LedgerEntryType.WRIT_ISSUANCE_RECORDED
+                or existing.content_hash != hasher.hash_json(existing.content_for_hashing())
+                or hasher.hash_json(existing.payload) != hasher.hash_json(payload)
+            ):
+                raise LedgerAppendError("Writ audit has no matching committed event") from exc
 
     def _intact_review_record(self, intent_id: str) -> LedgerEntry | None:
         """The ledger's review record for an intent, or None unless it reads back intact.
@@ -4702,6 +4741,7 @@ class CouncilService:
             council_id=self._settings.council_id,
             store=self._durable(),
             sign_async=self._writ_signing.sign,
+            audit_issuance=self._record_writ_issuance,
         )
 
         workflow = self._council.get_workflow(intent.intent_id)
@@ -4846,15 +4886,15 @@ class CouncilService:
 
         expires_at = writ_data.get("expires_at", 0)
         issued_at = writ_data.get("issued_at", 0)
-        command = writ_data.get("command", "")
         nonce = writ_data.get("nonce", "")
         target_agent_id = writ_data.get("target_agent_id", "")
-
-        if (
+        is_recipient = (
             agent_identity is not None
-            and target_agent_id
-            and agent_identity.agent_id != target_agent_id
-        ):
+            and bool(target_agent_id)
+            and agent_identity.agent_id == target_agent_id
+        )
+
+        if agent_identity is not None and target_agent_id and not is_recipient:
             return WritStatusOutput(
                 writ_id=input_data.writ_id,
                 status="error",
@@ -4881,5 +4921,5 @@ class CouncilService:
             status=status,
             expires_at=float(expires_at) if expires_at else 0.0,
             issued_at=float(issued_at) if issued_at else 0.0,
-            command=command,
+            command=writ_data.get("command", "") if is_recipient else "",
         )

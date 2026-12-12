@@ -81,6 +81,16 @@ class LedgerStorage(ABC):
                 return entry
         return None
 
+    def get_writ_issuance_event(self, event_id: str) -> LedgerEntry | None:
+        """Find a committed Writ issuance observation by its event ID."""
+        for entry in self.iterate():
+            if (
+                entry.entry_type is LedgerEntryType.WRIT_ISSUANCE_RECORDED
+                and entry.payload.get("event_id") == event_id
+            ):
+                return entry
+        return None
+
     def get_descending(self, start: int, limit: int) -> list[LedgerEntry]:
         """Up to ``limit`` entries from ``start`` downwards, newest first.
 

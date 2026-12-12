@@ -177,6 +177,10 @@ class LedgerChain:
         """Return the stored consolidated review for idempotency reconciliation."""
         return self._storage.get_review_by_intent(intent_id)
 
+    def get_writ_issuance_event(self, event_id: str) -> LedgerEntry | None:
+        """Read back a Writ issuance event when its commit is uncertain."""
+        return self._storage.get_writ_issuance_event(event_id)
+
     def get_descending(self, start: int, limit: int) -> list[LedgerEntry]:
         """Up to ``limit`` entries from ``start`` downwards, newest first."""
         return self._storage.get_descending(start, limit)
