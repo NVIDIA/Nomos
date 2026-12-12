@@ -239,6 +239,24 @@ claim. Use external TLS-enabled PostgreSQL and Vault endpoints, configure the
 client prefixes above, and enforce client certificates at those servers. The
 Helm chart rejects this unsafe combination at render time.
 
+### Run the downloaded signup example over mTLS
+
+Download the Python example from agent signup after the advertised Council
+endpoint is set to the gateway's HTTPS URL. On the machine running the example,
+point these variables to the files supplied by the deployment operator.
+
+```bash
+export COUNCIL_MCP_TLS_CA_FILE=/path/to/gateway-ca.pem
+export COUNCIL_MCP_TLS_CERT_FILE=/path/to/agent-client.crt
+export COUNCIL_MCP_TLS_KEY_FILE=/path/to/agent-client.key
+```
+
+The CA bundle verifies the gateway's server certificate, and the URL host must
+match the certificate. The client certificate and private key authenticate the
+client during the TLS handshake. Keep the bearer credentials specified in the
+downloaded example for MCP authentication after the handshake. Signup does not
+issue client certificates or include keys in the download.
+
 ## Kubernetes and private PKI
 
 In Kubernetes, issue one Secret per workload containing `tls.crt` and `tls.key`,

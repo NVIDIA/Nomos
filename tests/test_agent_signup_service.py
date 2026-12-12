@@ -19,7 +19,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent_signup import server
-from nomos_runtime import DeploymentPreflightError
+from nomos_runtime import DeploymentPreflightError, ServerTLSConfig
+from scripts.generate_dev_mtls_pki import generate
 
 
 class FakePipeline:
@@ -157,7 +158,30 @@ def test_standalone_signup_advertises_the_council_gateway(monkeypatch):
     assert server.settings_from_env().council_endpoint == "http://localhost:9900/mcp"
 
 
-def test_generated_signup_example_initializes_through_an_authenticated_gateway():
+@pytest.mark.parametrize("transport", ["http", "mtls", "missing-client", "wrong-server-ca"])
+def test_generated_signup_example_initializes_through_an_authenticated_gateway(tmp_path, transport):
+    tls_env: dict[str, str] = {}
+    context = None
+    if transport != "http":
+        pki = tmp_path / "pki"
+        generate(pki)
+        context = ServerTLSConfig(
+            enabled=True,
+            cert_file=str(pki / "council-gateway.crt"),
+            key_file=str(pki / "council-gateway.key"),
+            client_ca_file=str(pki / "ca.crt"),
+        ).ssl_context()
+        tls_env["COUNCIL_MCP_TLS_CA_FILE"] = str(pki / "ca.crt")
+        if transport != "missing-client":
+            tls_env["COUNCIL_MCP_TLS_CERT_FILE"] = str(pki / "admin.crt")
+            tls_env["COUNCIL_MCP_TLS_KEY_FILE"] = str(pki / "admin.key")
+        if transport == "wrong-server-ca":
+            other_pki = tmp_path / "other-pki"
+            generate(other_pki)
+            tls_env["COUNCIL_MCP_TLS_CA_FILE"] = str(other_pki / "ca.crt")
+
+    peer_certificates = []
+
     gateway_credential = "fixture-gateway-credential"
     agent_credential = "fixture-agent-credential"
     calls = []
@@ -167,6 +191,8 @@ def test_generated_signup_example_initializes_through_an_authenticated_gateway()
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             authorization = self.headers.get("Authorization")
             calls.append((body, authorization))
+            if context is not None:
+                peer_certificates.append(self.connection.getpeercert())
             if authorization != f"Bearer {gateway_credential}":
                 self.send_error(401)
                 return
@@ -198,10 +224,13 @@ def test_generated_signup_example_initializes_through_an_authenticated_gateway()
             pass
 
     gateway = HTTPServer(("127.0.0.1", 0), Gateway)
+    if context is not None:
+        gateway.socket = context.wrap_socket(gateway.socket, server_side=True)
+    scheme = "https" if context is not None else "http"
     thread = threading.Thread(target=gateway.serve_forever, daemon=True)
     thread.start()
     try:
-        settings = make_settings(council_endpoint=f"http://127.0.0.1:{gateway.server_port}/mcp")
+        settings = make_settings(council_endpoint=f"{scheme}://127.0.0.1:{gateway.server_port}/mcp")
         result = TestClient(server.create_app(settings)).post(
             "/api/skill", json={"agent_id": "reader", "mode": "mcp"}, headers=admin_auth()
         )
@@ -218,7 +247,12 @@ def test_generated_signup_example_initializes_through_an_authenticated_gateway()
                 + "\nasyncio.run(run())\n",
             ],
             env={
-                **os.environ,
+                **{
+                    key: value
+                    for key, value in os.environ.items()
+                    if not key.startswith("COUNCIL_MCP_TLS_")
+                },
+                **tls_env,
                 "MONITOR_MCP_PROXY_TOKEN": gateway_credential,
                 "NOMOS_AUTH_TOKEN": agent_credential,
             },
@@ -226,11 +260,18 @@ def test_generated_signup_example_initializes_through_an_authenticated_gateway()
             text=True,
             timeout=15,
         )
-        assert process.returncode == 0, process.stderr
     finally:
         gateway.shutdown()
         gateway.server_close()
         thread.join(timeout=5)
+    if transport in {"missing-client", "wrong-server-ca"}:
+        assert process.returncode != 0
+        assert not calls
+        return
+    assert process.returncode == 0, process.stderr
+    if transport == "mtls":
+        assert len(peer_certificates) == len(calls)
+        assert all(cert["subject"] == ((("commonName", "admin"),),) for cert in peer_certificates)
     assert calls[0][0]["method"] == "initialize"
     assert all(authorization == f"Bearer {gateway_credential}" for _, authorization in calls)
     (tool_call,) = [body for body, _ in calls if body["method"] == "tools/call"]

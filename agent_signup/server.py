@@ -2505,15 +2505,30 @@ Call `council_authorize` with arguments like:
 def _skill_mcp(agent_id: str, council_id: str, endpoint: str) -> str:
     example = (
         "```python\n"
-        "import os\n\n"
+        "import os\n"
+        "import ssl\n"
+        "from urllib.parse import urlsplit\n\n"
         "import httpx\n"
         "from mcp import ClientSession\n"
         "from mcp.client.streamable_http import streamable_http_client\n\n"
         'gateway_token = os.environ.get("MONITOR_MCP_PROXY_TOKEN")\n'
         'headers = {"Authorization": f"Bearer {gateway_token}"} if gateway_token else {}\n'
+        f"endpoint = {endpoint!r}\n"
+        'ca_file = os.environ.get("COUNCIL_MCP_TLS_CA_FILE") or None\n'
+        'cert_file = os.environ.get("COUNCIL_MCP_TLS_CERT_FILE")\n'
+        'key_file = os.environ.get("COUNCIL_MCP_TLS_KEY_FILE")\n'
+        "verify = True\n"
+        "if ca_file or cert_file or key_file:\n"
+        '    if urlsplit(endpoint).scheme != "https":\n'
+        '        raise ValueError("Council TLS files require an HTTPS MCP endpoint")\n'
+        "    if bool(cert_file) != bool(key_file):\n"
+        '        raise ValueError("Set both the Council MCP client certificate and its key")\n'
+        "    verify = ssl.create_default_context(cafile=ca_file)\n"
+        "    if cert_file and key_file:\n"
+        "        verify.load_cert_chain(certfile=cert_file, keyfile=key_file)\n\n"
         "async with (\n"
-        "    httpx.AsyncClient(headers=headers, follow_redirects=False) as client,\n"
-        f"    streamable_http_client({endpoint!r}, http_client=client) as (read, write, _),\n"
+        "    httpx.AsyncClient(headers=headers, verify=verify, follow_redirects=False) as client,\n"
+        "    streamable_http_client(endpoint, http_client=client) as (read, write, _),\n"
         "    ClientSession(read, write) as session,\n"
         "):\n"
         "    await session.initialize()\n"
@@ -2537,6 +2552,12 @@ When connecting through the Council Gateway, load the operator-provisioned
 `MONITOR_MCP_PROXY_TOKEN` in your local environment. The Gateway checks this bearer
 header during MCP initialization. Your `NOMOS_AUTH_TOKEN` identifies your account
 to the Council Service in the tool arguments.
+
+For a Council Gateway that requires mutual TLS, use its HTTPS URL. Set
+`COUNCIL_MCP_TLS_CA_FILE` to the CA bundle for the gateway and set
+`COUNCIL_MCP_TLS_CERT_FILE` and `COUNCIL_MCP_TLS_KEY_FILE` to the client certificate
+and private key your operator provided. The example verifies the gateway's
+certificate and hostname and uses the files from your local environment.
 
 1. `initialize` the session.
 2. `tools/list` — `council_propose_intent`, `council_authorize`, `council_check_status`, …
