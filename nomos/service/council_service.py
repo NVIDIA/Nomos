@@ -23,7 +23,7 @@ from nomos.auth.signing_executor import (
     SigningCapacityError,
     WritSigningExecutor,
 )
-from nomos.auth.writ_factory import WritFactory, WritSigningExpiredError
+from nomos.auth.writ_factory import WritFactory, WritPersistenceError, WritSigningExpiredError
 from nomos.config.settings import (
     CouncilSettings,
     LLMBackendConfig,
@@ -1344,7 +1344,7 @@ class CouncilService:
                 chairman_risk_level=risk_level,
                 working_directory=input_data.working_directory,
             )
-        except (SigningCapacityError, WritSigningExpiredError) as exc:
+        except (SigningCapacityError, WritPersistenceError, WritSigningExpiredError) as exc:
             _stage(stages, tool, "mint_writ", stage_start, intent_id=intent.intent_id)
             _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
             self._publish_latency(
@@ -1357,7 +1357,7 @@ class CouncilService:
                 status="error",
                 decision_id=intent.intent_id,
                 error=str(exc),
-                retryable=isinstance(exc, SigningCapacityError),
+                retryable=isinstance(exc, (SigningCapacityError, WritPersistenceError)),
                 chairman=chairman_info,
             )
         writ_blob = WritFactory.serialize_writ(writ)
@@ -4727,7 +4727,7 @@ class CouncilService:
                 working_directory=input_data.working_directory,
                 still_approved=lambda: self._approval_still_stands(intent.intent_id),
             )
-        except (SigningCapacityError, WritSigningExpiredError) as exc:
+        except (SigningCapacityError, WritPersistenceError, WritSigningExpiredError) as exc:
             _stage(stages, tool, "mint_writ", stage_start, intent_id=intent.intent_id)
             _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
             self._publish_latency(
@@ -4746,7 +4746,7 @@ class CouncilService:
                 status="error",
                 decision_id=intent.intent_id,
                 error=str(exc),
-                retryable=isinstance(exc, SigningCapacityError),
+                retryable=isinstance(exc, (SigningCapacityError, WritPersistenceError)),
                 council_members=votes,
                 chairman=chairman_info,
                 code_review=code_review_vote,

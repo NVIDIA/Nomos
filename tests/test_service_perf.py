@@ -93,15 +93,10 @@ def _snapshot(intent_id: str, version: int, state: str = "approved") -> Workflow
     )
 
 
-def _signed_result(
-    identity,
-    *,
-    council_id: str = "test-council",
-    agent_id: str = "agent-1",
-    writ_id: str = "writ-1",
-    stdout: str = "ok\n",
-) -> ExecutionResult:
-    writ = WritOfExecution(
+def _evidence_writ(
+    writ_id: str, *, council_id: str = "test-council", agent_id: str = "agent-1"
+) -> WritOfExecution:
+    return WritOfExecution(
         writ_id=writ_id,
         intent_hash="ab" * 32,
         command="echo ok",
@@ -115,6 +110,25 @@ def _signed_result(
         threshold_used="unanimous",
         chairman_risk_level="low",
     )
+
+
+class _IssuedWritStore:
+    def __init__(self, *writ_ids: str) -> None:
+        self.writs = {key: _evidence_writ(key).model_dump(mode="json") for key in writ_ids}
+
+    async def get_writ(self, writ_id: str):
+        return self.writs.get(writ_id)
+
+
+def _signed_result(
+    identity,
+    *,
+    council_id: str = "test-council",
+    agent_id: str = "agent-1",
+    writ_id: str = "writ-1",
+    stdout: str = "ok\n",
+) -> ExecutionResult:
+    writ = _evidence_writ(writ_id, council_id=council_id, agent_id=agent_id)
     writ_blob = base64.b64encode(writ.model_dump_json().encode()).decode()
     result = ExecutionResult(
         executor_id=f"openshell:{identity.key_fingerprint[:16]}",
@@ -649,7 +663,7 @@ async def test_perf6_bounded_concurrency_and_order() -> None:
     in_flight = 0
     max_seen = 0
 
-    class _Store:
+    class _Store(_IssuedWritStore):
         async def get_trusted_executor(self, fingerprint: str):
             nonlocal in_flight, max_seen
             in_flight += 1
@@ -665,7 +679,7 @@ async def test_perf6_bounded_concurrency_and_order() -> None:
             finally:
                 in_flight -= 1
 
-    store = _Store()
+    store = _Store(*(f"writ-{i}" for i in range(8)))
     summaries, rendered, error = await verify_certified_evidence_batch(
         results,
         agent_id="agent-1",
@@ -692,7 +706,7 @@ async def test_perf6_deterministic_accepted_prefix_and_first_input_order_error()
         _signed_result(id_bad3, writ_id="writ-3"),
     ]
 
-    class _Store:
+    class _Store(_IssuedWritStore):
         async def get_trusted_executor(self, fingerprint: str):
             # Make item 3 fail immediately, while items 0 & 1 finish later.
             if fingerprint == id_bad3.key_fingerprint:
@@ -704,7 +718,7 @@ async def test_perf6_deterministic_accepted_prefix_and_first_input_order_error()
             await asyncio.sleep(0.04)
             return {"enabled": "1", "public_key_hex": id_ok.public_key_hex}
 
-    store = _Store()
+    store = _Store("writ-0", "writ-2")
     summaries, rendered, error = await verify_certified_evidence_batch(
         items,
         agent_id="agent-1",
@@ -1025,7 +1039,7 @@ async def test_perf6_input_order_error_beats_later_faster_exception() -> None:
     pub_ok = items[0].evidence.public_key_hex
     pub_dis = items[1].evidence.public_key_hex
 
-    class _OrderedRaceStore:
+    class _OrderedRaceStore(_IssuedWritStore):
         async def get_trusted_executor(self, fingerprint: str):
             if fingerprint == ident_ok.key_fingerprint:
                 return {"enabled": "1", "public_key_hex": pub_ok}
@@ -1034,7 +1048,7 @@ async def test_perf6_input_order_error_beats_later_faster_exception() -> None:
                 return {"enabled": "0", "public_key_hex": pub_dis}
             raise RuntimeError("transient faster store error at index 2")
 
-    store = _OrderedRaceStore()
+    store = _OrderedRaceStore("w-0")
     summaries, rendered, error = await verify_certified_evidence_batch(
         items,
         agent_id="agent-1",
