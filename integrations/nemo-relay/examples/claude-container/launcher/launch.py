@@ -36,6 +36,18 @@ def private_file(value):
     return path
 
 
+def admission_file_identity(path):
+    info = private_file(path).lstat()
+    return info.st_dev, info.st_ino
+
+
+def check_admission_sources(sources):
+    # Individual Docker file binds keep the original inode after a host-side rename.
+    for path, mounted_identity in sources.items():
+        if admission_file_identity(path) != mounted_identity:
+            raise RuntimeError("host admission record was replaced; start a new case")
+
+
 def env_values(source):
     result = {}
     for line in private_file(source).read_text().splitlines():
@@ -364,6 +376,7 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
                 )
             },
         }
+        admission_sources = {path: admission_file_identity(path) for path in (acceptance, files["te-record"])}
         bridge = Path(__file__).with_name("bridge.py")
         # A Linux AF_UNIX socket path can contain 107 bytes. Bind a relative name from this private cwd.
         relay = subprocess.Popen(
@@ -428,14 +441,17 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
             close.callback(stop_supervisor)
             until = time.monotonic() + 600
             while not (cli / "startup.json").exists():
+                check_admission_sources(admission_sources)
                 if sv.poll() is not None or time.monotonic() > until:
                     raise RuntimeError(f"readiness unavailable; see {audit / 'supervisor.log'}")
                 time.sleep(0.25)
+            check_admission_sources(admission_sources)
             terminal = ["-it"] if args.print_prompt is None else []
             cmd = ["docker", "exec", *terminal, cname, "/opt/venv/bin/python", "/kit/runtime/stock_client.py"]
             child = subprocess.Popen(cmd)
             try:
                 while child.poll() is None:
+                    check_admission_sources(admission_sources)
                     if sv.poll() is not None:
                         raise RuntimeError(
                             f"supervisor exited during session; see {audit / 'supervisor.log'}"

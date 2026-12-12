@@ -81,7 +81,7 @@ manifest_root = "."
 artifact = "nemo_relay_nomos/worker.py"
 
 [integrity]
-sha256 = "sha256:cd802fa282aa4efdeb1bd29f112d8ff8701ec1e8d6bb53a1f5ffd63a2a9f15e5"
+sha256 = "sha256:db9cc2693d15e6615b32e685621ad90470c137e4041fb98285e0222425685261"
 
 [load]
 runtime = "python"

@@ -2527,10 +2527,17 @@ async def test_only_confirmed_precommit_reconciliation_refusal_preserves_the_cla
                 raise kind(code, "unknown", "refused")
             return await super().call(method, payload)
 
+    from nemo_relay_nomos.worker import _NativeCancellationBroker
+
     broker = Pending()
     policy = RelayPolicy(("toy",), (), ("toy",), False, ("anthropic_messages",), observed_tool_inventory=True)
     relay = NativeRelayAdapter(
-        broker, Resolver(), NativeLimits(), policy, lambda: 0.0, profile=CLAUDE_PROFILE
+        _NativeCancellationBroker(broker),
+        Resolver(),
+        NativeLimits(),
+        policy,
+        lambda: 0.0,
+        profile=CLAUDE_PROFILE,
     )
     request = ModelRequest(
         binding(), "anthropic_messages", {"tools": [tool("anthropic_messages")], "messages": []}

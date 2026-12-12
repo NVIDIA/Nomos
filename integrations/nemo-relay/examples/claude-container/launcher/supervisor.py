@@ -4,6 +4,7 @@
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import signal
@@ -44,8 +45,12 @@ def load(path):
     return json.loads(Path(path).read_text())
 
 
-def positive_registration(options, signer):
-    row = load("/inputs/te-record")
+def load_admission_record(path):
+    raw = Path(path).read_bytes()
+    return json.loads(raw), hashlib.sha256(raw).hexdigest()
+
+
+def positive_registration(options, signer, row):
     if (
         str(row.get("enabled")).lower() not in ("1", "true")
         or row.get("executor_id") != signer.executor_id
@@ -161,11 +166,10 @@ def require_admission(previous, expires_at, stop, proc, broker):
 async def main():
     os.umask(0o077)
     options = load("/inputs/options.json")
-    trace = load("/inputs/isolation.json")
-    acceptance = load("/inputs/acceptance.json")
-    previous = {
-        p: file_digest(p) for p in ("/inputs/isolation.json", "/inputs/acceptance.json", "/inputs/te-record")
-    }
+    previous = {}
+    trace, previous["/inputs/isolation.json"] = load_admission_record("/inputs/isolation.json")
+    acceptance, previous["/inputs/acceptance.json"] = load_admission_record("/inputs/acceptance.json")
+    registration, previous["/inputs/te-record"] = load_admission_record("/inputs/te-record")
     if (
         acceptance.get("scope") != "local-cooperative-claude"
         or acceptance.get("accepted") is not True
@@ -179,7 +183,7 @@ async def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
     signer = PluginSigner(bytes.fromhex(Path("/inputs/te-seed").read_text().strip()))
-    identity = positive_registration(options, signer)
+    identity = positive_registration(options, signer, registration)
     (AUDIT / "council.jsonl").touch(mode=0o600)
     async with await tcp_to_unix(28901, "/link/monitor.sock"):
         conn = Connection(

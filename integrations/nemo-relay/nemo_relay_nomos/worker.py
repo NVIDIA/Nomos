@@ -25,6 +25,7 @@ from .llm_request import nomos_field
 from .native_contracts import (
     Activation,
     BrokerPort,
+    BrokerRefusal,
     ExcludedToolOffer,
     ExecutionContext,
     NativeError,
@@ -182,7 +183,15 @@ class _NativeCancellationBroker:
             handle = _join_handle(_join_object(result, ("request",))["request"])
             if handle.binding != _join_binding(payload["binding"]):
                 _join_fail()
-        except BaseException:
+        except BaseException as exc:
+            if (
+                isinstance(exc, BrokerRefusal)
+                and exc.code == "session_requires_reconciliation"
+                and exc.execution_status == "unknown"
+            ):
+                # The broker authenticated this refusal before allocating a new handle.
+                # The adapter decides whether its route supports reconciliation.
+                raise
             self._uncertain = True
             _join_fail("native_binding_uncertain", "unknown")
         return result

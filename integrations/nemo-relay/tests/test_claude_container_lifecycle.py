@@ -3,11 +3,16 @@
 """Check the isolated native container's lifecycle without the daemon or a credentialed endpoint."""
 
 import asyncio
+import hashlib
+import http.client
+import json
 import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -130,3 +135,80 @@ def test_adverse_transport_or_auth_errors_do_not_prove_schema_rejection(status, 
         b'{"error":{"message":"Native response refused before release (intent_schema_collision)."}}',
         governed=True,
     )["rejected"]
+
+
+def test_admission_baseline_matches_the_bytes_that_were_parsed(tmp_path):
+    from supervisor import load_admission_record, require_admission
+
+    path = tmp_path / "record.json"
+    raw = b'{ "accepted" : true }'
+    path.write_bytes(raw)
+    record, baseline = load_admission_record(path)
+    assert record == {"accepted": True}
+    assert baseline == hashlib.sha256(raw).hexdigest()
+    path.write_text('{"accepted": false}')
+    with pytest.raises(RuntimeError, match="admission"):
+        require_admission(
+            {path: baseline},
+            time.time() + 5,
+            asyncio.Event(),
+            SimpleNamespace(returncode=None),
+            SimpleNamespace(done=lambda: False),
+        )
+
+
+def test_host_withdrawal_by_atomic_replacement_stops_the_session(tmp_path):
+    from launch import admission_file_identity, check_admission_sources
+
+    path = tmp_path / "acceptance.json"
+    path.write_text('{"accepted": true}')
+    path.chmod(0o600)
+    sources = {path: admission_file_identity(path)}
+    check_admission_sources(sources)
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text('{"accepted": false}')
+    replacement.chmod(0o600)
+    replacement.replace(path)
+    with pytest.raises(RuntimeError, match="admission"):
+        check_admission_sources(sources)
+
+
+def test_count_requests_reach_provider_only_after_release():
+    from first_offer import FirstOffer
+
+    seen = []
+
+    class Counter(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"input_tokens": 1}')
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Counter) as upstream:
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        gate = FirstOffer(f"http://127.0.0.1:{upstream.server_port}")
+        body = json.dumps({"messages": [{"role": "user", "content": "hello"}]}).encode()
+        try:
+            with gate.listen() as ingress:
+
+                def count():
+                    conn = http.client.HTTPConnection("127.0.0.1", ingress, timeout=3)
+                    try:
+                        conn.request("POST", "/v1/messages/count_tokens", body)
+                        response = conn.getresponse()
+                        response.read()
+                        return response.status
+                    finally:
+                        conn.close()
+
+                assert count() == 503
+                assert seen == [] and not gate.offered.is_set()
+                gate.tools = []
+                gate.release(upstream.server_port)
+                assert count() == 200
+                assert seen == [("/v1/messages/count_tokens", body)]
+        finally:
+            upstream.shutdown()
+            thread.join(3)

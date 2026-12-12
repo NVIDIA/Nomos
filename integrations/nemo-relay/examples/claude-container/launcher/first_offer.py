@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 class FirstOffer:
     def __init__(self, counter_url):
-        # Only a token count can use this route. Inference waits for the governed gateway.
+        # After admission, counts use the provider's counting endpoint directly.
         self.count_port = urlsplit(counter_url).port
         self.offered = threading.Event()
         self.ready = threading.Event()
@@ -72,6 +72,14 @@ class FirstOffer:
                             return self.send_error(503, "Native activation has not completed")
                         port = owner.port
                     else:
+                        # A count can precede the first Messages request. Waiting for that request
+                        # here could deadlock a sequential client; let it retry after commissioning.
+                        if owner.port is None:
+                            self.send_response(503)
+                            self.send_header("Retry-After", "1")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
                         port = owner.count_port
                     with contextlib.closing(
                         http.client.HTTPConnection("127.0.0.1", port, timeout=180)
