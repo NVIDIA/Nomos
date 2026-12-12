@@ -4886,15 +4886,15 @@ class CouncilService:
 
         expires_at = writ_data.get("expires_at", 0)
         issued_at = writ_data.get("issued_at", 0)
-        command = writ_data.get("command", "")
         nonce = writ_data.get("nonce", "")
         target_agent_id = writ_data.get("target_agent_id", "")
-
-        if (
+        is_recipient = (
             agent_identity is not None
-            and target_agent_id
-            and agent_identity.agent_id != target_agent_id
-        ):
+            and bool(target_agent_id)
+            and agent_identity.agent_id == target_agent_id
+        )
+
+        if agent_identity is not None and target_agent_id and not is_recipient:
             return WritStatusOutput(
                 writ_id=input_data.writ_id,
                 status="error",
@@ -4921,5 +4921,5 @@ class CouncilService:
             status=status,
             expires_at=float(expires_at) if expires_at else 0.0,
             issued_at=float(issued_at) if issued_at else 0.0,
-            command=command,
+            command=writ_data.get("command", "") if is_recipient else "",
         )

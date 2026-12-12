@@ -63,6 +63,12 @@ matching issuance entries by `payload.writ_id`. For a durable history, use a
 PostgreSQL-backed Council ledger or a persistent file ledger. An in-memory
 ledger only retains these events for the life of the process.
 
+`council_check_writ_status` returns the stored shell command only to the
+authenticated account named as the Writ's recipient. In a development setup
+that permits anonymous status checks, callers can see the status and timestamps,
+and the `command` field is empty. Control access to the ledger separately
+because review entries can contain the original intent.
+
 For PostgreSQL, operators can query their Council chain directly:
 
 ```sql
