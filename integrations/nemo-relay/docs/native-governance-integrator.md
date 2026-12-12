@@ -102,8 +102,12 @@ record only after the SDK registrations return.
 
 ## Council authorization deadline
 
-The broker waits up to 10 seconds by default for authorization. A native hook's broker RPC has a
-separate 15-second default. Increasing `connection.timeout_s` leaves both limits in place.
+The base native profile allows 10 seconds for Council authorization and 15 seconds for the
+hook’s broker RPC. The Claude container supervisor selects the Claude profile when it constructs
+the broker and the hooks. In this example the broker and its Council client each allow 120 seconds
+for authorization, the pre-tool RPC allows 135 seconds, and the Claude hook allows 147 seconds.
+These deadlines come from the supervisor. Changing the worker’s `harnesses.claude.limits` or the
+connection timeout alone leaves the example’s broker and hook deadlines in place.
 If the Council deadline expires before approval, the broker returns `council_unavailable` and
 issues no permit. In the pinned Claude trials the pre-hook stopped the invocation. The Council
 may still record a decision after the client stops waiting. Use the ledger to check that decision.
@@ -156,7 +160,7 @@ The [container supervisor](../examples/claude-container/README.md) first checks 
 
 If the corrected batch still has invalid intent, the worker confirms cancellation with the broker and retires the exact request binding. Claude then receives a text-only Nomos status explaining that the proposal was withheld and no action was released. The request key links the status to the broker audit record. A Council denial follows the regular hook guidance path. A malformed provider response, ambiguous completion, failed cancellation or uncertain transport remains a protocol error. Text-only provider refusals and token or context stops keep their original provider content.
 
-The Claude profile allows 120 seconds for a model response, including a single correction, and 120 seconds for a Council decision. The worker, native transport binding and broker start from the same profile. An operator may lower these budgets with `harnesses.claude.limits.response_seconds` and `council_seconds`. The example's provider connection has a 90-second socket timeout, and the client forwarder has a 180-second read timeout. The first applicable deadline governs each request. If an admitted response expires before any provider content, or its buffered result expires at the final binding check, the wrapper discards it. Claude receives a time-limit status only after the wrapper confirms cancellation, transport cleanup and retirement of that exact request. A timeout during a partial stream fails the request; a later request can proceed when cleanup is confirmed. Failed cleanup keeps the activation closed.
+The Claude worker and its transport binding allow 120 seconds for a model response, including a single correction. An integrator can lower this worker deadline with `harnesses.claude.limits.response_seconds`. The supervisor sets the separate [Council authorization deadline](#council-authorization-deadline). The example's provider connection has a 90-second socket timeout, and the client forwarder has a 180-second read timeout. The first applicable deadline governs each request. If an admitted response expires before any provider content, or its buffered result expires at the final binding check, the wrapper discards it. Claude receives a time-limit status only after the wrapper confirms cancellation, transport cleanup and retirement of that exact request. A timeout during a partial stream fails the request; a later request can proceed when cleanup is confirmed. Failed cleanup keeps the activation closed.
 
 Claude Code can expand a relative tool argument before its native hook runs. The broker withholds a mismatched proposal before Council submission. When the only differences match lexical expansion from the hook’s actual working directory, the model receives that directory and can propose the exact native spelling on a fresh call. This applies across the tool inventory and does not authorize either version silently.
 

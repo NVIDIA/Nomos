@@ -2905,6 +2905,17 @@ async def test_waiter_cancellation_does_not_erase_or_repeat_the_owner_ack(interr
     assert marker() is None and not relay._cancelled
 
 
+async def assert_first_client_frame_refused(context, execution, request, model):
+    client = context.hooks["native-intent-stream-h2"][0]("test", request, execution, model)
+    try:
+        # A later error after a leaked prefix would also break a list comprehension.
+        # The client's very first read must itself raise the native refusal.
+        with pytest.raises(NativeError):
+            await asyncio.wait_for(anext(client), 1)
+    finally:
+        await asyncio.wait_for(client.aclose(), 1)
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("terminal", ["acknowledged", "broker_refused", "retirement_lost"])
 async def test_observed_claude_expiry_at_real_terminal_join_preserves_only_a_confirmed_route(
@@ -2959,7 +2970,25 @@ async def test_observed_claude_expiry_at_real_terminal_join_preserves_only_a_con
     codec = ExecutionCodec()
     execution_context = SimpleNamespace(request_codec=codec, response_codec=codec)
 
-    async def turn(expire):
+    class Provider(Proposals):
+        def call(self, request):
+            nonlocal now
+            if not self.requests:
+                # H2 entered on time but the H1 resolver admission expires while
+                # the first otherwise-valid tool proposal is being generated.
+                now += limits.response_seconds
+            return super().call(request)
+
+    # A single provider assigns distinct message and call identities across turns.
+    provider = Provider(
+        stream,
+        [
+            {"command": "pwd", "nomos": {**intent(), "turn": "nt_" + f"{turn_number:032x}"}}
+            for turn_number in (1, 2)
+        ],
+    )
+
+    async def turn():
         request = {
             "headers": {},
             "content": {
@@ -2979,34 +3008,44 @@ async def test_observed_claude_expiry_at_real_terminal_join_preserves_only_a_con
             LLMRequest(request["headers"], request["content"]),
         )
 
-        class Provider(Proposals):
-            def call(self, request):
-                nonlocal now
-                if expire:
-                    # H2 entered on time but H1's resolver admission expires while
-                    # the model is preparing its otherwise-valid governed proposal.
-                    now += limits.response_seconds
-                return super().call(request)
-
-        call = {"command": "pwd", "nomos": {**intent(), "turn": "nt_" + f"{real_broker.opens:032x}"}}
-        return await invoke(
-            context,
-            execution_context,
-            {"headers": encoded.headers, "content": encoded.content},
-            Provider(stream, [call]),
-        )
+        request = {"headers": encoded.headers, "content": encoded.content}
+        if stream and terminal != "acknowledged":
+            return await assert_first_client_frame_refused(context, execution_context, request, provider)
+        return await invoke(context, execution_context, request, provider)
 
     if terminal == "acknowledged":
-        reply = json.dumps(await turn(True))
+        reply = json.dumps(await turn())
         assert "reached the time limit" in reply and "tool_use" not in reply and not relay._closed
-        fresh = json.dumps(await turn(False))
+        fresh = json.dumps(await turn())
         assert "tool_use" in fresh and "nomos" not in fresh
+        assert '"toolu_2"' in fresh and '"toolu_1"' not in fresh
     else:
-        with pytest.raises(NativeError):
-            await turn(True)
+        if stream:
+            await turn()  # The first H2 read must fail, without any output prefix.
+        else:
+            with pytest.raises(NativeError):
+                await turn()
         assert relay._closed
         with pytest.raises(NativeError):
-            await turn(False)
+            await turn()  # H1 refuses the next turn before provider dispatch.
+
+    captures = [
+        capture
+        for method, payload in real_broker.calls
+        if method == "intent.capture_batch"
+        for capture in payload["captures"]
+    ]
+    count = 2 if terminal == "acknowledged" else 1
+    assert [capture["native_call_alias"] for capture in captures] == [
+        f"toolu_{n}" for n in range(1, count + 1)
+    ]
+    assert [capture["key"]["provider_call_id"] for capture in captures] == [
+        capture["native_call_alias"] for capture in captures
+    ]
+    assert [capture["key"]["provider_response_id"] for capture in captures] == [
+        f"msg_{n}" for n in range(1, count + 1)
+    ]
+    assert len({capture["key"]["request"]["request_id"] for capture in captures}) == count
     assert len([entry for method, entry in real_broker.calls if method == "request.cancel"]) == 1
 
 
@@ -3048,7 +3087,8 @@ async def test_observed_claude_generation_timeout_before_response_confirms_no_re
     assert all(m != "intent.capture_batch" for m, _ in broker.calls)
 
 
-@pytest.mark.parametrize("partial, close_fails", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("close_fails", [False, True])
 async def test_timed_out_claude_stream_does_not_poison_followup_after_confirmed_close(partial, close_fails):
     context, broker, execution, request = await registered(
         CLAUDE_PROFILE, observed=True, limits=NativeLimits(response_seconds=0.05)
@@ -3079,9 +3119,8 @@ async def test_timed_out_claude_stream_does_not_poison_followup_after_confirmed_
             self.closed = True
 
     provider = SlowProvider()
-    if partial:
-        with pytest.raises(NativeError):
-            await asyncio.wait_for(invoke(context, execution, request, provider), 1)
+    if partial or close_fails:
+        await assert_first_client_frame_refused(context, execution, request, provider)
     else:
         out = await asyncio.wait_for(invoke(context, execution, request, provider), 1)
         assert "reached the time limit" in json.dumps(out) and "tool_use" not in json.dumps(out)
