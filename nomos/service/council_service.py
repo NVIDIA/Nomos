@@ -1177,7 +1177,7 @@ class CouncilService:
         return self._intent_with_attestation(intent, vector), vector
 
     async def _run_system_one_screening(
-        self, intent: Intent, *, policy_only: bool = False, skip_overloaded_shadow: bool = False
+        self, intent: Intent, *, policy_only: bool = False
     ) -> tuple[Intent, AttestationVector | None, ScreeningResult]:
         """Screen an operation, selecting only effective deny rules on replay.
 
@@ -1189,7 +1189,7 @@ class CouncilService:
         config = self._settings.system_one.screening
         vector = None
         selected = selected_screening_rules(config, policy_only=policy_only)
-        if selected and not skip_overloaded_shadow:
+        if selected:
             if policy_only:
                 try:
                     if self._system_one_client is not None:
@@ -1204,11 +1204,7 @@ class CouncilService:
                     )
             else:
                 intent, vector = await self._run_pre_council_filter(intent)
-        result = (
-            ScreeningResult(decision="error", mode="shadow", error="model_overloaded")
-            if skip_overloaded_shadow
-            else evaluate_screening(vector, config, policy_only=policy_only)
-        )
+        result = evaluate_screening(vector, config, policy_only=policy_only)
         metadata = dict(intent.metadata)
         metadata["attestation"] = {
             **metadata.get("attestation", {}),
@@ -2477,9 +2473,8 @@ class CouncilService:
     ) -> None:
         """Publish timing telemetry, optionally sampling model-overload latency.
 
-        Policy inspections set ``include_in_model_latency=False``, including
-        replay screening. Their timings remain visible without affecting
-        admission for ordinary Council review.
+        Policy inspections and screening-only outcomes retain their timing
+        records without changing admission for Council voting.
         """
         if not intent_id:
             return
@@ -2570,28 +2565,19 @@ class CouncilService:
             entry["status"] = status
         return entry
 
-    def _overload_rejection(
-        self, *, current_queue_only: bool = False
-    ) -> tuple[str, list[str]] | None:
+    def _overload_rejection(self) -> tuple[str, list[str]] | None:
         """Shed new council work when projected INTENT response time is past the threshold.
 
         Ordinary requests use the measured intent latency average, which
         already includes queueing. Before a sample is available or for
         fallback routes, the estimate uses per-call latency and queue depth.
-
-        Policy replay checks only current queue pressure. Its independent
-        screening must recover once queues drain, even if the ordinary intent
-        average has no fresh samples yet.
         """
         routes = getattr(self, "_limiter_routes", ())
         checks = []
         if routes:
             for route in routes:
                 if len(route) > 1:
-                    if all(
-                        limiter.overloaded and (not current_queue_only or limiter.waiting > 0)
-                        for limiter in route
-                    ):
+                    if all(limiter.overloaded for limiter in route):
                         checks.append((route[0], True))
                 else:
                     checks.append((route[0], False))
@@ -2599,9 +2585,9 @@ class CouncilService:
             checks = [(limiter, False) for limiter in self._limiters]
         for limiter, fallback_route in checks:
             threshold = limiter.overload_latency_threshold
-            if threshold <= 0 or (current_queue_only and limiter.waiting == 0):
+            if threshold <= 0:
                 continue
-            intent_ewma = None if current_queue_only else self._intent_latency_ewma_s
+            intent_ewma = self._intent_latency_ewma_s
             if intent_ewma is not None and not fallback_route:
                 # The measured average already reflects whatever queueing its
                 # samples experienced (and most queued calls are PARALLEL
@@ -2615,7 +2601,7 @@ class CouncilService:
                 # single-call projection, which only trips on a pathological
                 # queue (one call alone projecting past the threshold).
                 projected = limiter.projected_response_seconds()
-                basis = "current endpoint queue" if current_queue_only else "per-call cold start"
+                basis = "per-call cold start"
             if projected < threshold:
                 continue
             logger.warning(
@@ -2889,9 +2875,11 @@ class CouncilService:
             and opa_decision.decision == "requires_human_approval"
             and opa_decision.evaluation_state == "evaluated"
         )
-        shadow_opa_ask = opa_asks and screening_config.enabled and screening_config.mode == "shadow"
+        screened_opa_ask = opa_asks and screening_config.enabled
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
+            stage_start = time.perf_counter()
             intent, _, screening = await self._run_system_one_screening(intent)
+            _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
             if screening.enforced_decision != "continue":
                 reason = await self._record_screening_outcome(
                     intent,
@@ -2907,6 +2895,7 @@ class CouncilService:
                     outcome=screening.enforced_decision,
                     stages=stages,
                     actors=actors,
+                    include_in_model_latency=False,
                 )
                 return ProposeIntentOutput(
                     opa_evaluation=intent._opa_evaluation,
@@ -2935,7 +2924,7 @@ class CouncilService:
                 outcome="denied",
                 stages=stages,
                 actors=actors,
-                include_in_model_latency=not shadow_opa_ask,
+                include_in_model_latency=not screened_opa_ask,
             )
             return ProposeIntentOutput(
                 opa_evaluation=intent._opa_evaluation,
@@ -3851,8 +3840,8 @@ class CouncilService:
                 error_code="untrusted_runtime_context",
             )
 
-        # Ordinary authorization retains its early admission check. Inspection
-        # decides whether it needs model capacity only after OPA has answered.
+        # Policy inspection never uses voting backends. If OPA permits screening,
+        # System One uses its own HTTP pool and request deadline.
         overload = None if input_data.policy_only else self._overload_rejection()
         if overload is not None:
             error, guidance = overload
@@ -4012,53 +4001,13 @@ class CouncilService:
             and opa_decision.decision == "requires_human_approval"
             and opa_decision.evaluation_state == "evaluated"
         )
-        shadow_opa_ask = opa_asks and screening_config.enabled and screening_config.mode == "shadow"
+        screened_opa_ask = opa_asks and screening_config.enabled
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
-            replay_overload = (
-                self._overload_rejection(current_queue_only=True)
-                if input_data.policy_only
-                and selected_screening_rules(screening_config, policy_only=True)
-                else None
-            )
-            if replay_overload is not None and screening_config.mode == "enforce":
-                error, guidance = replay_overload
-                await self._record_consolidated_review(
-                    intent,
-                    stages=stages,
-                    request_type="policy_only",
-                    final_state="policy_error",
-                    decision="error",
-                    opa_decision=opa_decision,
-                    denial_reason=error,
-                )
-                _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
-                self._publish_latency(
-                    tool=tool,
-                    intent_id=intent.intent_id,
-                    outcome="error",
-                    stages=stages,
-                    actors=actors,
-                    include_in_model_latency=False,
-                )
-                return AuthorizeOutput(
-                    opa_evaluation=intent._opa_evaluation,
-                    api_version=input_data.api_version,
-                    council_id=effective_council_id,
-                    status="error",
-                    decision_id=intent.intent_id,
-                    error=error,
-                    guidance=guidance,
-                    retryable=True,
-                )
-            skip_overloaded_shadow = replay_overload is not None
             stage_start = time.perf_counter()
             intent, attestation_vector, screening = await self._run_system_one_screening(
-                intent,
-                policy_only=input_data.policy_only,
-                skip_overloaded_shadow=skip_overloaded_shadow,
+                intent, policy_only=input_data.policy_only
             )
-            if not skip_overloaded_shadow:
-                _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
+            _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
             if screening.enforced_decision != "continue":
                 reason = await self._record_screening_outcome(
                     intent,
@@ -4074,7 +4023,7 @@ class CouncilService:
                     outcome=screening.enforced_decision,
                     stages=stages,
                     actors=actors,
-                    include_in_model_latency=not input_data.policy_only,
+                    include_in_model_latency=False,
                 )
                 return AuthorizeOutput(
                     opa_evaluation=intent._opa_evaluation,
@@ -4124,7 +4073,7 @@ class CouncilService:
                 outcome=outcome,
                 stages=stages,
                 actors=actors,
-                include_in_model_latency=not (input_data.policy_only or shadow_opa_ask),
+                include_in_model_latency=not (input_data.policy_only or screened_opa_ask),
             )
             return AuthorizeOutput(
                 opa_evaluation=intent._opa_evaluation,

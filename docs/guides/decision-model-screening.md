@@ -229,22 +229,20 @@ application's configured authorization path. The
 describes signed and host-owned replay. OPA can still report its
 existing `requires_human_approval` rule on inspection; an integration that has
 verified approval for the exact operation treats that requirement as satisfied,
-not as a request to create another card. A current denial or screening error
-still stops replay.
+not as a request to create another card. A current denial or a screening error
+in enforce mode still stops replay.
 
-Policy-only inspection always checks OPA first. A hard OPA denial returns
-immediately, even during model overload. When OPA allows the operation or asks
-for a person and there are effective-deny questions, shadow mode skips those
-questions under overload and returns the OPA result. The ledger records
-`error: model_overloaded` with `enforced_decision: continue`. Enforce mode
-returns a retryable overload error in that same case, because it needs the
-model's answers before replay can proceed.
+Policy-only inspection checks OPA first and returns a hard OPA denial
+immediately. If OPA allows the operation or asks for a person, a replay with
+hard-denial questions uses System One's own HTTP connection pool and request
+deadline. The Council voting queue does not gate that request. An unavailable
+System One endpoint stops replay in enforce mode. In shadow mode, the service
+records the screening failure and returns the OPA result.
 
-Replay uses current endpoint queue pressure for this check. It can resume once
-the queue drains, even if the ordinary Council latency average is still high.
-Inspection publishes timing telemetry, including any model call, separately
-from that average. A shadow model call after OPA asks for a person also stays
-out of the ordinary average.
+Policy inspections and requests that end after screening still publish timing
+telemetry. Their durations stay out of the latency average used to admit
+Council voting, so a slow screening-only result cannot stall subsequent voting
+requests.
 
 ## Decide what the provider may receive
 

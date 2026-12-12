@@ -20,6 +20,7 @@ from nomos.config.settings import CouncilSettings, OPAConfig, SystemOneConfig
 from nomos.level_0.types import Attestation, AttestationVector, Intent
 from nomos.llm.limiter import EndpointLimiter
 from nomos.opa import OPAPolicyDecision
+from nomos.service import council_service
 from nomos.service.council_service import CouncilService
 from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 from nomos.system_one.client import (
@@ -307,7 +308,7 @@ async def test_approved_replay_only_requests_effective_denial_questions(
         ("requires_human_approval", "requires_human_approval"),
     ],
 )
-async def test_replay_model_overload_applies_only_with_denial_questions(
+async def test_replay_screening_ignores_voting_queue_pressure(
     tmp_path, monkeypatch, mode, deny_rules, opa_verdict, expected
 ):
     rules = RULES if deny_rules else {ASK: RULES[ASK]}
@@ -318,55 +319,34 @@ async def test_replay_model_overload_applies_only_with_denial_questions(
         opa=OPAPolicyDecision(allow=opa_verdict == "allow", decision=opa_verdict),
     )
     _no_council(monkeypatch, service)
-    limiter = EndpointLimiter(max_concurrent=1, overload_latency_threshold=1)
-    limiter.waiting = 1
-    service._limiters.append(limiter)
+    voting_limiter = EndpointLimiter(max_concurrent=1, overload_latency_threshold=1)
+    voting_limiter.waiting = 1
+    service._limiters.append(voting_limiter)
     assert service._overload_rejection() is not None
     telemetry = []
     monkeypatch.setattr(service._telemetry, "publish_later", telemetry.append)
+    expect_screening = deny_rules and opa_verdict != "deny"
     try:
         result = await service.authorize(_request(policy_only=True))
+        assert result.status == expected
         assert result.writ is None
-        assert client.calls == []
+        assert client.calls == ([{DENY}] if expect_screening else [])
         assert len(service._opa_client.calls) == 1
         assert service._intent_latency_ewma_s is None
-        assert len(telemetry) == 1
-        if mode == "enforce" and deny_rules and opa_verdict != "deny":
-            assert result.status == "error"
-            assert result.retryable is True
-            assert "council_overloaded" in result.error
-            assert result.opa_evaluation.decision == opa_verdict
-        else:
-            assert result.status == expected
-            if mode == "shadow" and deny_rules and opa_verdict != "deny":
-                assert "system_one" not in telemetry[0]["stages"]
-                entry = service.council.ledger.get_review_by_intent(result.decision_id)
-                audit = entry.payload["attestation"]["screening"]
-                assert audit["decision"] == "error"
-                assert audit["enforced_decision"] == "continue"
-                assert audit["error"] == "model_overloaded"
-                assert set(audit["selected_rules"]) == {DENY}
+        (event,) = telemetry
+        if expect_screening:
+            assert "system_one" in event["stages"]
     finally:
         await service.aclose()
 
 
 @pytest.mark.asyncio
-async def test_enforced_replay_recovers_when_queue_drains_with_stale_council_latency(
-    tmp_path, monkeypatch
-):
+async def test_replay_screening_ignores_stale_council_latency(tmp_path, monkeypatch):
     service, client = _service(tmp_path, scores={DENY: 0.1})
     _no_council(monkeypatch, service)
-    limiter = EndpointLimiter(max_concurrent=1, overload_latency_threshold=5)
-    service._limiters.append(limiter)
+    service._limiters.append(EndpointLimiter(max_concurrent=1, overload_latency_threshold=5))
     service._intent_latency_ewma_s = 10.0
-    limiter.waiting = 1
     try:
-        busy = await service.authorize(_request(policy_only=True))
-        assert busy.status == "error"
-        assert busy.retryable is True
-        assert client.calls == []
-
-        limiter.waiting = 0
         assert service._overload_rejection() is not None
         replay = await service.authorize(_request(policy_only=True))
         assert replay.status == "policy_allowed"
@@ -379,24 +359,41 @@ async def test_enforced_replay_recovers_when_queue_drains_with_stale_council_lat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["authorize", "propose"])
-async def test_shadow_screening_after_opa_ask_does_not_sample_council_latency(
-    tmp_path, monkeypatch, api
+@pytest.mark.parametrize(
+    ("mode", "deny_score", "expected"),
+    [
+        ("shadow", 0.95, "requires_human_approval"),
+        ("enforce", 0.1, "requires_human_approval"),
+        ("enforce", 0.95, "denied"),
+    ],
+)
+async def test_slow_screening_only_outcome_keeps_voting_available(
+    tmp_path, monkeypatch, api, mode, deny_score, expected
 ):
     service, client = _service(
         tmp_path,
-        mode="shadow",
-        scores={DENY: 0.95},
+        mode=mode,
+        scores={DENY: deny_score, ASK: 0.1},
         opa=OPAPolicyDecision(allow=False, decision="requires_human_approval"),
     )
     _no_council(monkeypatch, service)
     telemetry = []
     monkeypatch.setattr(service._telemetry, "publish_later", telemetry.append)
     service._intent_latency_ewma_s = 0.1
+    service._limiters.append(EndpointLimiter(max_concurrent=1, overload_latency_threshold=5))
+    log_latency = council_service._log_latency
+
+    def report_slow_screening(tool, stage, start, *, intent_id=""):
+        if stage in {"system_one", "total"}:
+            return 40_000.0
+        return log_latency(tool, stage, start, intent_id=intent_id)
+
+    monkeypatch.setattr(council_service, "_log_latency", report_slow_screening)
     try:
         request = _request()
         if api == "authorize":
             result = await service.authorize(request)
-            assert result.status == "requires_human_approval"
+            assert result.status == expected
             assert result.writ is None
         else:
             result = await service.propose_intent(
@@ -406,8 +403,22 @@ async def test_shadow_screening_after_opa_ask_does_not_sample_council_latency(
         assert result.opa_evaluation.decision == "requires_human_approval"
         assert client.calls == [None]
         (event,) = telemetry
-        assert "total" in event["stages"]
+        assert event["stages"]["system_one"] == 40_000.0
+        assert event["stages"]["total"] == 40_000.0
         assert service._intent_latency_ewma_s == 0.1
+
+        async def no_fast_path(*args, **kwargs):
+            return FastPathResult(False, False), FastPathResult(False, False)
+
+        async def reached_council(intent):
+            raise CouncilReachedError
+
+        monkeypatch.setattr(service, "_evaluate_fast_path", no_fast_path)
+        monkeypatch.setattr(service, "_run_code_review", reached_council)
+        service._opa_client.decision = OPAPolicyDecision(allow=True)
+        client.scores[DENY] = 0.1
+        with pytest.raises(CouncilReachedError):
+            await service.authorize(_request())
     finally:
         await service.aclose()
 
@@ -468,14 +479,30 @@ async def test_replay_without_deny_rules_does_not_call_model(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_replay_model_error_stops_execution(tmp_path, monkeypatch):
-    service, client = _service(tmp_path, error=SystemOneEvaluationError("Unavailable"))
+@pytest.mark.parametrize(("mode", "expected"), [("shadow", "policy_allowed"), ("enforce", "error")])
+async def test_replay_screening_uses_system_one_availability(tmp_path, monkeypatch, mode, expected):
+    service, _ = _service(tmp_path, mode=mode)
+    client = _client(mode=mode)
+    requests = []
+
+    def rate_limited(request):
+        requests.append(request)
+        return httpx.Response(429, json={"error": "Fixture provider is busy"})
+
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(rate_limited))
+    service._system_one_client = client
     _no_council(monkeypatch, service)
     try:
         result = await service.authorize(_request(policy_only=True))
-        assert result.status == "error"
+        assert result.status == expected
         assert result.writ is None
-        assert client.calls == [{DENY}]
+        (request,) = requests
+        assert request.url.host == "backend.example"
+        assert service._intent_latency_ewma_s is None
+        entry = service.council.ledger.get_review_by_intent(result.decision_id)
+        audit = entry.payload["attestation"]["screening"]
+        assert audit["decision"] == "error"
+        assert set(audit["selected_rules"]) == {DENY}
     finally:
         await service.aclose()
 
