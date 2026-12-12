@@ -28,14 +28,17 @@ class ClaimStore:
     """Deterministic store double; backend durability is tested separately."""
 
     def __init__(self):
-        self.claims = set()
+        self.claims = {}
         self.writs = {}
 
     async def claim_host_approval(self, key, intent_id):
         if key in self.claims:
             return False
-        self.claims.add(key)
+        self.claims[key] = intent_id
         return True
+
+    async def get_host_approval_intent_id(self, key):
+        return self.claims.get(key)
 
     async def store_writ(self, key, value):
         self.writs[key] = value
@@ -532,15 +535,69 @@ async def test_lost_link_acknowledgment_withholds_writ_and_records_uncertainty(
         raise TimeoutError("private storage error")
 
     monkeypatch.setattr(svc._durable_store, "store_intent", link_then_timeout)
-    result = await svc.authorize(request())
-    assert result.status == "error"
-    assert result.writ is None
-    outcome = svc.council.ledger.query_by_intent(result.decision_id)[-1].payload
+    approval_request = request()
+    await svc.authorize(approval_request)  # The caller loses this response.
+    retry = await svc.authorize(approval_request)
+    assert retry.status == "error"
+    assert retry.error_code == "host_approval_already_consumed"
+    assert retry.writ is None
+    assert not retry.writ_id
+    assert list(svc._durable_store.claims.values()) == [retry.decision_id]
+    assert len(svc._durable_store.writs) == 1
+    outcome = svc.council.ledger.query_by_intent(retry.decision_id)[-1].payload
     assert outcome["outcome"] == "failed"
-    assert outcome["writ_id"] == linked[result.decision_id]
+    assert outcome["writ_id"] == linked[retry.decision_id]
     assert outcome["writ_storage"] == "acknowledged"
     assert outcome["intent_link"] == "uncertain"
-    assert (await svc.authorize(request())).status == "error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["council", "operation"])
+async def test_duplicate_approval_does_not_reveal_an_out_of_scope_intent(
+    tmp_path, monkeypatch, scope
+):
+    svc = service(tmp_path, monkeypatch)
+    approval_request = request()
+    original = await svc.authorize(approval_request)
+    assert original.status == "approved", original.error
+    if scope == "council":
+        # Exercise the service's scope check even if a lookup can see the old ledger.
+        monkeypatch.setattr(svc._settings, "council_id", "other-council")
+        duplicate = approval_request.model_copy(update={"council_id": "other-council"})
+    else:
+        call = approval_request.tool_call.model_copy(
+            update={"arguments": {"command": "rm other.txt"}}
+        )
+        approval = approval_request.host_approval.model_copy(
+            update={"operation": call.to_operation()}
+        )
+        duplicate = approval_request.model_copy(
+            update={"tool_call": call, "host_approval": approval}
+        )
+
+    retry = await svc.authorize(duplicate)
+    assert retry.error_code == "host_approval_already_consumed"
+    assert retry.decision_id == ""
+    assert retry.writ is None
+    assert list(svc._durable_store.claims.values()) == [original.decision_id]
+    assert len(svc._durable_store.writs) == 1
+
+
+@pytest.mark.asyncio
+async def test_duplicate_approval_without_an_audit_record_withholds_reference(
+    tmp_path, monkeypatch
+):
+    svc = service(tmp_path, monkeypatch)
+    approval_request = request()
+    original = await svc.authorize(approval_request)
+    assert original.status == "approved", original.error
+    monkeypatch.setattr(svc.council.ledger, "get_review_by_intent", lambda _: None)
+
+    retry = await svc.authorize(approval_request)
+    assert retry.error_code == "host_approval_already_consumed"
+    assert retry.decision_id == ""
+    assert retry.writ is None
+    assert len(svc._durable_store.writs) == 1
 
 
 @pytest.mark.asyncio

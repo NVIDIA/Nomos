@@ -139,6 +139,10 @@ class DurableStore(Protocol):
         """
         ...
 
+    async def get_host_approval_intent_id(self, approval_key: str) -> str | None:
+        """Find the original intent for a consumed approval key."""
+        ...
+
     # ── writs / outcomes / intents ────────────────────────────────────
     async def store_writ(self, writ_id: str, writ_data: dict[str, Any]) -> None: ...
 

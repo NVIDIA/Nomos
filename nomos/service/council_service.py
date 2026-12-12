@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 
 import anyio
+from pydantic import ValidationError
 
 from nomos.auth.authenticator import AgentAuthenticator, AgentIdentity
 from nomos.auth.permissions import PermissionScope, categorize_intent
@@ -42,7 +43,7 @@ from nomos.level_0.types import (
     CouncilMember,
     Intent,
 )
-from nomos.level_0.types.host_approval import HostApprovalAuthorization
+from nomos.level_0.types.host_approval import HostApprovalAttestation, HostApprovalAuthorization
 from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_0.types.writ import VoteSummary
 from nomos.level_1.ledger import (
@@ -3657,6 +3658,50 @@ class CouncilService:
             intents=intents,
         )
 
+    async def _recover_host_approval_decision_id(
+        self,
+        store: DurableStore,
+        approval_key: str,
+        approval: HostApprovalAttestation,
+        agent_id: str,
+    ) -> str:
+        """Resolve an audit reference only for the original Council, account, and operation."""
+        try:
+            intent_id = await store.get_host_approval_intent_id(approval_key)
+            if intent_id is None:
+                return ""
+            record = await asyncio.get_running_loop().run_in_executor(
+                self._ledger_executor, self._intact_review_record, intent_id
+            )
+        except Exception as exc:
+            # A failed lookup cannot weaken the claim or expose backend details.
+            logger.warning("Host approval audit lookup failed: %s", type(exc).__name__)
+            return ""
+
+        if record is None:
+            return ""
+        payload = record.payload
+        if (
+            payload.get("request_type") != "host_approved"
+            or payload.get("council_id") != self.council_id
+            or payload.get("agent_id") != agent_id
+        ):
+            return ""
+        try:
+            original = HostApprovalAuthorization.model_validate(
+                payload["intent"]["metadata"]["authorization_basis"]
+            )
+        except (KeyError, TypeError, ValidationError):
+            return ""
+        if (
+            original.authenticated_agent_id != agent_id
+            or original.source != approval.source
+            or original.approval_id != approval.approval_id
+            or original.operation != approval.operation
+        ):
+            return ""
+        return intent_id
+
     async def _authorize_host_approved(self, input_data: AuthorizeInput) -> AuthorizeOutput:
         """Issue signed authority from a separately permissioned worker assertion.
 
@@ -3783,44 +3828,55 @@ class CouncilService:
             signer = self._active_signer()
             if store is None or signer is None:
                 raise ValueError("host approval requires durable consumption and a Council signer")
-            if not await store.claim_host_approval(
-                approval.consumption_key(current.agent_id), intent.intent_id
-            ):
-                raise ValueError("host approval already consumed; reconcile the previous grant")
-            # Record why authority is granted, with zero fabricated Council votes.
-            await self._record_consolidated_review(
-                intent,
-                request_type="host_approved",
-                final_state="approved",
-                decision="approve",
-                force_record=True,
-            )
-            factory = WritFactory(
-                signer=signer,
-                council_id=self.council_id,
-                store=store,
-                sign_async=self._writ_signing.sign,
-                audit_issuance=self._record_writ_issuance,
-                require_issuance_audit=True,
-            )
-            writ = await factory.mint_writ(
-                intent=intent,
-                target_agent_id=current.agent_id,
-                threshold_used="host_human_approval",
-                member_votes=[],
-                chairman_risk_level="critical",
-                authorization_basis=basis,
-                still_approved=lambda: time.time() < basis.expires_at,
-            )
-            result = AuthorizeOutput(
-                api_version=request.api_version,
-                council_id=self.council_id,
-                status="approved",
-                writ=WritFactory.serialize_writ(writ),
-                writ_id=writ.writ_id,
-                decision_id=intent.intent_id,
-                opa_evaluation=inspection.opa_evaluation,
-            )
+            approval_key = approval.consumption_key(current.agent_id)
+            if await store.claim_host_approval(approval_key, intent.intent_id):
+                # Record why authority is granted, with zero fabricated Council votes.
+                await self._record_consolidated_review(
+                    intent,
+                    request_type="host_approved",
+                    final_state="approved",
+                    decision="approve",
+                    force_record=True,
+                )
+                factory = WritFactory(
+                    signer=signer,
+                    council_id=self.council_id,
+                    store=store,
+                    sign_async=self._writ_signing.sign,
+                    audit_issuance=self._record_writ_issuance,
+                    require_issuance_audit=True,
+                )
+                writ = await factory.mint_writ(
+                    intent=intent,
+                    target_agent_id=current.agent_id,
+                    threshold_used="host_human_approval",
+                    member_votes=[],
+                    chairman_risk_level="critical",
+                    authorization_basis=basis,
+                    still_approved=lambda: time.time() < basis.expires_at,
+                )
+                result = AuthorizeOutput(
+                    api_version=request.api_version,
+                    council_id=self.council_id,
+                    status="approved",
+                    writ=WritFactory.serialize_writ(writ),
+                    writ_id=writ.writ_id,
+                    decision_id=intent.intent_id,
+                    opa_evaluation=inspection.opa_evaluation,
+                )
+            else:
+                original_id = await self._recover_host_approval_decision_id(
+                    store, approval_key, approval, current.agent_id
+                )
+                result = AuthorizeOutput(
+                    api_version=request.api_version,
+                    council_id=self.council_id,
+                    status="error",
+                    decision_id=original_id,
+                    error="Host approval already consumed. Reconcile the original attempt.",
+                    error_code="host_approval_already_consumed",
+                    opa_evaluation=inspection.opa_evaluation,
+                )
         except asyncio.CancelledError:
             raise
         except HostApprovalDurabilityError as error:

@@ -529,6 +529,10 @@ class RedisStore:
             "require PostgreSQL with storage.host_approval_claims=enabled"
         )
 
+    async def get_host_approval_intent_id(self, approval_key: str) -> str | None:
+        """Refuse claim lookup because host-approved issuance requires PostgreSQL."""
+        raise HostApprovalDurabilityError("Redis does not store durable host approval claims")
+
     async def store_intent(self, intent_id: str, intent_data: dict[str, Any]) -> None:
         """Store intent request and decision, and add to agent's LIFO queue."""
         key = self._key("intents", intent_id)

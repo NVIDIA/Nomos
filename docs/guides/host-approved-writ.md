@@ -512,6 +512,30 @@ unless the start and completion entries and both storage writes are acknowledged
 while the grant is still valid. A start without a result leaves the outcome
 unknown. See [Writ issuance audit](writ-issuance-audit.md) for a query and examples.
 
+### Recover the audit reference after a lost response
+
+Suppose the first request consumed the approval and stored a signed Writ, but
+the caller never received the response. An authenticated retry with the same
+current approval can return the original decision ID for audit lookup:
+
+```json
+{
+  "status": "error",
+  "error_code": "host_approval_already_consumed",
+  "decision_id": "intent-123",
+  "writ": null,
+  "writ_id": ""
+}
+```
+
+Look up `intent-123` as the original review and issuance records' `intent_id`.
+The duplicate response does not report whether signing or storage succeeded.
+Check the audit events for that outcome. Council returns the reference only if
+the committed review matches the authenticated account, Council, approval and
+tool operation. If the original review is unavailable or the scope cannot be
+verified, `decision_id` is empty. The original claim remains consumed in either
+case, and the retry cannot mint or retrieve a Writ.
+
 ## Why a separate host signature or JWT is not required here
 
 This is **delegated authorization**, not independent certification of a human approval.

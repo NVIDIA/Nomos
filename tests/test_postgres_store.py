@@ -236,7 +236,52 @@ async def test_host_approval_consumption_has_one_concurrent_winner(store):
     assert results.count(True) == 1
     assert results.count(False) == 11
     assert await store.claim_host_approval("opaque-approval-key", "fresh-assertion") is False
+    assert await store.get_host_approval_intent_id("opaque-approval-key") == (
+        f"intent-{results.index(True)}"
+    )
+    assert await store.get_host_approval_intent_id("unclaimed-approval") is None
     assert await store.claim_host_approval("different-approval", "intent-other") is True
+
+
+@pytest.mark.parametrize("store", [BACKENDS[0]], indirect=True)
+@pytest.mark.asyncio
+async def test_host_approval_retry_recovers_original_audit_after_lost_response(
+    store, tmp_path, monkeypatch
+):
+    from nomos.level_1.ledger import LedgerEntryType
+    from tests.test_host_approved_writ import request, service
+
+    council = service(tmp_path, monkeypatch, store=store)
+    approval_request = request()
+    store_intent = store.store_intent
+
+    async def commit_link_then_lose_ack(intent_id, record):
+        await store_intent(intent_id, record)
+        raise TimeoutError("simulated lost intent-link acknowledgment")
+
+    monkeypatch.setattr(store, "store_intent", commit_link_then_lose_ack)
+    try:
+        await council.authorize(approval_request)  # The caller loses this response.
+        retry = await council.authorize(approval_request)
+        assert retry.error_code == "host_approval_already_consumed"
+        assert retry.writ is None
+        assert not retry.writ_id
+        attempts = [
+            entry.payload
+            for entry in council.council.ledger.query_by_intent(retry.decision_id)
+            if entry.entry_type == LedgerEntryType.WRIT_ISSUANCE_RECORDED
+        ]
+        assert [attempt["outcome"] for attempt in attempts] == ["started", "failed"]
+        assert attempts[-1]["writ_storage"] == "acknowledged"
+        assert attempts[-1]["intent_link"] == "uncertain"
+        assert await store.get_writ(attempts[-1]["writ_id"]) is not None
+        async with store.pool.connection() as conn:
+            claims = await conn.execute("SELECT intent_id FROM host_approval_claims")
+            assert await claims.fetchall() == [(retry.decision_id,)]
+            writs = await conn.execute("SELECT writ_id FROM writs")
+            assert await writs.fetchall() == [(attempts[-1]["writ_id"],)]
+    finally:
+        await council.aclose()
 
 
 @pytest.mark.parametrize("store", [BACKENDS[0]], indirect=True)

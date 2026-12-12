@@ -596,6 +596,16 @@ class PostgresStore:
             # Leaving transaction() acknowledges COMMIT before exposing success.
         return claimed
 
+    async def get_host_approval_intent_id(self, approval_key: str) -> str | None:
+        """Read the intent ID that won the approval claim."""
+        async with self.pool.connection() as conn:
+            cursor = await conn.execute(
+                "SELECT intent_id FROM host_approval_claims WHERE approval_key = %s",
+                (approval_key,),
+            )
+            row = await cursor.fetchone()
+        return str(row[0]) if row is not None else None
+
     async def store_intent(self, intent_id: str, intent_data: dict[str, Any]) -> None:
         from psycopg.types.json import Json
 
