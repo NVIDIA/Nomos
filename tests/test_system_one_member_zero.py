@@ -851,10 +851,13 @@ class TestServiceFastPath:
     async def test_authorize_records_mint_attempt_separately_from_review(
         self, tmp_path, monkeypatch, fast_path
     ):
-        service, _ = _service(tmp_path, monkeypatch, vector=_vector(), fast_path=fast_path)
+        service, reviewed = _service(tmp_path, monkeypatch, vector=_vector(), fast_path=fast_path)
         result = await service.authorize(_request())
 
         assert result.status == "approved", result.error
+        assert bool(reviewed) is not fast_path
+        writ = WritFactory.deserialize_writ(result.writ)
+        assert (writ.threshold_used == "fast_path") is fast_path
         ledger = service.council.ledger
         tracked = [
             entry
