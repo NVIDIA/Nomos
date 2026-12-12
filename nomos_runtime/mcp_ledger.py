@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from nomos_runtime.mcp_http import extract_jsonrpc_result
+
 READ_TIMEOUT_SECONDS = 15
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 PROTOCOL_VERSION = "2025-03-26"
@@ -32,26 +34,11 @@ def ledger_mcp_endpoint(origin: str) -> str:
 
 
 def _rpc_result(data: bytes, content_type: str, request_id: int) -> dict:
-    """Read one bounded JSON-RPC response, including the council's SSE framing."""
-    if content_type.split(";", 1)[0] == "text/event-stream":
-        messages = []
-        event_data = []
-        for line in [*data.decode("utf-8").splitlines(), ""]:
-            if line.startswith("data:"):
-                event_data.append(line[5:].removeprefix(" "))
-            elif not line and event_data:
-                messages.append(json.loads("\n".join(event_data)))
-                event_data = []
-    else:
-        messages = [json.loads(data)]
-    for message in messages:
-        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-            raise ValueError("invalid MCP response")
-        if type(message.get("id")) is int and message["id"] == request_id:
-            if "error" in message or not isinstance(message.get("result"), dict):
-                raise ValueError("unsuccessful MCP response")
-            return message["result"]
-    raise ValueError("missing MCP response")
+    """Decode native JSON or SSE without exposing upstream error details."""
+    try:
+        return extract_jsonrpc_result(data, content_type, request_id=request_id)
+    except ValueError:
+        raise ValueError("invalid Council ledger RPC response") from None
 
 
 async def read_ledger_tool(
@@ -85,7 +72,7 @@ async def read_ledger_tool(
             timeout=timeout_seconds,
         ) as response:
             response.raise_for_status()
-            # Nomos's StatelessMCPWorker is required for requests to reach any replica.
+            # Stateless Council requests may reach a different replica on each call.
             if response.headers.get("mcp-session-id"):
                 raise ValueError("stateful MCP council is unsupported")
             data = bytearray()
@@ -95,7 +82,7 @@ async def read_ledger_tool(
                     raise ValueError("council response exceeds 8 MiB limit")
             if "id" not in body:
                 return {}
-            return _rpc_result(data, response.headers.get("content-type", ""), body["id"])
+            return _rpc_result(bytes(data), response.headers.get("content-type", ""), body["id"])
 
     async with asyncio.timeout(timeout_seconds):
         initialized = await rpc(

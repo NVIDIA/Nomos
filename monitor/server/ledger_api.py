@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import weakref
 from typing import Any
 
 import httpx
@@ -30,9 +31,72 @@ from monitor.server.ledger import (
     _entry_from_raw,
     _entry_matches,
 )
+from nomos_runtime.mcp_http import call_mcp_tool_http, extract_mcp_result_payload
 from nomos_runtime.mcp_ledger import ledger_mcp_endpoint, read_ledger_tool
 
 logger = logging.getLogger(__name__)
+
+_MCP_REQUEST_TIMEOUT = 10.0
+_MCP_FALLBACK_URLS: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
+
+
+def _is_mcp_fallback(client: Any, base_url: str) -> bool:
+    try:
+        urls = _MCP_FALLBACK_URLS.get(client)
+    except TypeError:
+        return False
+    return bool(urls and base_url in urls)
+
+
+def _remember_mcp_fallback(client: Any, base_url: str) -> None:
+    try:
+        urls = _MCP_FALLBACK_URLS.get(client)
+        if urls is None:
+            urls = set()
+            _MCP_FALLBACK_URLS[client] = urls
+        urls.add(base_url)
+    except TypeError:
+        return
+
+
+def _decode_debug_tool_response(tool: str, response: httpx.Response) -> dict[str, Any]:
+    body = response.json()
+    if isinstance(body, str):
+        body = json.loads(body)
+    if not isinstance(body, dict):
+        raise ValueError(f"unexpected {tool} response shape")
+    result = body.get("result", body)
+    if isinstance(result, str):
+        result = json.loads(result)
+    if not isinstance(result, dict):
+        raise ValueError(f"unexpected {tool} response shape")
+    return result
+
+
+async def _call_mcp_tool(
+    client: httpx.AsyncClient,
+    mcp_url: str,
+    tool: str,
+    payload: dict[str, Any],
+    auth_headers: dict[str, str],
+) -> dict[str, Any]:
+    """Invoke a council tool over Streamable HTTP MCP JSON-RPC."""
+    rpc_result = await call_mcp_tool_http(
+        client,
+        mcp_url,
+        tool,
+        payload,
+        headers=auth_headers,
+        client_name="nomos-monitor-ledger",
+        client_version="1",
+        timeout=_MCP_REQUEST_TIMEOUT,
+    )
+    if rpc_result.get("isError"):
+        raise ValueError(f"{tool} returned MCP error")
+    decoded = extract_mcp_result_payload(rpc_result)
+    if decoded is None:
+        raise ValueError(f"unexpected {tool} response shape")
+    return decoded
 
 
 async def _call_tool(
@@ -44,7 +108,7 @@ async def _call_tool(
     council_token: str = "",
     bridge_token: str | None = None,
 ) -> dict[str, Any]:
-    """Read via private Council MCP or the read-only HTTP bridge."""
+    """Read via private Council MCP or the configured bridge transport."""
     if council_token:
         return await read_ledger_tool(
             client,
@@ -54,24 +118,27 @@ async def _call_tool(
             ledger_read_token=council_token,
             client_name="nomos-monitor",
         )
-    url = f"{api_url.rstrip('/')}/debug/tools/call/{tool}"
-    # A read-only MCP bridge can provide this HTTP contract when the NAT
-    # frontend exposes tools only over MCP. Never reuse management credentials.
+    base_url = api_url.rstrip("/")
+    # A read-only MCP bridge can provide the /debug HTTP contract while
+    # service-mode councils expose /mcp directly. Never reuse management credentials.
     token = os.environ.get("MONITOR_LEDGER_API_TOKEN", "") if bridge_token is None else bridge_token
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    auth_headers = {"Authorization": f"Bearer {token}"} if token else {}
+    protocol = os.environ.get("MONITOR_LEDGER_API_PROTOCOL", "").strip().lower()
+
+    if base_url.endswith("/mcp"):
+        return await _call_mcp_tool(client, base_url, tool, payload, auth_headers)
+    if protocol == "mcp" or _is_mcp_fallback(client, base_url):
+        return await _call_mcp_tool(client, f"{base_url}/mcp", tool, payload, auth_headers)
+
+    url = f"{base_url}/debug/tools/call/{tool}"
     response = await client.post(
-        url, json=payload, headers=headers, timeout=10.0, follow_redirects=False
+        url, json=payload, headers=auth_headers, timeout=10.0, follow_redirects=False
     )
+    if response.status_code == 404:
+        _remember_mcp_fallback(client, base_url)
+        return await _call_mcp_tool(client, f"{base_url}/mcp", tool, payload, auth_headers)
     response.raise_for_status()
-    body = response.json()
-    if isinstance(body, str):
-        body = json.loads(body)
-    result = body.get("result", body)
-    if isinstance(result, str):
-        result = json.loads(result)
-    if not isinstance(result, dict):
-        raise ValueError(f"unexpected {tool} response shape")
-    return result
+    return _decode_debug_tool_response(tool, response)
 
 
 def _views_from_page(raw_entries: list[dict[str, Any]], chain_id: str) -> list[LedgerEntryView]:

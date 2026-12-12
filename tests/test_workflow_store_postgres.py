@@ -248,7 +248,7 @@ async def test_runtime_shutdown_completes_while_the_table_stays_locked(pool):
     """Shutdown waits for the read worker, so a blocked read has to give up."""
     import asyncio
 
-    from nomos.nat.workflow_runtime import WorkflowRuntime
+    from nomos.service.workflow_runtime import WorkflowRuntime
     from nomos.store.workflow_store import PostgresWorkflowStore, WorkflowStoreError
 
     store = PostgresWorkflowStore(

@@ -4,7 +4,7 @@
 """Redis-stream stats reader for the monitor.
 
 Post-gateway the monitor is no longer inline on /mcp, so the council is the sole
-stats producer (XADD to a capped stream — see nomos/nat/telemetry_sink.py). This
+stats producer (XADD to a capped stream — see nomos/service/telemetry.py). This
 reader rebuilds the metrics Snapshot from that stream on each request by replaying
 the windowed entries into a FRESH MetricsRegistry. Being stateless per request, N
 monitor replicas all render an identical view from the shared stream.

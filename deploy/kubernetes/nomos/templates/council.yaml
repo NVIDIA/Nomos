@@ -109,7 +109,7 @@ spec:
           securityContext:
             {{- toYaml .Values.council.securityContext | nindent 12 }}
           {{- if .Values.mtls.enabled }}
-          command: ["nat", "mcp", "serve", "--config_file", "configs/council_nat_workflow.yaml", "--host", "127.0.0.1"]
+          command: ["python", "-m", "nomos.mcp_server", "--host", "127.0.0.1"]
           {{- end }}
           env:
             - name: PYTHONDONTWRITEBYTECODE

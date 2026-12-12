@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Authenticated, read-only bridge to Nomos's internal stateless MCP council.
 
-NAT exposes tool discovery under /debug, but tool calls use /mcp. The bridge
-terminates its own reader credential and uses a dedicated Council ledger
+The bridge authenticates its caller and uses a dedicated Council ledger
 read credential upstream. It needs neither an agent token nor
 database access. Ledger signature and chain verification remain in the observer.
 """

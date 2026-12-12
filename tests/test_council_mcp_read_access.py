@@ -11,22 +11,16 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
-
-pytest.importorskip("nat", reason="nvidia-nat not installed")
+from mcp import types
+from mcp.server.lowlevel import Server
 
 from nomos.auth.authenticator import AgentIdentity
 from nomos.config.settings import CouncilSettings, OPAConfig, load_council_catalog
 from nomos.level_0.types import Intent
 from nomos.level_4.council.workflow import IntentWorkflow, WorkflowState
-from nomos.nat import plugin
-from nomos.nat.functions import (
-    CouncilService,
-    IntentStatusInput,
-    LedgerEntryInput,
-    LedgerPageInput,
-    PendingApprovalsInput,
-)
-from nomos.nat.registry import CouncilRegistry
+from nomos.mcp_server import tools as mcp_tools
+from nomos.service.council_service import CouncilService
+from nomos.service.registry import CouncilRegistry
 from tests.test_council_registry import _write_catalog
 
 COUNCIL_ID = "council-a"
@@ -65,9 +59,22 @@ async def registered_reads(tmp_path, monkeypatch):
     registry = CouncilRegistry(load_council_catalog(catalog_path))
     lookup = AsyncMock(return_value=service)
     monkeypatch.setattr(registry, "get", lookup)
-    monkeypatch.setattr(plugin, "_get_registry", AsyncMock(return_value=registry))
+    monkeypatch.setattr(mcp_tools, "get_registry", AsyncMock(return_value=registry))
+    server = Server("council-read-test")
+    mcp_tools.register_server_handlers(server, config_file=catalog_path)
+
+    async def call(name: str, arguments: dict[str, Any]) -> str:
+        handler = server.request_handlers[types.CallToolRequest]
+        response = await handler(
+            types.CallToolRequest(
+                params=types.CallToolRequestParams(name=name, arguments=arguments)
+            )
+        )
+        assert not response.root.isError, response.root.content
+        return response.root.content[0].text
+
     try:
-        yield service, lookup
+        yield service, lookup, call
     finally:
         await registry.aclose()
         await service.aclose()
@@ -93,27 +100,19 @@ def _pending(agent_id):
 async def test_registered_scoped_reads_require_authentication_and_membership(
     registered_reads, token, operation
 ):
-    service, _ = registered_reads
+    service, _, call = registered_reads
     owned = _pending(READER)
     service.council._workflows[owned.intent_id] = owned
     if operation == "status":
-        tool, config, model = (
-            plugin.council_check_status,
-            plugin.CheckStatusConfig,
-            IntentStatusInput,
-        )
+        tool = "council_check_status"
         request_fields: dict[str, Any] = {"intent_id": owned.intent_id}
     else:
-        tool = plugin.council_pending_approvals
-        config, model = plugin.PendingApprovalsConfig, PendingApprovalsInput
+        tool = "council_pending_approvals"
         request_fields = {}
     if token is not None:
         request_fields["auth_token"] = token
 
-    async with tool(config(), None) as call:
-        result = json.loads(
-            await call(model.model_validate({"council_id": COUNCIL_ID, **request_fields}))
-        )
+    result = json.loads(await call(tool, {"council_id": COUNCIL_ID, **request_fields}))
 
     assert result["error"], f"{operation} accepted credential {token!r}"
     if operation == "status":
@@ -126,27 +125,27 @@ async def test_registered_scoped_reads_require_authentication_and_membership(
 async def test_registered_status_uses_authenticated_owner_and_hides_foreign_existence(
     registered_reads,
 ):
-    service, _ = registered_reads
+    service, _, call = registered_reads
     own, foreign = _pending(READER), _pending(OTHER_OWNER)
     service.council._workflows.update({own.intent_id: own, foreign.intent_id: foreign})
     absent_id = "intent-does-not-exist"
 
-    async with plugin.council_check_status(plugin.CheckStatusConfig(), None) as call:
-
-        async def lookup(intent_id):
-            query = IntentStatusInput.model_validate(
+    async def lookup(intent_id):
+        return json.loads(
+            await call(
+                "council_check_status",
                 {
                     "council_id": COUNCIL_ID,
                     "auth_token": AGENT_TOKEN,
                     "agent_id": OTHER_OWNER,
                     "intent_id": intent_id,
-                }
+                },
             )
-            return json.loads(await call(query))
+        )
 
-        owned = await lookup(own.intent_id)
-        hidden = await lookup(foreign.intent_id)
-        absent = await lookup(absent_id)
+    owned = await lookup(own.intent_id)
+    hidden = await lookup(foreign.intent_id)
+    absent = await lookup(absent_id)
 
     assert owned["found"] is True and owned["intent_id"] == own.intent_id
     assert hidden.pop("intent_id") == foreign.intent_id
@@ -156,28 +155,25 @@ async def test_registered_status_uses_authenticated_owner_and_hides_foreign_exis
 
 @pytest.mark.asyncio
 async def test_petition_only_owner_can_poll_existing_intent_after_enrollment(registered_reads):
-    service, _ = registered_reads
+    service, _, call = registered_reads
     intent = _pending(OTHER_OWNER)
     service.council._workflows[intent.intent_id] = intent
     owner, error = await service._resolve_request_agent(OTHER_OWNER, OUTSIDER_TOKEN)
     assert owner is not None and error is None
-    query = IntentStatusInput(
-        council_id=COUNCIL_ID, intent_id=intent.intent_id, auth_token=OUTSIDER_TOKEN
-    )
+    query = {"council_id": COUNCIL_ID, "intent_id": intent.intent_id, "auth_token": OUTSIDER_TOKEN}
 
-    async with plugin.council_check_status(plugin.CheckStatusConfig(), None) as call:
-        before = json.loads(await call(query))
-        assert not before["found"] and before["error"]
-        owner.councils.add(COUNCIL_ID)
-        after = json.loads(await call(query))
-        assert after["found"] and after["intent_id"] == intent.intent_id
+    before = json.loads(await call("council_check_status", query))
+    assert not before["found"] and before["error"]
+    owner.councils.add(COUNCIL_ID)
+    after = json.loads(await call("council_check_status", query))
+    assert after["found"] and after["intent_id"] == intent.intent_id
 
 
 @pytest.mark.asyncio
 async def test_registered_pending_filters_durable_before_limit_and_scopes_local_merge(
     registered_reads,
 ):
-    service, _ = registered_reads
+    service, _, call = registered_reads
     foreign_rows = [_pending(OTHER_OWNER) for _ in range(4)]
     remote_owned, local_owned, local_foreign = (
         _pending(READER),
@@ -202,12 +198,10 @@ async def test_registered_pending_filters_durable_before_limit_and_scopes_local_
 
     service._workflow_store = SimpleNamespace(list_workflows_by_state=list_workflows)
     service._workflow_runtime.read = read
-    async with plugin.council_pending_approvals(plugin.PendingApprovalsConfig(), None) as call:
-        response = await call(
-            PendingApprovalsInput.model_validate(
-                {"council_id": COUNCIL_ID, "auth_token": AGENT_TOKEN, "agent_id": OTHER_OWNER}
-            )
-        )
+    response = await call(
+        "council_pending_approvals",
+        {"council_id": COUNCIL_ID, "auth_token": AGENT_TOKEN, "agent_id": OTHER_OWNER},
+    )
 
     assert json.loads(response)["count"] == 2, response
     assert remote_owned.intent_id in response
@@ -235,28 +229,16 @@ def test_postgres_pending_query_applies_owner_filter_before_limit():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "factory,config,model,method,fields",
+    "tool,method,fields",
     [
-        (
-            plugin.council_ledger_page,
-            plugin.LedgerPageConfig,
-            LedgerPageInput,
-            "get_ledger_page",
-            {"limit": 1},
-        ),
-        (
-            plugin.council_ledger_get,
-            plugin.LedgerEntryConfig,
-            LedgerEntryInput,
-            "get_ledger_entry",
-            {"sequence": 0},
-        ),
+        ("council_ledger_page", "get_ledger_page", {"limit": 1}),
+        ("council_ledger_get", "get_ledger_entry", {"sequence": 0}),
     ],
 )
 async def test_registered_ledger_requires_exact_dedicated_token_before_lookup(
-    registered_reads, monkeypatch, factory, config, model, method, fields
+    registered_reads, monkeypatch, tool, method, fields
 ):
-    service, lookup = registered_reads
+    service, lookup, call = registered_reads
     monkeypatch.setenv("COUNCIL_MCP_PROXY_TOKEN", GATEWAY_TOKEN)
     monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", MANAGEMENT_TOKEN)
     monkeypatch.delenv("COUNCIL_LEDGER_READ_TOKEN", raising=False)
@@ -265,21 +247,20 @@ async def test_registered_ledger_requires_exact_dedicated_token_before_lookup(
     monkeypatch.setattr(service, method, read)
 
     request = {"council_id": COUNCIL_ID, **fields}
-    async with factory(config(), None) as call:
-        denied = await call(model.model_validate({**request, "ledger_read_token": LEDGER_TOKEN}))
-        assert json.loads(denied)["error"], "an unconfigured reader accepted a token"
-        lookup.assert_not_awaited()
-        read.assert_not_called()
+    denied = await call(tool, {**request, "ledger_read_token": LEDGER_TOKEN})
+    assert json.loads(denied)["error"], "an unconfigured reader accepted a token"
+    lookup.assert_not_awaited()
+    read.assert_not_called()
 
-        monkeypatch.setenv("COUNCIL_LEDGER_READ_TOKEN", LEDGER_TOKEN)
-        for token in (None, GATEWAY_TOKEN, AGENT_TOKEN, MANAGEMENT_TOKEN, LEDGER_TOKEN + " "):
-            credential = {} if token is None else {"ledger_read_token": token}
-            denied = await call(model.model_validate({**request, **credential}))
-            assert json.loads(denied)["error"], f"{method} accepted alternate token {token!r}"
-        lookup.assert_not_awaited()
-        read.assert_not_called()
+    monkeypatch.setenv("COUNCIL_LEDGER_READ_TOKEN", LEDGER_TOKEN)
+    for token in (None, GATEWAY_TOKEN, AGENT_TOKEN, MANAGEMENT_TOKEN, LEDGER_TOKEN + " "):
+        credential = {} if token is None else {"ledger_read_token": token}
+        denied = await call(tool, {**request, **credential})
+        assert json.loads(denied)["error"], f"{method} accepted alternate token {token!r}"
+    lookup.assert_not_awaited()
+    read.assert_not_called()
 
-        result = await call(model.model_validate({**request, "ledger_read_token": LEDGER_TOKEN}))
-        assert result == original
-        lookup.assert_awaited_once()
-        read.assert_called_once()
+    result = await call(tool, {**request, "ledger_read_token": LEDGER_TOKEN})
+    assert result == original
+    lookup.assert_awaited_once()
+    read.assert_called_once()

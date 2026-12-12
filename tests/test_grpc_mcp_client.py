@@ -5,7 +5,11 @@ import json
 
 import pytest
 
-from nomos.grpc.mcp_client import MCPResponseError, parse_mcp_tool_result
+from nomos.grpc.mcp_client import (
+    MCPResponseError,
+    StreamableHttpMCPClient,
+    parse_mcp_tool_result,
+)
 
 
 class _TextContent:
@@ -59,3 +63,10 @@ def test_parse_mcp_tool_result_rejects_non_object_payloads(payload):
 def test_parse_mcp_tool_result_rejects_unexpected_shapes(result):
     with pytest.raises(MCPResponseError):
         parse_mcp_tool_result(result)
+
+
+@pytest.mark.asyncio
+async def test_streamable_http_mcp_client_aclose_noop_when_unused():
+    client = StreamableHttpMCPClient("http://localhost:9901/mcp")
+    await client.aclose()
+    assert client._http_client is None
