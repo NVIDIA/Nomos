@@ -214,6 +214,17 @@ def test_cli_accepts_runtime_attestation_permission(command):
     )
 
 
+@pytest.mark.parametrize("command", ["create", "set-permissions"])
+def test_cli_accepts_explicit_host_approval_permission(command):
+    args = agent_accounts.build_parser().parse_args(
+        [command, "worker", "--permission", "tool:write", "--permission", "host_approval:attest"]
+    )
+    assert agent_accounts.resolve_permissions(args.role, args.permission) == (
+        "host_approval:attest",
+        "tool:write",
+    )
+
+
 def test_permissions_can_be_required_for_update_commands():
     with pytest.raises(agent_accounts.AccountCliError, match="provide --role"):
         agent_accounts.resolve_permissions(None, [], default_role=None)
