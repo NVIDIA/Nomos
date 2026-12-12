@@ -112,6 +112,13 @@ spec:
               value: api
             - name: MONITOR_LEDGER_API_URL
               value: {{ printf "%s://%s-council:%v" (ternary "https" "http" .Values.mtls.enabled) (include "nomos.fullname" .) .Values.council.service.port | quote }}
+            {{- if .Values.ledgerAccess.existingSecret }}
+            - name: MONITOR_COUNCIL_LEDGER_READ_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.ledgerAccess.existingSecret | quote }}
+                  key: {{ required "ledgerAccess.secretKey is required" .Values.ledgerAccess.secretKey | quote }}
+            {{- end }}
             {{- end }}
           ports:
             - name: http

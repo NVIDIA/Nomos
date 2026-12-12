@@ -14,9 +14,10 @@ import json
 import os
 import sys
 
+import httpx
 from council_test_helpers import proxy_headers
 from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 
 MCP_URL = os.environ.get("NOMOS_MCP_URL", "http://localhost:9901/mcp")
 AGENT_ID = os.environ.get("NOMOS_AGENT_ID", "dev-agent")
@@ -86,7 +87,15 @@ async def main() -> int:
     print(
         f"endpoint={MCP_URL} agent={AGENT_ID} council={COUNCIL_ID} token={'set' if AUTH_TOKEN else 'MISSING'}"
     )
-    async with streamablehttp_client(MCP_URL, headers=proxy_headers(MCP_URL)) as (r, w, _):
+    # Tool arguments carry credentials, so redirects must never repeat a tool request.
+    async with (
+        httpx.AsyncClient(
+            headers=proxy_headers(MCP_URL),
+            timeout=httpx.Timeout(30.0, read=300.0),
+            follow_redirects=False,
+        ) as client,
+        streamable_http_client(MCP_URL, http_client=client) as (r, w, _),
+    ):
         async with ClientSession(r, w) as session:
             await session.initialize()
 
@@ -107,7 +116,13 @@ async def main() -> int:
 
             print("reading ledger via council_ledger_page ...")
             page = await session.call_tool(
-                "council_ledger_page", _auth({"cursor": None, "limit": 25})
+                "council_ledger_page",
+                {
+                    "council_id": COUNCIL_ID,
+                    "cursor": None,
+                    "limit": 25,
+                    "ledger_read_token": os.environ.get("COUNCIL_LEDGER_READ_TOKEN", ""),
+                },
             )
             parsed = _parse(page)
             entries = parsed.get("entries") or []

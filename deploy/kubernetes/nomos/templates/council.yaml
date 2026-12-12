@@ -211,6 +211,13 @@ spec:
             - name: COUNCIL_MANAGEMENT_TOKEN
               valueFrom:
                 {{- include "nomos.secretKeyRef" (dict "root" . "component" "council" "key" .Values.secrets.keys.councilManagementToken) | nindent 16 }}
+            {{- if .Values.ledgerAccess.existingSecret }}
+            - name: COUNCIL_LEDGER_READ_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.ledgerAccess.existingSecret | quote }}
+                  key: {{ required "ledgerAccess.secretKey is required" .Values.ledgerAccess.secretKey | quote }}
+            {{- end }}
             {{- if $pvcMode }}
             - name: COUNCIL_PUBLIC_KEY_EXPORT_PATH
               value: /app/public-keys/council.pub

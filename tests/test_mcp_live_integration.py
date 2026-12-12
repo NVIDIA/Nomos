@@ -179,7 +179,7 @@ async def test_live_council_mints_and_indexes_low_risk_writ():
         decision = await _call(
             session,
             "council_check_status",
-            {"intent_id": response["decision_id"]},
+            {"intent_id": response["decision_id"], "auth_token": AUTH_TOKEN},
         )
         assert decision["found"] is True
         assert decision["state"] == "approved"

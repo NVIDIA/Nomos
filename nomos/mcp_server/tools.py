@@ -16,7 +16,11 @@ from mcp import types
 from mcp.server.lowlevel import Server
 from pydantic import BaseModel, ValidationError
 
-from nomos.mcp_server.security import redact_validation_error, workflow_max_concurrency
+from nomos.mcp_server.security import (
+    ledger_read_authorized,
+    redact_validation_error,
+    workflow_max_concurrency,
+)
 from nomos.service.management import CatalogManagementService
 from nomos.service.registry import CouncilRegistry, get_registry
 from nomos.service.schemas import (
@@ -152,7 +156,7 @@ async def _handle_check_status(
 ) -> str:
     assert registry is not None
     service = await registry.get(input_data.council_id)
-    result = await service.check_intent_status_async(input_data)
+    result = await service.read_intent_status(input_data)
     return result.model_dump_json()
 
 
@@ -170,7 +174,7 @@ async def _handle_pending_approvals(
             council_id=input_data.council_id,
             error=str(exc),
         ).model_dump_json()
-    result = await service.get_pending_approvals_async()
+    result = await service.read_pending_approvals(input_data)
     return result.model_dump_json()
 
 
@@ -198,6 +202,10 @@ async def _handle_ledger_page(
     spec: ToolSpec,
     registry: CouncilRegistry | None,
 ) -> str:
+    if not ledger_read_authorized(input_data.ledger_read_token.get_secret_value()):
+        return LedgerPageOutput(
+            error="Council ledger read authentication required"
+        ).model_dump_json()
     assert registry is not None
     try:
         service = await registry.get(input_data.council_id)
@@ -216,6 +224,10 @@ async def _handle_ledger_get(
     spec: ToolSpec,
     registry: CouncilRegistry | None,
 ) -> str:
+    if not ledger_read_authorized(input_data.ledger_read_token.get_secret_value()):
+        return LedgerEntryOutput(
+            error="Council ledger read authentication required"
+        ).model_dump_json()
     assert registry is not None
     try:
         service = await registry.get(input_data.council_id)
@@ -283,13 +295,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="council_check_status",
-        description="Check the current status of a previously submitted intent.",
+        description="Check an intent owned by the authenticated Council member.",
         input_model=IntentStatusInput,
         handler=_handle_check_status,
     ),
     ToolSpec(
         name="council_pending_approvals",
-        description="List all intents currently awaiting council approval.",
+        description="List pending intents owned by the authenticated Council member.",
         input_model=PendingApprovalsInput,
         handler=_handle_pending_approvals,
     ),
@@ -301,13 +313,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="council_ledger_page",
-        description="Read a page of signed ledger entries (newest first) for audit/monitoring.",
+        description="Read signed ledger entries, newest first, with a dedicated reader credential.",
         input_model=LedgerPageInput,
         handler=_handle_ledger_page,
     ),
     ToolSpec(
         name="council_ledger_get",
-        description="Read one signed ledger entry by sequence number.",
+        description="Read one signed ledger entry by sequence with a dedicated reader credential.",
         input_model=LedgerEntryInput,
         handler=_handle_ledger_get,
     ),

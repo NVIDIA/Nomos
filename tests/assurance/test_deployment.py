@@ -118,6 +118,10 @@ def test_helm_ethos_mounts_reviewed_documents_and_approved_egress() -> None:
         (["--set", "assurance.enabled=true"], "assurance.councilId is required"),
         (["--set", "assurance.ethos.enabled=true"], "requires assurance.enabled"),
         (
+            ["-f", str(EXAMPLE), "--set", "ledgerAccess.existingSecret="],
+            "ledgerAccess.existingSecret is required",
+        ),
+        (
             ["-f", str(EXAMPLE), "--set", "assurance.existingSecret="],
             "assurance.existingSecret is required",
         ),

@@ -41,18 +41,36 @@ async with streamablehttp_client(
 | `council_propose_intent` | Submit intent for evaluation (without minting writ) | `auth_token`, `agent_id`, `command`, `description`, `target_resource`, `justification` |
 | `council_v1_authorize` / `council_v1_propose_intent` | Explicit v1 aliases | Same as `council_authorize` / `council_propose_intent` |
 | `council_v2_authorize` / `council_v2_propose_intent` | Explicit multi-council tools | Same as above, with required `council_id` |
-| `council_check_status` | Check intent/workflow status | `intent_id`, optional `council_id` (pass the council the intent was submitted to; the default council is assumed otherwise) |
+| `council_check_status` | Check an intent owned by the authenticated agent | `intent_id`, `auth_token`, optional `council_id` (pass the council the intent was submitted to; the default council is assumed otherwise) |
 | `council_get_public_key` | Get council's Ed25519 public key | optional `council_id` |
 | `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, `auth_token`, optional `council_id` |
-| `council_pending_approvals` | List intents awaiting approval | optional `council_id` |
-| `council_ledger_page` | Page through signed ledger entries, newest first | `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
-| `council_ledger_get` | Get one signed ledger entry by sequence | `council_id`, `sequence` |
+| `council_pending_approvals` | List the authenticated agent’s intents awaiting approval | `auth_token`, optional `council_id` |
+| `council_ledger_page` | Page through original signed ledger entries, newest first | `ledger_read_token`, `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
+| `council_ledger_get` | Get one original signed ledger entry by sequence | `ledger_read_token`, `council_id`, `sequence` |
 | `council_list_councils` | List configured dynamic council profiles | optional `management_token` |
 | `council_show_council` | Describe one council profile | `council_id`, optional `management_token` |
 | `council_create_council` | Create a generated profile from a server-side template | `management_token`, `council_id`, optional `template` (default `strict-production`), `enabled` (default `false`) |
 | `council_put_council_profile` | Create or replace a full structured profile | `management_token`, `council_id`, `profile`, optional `enabled` |
 | `council_set_council_enabled` | Enable or disable a dynamic council | `management_token`, `council_id`, `enabled` |
 | `council_validate_catalog` | Validate the catalog and referenced profiles | optional `management_token` |
+
+Intent status, Writ status and pending approvals require a valid agent token and
+membership in the selected Council. `require_council_membership: false` allows
+nonmembers to submit petitions. A nonmember can therefore submit an intent
+successfully and still receive an authentication error when polling its status.
+If an agent needs to poll, an operator can grant it membership before submission
+or while its intent is pending:
+
+```sh
+python scripts/agent_accounts.py grant-council "$AGENT_ID" "$COUNCIL_ID"
+```
+
+Once enrolled, the agent can poll its existing intent using the same token.
+Status for another agent's intent or Writ is returned as missing. The shared MCP proxy bearer
+only controls access to the transport. Raw ledger reads require the separate
+operator-provisioned `COUNCIL_LEDGER_READ_TOKEN`. Send it as `ledger_read_token`
+over an authorized ledger reader connection. That credential can read the raw
+ledger of any Council served by the deployment.
 
 Shell authorization accepts optional `target_host`, `target_environment`,
 `target_cluster`, `target_namespace`, `target_container`, and

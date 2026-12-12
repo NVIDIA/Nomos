@@ -3947,7 +3947,9 @@ def test_compose_up_catalog_readable_with_restrictive_umask(
     assert catalog.stat().st_gid == os.getgid()
     council_id = "custom" if existing_dynamic_config else "council-prod"
     assert catalog.read_text() == f"default_council_id: {council_id}\n"
-    assert f"COUNCIL_CONFIG_GID={os.getgid()}\n" in paths["env"].read_text()
+    env = paths["env"].read_text()
+    assert f"COUNCIL_CONFIG_GID={os.getgid()}\n" in env
+    assert re.search(r"^COUNCIL_LEDGER_READ_TOKEN=.+$", env, re.MULTILINE)
 
 
 def test_compose_up_rejects_invalid_config_group_before_starting_services(tmp_path: Path) -> None:

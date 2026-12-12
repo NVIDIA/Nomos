@@ -8,6 +8,8 @@
 {{- $_ := required "assurance.councilId is required" $a.councilId }}
 {{- $_ := required "assurance.chainId is required" $a.chainId }}
 {{- $_ := required "assurance.existingSecret is required" $a.existingSecret }}
+{{- $ledgerSecret := required "ledgerAccess.existingSecret is required when assurance.enabled" .Values.ledgerAccess.existingSecret }}
+{{- $ledgerKey := required "ledgerAccess.secretKey is required" .Values.ledgerAccess.secretKey }}
 {{- $_ := required "assurance.trustedKeysConfigMap is required" $a.trustedKeysConfigMap }}
 {{- range $key := list "sourceToken" "dashboardUser" "dashboardPassword" "apiReadToken" }}
 {{- $_ := required (printf "assurance.secretKeys.%s is required" $key) (index $a.secretKeys $key) }}
@@ -117,6 +119,11 @@ spec:
             {{- if eq $component "assurance-reader" }}
             - name: COUNCIL_SOURCE_URL
               value: {{ printf "%s://%s-council:%v" (ternary "https" "http" $.Values.mtls.enabled) (include "nomos.fullname" $) $.Values.council.service.port | quote }}
+            - name: COUNCIL_LEDGER_READ_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ledgerSecret | quote }}
+                  key: {{ $ledgerKey | quote }}
             {{- include "nomos.mtlsClientEnv" (dict "root" $ "prefix" "COUNCIL_SOURCE") | nindent 12 }}
             {{- else }}
             - name: ASSURANCE_ENABLED

@@ -960,30 +960,45 @@ class TestCouncilServiceAuth:
         assert "shell:write" in result.missing_permissions
 
     @pytest.mark.asyncio
-    async def test_check_writ_status_requires_token_when_auth_available(self):
-        service = CouncilService(_make_settings_no_backends())
-        service._authenticator = StubAuthenticator(None)
+    async def test_check_writ_status_requires_token_when_auth_is_optional(self):
+        settings = _make_settings_no_backends()
+        service = CouncilService(settings.model_copy(update={"require_auth": False}))
         service._redis_store = StubRedisStore()
 
         result = await service.check_writ_status(WritStatusInput(writ_id="writ-1"))
 
         assert result.status == "error"
-        assert "Authentication failed" in result.error
+        assert "authentication required" in result.error
 
     @pytest.mark.asyncio
-    async def test_check_writ_status_rejects_non_owner(self):
-        service = CouncilService(_make_settings_no_backends())
+    @pytest.mark.parametrize(
+        ("owner", "council", "expected"),
+        [
+            ("agent-2", "actual-council", "valid"),
+            ("agent-1", "actual-council", "not_found"),
+            ("agent-2", "outside-council", "not_found"),
+            ("", "actual-council", "not_found"),
+            ("agent-2", "", "not_found"),
+        ],
+    )
+    async def test_check_writ_status_matches_authenticated_owner_and_council(
+        self, owner, council, expected
+    ):
+        settings = _make_settings_no_backends()
+        service = CouncilService(settings.model_copy(update={"council_id": "actual-council"}))
         service._authenticator = StubAuthenticator(
             AgentIdentity(
                 agent_id="agent-2",
                 display_name="Agent 2",
                 permissions={"shell:read"},
+                councils={"actual-council", "outside-council"},
             )
         )
         service._redis_store = StubRedisStore(
             {
                 "writ_id": "writ-1",
-                "target_agent_id": "agent-1",
+                "council_id": council,
+                "target_agent_id": owner,
                 "expires_at": 9999999999.0,
                 "issued_at": 1.0,
                 "command": "echo hello",
@@ -994,9 +1009,13 @@ class TestCouncilServiceAuth:
         result = await service.check_writ_status(
             WritStatusInput(writ_id="writ-1", auth_token="token")
         )
-
-        assert result.status == "error"
-        assert "Not authorized" in result.error
+        assert result.status == expected
+        if expected == "not_found":
+            service._redis_store = StubRedisStore()
+            missing = await service.check_writ_status(
+                WritStatusInput(writ_id="writ-1", auth_token="token")
+            )
+            assert result == missing
 
 
 class TestCouncilServiceWithAgents:

@@ -59,7 +59,7 @@ idempotent and reuse `deploy/.env`. Add `-y` to skip all prompts (the LLM key mu
    validates these NIM backends at boot. Stored in `deploy/.env`.
 3. **Dev secrets** — auto-generates and persists every secret (redis password, account
    integrity key, dashboard/signup passwords, Postgres password, Vault dev root token, MCP
-   proxy token, …) to the gitignored `deploy/.env` (`0600`). Idempotent: existing values are
+   proxy token, and Council ledger reader token) to the gitignored `deploy/.env` (`0600`). Idempotent: existing values are
    reused. `--regenerate-secrets` rotates them.
 4. **Backends** — starts `postgres` + `vault`, then **bootstraps Vault** (transit engine,
    `nomos-council` / `nomos-executor` ed25519 keys, an `nomos-signer` AppRole) and writes the
@@ -144,3 +144,29 @@ The demo agent's token is reused once `agent_accounts.py verify-token` confirms 
 store; if it is missing or no longer verifies, the run stops with recovery choices instead of
 re-keying. `AGENT_FORCE_ROTATE=1` deliberately mints a new token (the `demo` service is
 recreated with it, since it reads the token only at startup).
+
+### Council MCP read credentials
+
+Pass the agent's `auth_token` when reading intent status, pending approvals, or
+Writ status. Scope follows the authenticated agent and the Council it belongs
+to. Keep the shared proxy bearer for transport authentication.
+
+Provision a separate `COUNCIL_LEDGER_READ_TOKEN` for raw ledger readers before
+upgrading Council and its readers. The Compose quick start generates and reuses
+it in `deploy/.env`. For direct Compose invocations, provide it in the private
+deployment environment. For Helm, set `ledgerAccess.existingSecret` and, if
+needed, `ledgerAccess.secretKey` (default `ledgerReadToken`). The service-mode
+Monitor uses `MONITOR_COUNCIL_LEDGER_READ_TOKEN` against the private Council
+origin. A Monitor using the Assurance bridge uses `MONITOR_LEDGER_API_TOKEN`
+as its bridge bearer. Configure a separate dashboard password to enable
+credentialed ledger reads in Monitor. Without the password, those ledger
+routes are unavailable and the MCP proxy still starts. An enabled Assurance
+chart requires the ledger Secret reference. The dedicated token allows raw
+ledger reads across the Councils served by that deployment.
+
+Council accepts one reader credential at a time. For upgrades or rotation,
+provision the same value in Council and its enabled readers, then restart
+them in one maintenance window. Reads can fail during the rollout while
+versions or credentials differ. If rolling back, restore Council and its
+enabled readers together. The earlier Council version did not enforce the
+separate tool-level reader gate.

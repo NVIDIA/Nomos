@@ -17,6 +17,7 @@ import pytest
 
 from demo.server.council import CouncilClient
 from monitor.server.ledger_api import (
+    LedgerAPIUnavailableError,
     _call_tool,
     get_ledger_entry_from_api,
     load_ledger_page_from_api,
@@ -511,12 +512,12 @@ async def test_ledger_api_mcp_errors_fail_closed():
         with pytest.raises(ValueError, match="MCP error"):
             await _call_tool(client, "http://council:9901/mcp", "council_ledger_page", {"limit": 1})
         page = await load_ledger_page_from_api(client, "http://council:9901/mcp", limit=10)
-        detail = await get_ledger_entry_from_api(
-            client, "http://council:9901/mcp", chain_id="c", sequence=0
-        )
+        with pytest.raises(LedgerAPIUnavailableError):
+            await get_ledger_entry_from_api(
+                client, "http://council:9901/mcp", chain_id="c", sequence=0
+            )
 
     assert page["error"] == "council ledger API unavailable"
-    assert detail is None
 
 
 # ── Client pooling tests (StreamableHttpMCPClient & CouncilClient) ───────────

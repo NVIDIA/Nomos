@@ -11,6 +11,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SecretStr,
     SerializerFunctionWrapHandler,
     field_validator,
     model_serializer,
@@ -201,6 +202,7 @@ class IntentStatusInput(BaseModel):
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council that owns the intent")
     intent_id: str = Field(..., description="ID of the intent to check")
+    auth_token: SecretStr = Field(default=SecretStr(""), description="Agent authentication token")
 
 
 class IntentStatusOutput(BaseModel):
@@ -228,6 +230,7 @@ class PendingApprovalsInput(BaseModel):
 
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council whose pending queue to inspect")
+    auth_token: SecretStr = Field(default=SecretStr(""), description="Agent authentication token")
 
 
 class LedgerPageInput(BaseModel):
@@ -240,6 +243,9 @@ class LedgerPageInput(BaseModel):
         description="Highest sequence to include (None = chain head); page descends from here",
     )
     limit: int = Field(default=50, ge=1, le=200, description="Maximum entries per page")
+    ledger_read_token: SecretStr = Field(
+        default=SecretStr(""), description="Dedicated Council ledger reader credential"
+    )
 
 
 class LedgerPageOutput(BaseModel):
@@ -264,6 +270,9 @@ class LedgerEntryInput(BaseModel):
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council whose ledger to read")
     sequence: int = Field(..., ge=0, description="Entry sequence number")
+    ledger_read_token: SecretStr = Field(
+        default=SecretStr(""), description="Dedicated Council ledger reader credential"
+    )
 
 
 class LedgerEntryOutput(BaseModel):
@@ -543,7 +552,7 @@ class WritStatusInput(BaseModel):
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council that issued the writ")
     writ_id: str = Field(..., description="Writ ID to check")
-    auth_token: str = Field(default="", description="Agent authentication token")
+    auth_token: SecretStr = Field(default=SecretStr(""), description="Agent authentication token")
 
 
 class WritStatusOutput(BaseModel):

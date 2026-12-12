@@ -178,6 +178,7 @@ services:
       - COUNCIL_DYNAMIC_PROFILE_DIR=/app/dynamic-config/councils
       - COUNCIL_DYNAMIC_LEDGER_DIR=/app/ledger
       - COUNCIL_MANAGEMENT_TOKEN=${COUNCIL_MANAGEMENT_TOKEN:-}
+      - COUNCIL_LEDGER_READ_TOKEN=${COUNCIL_LEDGER_READ_TOKEN:-}
       - COUNCIL_PUBLIC_KEY_EXPORT_PATH=/app/public-keys/council.pub
     volumes:
       - ${COUNCIL_CONFIG_FILE:-../configs/council.yaml}:/app/configs/council.yaml:ro

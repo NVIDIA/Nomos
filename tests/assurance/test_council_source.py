@@ -14,6 +14,7 @@ from assurance.council_source import create_app
 
 COUNCIL = "council-test"
 AUTH = {"Authorization": "Bearer test-reader"}
+LEDGER_READ_TOKEN = "test-upstream-ledger-reader"
 PAGE_PATH = "/debug/tools/call/council_ledger_page"
 GET_PATH = "/debug/tools/call/council_ledger_get"
 PAGE = {
@@ -66,6 +67,7 @@ async def gateway(handler):
             upstream_url="http://council:9901",
             council_id=COUNCIL,
             token="test-reader",
+            ledger_read_token=LEDGER_READ_TOKEN,
             client=upstream,
         )
         async with httpx.AsyncClient(
@@ -82,7 +84,12 @@ async def test_page_uses_real_mcp_and_binds_the_council(sse, include_council):
         arguments = json.loads(request.content)["params"]
         assert arguments == {
             "name": "council_ledger_page",
-            "arguments": {"council_id": COUNCIL, "cursor": 0, "limit": 1},
+            "arguments": {
+                "council_id": COUNCIL,
+                "cursor": 0,
+                "limit": 1,
+                "ledger_read_token": LEDGER_READ_TOKEN,
+            },
         }
         return tool_response(sse=sse)
 
@@ -113,7 +120,11 @@ async def test_entry_read_preserves_the_signed_record():
     async def respond(request):
         assert json.loads(request.content)["params"] == {
             "name": "council_ledger_get",
-            "arguments": {"council_id": COUNCIL, "sequence": 0},
+            "arguments": {
+                "council_id": COUNCIL,
+                "sequence": 0,
+                "ledger_read_token": LEDGER_READ_TOKEN,
+            },
         }
         return tool_response(payload)
 
@@ -236,7 +247,11 @@ async def test_initialization_failures_never_attempt_a_tool_call(failure):
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as upstream:
         app = create_app(
-            upstream_url="http://council", council_id=COUNCIL, token="test-reader", client=upstream
+            upstream_url="http://council",
+            council_id=COUNCIL,
+            token="test-reader",
+            ledger_read_token=LEDGER_READ_TOKEN,
+            client=upstream,
         )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app), base_url="http://bridge"
@@ -265,3 +280,14 @@ def test_configuration_cannot_add_upstream_credentials_or_arbitrary_paths(url):
 def test_empty_source_token_is_rejected():
     with pytest.raises(ValueError):
         create_app(upstream_url="http://council", council_id=COUNCIL, token="")
+
+
+@pytest.mark.parametrize("token", ["", "test-reader"])
+def test_upstream_credential_must_be_present_and_distinct(token):
+    with pytest.raises(ValueError, match="separate COUNCIL_LEDGER_READ_TOKEN"):
+        create_app(
+            upstream_url="http://council",
+            council_id=COUNCIL,
+            token="test-reader",
+            ledger_read_token=token,
+        )

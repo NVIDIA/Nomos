@@ -194,12 +194,17 @@ async def test_multiple_tool_owners_drain_callback_before_shutdown(registry):
 
 
 @pytest.mark.asyncio
-async def test_cancelled_registered_read_keeps_lease_until_thread_returns(registry):
+async def test_cancelled_registered_read_keeps_lease_until_thread_returns(registry, monkeypatch):
+    monkeypatch.setenv("COUNCIL_LEDGER_READ_TOKEN", "reader-test")
     registry.retain_owner()
     server = Server("test-council")
     mcp_tools.register_server_handlers(server, config_file="ignored")
 
-    request = _call_tool_task(server, "council_ledger_page", {"council_id": "council-a"})
+    request = _call_tool_task(
+        server,
+        "council_ledger_page",
+        {"council_id": "council-a", "ledger_read_token": "reader-test"},
+    )
     await _wait_until(lambda: bool(FakeService.instances))
     service = FakeService.instances[0]
     await _wait_until(service.read_entered.is_set)
@@ -285,13 +290,13 @@ async def test_every_registered_tool_exposes_metadata_and_dispatch_handler(tmp_p
         (
             "council_check_status",
             {"council_id": "council-a", "intent_id": "intent-test"},
-            "check_intent_status_async",
+            "read_intent_status",
             True,
         ),
         (
             "council_pending_approvals",
             {"council_id": "council-a"},
-            "get_pending_approvals_async",
+            "read_pending_approvals",
             True,
         ),
         (
@@ -302,7 +307,7 @@ async def test_every_registered_tool_exposes_metadata_and_dispatch_handler(tmp_p
         ),
         (
             "council_ledger_get",
-            {"council_id": "council-a", "sequence": 0},
+            {"council_id": "council-a", "sequence": 0, "ledger_read_token": "reader-test"},
             "get_ledger_entry",
             False,
         ),
@@ -317,6 +322,8 @@ async def test_every_registered_tool_exposes_metadata_and_dispatch_handler(tmp_p
 async def test_registered_read_status_paths_hold_request_lease(
     registry, monkeypatch, name, arguments, method, asynchronous
 ):
+    monkeypatch.setenv("COUNCIL_LEDGER_READ_TOKEN", "reader-test")
+
     def result(service, *args):
         assert registry._lease_counts[service] == 1
         return SimpleNamespace(model_dump_json=lambda: '{"leased":true}')

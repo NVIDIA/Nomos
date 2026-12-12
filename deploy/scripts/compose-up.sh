@@ -119,6 +119,7 @@ log "[3/9] Dev secrets (auto-generated, persisted to deploy/.env)"
 # Same set as kind-up.sh plus DEMO_AUTH_PASSWORD — compose runs the demo service
 # (the Kind chart does not). compose substitutes these into the stack from deploy/.env.
 for k in REDIS_PASSWORD COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_MANAGEMENT_TOKEN \
+         COUNCIL_LEDGER_READ_TOKEN \
          MONITOR_INTERNAL_TOKEN MONITOR_MCP_PROXY_TOKEN MONITOR_DASHBOARD_PASSWORD \
          NOMOS_SIGNUP_ADMIN_PASSWORD NOMOS_SIGNUP_COUNCIL_ADMIN_PASSWORD \
          DEMO_AUTH_PASSWORD POSTGRES_PASSWORD VAULT_DEV_ROOT_TOKEN; do
