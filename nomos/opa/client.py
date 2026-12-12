@@ -44,9 +44,10 @@ class OPAEvaluationError(RuntimeError):
 
 @dataclass(frozen=True)
 class OPAPolicyDecision:
-    """Normalized OPA allow/deny decision, distinct from authorization API status.
+    """Normalized OPA policy decision, distinct from authorization API status.
 
-    Legacy boolean-only policies leave the explicit ``decision`` unset.
+    Only an explicit ``decision="requires_human_approval"`` requests a human.
+    Legacy boolean-only policies leave ``decision`` unset and cannot request one.
     """
 
     allow: bool
@@ -54,7 +55,7 @@ class OPAPolicyDecision:
     guidance: list[str] = field(default_factory=list)
     decision_id: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
-    decision: Literal["allow", "deny"] | None = None
+    decision: Literal["allow", "deny", "requires_human_approval"] | None = None
     # Set by transport/service code, never inferred from policy-owned metadata.
     evaluation_state: Literal["evaluated", "undefined", "error"] = "evaluated"
 
@@ -384,7 +385,7 @@ def parse_opa_decision(payload: Mapping[str, Any]) -> OPAPolicyDecision:
         if "policy_decision" in result:
             raise OPAEvaluationError("OPA policy_decision is obsolete; use decision")
         decision = result.get("decision")
-        if decision not in ("allow", "deny"):
+        if decision not in ("allow", "deny", "requires_human_approval"):
             raise OPAEvaluationError("OPA decision is invalid")
         for key in ("allow", "allowed"):
             if key in result:
@@ -399,7 +400,11 @@ def parse_opa_decision(payload: Mapping[str, Any]) -> OPAPolicyDecision:
     if isinstance(reason, str) and reason.strip():
         reasons.append(reason.strip())
     if not allow and not reasons:
-        reasons.append("OPA policy denied the intent")
+        reasons.append(
+            "OPA policy requires human approval"
+            if decision == "requires_human_approval"
+            else "OPA policy denied the intent"
+        )
 
     guidance = _string_list(result.get("guidance"))
     metadata = result.get("metadata", {})
@@ -455,7 +460,15 @@ def build_intent_filter_input(
     if opa_config is None:
         opa_config = OPAConfig()
     material = getattr(intent, "_tool_review_material", None)
+    runtime_context = intent._trusted_runtime_context if opa_config.forward_tool_arguments else None
+    working_directory = (
+        runtime_context.runtime.working_directory
+        if runtime_context is not None and runtime_context.runtime.working_directory is not None
+        else intent.working_directory
+    )
     tool_input: dict[str, Any] = {}
+    if runtime_context is not None:
+        tool_input["runtime_context"] = runtime_context.model_dump(mode="json")
     if opa_config.forward_tool_arguments and material is not None and intent.operation is not None:
         # Use the held, validated request, never a model description or digest lookup.
         # Keep this live input out of Intent serialization and the signed operation.
@@ -517,10 +530,10 @@ def build_intent_filter_input(
             else [],
             "normalized_path_refs": normalized_path_references(
                 intent.command,
-                working_directory=intent.working_directory,
+                working_directory=working_directory,
                 target_resource=intent.target_resource,
             ),
-            "working_directory": intent.working_directory,
+            "working_directory": working_directory,
             "target_host": intent.target_host,
             "target_environment": str(intent.target_environment or ""),
             "target_cluster": intent.target_cluster,

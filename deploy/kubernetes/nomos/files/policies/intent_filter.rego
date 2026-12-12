@@ -7,7 +7,10 @@ import rego.v1
 
 default allow := false
 
-allow if count(deny) == 0
+allow if {
+	count(deny) == 0
+	count(human_review) == 0
+}
 
 decision := {
 	"nomos_result_version": 1,
@@ -22,7 +25,7 @@ decision := {
 	},
 }
 
-reasons := [reason | deny[reason]]
+reasons := array.concat([reason | deny[reason]], [reason | human_review[reason]])
 
 guidance := [item | remediation[item]]
 
@@ -240,8 +243,11 @@ remediation contains "Use a public interface for keys/secrets or narrow the targ
 	sensitive_path_match(ref, path)
 }
 
-# Explicit outcomes retain the legacy allow boolean for existing consumers.
+# Hard denial wins over any request for human review. Human approval does not
+# override a forbidden operation; policy inspection on replay evaluates again.
 policy_outcome := "deny" if count(deny) > 0
+
+else := "requires_human_approval" if count(human_review) > 0
 
 else := "allow"
 
@@ -315,6 +321,20 @@ deny contains "World-writable executable permissions are forbidden." if {
 	mode := [arg | some i, arg in command.argv; not startswith(arg, "-"); not earlier_positional(command.argv, i)]
 	count(mode) > 0
 	mode[0] in {"777", "0777"}
+}
+
+remediation contains "This operation requires human approval. Do not execute before approval." if {
+	policy_outcome == "requires_human_approval"
+}
+
+human_review contains "Deletion requires human approval." if {
+	some command in local_shell_analysis.commands
+	command.name == "rm"
+}
+
+human_review contains "User switching requires human approval." if {
+	some command in local_shell_analysis.commands
+	command.name == "su"
 }
 
 # With --reference, permissions come from a file instead of a literal mode.

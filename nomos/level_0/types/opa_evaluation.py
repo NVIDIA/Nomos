@@ -24,7 +24,7 @@ class OPAEvaluationSummary(BaseModel):
         default=None,
         description="Whether this OPA stage let review continue; not execution approval",
     )
-    decision: Literal["allow", "deny"] | None = Field(
+    decision: Literal["allow", "deny", "requires_human_approval"] | None = Field(
         default=None,
         description="Evaluated policy verdict only; absent for disabled/undefined/errors",
     )

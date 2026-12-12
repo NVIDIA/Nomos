@@ -12,7 +12,7 @@ import time
 import anyio
 import pytest
 
-from nomos.nat.functions import CouncilService
+from nomos.service.council_service import CouncilService
 
 
 @pytest.mark.asyncio
@@ -80,8 +80,7 @@ async def test_failure_of_the_work_reaches_the_cancelled_caller():
 @pytest.mark.asyncio
 async def test_a_deadline_over_a_ledger_read_ends_as_a_timeout():
     """The scope that cancelled the read must get its own cancellation back."""
-    pytest.importorskip("nat", reason="nvidia-nat not installed")
-    from nomos.nat.plugin import _read_in_thread
+    from nomos.mcp_server.tools import _read_in_thread
 
     finished = threading.Event()
 

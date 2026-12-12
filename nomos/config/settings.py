@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
 import yaml  # type: ignore[import-untyped]
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
 from nomos_runtime import BindCheck, SecretCheck, validate_deployment_preflight
 
@@ -269,13 +269,53 @@ class CouncilMemberConfig(BaseModel):
         return "\n".join(prompt_parts)
 
 
-class NATConfig(BaseModel):
-    """Configuration for NAT (NeMo Agent Toolkit) integration."""
+class MCPServerConfig(BaseModel):
+    """Configuration for the Nomos MCP server."""
 
     host: str = Field(default="localhost", description="MCP server host")
     port: int = Field(default=9901, ge=1, le=65535, description="MCP server port")
     transport: str = Field(default="streamable-http", description="MCP transport type")
     server_name: str = Field(default="Nomos Council", description="MCP server name")
+    enable_debate: bool = Field(
+        default=False,
+        description="Enable debate rounds when council vote is not unanimous",
+    )
+    max_debate_rounds: int = Field(
+        default=1,
+        ge=1,
+        le=25,
+        description="Maximum number of debate rounds (1-25)",
+    )
+    max_concurrency: int | None = Field(
+        default=None,
+        ge=0,
+        description="Optional per-tool concurrency cap override (0 = uncapped)",
+    )
+    max_request_bytes: int = Field(
+        default=16 * 1024 * 1024,
+        ge=1,
+        description="Maximum HTTP request body size in bytes",
+    )
+    body_read_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        description="Timeout in seconds for reading an HTTP request body",
+    )
+    allowed_hosts: list[str] = Field(
+        default_factory=list,
+        description="Explicit allowed HTTP Host header values",
+    )
+    allowed_origins: list[str] = Field(
+        default_factory=list,
+        description="Explicit allowed HTTP Origin header values",
+    )
+    allow_unauthenticated_management_read: bool | None = Field(
+        default=None,
+        description=(
+            "Allow unauthenticated council_list_councils/show_council/validate_catalog reads "
+            "(None falls back to COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ, default true)"
+        ),
+    )
 
     @field_validator("host", "transport", "server_name", mode="before")
     @classmethod
@@ -286,6 +326,9 @@ class NATConfig(BaseModel):
     @classmethod
     def resolve_port_env_var(cls, value: Any) -> Any:
         return _resolve_env_reference(value, 9901)
+
+
+NATConfig = MCPServerConfig
 
 
 class RedisConfig(BaseModel):
@@ -762,7 +805,7 @@ class OPAConfig(BaseModel):
     forward_tool_arguments: bool = Field(
         default=False,
         description=(
-            "Opt in to forwarding exact structured tool arguments "
+            "Opt in to forwarding exact structured tool arguments, admitted runtime context "
             "and explicitly bound shell/workspace facts to OPA under any policy profile. "
             "Requires verified HTTPS; when off, preserve existing metadata input."
         ),
@@ -1424,6 +1467,19 @@ class CouncilSettings(BaseModel):
     def reject_unenforced_council_controls(cls, data: Any) -> Any:
         return _reject_unenforced_keys(data, _UNENFORCED_COUNCIL_KEYS, "council")
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_obsolete_runtime_trust_config(cls, data: Any) -> Any:
+        """Do not silently discard an older deployment's runtime trust restrictions."""
+        if isinstance(data, Mapping) and "runtime_context" in data:
+            raise ValueError(
+                "Council runtime_context.trusted_hosts configuration has been removed. "
+                "Grant runtime_context:attest through the account CLI's --permission option "
+                "to each trusted reporting account, then remove the Council runtime_context block. "
+                "This account permission replaces source/tool allowlists; no grant is automatic."
+            )
+        return data
+
     council_id: str = Field(default="council-default", description="Unique council identifier")
     enabled: bool = Field(default=True, description="Whether this council can receive requests")
     metadata: dict[str, Any] = Field(
@@ -1530,7 +1586,45 @@ class CouncilSettings(BaseModel):
         description="Signer provider selection (local key files or Vault transit)",
     )
 
-    nat: NATConfig = Field(default_factory=NATConfig, description="NAT/MCP server settings")
+    server: MCPServerConfig = Field(
+        default_factory=MCPServerConfig,
+        validation_alias=AliasChoices("server", "mcp", "nat"),
+        description="MCP server settings",
+    )
+
+    @property
+    def nat(self) -> MCPServerConfig:
+        """Backward-compatible alias for ``server``."""
+        return self.server
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_server_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        present = []
+        null_keys = []
+        for key in _SERVER_CONFIG_KEYS:
+            if key not in data:
+                continue
+            val = data[key]
+            if val is None:
+                null_keys.append(key)
+                continue
+            if not isinstance(val, (dict, MCPServerConfig)):
+                raise ValueError(f"council {key!r} must be a mapping when provided")
+            present.append((key, val))
+        if len(present) > 1:
+            keys = ", ".join(key for key, _ in present)
+            raise ValueError(f"council cannot define multiple server config sections: {keys}")
+        if null_keys:
+            # Strip explicit null aliases (e.g. `server: null` alongside `nat: ...`) on a copy so
+            # Pydantic's AliasChoices does not pick a None field ahead of a populated alias.
+            cleaned = dict(data)
+            for key in null_keys:
+                cleaned.pop(key, None)
+            return cleaned
+        return data
 
     @field_validator("allow_uncertified_evidence", mode="before")
     @classmethod
@@ -1685,7 +1779,7 @@ def validate_council_deployment_preflight(
     validate_deployment_preflight(
         profile=selected_profile,
         secrets=secrets,
-        binds=[BindCheck("nat.host", settings.nat.host, allow_public=allow_public_bind)],
+        binds=[BindCheck("nat.host", settings.server.host, allow_public=allow_public_bind)],
     )
 
 
@@ -1712,23 +1806,113 @@ def _load_raw_config(path: str) -> dict[str, Any]:
     return raw
 
 
+_SERVER_CONFIG_KEYS = ("server", "mcp", "nat")
+
+
+def _extract_server_section(mapping: dict[str, Any], *, where: str) -> dict[str, Any] | None:
+    """Return the single server/mcp/nat mapping from a config dict without mutating it."""
+    present: list[tuple[str, dict[str, Any]]] = []
+    for key in _SERVER_CONFIG_KEYS:
+        if key not in mapping:
+            continue
+        val = mapping[key]
+        if val is None:
+            continue
+        if not isinstance(val, dict):
+            raise ValueError(f"{where} {key!r} must be a mapping when provided")
+        present.append((key, val))
+    if len(present) > 1:
+        keys = ", ".join(key for key, _ in present)
+        raise ValueError(f"{where} cannot define multiple server config sections: {keys}")
+    return present[0][1] if present else None
+
+
+def _normalize_server_section_in_place(
+    mapping: dict[str, Any], *, where: str
+) -> dict[str, Any] | None:
+    """Collapse any server/mcp/nat key into canonical ``server`` on a copied mapping."""
+    extracted = _extract_server_section(mapping, where=where)
+    for key in _SERVER_CONFIG_KEYS:
+        mapping.pop(key, None)
+    if extracted is not None:
+        mapping["server"] = copy.deepcopy(extracted)
+    return extracted
+
+
 def _normalize_catalog_council_runtime(
     council_raw: dict[str, Any],
     *,
-    server_nat: dict[str, Any] | None,
+    server_config: dict[str, Any] | None = None,
+    server_nat: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Normalize fields that are process-level when councils share one MCP server."""
-    if server_nat is None:
-        return council_raw
+    effective_server = server_config if server_config is not None else server_nat
     normalized = copy.deepcopy(council_raw)
-    profile_nat = normalized.get("nat")
-    if profile_nat is None:
-        normalized["nat"] = copy.deepcopy(server_nat)
-    elif isinstance(profile_nat, dict):
-        normalized["nat"] = _deep_merge(profile_nat, server_nat)
+    profile_server = _normalize_server_section_in_place(normalized, where="council")
+    if effective_server is None:
+        return normalized
+    if profile_server is None:
+        normalized["server"] = copy.deepcopy(effective_server)
     else:
-        raise ValueError("council nat config must be a mapping when provided")
+        normalized["server"] = _deep_merge(profile_server, effective_server)
     return normalized
+
+
+def resolve_catalog_council_settings(
+    raw_catalog: dict[str, Any],
+    council_id: str,
+    profile: dict[str, Any],
+    *,
+    entry_overrides: dict[str, Any] | None = None,
+    run_preflight: bool = True,
+) -> CouncilSettings:
+    """Resolve and optionally preflight-check a council profile within a multi-council catalog."""
+    server_config = _extract_server_section(raw_catalog, where="catalog-level")
+
+    shared = raw_catalog.get("shared", {})
+    if shared is None:
+        shared = {}
+    if not isinstance(shared, dict):
+        raise ValueError("'shared' must be a mapping when provided")
+    normalized_shared = copy.deepcopy(shared)
+    _normalize_server_section_in_place(normalized_shared, where="shared")
+
+    candidate = copy.deepcopy(profile)
+    candidate_has_null_server = any(
+        k in candidate and candidate[k] is None for k in _SERVER_CONFIG_KEYS
+    )
+    candidate_server = _normalize_server_section_in_place(
+        candidate, where=f"council {council_id!r}"
+    )
+    clear_server_from_shared = candidate_server is None and candidate_has_null_server
+    if entry_overrides:
+        overrides = copy.deepcopy(entry_overrides)
+        overrides_has_null_server = any(
+            k in overrides and overrides[k] is None for k in _SERVER_CONFIG_KEYS
+        )
+        override_server = _normalize_server_section_in_place(
+            overrides, where=f"council {council_id!r}"
+        )
+        if override_server is None and overrides_has_null_server:
+            candidate.pop("server", None)
+            clear_server_from_shared = True
+        elif override_server is not None:
+            clear_server_from_shared = False
+        candidate = _deep_merge(candidate, overrides)
+
+    candidate = _normalize_catalog_council_runtime(candidate, server_config=server_config)
+    if clear_server_from_shared and server_config is None:
+        normalized_shared.pop("server", None)
+    resolved = _deep_merge(normalized_shared, candidate)
+    resolved["council_id"] = resolved.get("council_id") or council_id
+    if resolved["council_id"] != council_id:
+        raise ValueError(
+            f"council map key {council_id!r} does not match council_id {resolved['council_id']!r}"
+        )
+    settings = CouncilSettings.model_validate(resolved)
+    if run_preflight:
+        validate_council_deployment_preflight(settings)
+    return settings
 
 
 def load_council_catalog(path: str) -> CouncilCatalogSettings:
@@ -1760,9 +1944,7 @@ def load_council_catalog(path: str) -> CouncilCatalogSettings:
             councils={settings.council_id: settings},
         )
 
-    server_nat = raw.get("nat")
-    if server_nat is not None and not isinstance(server_nat, dict):
-        raise ValueError("catalog-level 'nat' must be a mapping when provided")
+    _extract_server_section(raw, where="catalog-level")
 
     councils_raw = raw.get("councils")
     if not isinstance(councils_raw, dict) or not councils_raw:
@@ -1791,20 +1973,14 @@ def load_council_catalog(path: str) -> CouncilCatalogSettings:
                 ref_path = base_dir / ref_path
             referenced = _load_raw_config(str(ref_path))
             overrides = {k: v for k, v in council_raw.items() if k != "config_file"}
-            council_raw = _deep_merge(referenced, overrides)
-        council_raw = _normalize_catalog_council_runtime(
-            council_raw,
-            server_nat=server_nat,
-        )
-        resolved = _deep_merge(shared, council_raw)
-        resolved["council_id"] = resolved.get("council_id") or council_id
-        if resolved["council_id"] != council_id:
-            raise ValueError(
-                f"council map key {council_id!r} does not match council_id "
-                f"{resolved['council_id']!r}"
+            settings = resolve_catalog_council_settings(
+                raw,
+                council_id,
+                referenced,
+                entry_overrides=overrides,
             )
-        settings = CouncilSettings.model_validate(resolved)
-        validate_council_deployment_preflight(settings)
+        else:
+            settings = resolve_catalog_council_settings(raw, council_id, council_raw)
         councils[council_id] = settings
 
     default_id = raw.get("default_council_id") or next(iter(councils))

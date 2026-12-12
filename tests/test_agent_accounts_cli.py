@@ -204,6 +204,16 @@ def test_explicit_permissions_make_custom_scope():
     assert permissions == ("file:write", "shell:read")
 
 
+@pytest.mark.parametrize("command", ["create", "set-permissions"])
+def test_cli_accepts_runtime_attestation_permission(command):
+    args = agent_accounts.build_parser().parse_args(
+        [command, "runtime-client", "--permission", "runtime_context:attest"]
+    )
+    assert agent_accounts.resolve_permissions(args.role, args.permission) == (
+        "runtime_context:attest",
+    )
+
+
 def test_permissions_can_be_required_for_update_commands():
     with pytest.raises(agent_accounts.AccountCliError, match="provide --role"):
         agent_accounts.resolve_permissions(None, [], default_role=None)
