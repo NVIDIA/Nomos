@@ -381,8 +381,9 @@ See the [operator guide](docs/native-governance-integrator.md) and
 ## Requirements and limits
 
 - The worker SDK and test host/CLI are pinned to NeMo Relay 0.11.2. The bundle manifest declares
-  `>=0.11.2,<0.12` and the package requires Python 3.11+. Direct-mode catalog targets are
-  Linux x86-64, Linux ARM64 and macOS ARM64. The experimental native route requires Linux.
+  `>=0.11.2,<0.12`. The package requires Python 3.11+ and MCP Python SDK
+  `>=1.30,<2`. Direct-mode catalog targets are Linux x86-64, Linux ARM64 and
+  macOS ARM64. The experimental native route requires Linux.
 - Direct-mode evidence lives in worker memory and expires when the worker exits. Native mode uses a
   separate in-memory broker and protected operator files.
 - Guarded calls are sequential within a conversation; different conversations may run at once. The model must

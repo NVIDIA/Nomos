@@ -4,8 +4,8 @@
 """The only code that talks to Nomos over the network.
 
 - Council: ``council_authorize`` (and, when the operator opts in,
-  ``council_get_public_key``) over the Monitor's MCP endpoint (streamable HTTP),
-  with the Monitor proxy bearer token when one is configured.
+  ``council_get_public_key``) over Streamable HTTP. The agent account bearer
+  authenticates the MCP session starting with initialization.
 - Executor: ``POST /execute`` with the base64 writ; the response body is read
   with a byte bound.
 
