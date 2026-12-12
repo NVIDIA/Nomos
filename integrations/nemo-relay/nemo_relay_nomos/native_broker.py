@@ -138,7 +138,8 @@ async def _dispatch(
     if epoch != core.epoch:
         raise _refuse(
             "rpc_activation_mismatch",
-            uncertain=method in ("native.resolve", "call.authorize", "call.claim", "result.observe"),
+            uncertain=method
+            in ("native.resolve", "call.authorize", "call.claim", "result.observe", "batch.complete"),
         )
     if method == "session.bind":
         _keys(payload, ("activation_id", "native_session_id", "native_agent_id", "route_id"))
@@ -188,11 +189,8 @@ async def _dispatch(
         _keys(payload, ("binding", "native_call_id"))
         binding = _record(c.SessionBinding, payload["binding"])
         _session_scope(binding, activation, epoch)
-        return {
-            "binding": _marshal(
-                core.resolve_native(binding, payload["native_call_id"], reserved_rpc=reserved_rpc)
-            )
-        }
+        resolved = core.resolve_native(binding, payload["native_call_id"], reserved_rpc=reserved_rpc)
+        return {"binding": _marshal(resolved)}
     if method in ("call.authorize", "call.claim"):
         _keys(payload, ("invocation",) if method == "call.authorize" else ("permit_id", "invocation"))
         invocation = _record(c.NativeInvocation, payload["invocation"])
@@ -203,6 +201,15 @@ async def _dispatch(
         if not isinstance(payload["permit_id"], str):
             raise _refuse()
         return {"claim": _marshal(core.claim(payload["permit_id"], invocation))}
+    if method == "batch.complete":
+        _keys(payload, ("binding", "calls", "deadline"))
+        binding = _record(c.SessionBinding, payload["binding"])
+        _session_scope(binding, activation, epoch)
+        deadline = payload["deadline"]
+        if type(deadline) not in (int, float) or not 0 < deadline < math.inf:
+            raise _refuse("invalid_observation_deadline", uncertain=True)
+        core.complete_claude_batch(binding, payload["calls"], deadline=deadline, reserved_rpc=reserved_rpc)
+        return {"recorded": True}
     if method == "result.observe":
         _keys(payload, ("observation", "deadline") if "deadline" in payload else ("observation",))
         deadline = payload.get("deadline")
@@ -254,8 +261,9 @@ async def _serve(
         request_id = ""
         method = ""
         response: c.JsonObject
+        started = asyncio.get_running_loop().time()
         try:
-            async with asyncio.timeout(config.limits.rpc_seconds):
+            async with asyncio.timeout_at(started + config.limits.rpc_seconds) as timeout:
                 peer = writer.get_extra_info("socket")
                 if peer is None:
                     raise _refuse("rpc_peer_denied")
@@ -278,7 +286,13 @@ async def _serve(
                 roles = {
                     "supervisor": ("activation.open", "session.bind", "activation.close"),
                     "relay": ("request.open", "request.cancel", "intent.capture_batch", "evidence.catalog"),
-                    "native": ("native.resolve", "call.authorize", "call.claim", "result.observe"),
+                    "native": (
+                        "native.resolve",
+                        "call.authorize",
+                        "call.claim",
+                        "result.observe",
+                        "batch.complete",
+                    ),
                 }
                 if not isinstance(role, str) or role not in roles or method not in roles[role]:
                     raise _refuse("rpc_role_denied")
@@ -316,11 +330,15 @@ async def _serve(
                         "request.cancel",
                         "native.resolve",
                         "result.observe",
+                        "batch.complete",
                     ):
                         raise
                     # Under pressure only the exact outstanding operation can use
                     # its reserve, committing the fence and state change together.
                     reserved_rpc = fence
+                # Reading and authenticating incoming RPCs always uses the short transport deadline.
+                if method == "call.authorize":
+                    timeout.reschedule(started + config.limits.rpc_timeout(method))
                 result = await _dispatch(
                     core,
                     method,
@@ -358,7 +376,9 @@ async def _serve(
                 "result": None,
                 "error": {
                     "code": exc.code,
-                    "execution_status": "unknown" if method == "result.observe" else exc.execution_status,
+                    "execution_status": "unknown"
+                    if method in ("result.observe", "batch.complete")
+                    else exc.execution_status,
                     "message": exc.message,
                 },
             }
@@ -371,7 +391,8 @@ async def _serve(
                 "error": {
                     "code": "internal_error",
                     "execution_status": "unknown"
-                    if method in ("native.resolve", "call.authorize", "call.claim", "result.observe")
+                    if method
+                    in ("native.resolve", "call.authorize", "call.claim", "result.observe", "batch.complete")
                     else "not_executed",
                     "message": "Native broker operation failed",
                 },

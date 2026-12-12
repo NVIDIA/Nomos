@@ -150,6 +150,35 @@ oversized or changed file yields no artifact digest. The signed inline excerpt r
 available under the usual evidence policy. The artifact digest describes the saved file.
 It does not establish the completeness of the original command's output.
 
+In the experimental Claude Code profile, the worker validates every local tool proposal in a Messages response before capturing the batch. If model-authored Nomos intent fails that check, the entire batch stays withheld. The worker asks the model to correct it once, using the same turn, tool schemas, evidence catalog and response deadline. Only a fully validated batch can reach the native hooks and Council.
+
+If the corrected batch still has invalid intent, the worker confirms cancellation with the broker and retires the exact request binding. Claude then receives a text-only Nomos status explaining that the proposal was withheld and no action was released. The request key links the status to the broker audit record. A Council denial follows the regular hook guidance path. A malformed provider response, ambiguous completion, failed cancellation or uncertain transport remains a protocol error. Text-only provider refusals and token or context stops keep their original provider content.
+
+Claude Code can change its working directory between tool calls and during a Bash call.
+For each authorization the broker sends the Council the original tool arguments and adds
+the absolute directory reported by `PreToolUse` under the reserved `nomos.cwd` field.
+OPA can still inspect a configured shell command or workspace argument at its original
+top-level key. The writ binds the digest of the entire object. The claim must match the same
+directory and tool input. A terminal hook joins its pre-hook claim by the session and native
+tool-use ID, even when a successful `cd` changes the directory reported by `PostToolUse`.
+The signed observation records the starting directory. The next call is reviewed in its own
+reported directory. The configured tool directory supplies the launch location.
+
+## Stock Claude tool discovery and native permissions
+
+The [container example](../examples/claude-container/README.md) starts a stock Claude Code 2.1.318 process on Linux with its own permissions and available tools. Its supervisor holds the first Messages request, reads the client’s actual tool offer, binds the session and registers the worker before releasing the request. The observed-inventory protocol is specific to the experimental Claude profile. A launcher that supplies an explicit fixed inventory retains its existing admission rules.
+
+For every model request, Relay snapshots the offered local tool definitions, including tools promoted by Claude’s tool search. Relay adds the current Nomos turn and intent schema to those definitions and supplies the available certified-evidence catalog. A model response can select only tools from that request. The wrapper removes the private intent before Claude receives the call. `PreToolUse` joins the native tool-use ID to the captured provider response, confirms the tool name, arguments and schema digest, and requests a Council decision for the actual working directory. Council approval consumes a one-use writ and returns a neutral hook response so Claude still applies its native permissions.
+
+| Native event | What the broker records |
+|---|---|
+| Council refuses the pre-hook request | The invocation receives a denial and guidance. No execution claim is issued. |
+| `PostToolUse` or `PostToolUseFailure` arrives | The wrapper binds the native ID, claim and argument digest. A qualifying terminal observation can become signed evidence and appear in Claude’s subsequent catalog. |
+| Claude resolves the batch without an individual terminal callback | `PostToolBatch` supplies the native call IDs, tool names and inputs. Only the exact outstanding claim can close with outcome **unknown**. The broker retains the claim and audit record, issues no evidence and allows the next request. This covers native permission vetoes where Claude omits the individual callback. |
+| Claude exits before the batch closes, or an observation reports interruption or background execution | The broker retains the unresolved outcome for reconciliation. An unrelated batch or call cannot clear it. |
+
+The batch observer does not interpret tool-result prose or read transcripts. A batch completion reports what Claude’s harness finished processing. It cannot establish downstream effects. The root session covers local tools for which Claude emits matching hooks; child agents with a different native identity require separately bound sessions. Provider-hosted tools have no local hook boundary and their offers are refused. [Claude hook events](https://code.claude.com/docs/en/hooks#posttoolbatch)
+
 ## Prepare and launch a test session
 
 Set `NATIVE_MANIFEST` to the absolute path of `native-manifest.json` in the session's private

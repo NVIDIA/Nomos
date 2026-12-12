@@ -22,6 +22,7 @@ from .native_codec import (
     json_bytes,
     namespace_members,
     obj,
+    observed_policy,
     prepare_tools,
     refuse,
     response_identities,
@@ -29,10 +30,13 @@ from .native_codec import (
     source_digest,
 )
 from .native_contracts import (
+    CLAUDE_PROFILE,
+    RESPONSE_DIAGNOSTICS,
     Api,
     AugmentedRequest,
     BindingResolver,
     BrokerPort,
+    CapturedCall,
     ExcludedToolOffer,
     JsonObject,
     ModelRequest,
@@ -80,7 +84,7 @@ def _request_handle(value: Any, binding: RequestBinding) -> RequestHandle:
     )
 
 
-def _user_text(body: JsonObject, api: Api) -> str:
+def _user_text(body: JsonObject, api: Api, *, claude: bool = False) -> str:
     if api == "openai_responses" and isinstance(body.get("input"), str):
         return cast(str, body["input"])
     messages = array(body.get("input" if api == "openai_responses" else "messages", []))
@@ -91,6 +95,13 @@ def _user_text(body: JsonObject, api: Api) -> str:
         content = message.get("content")
         if isinstance(content, str):
             return content
+        if (
+            claude
+            and isinstance(content, list)
+            and content
+            and all(isinstance(block, dict) and block.get("type") == "tool_result" for block in content)
+        ):
+            continue
         texts = []
         if isinstance(content, list):
             for block in content:
@@ -119,6 +130,68 @@ def _instruct(body: JsonObject, api: Api, text: str) -> None:
         body["messages"] = [*array(body.get("messages", [])), {"role": "system", "content": text}]
 
 
+class _CorrectableProposal(Exception):
+    """A fully buffered response failed intent validation before any capture or release."""
+
+
+def _finish_proposal(
+    codec: ResponseCodec, digest: str, *, streaming: bool, allow_correction: bool
+) -> tuple[CapturedCall, ...]:
+    try:
+        return codec.finish(digest, streaming)
+    except NativeError as exc:
+        if allow_correction and codec.calls and exc.code == "invalid_native_intent":
+            raise _CorrectableProposal(exc.diagnostic) from None
+        raise
+
+
+def _correction_request(request: dict, turn: str) -> dict:
+    # The execution continuation accepts an LlmRequest with the provider's original
+    # headers and raw Anthropic content. Preserve the bound tools, catalog and messages.
+    corrected = deepcopy(request)
+    _instruct(
+        obj(corrected["content"]),
+        "anthropic_messages",
+        "Nomos withheld the entire previous proposal before any tool ran. For every tool call, "
+        f'include an object named "nomos" inside its input, with "turn" set to "{turn}". '
+        "Inside that object provide nonblank description, justification, target_resource "
+        "and blast_radius, each at most 4096 characters. For a read-only check describe its actual effect, "
+        "such as no persistent change. Cite only distinct evidence_id values "
+        "copied verbatim from the current catalog, up to 20. If required evidence is unavailable, "
+        "gather it with a governed check or explain what is missing.",
+    )
+    return corrected
+
+
+def _withheld_message(handle: RequestHandle, *, stream: bool) -> dict | list[dict]:
+    # A wrapper-authored status, with its own identity and no provider content.
+    text = "Nomos withheld the proposed tool calls because Claude did not provide valid oversight details. No tool from that proposal ran."
+    message = {
+        "id": "msg_nomos_" + sha256_hex(canonical(_record(handle.binding))),
+        "type": "message",
+        "role": "assistant",
+        "model": "nomos-wrapper",
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 0, "output_tokens": 0},
+    }
+    if not stream:
+        return {**message, "content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}
+    return [
+        {"type": "message_start", "message": message},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 0},
+        },
+        {"type": "message_stop"},
+    ]
+
+
 class NativeRelayAdapter:
     def __init__(
         self,
@@ -127,7 +200,10 @@ class NativeRelayAdapter:
         limits: NativeLimits,
         policy: RelayPolicy,
         clock: Callable[[], float],
+        *,
+        profile: str | None = None,
     ) -> None:
+        self.profile = profile
         self.broker, self.bindings, self.limits, self.policy, self.clock = (
             broker,
             bindings,
@@ -143,6 +219,16 @@ class NativeRelayAdapter:
             allowed_apis=tuple(policy.allowed_apis),
             excluded_offers=tuple(policy.excluded_offers),
         )
+        if type(policy.observed_tool_inventory) is not bool:
+            raise refuse("invalid_relay_policy")
+        if policy.observed_tool_inventory and (
+            profile != CLAUDE_PROFILE
+            or policy.allowed_apis != ("anthropic_messages",)
+            or policy.control_tools
+            or policy.excluded_offers
+        ):
+            raise refuse("invalid_relay_policy")
+        self._observed_policies: dict[RequestBinding, RelayPolicy] = {}
         excluded_names = set()
         if len(policy.excluded_offers) > 16:
             raise refuse("invalid_relay_policy")
@@ -188,6 +274,7 @@ class NativeRelayAdapter:
         self._requests.pop(request.binding)
         self._created.pop(request.binding, None)
         self._response_tools.pop(request.binding, None)
+        self._observed_policies.pop(request.binding, None)
 
     async def _expire(self) -> None:
         now = self.clock()
@@ -224,7 +311,9 @@ class NativeRelayAdapter:
         json_bytes(body)
         body = _filter_offers(body, request.api, self.policy, self.limits)
         schemas, tools = prepare_tools(request.api, body, self.policy, self.limits)
-        user_text = _user_text(body, request.api)
+        user_text = _user_text(
+            body, request.api, claude=self.profile == CLAUDE_PROFILE and request.api == "anthropic_messages"
+        )
         if len(user_text.encode("utf-8")) > self.limits.schema_bytes:
             raise refuse("user_context_size_exceeded")
         try:
@@ -275,6 +364,8 @@ class NativeRelayAdapter:
             _instruct(body, request.api, text)
             if request.api == "openai_responses":
                 self._response_tools[request.binding] = response_identities(body)
+            if self.policy.observed_tool_inventory:
+                self._observed_policies[request.binding] = observed_policy(request.api, body, self.policy)
             self._requests[request.binding] = handle
             self._created[request.binding] = self.clock()
             return AugmentedRequest(handle, request.api, body)
@@ -298,6 +389,29 @@ class NativeRelayAdapter:
         except BaseException:
             self._closed = True
             # Route remains unavailable even if cancellation could not be confirmed.
+
+    async def _refuse_response(self, request: RequestHandle, stage: str, exc: BaseException) -> NativeError:
+        # Never put model content or transport exception messages into client errors or the journal.
+        reason = (
+            exc.code
+            if isinstance(exc, NativeError) and exc.code in RESPONSE_DIAGNOSTICS
+            else "native_capture_failed"
+        )
+        diagnostic = (
+            exc.diagnostic
+            if isinstance(exc, NativeError) and exc.diagnostic in RESPONSE_DIAGNOSTICS
+            else reason
+        )
+        await self._cancel(request, f"{stage}:{reason}:{diagnostic}")
+        request_key = sha256_hex(canonical(_record(request.binding)))
+        status = exc.execution_status if isinstance(exc, NativeError) else "not_executed"
+        error = NativeError(
+            reason,
+            status,
+            f"Native response refused before release ({reason}, {diagnostic}, request {request_key}).",
+        )
+        error.diagnostic = diagnostic
+        return error
 
     async def _capture(self, captures: tuple) -> None:
         if not captures:
@@ -326,7 +440,9 @@ class NativeRelayAdapter:
                 raise refuse("broker_protocol_error")
             ids.add(capture_id)
 
-    async def strip_complete(self, request: RequestHandle, response: ProviderResponse) -> ProviderResponse:
+    async def strip_complete(
+        self, request: RequestHandle, response: ProviderResponse, *, allow_correction: bool = False
+    ) -> ProviderResponse:
         try:
             self._check_route(request)
             original = json_bytes(response.body)
@@ -334,22 +450,33 @@ class NativeRelayAdapter:
                 raise refuse("response_size_exceeded")
             body = deepcopy(response.body)
             codec = ResponseCodec(
-                request, response.api, self.policy, self.limits, self._response_tools.get(request.binding)
+                request,
+                response.api,
+                self._observed_policies.get(request.binding, self.policy),
+                self.limits,
+                self._response_tools.get(request.binding),
             )
             codec.complete(body)
-            captures = codec.finish(sha256_hex(original), False)
+            captures = _finish_proposal(
+                codec,
+                sha256_hex(original),
+                streaming=False,
+                allow_correction=allow_correction and body.get("stop_reason") == "tool_use",
+            )
             await self._capture(captures)
             self._check_route(request)
             self._drop(request)
             return ProviderResponse(response.api, body)
+        except _CorrectableProposal:
+            raise
         except BaseException as exc:
-            await self._cancel(request, "response_refused")
-            if isinstance(exc, asyncio.CancelledError | NativeError):
+            error = await self._refuse_response(request, "response_refused", exc)
+            if isinstance(exc, asyncio.CancelledError):
                 raise
-            raise refuse("native_capture_failed") from exc
+            raise error from None
 
     async def strip_stream(
-        self, request: RequestHandle, frames: AsyncIterator[ProviderFrame]
+        self, request: RequestHandle, frames: AsyncIterator[ProviderFrame], *, allow_correction: bool = False
     ) -> AsyncIterator[ProviderFrame]:
         collected = []
         size = 0
@@ -370,22 +497,31 @@ class NativeRelayAdapter:
                 codec = ResponseCodec(
                     request,
                     collected[0].api,
-                    self.policy,
+                    self._observed_policies.get(request.binding, self.policy),
                     self.limits,
                     self._response_tools.get(request.binding),
                 )
                 for frame in collected:
                     codec.frame(frame)
-                captures = codec.finish(digest, True)
+                if allow_correction:
+                    stops = [
+                        obj(frame.body["delta"]).get("stop_reason")
+                        for frame in collected
+                        if frame.event == "message_delta"
+                    ]
+                    allow_correction = stops == ["tool_use"]
+                captures = _finish_proposal(codec, digest, streaming=True, allow_correction=allow_correction)
                 self._check_route(request)
                 await self._capture(captures)
                 self._check_route(request)
             self._drop(request)
+        except _CorrectableProposal:
+            raise
         except BaseException as exc:
-            await self._cancel(request, "stream_refused")
-            if isinstance(exc, asyncio.CancelledError | NativeError | GeneratorExit):
+            error = await self._refuse_response(request, "stream_refused", exc)
+            if isinstance(exc, asyncio.CancelledError | GeneratorExit):
                 raise
-            raise refuse("native_capture_failed") from exc
+            raise error from None
         finally:
             try:
                 close = cast(Any, frames).aclose
@@ -683,6 +819,22 @@ def register_native_relay(
         inventory = schema_inventory(api, body, adapter.policy, augmented=True)
         scope = await _scope(context, phase)
         scope["augmented_schemas"] = [_record(schema) for schema in inventory]
+        if adapter.policy.observed_tool_inventory and not inventory:
+            # With no tool schema the H1 token survives only in the appended system instruction.
+            system = body.get("system")
+            if isinstance(system, list):
+                system = obj(system[-1]).get("text") if system else None
+            if not isinstance(system, str):
+                raise refuse("native_binding_unavailable")
+            first_line = system.rsplit("\n\n", 1)[-1].partition("\n")[0]
+            matching = [
+                active.turn_token
+                for active in adapter._requests.values()
+                if first_line == render_message(active.turn_token, [])
+            ]
+            if len(matching) != 1:
+                raise refuse("native_binding_unavailable")
+            scope["tool_free_turn"] = matching[0]
         binding = await adapter.bindings.resolve(scope)
         handle = adapter._requests.get(binding)
         if handle is None or (
@@ -704,14 +856,41 @@ def register_native_relay(
                 await adapter._cancel(handle, "binding_retirement_failed")
             raise
 
+    async def reviewed(handle, api, request, attempt, *, stream):
+        repair = adapter.profile == CLAUDE_PROFILE and api == "anthropic_messages"
+        try:
+            return await attempt(request, allow_correction=repair), "finished"
+        except _CorrectableProposal:
+            await adapter._expire()
+            adapter._check_route(handle)
+            if adapter._requests.get(handle.binding) is not handle:
+                raise refuse("native_binding_unavailable") from None
+        try:
+            return await attempt(
+                _correction_request(request, handle.turn_token), allow_correction=True
+            ), "finished"
+        except _CorrectableProposal as exc:
+            # Both attempts stopped before the atomic capture. The normal Messages
+            # status may leave this worker only after confirmed cancellation and retirement.
+            await adapter._cancel(handle, "proposal_withheld:" + str(exc.args[0]))
+            adapter._check_route()
+            return _withheld_message(handle, stream=stream), "cancelled"
+
     async def h2(model_name, request, execution_context, next_call):
         handle, api = await bound(request, execution_context, "complete")
         try:
-            async with asyncio.timeout(adapter.limits.response_seconds):
-                response = await next_call.call(request)
-                clean = await adapter.strip_complete(handle, ProviderResponse(api, obj(response)))
-                await retire(handle, "finished")
+
+            async def attempt(provider_request, *, allow_correction):
+                response = await next_call.call(provider_request)
+                clean = await adapter.strip_complete(
+                    handle, ProviderResponse(api, obj(response)), allow_correction=allow_correction
+                )
                 return clean.body
+
+            async with asyncio.timeout(adapter.limits.response_seconds):
+                body, phase = await reviewed(handle, api, request, attempt, stream=False)
+                await retire(handle, phase)
+                return body
         except BaseException as exc:
             # strip_* already cancels on capture/codec failure. A second broker
             # cancellation is a replay, not another cleanup acknowledgment.
@@ -752,10 +931,12 @@ def register_native_relay(
                     raise
                 raise refuse("native_stream_close_failed") from None
 
-        try:
+        async def read_attempt(provider_request, *, allow_correction):
+            nonlocal upstream, capture_complete
+            upstream = None
             try:
                 async with asyncio.timeout_at(deadline):
-                    upstream = next_call.call(request)
+                    upstream = next_call.call(provider_request)
                     if inspect.isawaitable(upstream):
                         upstream = await upstream
 
@@ -769,7 +950,12 @@ def register_native_relay(
 
                     # Capture acknowledgment alone cannot fence worker expiry/stop.
                     # Confirm exact live retirement before releasing the first frame.
-                    cleaned = [clean.body async for clean in adapter.strip_stream(handle, frames())]
+                    result = [
+                        clean.body
+                        async for clean in adapter.strip_stream(
+                            handle, frames(), allow_correction=allow_correction
+                        )
+                    ]
                     capture_complete = True
             except BaseException as exc:
                 try:
@@ -778,10 +964,13 @@ def register_native_relay(
                     if not isinstance(exc, asyncio.CancelledError | GeneratorExit):
                         raise
                 raise
-            else:
-                await close_upstream()
+            await close_upstream()
+            return result
+
+        try:
             async with asyncio.timeout_at(deadline):
-                await retire(handle, "finished")
+                cleaned, phase = await reviewed(handle, api, request, read_attempt, stream=True)
+                await retire(handle, phase)
         except BaseException as exc:
             # strip_* already cancels on capture/codec failure. A second broker
             # cancellation is a replay, not another cleanup acknowledgment.

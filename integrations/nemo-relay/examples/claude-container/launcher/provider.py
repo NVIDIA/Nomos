@@ -1,0 +1,185 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Authenticated fixed-origin Anthropic Messages connection. Only the supervisor mounts its key."""
+
+import http.client
+import json
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from provider_metadata import ResponseMetadata, request_metadata
+
+
+@contextmanager
+def provider(options, *, governed=False):
+    origin = urlsplit(options["upstream"])
+    if (
+        origin.scheme != "https"
+        or not origin.hostname
+        or origin.username
+        or origin.password
+        or origin.query
+        or origin.fragment
+    ):
+        raise ValueError("upstream must be an HTTPS origin")
+    key = Path("/inputs/provider-key").read_text().strip()
+    if not key or any(char in key for char in "\r\n"):
+        raise ValueError("invalid provider key file")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            path = urlsplit(self.path).path
+            if path not in ("/v1/messages", "/v1/messages/count_tokens"):
+                return self.send_error(404)
+            length = int(self.headers.get("content-length", "0"))
+            if not 0 < length <= 8_388_608:
+                return self.send_error(413)
+            headers = {
+                k: v
+                for k, v in self.headers.items()
+                if k.lower()
+                in ("anthropic-version", "anthropic-beta", "content-type", "accept", "user-agent")
+            }
+            if options["auth"] == "bearer":
+                headers["Authorization"] = "Bearer " + key
+            else:
+                headers["x-api-key"] = key
+            raw = self.rfile.read(length)
+            conn = http.client.HTTPSConnection(origin.hostname, origin.port, timeout=90)
+            try:
+                conn.request("POST", origin.path.rstrip("/") + self.path, raw, headers)
+                res = conn.getresponse()
+                metadata = request_metadata(raw)
+                summary = {"path": path, "governed": governed, "http_status": res.status, **metadata}
+                projection = ResponseMetadata(
+                    metadata,
+                    path == "/v1/messages" and res.status == 200 and not res.getheader("content-encoding"),
+                )
+                self.send_response(res.status)
+                for k, v in res.getheaders():
+                    if k.lower() in ("content-type", "content-encoding", "request-id", "retry-after"):
+                        self.send_header(k, v)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                while block := res.read1(65536):
+                    self.wfile.write(block)
+                    self.wfile.flush()
+                    projection.feed(block)
+                summary.update(projection.result())
+                with Path("/audit/provider-schema.jsonl").open("a") as record:
+                    record.write(json.dumps(summary) + "\n")
+
+            except (OSError, http.client.HTTPException):
+                self.close_connection = True
+            finally:
+                conn.close()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        worker.join()
+        server.server_close()
+
+
+def canary(port, model, stream, *, adverse=False, governed=False):
+    # A commissioning request, never an offer to a user. This benign synthetic tool
+    # has no executor. Its capture checks the real Messages transport and worker.
+    tool = {
+        "name": "NomosReadinessEcho",
+        "description": "Return the supplied text.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    }
+    if adverse:
+        tool["input_schema"] = "invalid"
+    req = {
+        "model": model,
+        "stream": stream,
+        "max_tokens": 800,
+        "tools": [tool],
+        "tool_choice": {"type": "tool", "name": tool["name"]},
+        "messages": [
+            {
+                "role": "user",
+                "content": "Propose one call to the offered diagnostic tool with text ready. This is a non-executing commissioning check.",
+            }
+        ],
+    }
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=70)
+    try:
+        conn.request(
+            "POST",
+            "/v1/messages",
+            json.dumps(req),
+            {
+                "content-type": "application/json",
+                "x-api-key": "local-relay-placeholder-not-a-secret",
+                "anthropic-version": "2023-06-01",
+            },
+        )
+        res = conn.getresponse()
+        raw = res.read(2_097_153)
+        if len(raw) > 2_097_152:
+            raise ValueError("oversized canary output")
+        if adverse:
+            if res.status < 400:
+                raise ValueError("adverse canary did not reject")
+            return {"http_status": res.status, "rejected": True}
+        if res.status != 200:
+            raise RuntimeError(
+                f"{'governed' if governed else 'prebinding'} {'stream' if stream else 'complete'} canary HTTP {res.status}"
+            )
+        if stream:
+            frames = [
+                json.loads(line[5:])
+                for line in raw.splitlines()
+                if line.startswith(b"data:") and line[5:].strip() != b"[DONE]"
+            ]
+            starts = [
+                frame["content_block"]
+                for frame in frames
+                if frame.get("type") == "content_block_start"
+                and frame["content_block"].get("type") == "tool_use"
+            ]
+            if len(starts) != 1 or not any(f.get("type") == "message_stop" for f in frames):
+                raise ValueError("incomplete stream canary")
+            call = starts[0]
+            args = json.loads(
+                "".join(
+                    f["delta"].get("partial_json", "")
+                    for f in frames
+                    if f.get("type") == "content_block_delta"
+                )
+                or "{}"
+            )
+            message = next(f["message"] for f in frames if f.get("type") == "message_start")
+        else:
+            message = json.loads(raw)
+            (call,) = [b for b in message["content"] if b.get("type") == "tool_use"]
+            args = call["input"]
+        if call.get("name") != tool["name"] or not isinstance(args.get("text"), str) or "nomos" in args:
+            raise ValueError("canary tool projection mismatch")
+        return {
+            "http_status": res.status,
+            "provider_message_id": message["id"],
+            "provider_call_id": call["id"],
+            "provider_model": message["model"],
+            "business_arguments": args,
+            "stream": stream,
+        }
+    finally:
+        conn.close()

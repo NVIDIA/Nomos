@@ -16,6 +16,16 @@ from nemo_relay_nomos import native_contracts as c
 from nemo_relay_nomos.settings import Limits
 
 
+@pytest.mark.parametrize("path", ["/", "/tmp", "/usr/local/share", "/project/My Data"])
+def test_shell_cwd_may_be_any_canonical_absolute_directory(path):
+    assert c.valid_working_directory(path)
+
+
+@pytest.mark.parametrize("path", [None, False, "relative", "/a/../b", "/a/./b", "/a//b", "/a\x00b"])
+def test_shell_cwd_rejects_malformed_event_paths(path):
+    assert not c.valid_working_directory(path)
+
+
 def keys():
     session = c.SessionBinding("activation-a", "epoch-a", "subject-a", "session-a", "root")
     request = c.RequestBinding(session, "request-a", "attempt-a", "route-a")
@@ -327,3 +337,12 @@ def test_inconsistent_citable_receipt_never_reaches_hook_context(receipt, change
             terminal=terminal,
             feedback_bytes=8192,
         )
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [("response_size_exceeded", "response_size_exceeded"), ("private-data", "native_capture_failed")],
+)
+def test_response_diagnostic_uses_only_public_categories(code, expected):
+    error = c.NativeError(code, "not_executed", "Safe.")
+    assert error.code == code and error.diagnostic == expected

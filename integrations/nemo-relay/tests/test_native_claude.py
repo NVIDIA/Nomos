@@ -175,7 +175,7 @@ async def test_broker_errors_deny_without_leaking(binding, event, method):
         {"session_id": "other"},
         {"agent_id": "child"},
         {"tool_use_id": ""},
-        {"cwd": "/outside"},
+        {"cwd": "/work/../outside"},
         {"hook_event_name": "PostToolUse"},
         {"tool_name": "Agent"},
         {"tool_input": {"nomos": {}}},
@@ -380,7 +380,7 @@ async def test_malformed_broker_result_never_allows(binding, event, method, alte
 @pytest.mark.parametrize(
     "change",
     [
-        {"cwd": "/tmp/outside"},
+        {"cwd": "/work//subdir"},
         {"cwd": "relative"},
         {"tool_name": False},
         {"duration_ms": -1},
@@ -434,7 +434,7 @@ async def test_bad_tool_template_before_rpc(binding, event, change):
     elif change.get("context") == "shell":
         change = {"context": replace(binding.tool_bindings[0].context, shell_argv=("/bin/sh",))}
     elif change.get("context") == "cwd":
-        change = {"context": replace(binding.tool_bindings[0].context, cwd="/")}
+        change = {"context": replace(binding.tool_bindings[0].context, cwd="relative")}
     tool = replace(binding.tool_bindings[0], **change)
     broker = Broker(binding)
     assert (await claude_pre(event, replace(binding, tool_bindings=(tool,)), broker)).decision == "deny"
@@ -1584,7 +1584,7 @@ async def test_unknown_or_unbounded_effort_denies_before_rpc(binding, event, eff
     [
         {"session_id": "forged"},
         {"agent_id": "child"},
-        {"cwd": "/outside"},
+        {"cwd": "/work/../outside"},
         {"tool_name": "Agent"},
         {"tool_input": {"nomos": {}}},
         {"tool_input": {"run_in_background": True}},
@@ -1613,6 +1613,54 @@ def test_supported_gateway_transports(launch, gateway):
     spec = mutate_config(launch, {"relay_gateway_url": gateway})
     spec = replace(spec, gateway_url=gateway)
     assert claude_configuration(spec).child_environ["ANTHROPIC_BASE_URL"] == gateway
+
+
+@pytest.mark.parametrize("change_at", [None, "call.authorize", "call.claim"])
+def test_pre_hook_checks_current_attestation_after_deliberation(
+    operator_case, monkeypatch, capsys, change_at
+):
+    import io
+    from types import SimpleNamespace
+
+    import nemo_relay_nomos.native_claude as module
+
+    case = operator_case
+    binding = case["spec"].binding
+    now = [1000.0]
+    initial = case["readiness"] | {"checked_at": 999.0, "expires_at": 1020.0}
+    case["write"]("native-readiness.json", initial)
+
+    class HeartbeatBroker(Broker):
+        async def call(self, method, payload):
+            result = await super().call(method, payload)
+            if method == "call.authorize":
+                now[0] = 1030.0
+                fresh = initial | {"checked_at": 1029.0, "expires_at": 1050.0}
+                case["write"]("native-readiness.json", fresh)
+            if method == change_at:
+                changed = initial | {"checked_at": 1029.0, "expires_at": 1050.0, "route_id": "other"}
+                case["write"]("native-readiness.json", changed)
+            return result
+
+    broker = HeartbeatBroker(binding)
+    event = {
+        "hook_event_name": "PreToolUse",
+        "tool_use_id": "call-1",
+        "session_id": binding.session.native_session_id,
+        "tool_name": TOOL,
+        "tool_input": {"value": "marker"},
+        "cwd": str(case["root"]),
+    }
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(module, "BrokerClient", lambda *args: broker)
+    monkeypatch.setattr(module.sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(event).encode())))
+    code = claude_main(["pre", "--manifest", case["manifest"]])
+    output = capsys.readouterr()
+    if change_at is None:
+        assert code == 0 and json.loads(output.out)["hookSpecificOutput"]["permissionDecision"] == "allow"
+    else:
+        assert code == 2 and not output.out and output.err.strip() == module._UNAVAILABLE
+    assert broker.claimed is (change_at != "call.authorize")
 
 
 @pytest.mark.parametrize("command", ["post", "failure"])
@@ -1682,3 +1730,99 @@ async def test_no_room_for_capture_keeps_claim_unresolved(binding, event):
     )
     assert reply.exit_code == 2
     assert all(method != "result.observe" for method, _ in broker.calls)
+
+
+async def test_observed_tool_uses_captured_schema_and_defers_to_native_permissions(binding, event):
+    from nemo_relay_nomos.tool_call import canonical_tool_arguments
+
+    binding = replace(binding, observed_tool_inventory=True)
+    name = "mcp__research__sample"
+    event = {
+        **event,
+        "tool_name": name,
+        "cwd": "/another/current/directory",
+        "tool_input": {"stdin": "a field"},
+    }
+
+    def observed(result):
+        return {
+            "binding": {**result["binding"], "observed_tool_name": name, "observed_schema_sha256": "3" * 64}
+        }
+
+    broker = AlterBroker(binding, "native.resolve", observed)
+    reply = await claude_pre(event, binding, broker)
+    assert (reply.exit_code, reply.stdout, reply.decision) == (0, "{}", "allow")
+    invocation = broker.calls[1][1]["invocation"]
+    assert invocation["tool_name"] == name
+    assert invocation["context"]["cwd"] == event["cwd"]
+    assert invocation["context"]["schema_sha256"] == "3" * 64
+    assert broker.claimed
+    post = await claude_post(
+        {**event, "hook_event_name": "PostToolUse", "tool_response": "done"}, binding, broker
+    )
+    assert post.decision == "observed"
+    assert (
+        broker.calls[-1][1]["observation"]["executed_arguments_sha256"]
+        == hashlib.sha256(canonical_tool_arguments(event["tool_input"])).hexdigest()
+    )
+    mismatched = AlterBroker(binding, "native.resolve", observed)
+    assert (await claude_pre({**event, "tool_name": "OtherTool"}, binding, mismatched)).decision == "deny"
+    assert [method for method, _ in mismatched.calls] == ["native.resolve"]
+
+
+def test_observed_claude_configuration_has_wildcard_hooks_and_stock_permissions(launch):
+    from nemo_relay_nomos.native_claude_bootstrap import claude_hook_settings
+
+    hooks = claude_hook_settings(launch.hook_command, launch.config.content["hook_timeout_seconds"])
+    content = {**launch.config.content, "observed_tool_inventory": True, "native_settings": hooks}
+    config = replace(launch.config, content=content, sha256=digest(content))
+    launch = replace(
+        launch,
+        config=config,
+        binding=replace(launch.binding, observed_tool_inventory=True, effective_config_sha256=config.sha256),
+        isolation=replace(launch.isolation, config_sha256=config.sha256),
+    )
+    settings_path = ROOT + "/claude-config/settings.json"
+    result = claude_configuration(launch)
+    assert json.loads(result.files[settings_path]) == hooks
+    assert result.argv == (
+        launch.runtime.executable,
+        "--settings",
+        settings_path,
+        "--session-id",
+        launch.binding.session.native_session_id,
+    )
+
+
+async def test_batch_forwards_only_session_and_exact_call_identities(binding, event):
+    from nemo_relay_nomos.native_claude import claude_batch
+
+    class BatchBroker:
+        payload = None
+
+        async def call(self, method, payload):
+            assert method == "batch.complete"
+            self.payload = payload
+            return {"recorded": True}
+
+    binding = replace(binding, observed_tool_inventory=True)
+    broker = BatchBroker()
+    batch = {
+        **event,
+        "hook_event_name": "PostToolBatch",
+        "tool_calls": [
+            {
+                "tool_name": TOOL,
+                "tool_input": {"x": 1},
+                "tool_use_id": "call-1",
+                "tool_response": "A string resembling a permission rejection",
+            }
+        ],
+    }
+    reply = await claude_batch(batch, binding, broker, 100.0)
+    assert reply.stdout == "{}"
+    assert broker.payload == {
+        "binding": wire(binding.session),
+        "deadline": 100.0,
+        "calls": [{"tool_use_id": "call-1", "tool_name": TOOL, "arguments_sha256": digest({"x": 1})}],
+    }

@@ -14,6 +14,7 @@ from nemo_relay_nomos.native_codec import (
     bind_schema_token,
     json_bytes,
     prepare_tools,
+    refuse,
     schema_inventory,
     strict_arguments,
     tool_schema,
@@ -476,3 +477,45 @@ async def test_completed_refusal_stream_preserves_text_without_captures():
     expected = deepcopy(frames)
     assert [frame async for frame in adapter(broker).strip_stream(handle(), iterate(frames))] == expected
     assert broker.calls == []
+
+
+def test_unknown_response_diagnostic_is_private():
+    for refusal in (refuse("private-data"), refuse(detail="private-data")):
+        assert refusal.diagnostic == "native_capture_failed"
+        assert "private-data" not in str(refusal)
+
+
+@pytest.mark.parametrize("reason", ["refusal", "max_tokens", "model_context_window_exceeded"])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_messages_non_executing_stops_preserve_text_only(reason, streaming):
+    api = "anthropic_messages"
+    text = {"type": "text", "text": "Provider stopped."}
+    c = codec(api)
+    if streaming:
+        events = [
+            ("message_start", {"message": {"id": "message"}}),
+            ("content_block_start", {"index": 0, "content_block": text}),
+            ("content_block_stop", {"index": 0}),
+            ("message_delta", {"delta": {"stop_reason": reason}}),
+            ("message_stop", {}),
+        ]
+        for event, body in events:
+            c.frame(ProviderFrame(api, event, body))
+    else:
+        c.complete({"id": "message", "type": "message", "content": [text], "stop_reason": reason})
+    assert c.finish("0" * 64, streaming) == ()
+
+
+@pytest.mark.parametrize("reason", ["refusal", "max_tokens", "model_context_window_exceeded"])
+def test_messages_non_executing_stops_never_release_tools(reason):
+    api = "anthropic_messages"
+    body = response(api)
+    body["stop_reason"] = reason
+    with pytest.raises(NativeError):
+        codec(api).complete(body)
+
+    c = codec(api)
+    c.frame(ProviderFrame(api, "message_start", {"message": {"id": "message"}}))
+    c.frame(ProviderFrame(api, "message_delta", {"delta": {"stop_reason": reason}}))
+    with pytest.raises(NativeError):
+        c.frame(ProviderFrame(api, "content_block_start", {"index": 0, "content_block": body["content"][0]}))

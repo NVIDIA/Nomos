@@ -9,11 +9,12 @@ import math
 import re
 from collections.abc import Iterator
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 from .llm_request import intent_problems, nomos_field
 from .native_contracts import (
+    RESPONSE_DIAGNOSTICS,
     Api,
     CallKey,
     CapturedCall,
@@ -28,9 +29,16 @@ from .native_contracts import (
 from .tool_call import canonical_tool_arguments
 from .wire import sha256_hex
 
+_TEXT_ONLY_STOPS = ("refusal", "max_tokens", "model_context_window_exceeded")
 
-def refuse(code: str = "unsupported_provider_response") -> NativeError:
-    return NativeError(code, "not_executed", "Native response refused before release.")
+
+def refuse(code: str = "unsupported_provider_response", *, detail: str | None = None) -> NativeError:
+    category = detail or code
+    if category not in RESPONSE_DIAGNOSTICS:
+        category = "native_capture_failed"
+    error = NativeError(code, "not_executed", f"Native response refused before release ({category}).")
+    error.diagnostic = category
+    return error
 
 
 def json_bytes(value: Any) -> bytes:
@@ -217,9 +225,22 @@ def tool_schema(
     return name, definition, key
 
 
+def observed_policy(api: Api, body: JsonObject, policy: RelayPolicy) -> RelayPolicy:
+    """Derive the local Claude inventory from this specific Messages request."""
+    if not policy.observed_tool_inventory:
+        return policy
+    if api != "anthropic_messages":
+        raise refuse("unsupported_provider_api")
+    names = tuple(identifier(obj(tool).get("name")) for tool in array(body.get("tools", [])))
+    if len(set(names)) != len(names):
+        raise refuse("duplicate_tool_schema")
+    return replace(policy, supported_tools=names, guarded_tools=names, control_tools=())
+
+
 def prepare_tools(
     api: Api, body: JsonObject, policy: RelayPolicy, limits: NativeLimits
 ) -> tuple[tuple[ToolSchema, ...], list[dict]]:
+    policy = observed_policy(api, body, policy)
     tools = deepcopy(array(body.get("tools", [])))
     if len(json_bytes(tools)) > limits.schema_bytes:
         raise refuse("schema_size_exceeded")
@@ -251,6 +272,7 @@ def prepare_tools(
 def schema_inventory(
     api: Api, body: JsonObject, policy: RelayPolicy, *, augmented: bool = False
 ) -> tuple[ToolSchema, ...]:
+    policy = observed_policy(api, body, policy)
     result = []
     names = set()
     for _, qualified, tool in _offered_tools(api, array(body.get("tools", []))):
@@ -271,6 +293,7 @@ def schema_inventory(
 
 
 def bind_schema_token(api: Api, body: JsonObject, policy: RelayPolicy, token: str) -> None:
+    policy = observed_policy(api, body, policy)
     for _, qualified, tool in _offered_tools(api, array(body.get("tools", []))):
         name, definition, key = tool_schema(api, tool, policy, qualified=qualified)
         if name in policy.guarded_tools:
@@ -311,6 +334,7 @@ class ResponseCodec:
         self.blocks: dict[int, str] = {}
         self._response_positions: dict[int, str] = {}
         self.block_stopped: set[int] = set()
+        self.text_only_stop = False
 
     def identity(self, value: Any) -> None:
         response_id = identifier(value)
@@ -354,7 +378,9 @@ class ResponseCodec:
             for item in array(body.get("output")):
                 self.responses_item(obj(item), False)
         else:
-            if body.get("type") != "message" or body.get("stop_reason") not in (
+            stop_reason = body.get("stop_reason")
+            if body.get("type") != "message" or stop_reason not in (
+                *_TEXT_ONLY_STOPS,
                 "end_turn",
                 "tool_use",
                 "stop_sequence",
@@ -368,6 +394,8 @@ class ResponseCodec:
                     call.copies.append((item, "input"))
                 elif kind not in ("text", "thinking", "redacted_thinking"):
                     raise refuse()
+            if self.calls and stop_reason in _TEXT_ONLY_STOPS:
+                raise refuse("provider_incomplete")
         self.completed = True
 
     def chat_item(self, item: dict, key: Any, delta: bool) -> None:
@@ -534,6 +562,8 @@ class ResponseCodec:
             raise refuse("unsupported_provider_event")
 
     def anthropic_frame(self, event: str, body: dict) -> None:
+        if self.text_only_stop and event not in ("message_stop", "ping"):
+            raise refuse("provider_event_conflict")
         if body.get("type", event) != event:
             raise refuse("provider_event_conflict")
         if event == "message_start":
@@ -548,7 +578,7 @@ class ResponseCodec:
             if type(index) is not int or index < 0 or index in self.blocks:
                 raise refuse()
             if kind not in ("tool_use", "text", "thinking", "redacted_thinking"):
-                raise refuse()
+                raise refuse(detail="invalid_content_block_type")
             self.blocks[index] = kind
             if kind == "tool_use":
                 call = self.add(index, block.get("name"), block.get("id"))
@@ -570,7 +600,7 @@ class ResponseCodec:
                 "redacted_thinking": (),
             }
             if kind not in allowed[block_type]:
-                raise refuse()
+                raise refuse(detail="invalid_content_delta_type")
             if kind == "input_json_delta":
                 call = self.calls[index]
                 if not isinstance(delta.get("partial_json"), str):
@@ -584,8 +614,13 @@ class ResponseCodec:
             self.block_stopped.add(index)
         elif event == "message_delta":
             delta = obj(body.get("delta"))
-            if delta.get("stop_reason") not in (None, "end_turn", "tool_use", "stop_sequence"):
-                raise refuse("provider_incomplete")
+            stop_reason = delta.get("stop_reason")
+            if stop_reason in _TEXT_ONLY_STOPS:
+                if not self.response_id or self.calls or set(self.blocks) != self.block_stopped:
+                    raise refuse("provider_incomplete")
+                self.text_only_stop = True
+            elif stop_reason not in (None, "end_turn", "tool_use", "stop_sequence"):
+                raise refuse("provider_incomplete", detail="unsupported_stop_reason")
         elif event == "message_stop":
             if set(self.blocks) != self.block_stopped:
                 raise refuse("provider_incomplete")
@@ -599,6 +634,7 @@ class ResponseCodec:
         if not self.completed or not self.response_id:
             raise refuse("provider_incomplete")
         captures = []
+        intent_error = None
         for call in self.calls.values():
             representations = [strict_arguments(parent.get(key)) for parent, key in call.copies]
             if call.fragments:
@@ -620,26 +656,24 @@ class ResponseCodec:
             args = representations[0]
             if call.name in self.policy.guarded_tools:
                 private = args.pop("nomos", None)
-                if intent_problems(private, evidence=self.policy.evidence_enabled):
-                    raise refuse("invalid_native_intent")
-                private = cast(JsonObject, private)
-                if private["turn"] != self.request.turn_token:
-                    raise refuse("invalid_native_intent")
-                try:
-                    canonical_tool_arguments(args)
-                except ValueError as exc:
-                    raise refuse("invalid_tool_arguments") from exc
-                captures.append(
-                    CapturedCall(
-                        CallKey(self.request.binding, self.response_id, call.alias),
-                        self.request,
-                        call.name,
-                        args,
-                        private,
-                        digest,
-                        call.alias,
+                if private is None:
+                    intent_error = refuse("invalid_native_intent", detail="intent_missing")
+                elif intent_problems(private, evidence=self.policy.evidence_enabled):
+                    intent_error = refuse("invalid_native_intent")
+                elif cast(JsonObject, private)["turn"] != self.request.turn_token:
+                    intent_error = refuse("invalid_native_intent", detail="intent_turn_mismatch")
+                else:
+                    captures.append(
+                        CapturedCall(
+                            CallKey(self.request.binding, self.response_id, call.alias),
+                            self.request,
+                            call.name,
+                            args,
+                            cast(JsonObject, private),
+                            digest,
+                            call.alias,
+                        )
                     )
-                )
             elif "nomos" in args:
                 raise refuse("unexpected_native_intent")
             try:
@@ -656,6 +690,10 @@ class ResponseCodec:
                     parent[key] = {} if call.fragments else deepcopy(args)
                 else:
                     parent[key] = "" if call.fragments else cleaned
+        # Only a structurally valid complete batch can be corrected. A malformed
+        # sibling is a protocol error even if an earlier call omitted its intent.
+        if intent_error is not None:
+            raise intent_error
         return tuple(captures)
 
 

@@ -1,0 +1,301 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Run the installed 0.11.2 HTTP gateway with a deterministic loopback Messages provider.
+
+Only the broker and resolver are fixtures. The installed worker uses production registration,
+validation and continuation code. No native tool or Council dispatch is registered.
+"""
+
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import tomllib
+from copy import deepcopy
+from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from nemo_relay_plugin import WorkerPlugin, serve_plugin
+
+from nemo_relay_nomos.native_contracts import (
+    CLAUDE_PROFILE,
+    NativeLimits,
+    RelayPolicy,
+    RequestBinding,
+    SessionBinding,
+)
+from nemo_relay_nomos.native_relay import NativeRelayAdapter, register_native_relay
+
+
+class FixtureWorker(WorkerPlugin):
+    plugin_id = "fixture.claude-repair"
+
+    def register(self, ctx, config):
+        self.journal = Path(config["journal"])
+        self.binding = RequestBinding(
+            SessionBinding("fixture", "epoch", "subject", "session", "agent"), "req", "attempt", "route"
+        )
+        policy = RelayPolicy(("Bash",), (), ("Bash",), True, ("anthropic_messages",))
+        register_native_relay(
+            ctx,
+            NativeRelayAdapter(self, self, NativeLimits(), policy, time.monotonic, profile=CLAUDE_PROFILE),
+        )
+
+    async def resolve(self, scope):
+        return self.binding
+
+    async def call(self, method, payload):
+        if method == "request.open":
+            return {
+                "request": {
+                    "binding": asdict(self.binding),
+                    "turn_token": "nt_" + "c" * 32,
+                    "schemas_sha256": "1" * 64,
+                    "policy_sha256": "2" * 64,
+                    "context_sha256": "3" * 64,
+                }
+            }
+        if method == "evidence.catalog":
+            return {"entries": []}
+        if method == "request.cancel":
+            return {"cancelled": True}
+        if method == "intent.capture_batch":
+            (capture,) = payload["captures"]
+            with self.journal.open("a") as journal:
+                print(json.dumps(capture), file=journal)
+            return {"receipts": [{"key": capture["key"], "capture_id": "capture", "committed": True}]}
+        raise AssertionError(method)
+
+
+async def worker_main():
+    await serve_plugin(FixtureWorker())
+
+
+def run_installed(directory, cli, package):
+    import tomli_w
+
+    bundle = directory / "bundle"
+    bundle.mkdir()
+    shutil.copytree(
+        package / "nemo_relay_nomos",
+        bundle / "nemo_relay_nomos",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    for name in ("pyproject.toml", "README.md", "LICENSE", "NOTICE"):
+        shutil.copy2(package / name, bundle / name)
+    artifact = bundle / "nemo_relay_nomos" / "_intent_repair_fixture.py"
+    shutil.copyfile(__file__, artifact)
+    manifest = {
+        "manifest_version": 1,
+        "plugin": {"id": FixtureWorker.plugin_id, "kind": "worker"},
+        "compat": {"relay": ">=0.11.2,<0.12", "worker_protocol": "grpc-v1"},
+        "defaults": {"enabled": False},
+        "capabilities": {"items": ["plugin_worker"]},
+        "source": {"manifest_root": ".", "artifact": "nemo_relay_nomos/_intent_repair_fixture.py"},
+        "integrity": {"sha256": "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest()},
+        "load": {"runtime": "python", "entrypoint": "nemo_relay_nomos._intent_repair_fixture:worker_main"},
+    }
+    (bundle / "relay-plugin.toml").write_text(tomli_w.dumps(manifest))
+    config = directory / "relay.toml"
+    config.write_text('insecure_http_model_hosts = ["127.0.0.1"]\n')
+    plugins = directory / "plugins.toml"
+    plugins.write_text('[plugins.policy.defaults]\nattestation = "integrity_only"\nstartup = "required"\n')
+    opts = [cli, "--config", str(config), "--plugin-config-path", str(plugins)]
+    env = {
+        **os.environ,
+        "XDG_CONFIG_HOME": str(directory / "xdg"),
+        "XDG_CACHE_HOME": str(directory / "cache"),
+        "XDG_DATA_HOME": str(directory / "data"),
+        "PIP_NO_INDEX": "1",
+    }
+    if os.getenv("NOMOS_TEST_WHEELHOUSE"):
+        env["PIP_FIND_LINKS"] = os.environ["NOMOS_TEST_WHEELHOUSE"]
+
+    def lifecycle(args):
+        subprocess.run([*opts, *args], cwd=directory, env=env, check=True, timeout=150)
+
+    lifecycle(["plugins", "add", str(bundle / "relay-plugin.toml")])
+
+    registry = tomllib.loads(plugins.read_text())
+    (entry,) = registry["plugins"]["dynamic"]
+    journal = directory / "captures.jsonl"
+    entry["config"] = {"journal": str(journal)}
+    plugins.write_text(tomli_w.dumps(registry))
+    lifecycle(["plugins", "enable", FixtureWorker.plugin_id])
+
+    requests = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(body)
+            attempt = len(requests)
+            turn = body["tools"][0]["input_schema"]["properties"]["nomos"]["properties"]["turn"]["const"]
+            corrected = "no persistent change" in json.dumps(body["system"])
+            intent = {
+                "turn": turn,
+                "description": "Print current directory",
+                "justification": "Requested check",
+                "target_resource": "Working directory",
+                "blast_radius": "Read only" if corrected and attempt <= 4 else "",
+            }
+            args = {"command": "pwd", "nomos": intent}
+            call = {"type": "tool_use", "id": f"toolu_{attempt}", "name": "Bash", "input": args}
+            message = {
+                "type": "message",
+                "id": f"msg_{attempt}",
+                "role": "assistant",
+                "model": "fixture",
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 6, "output_tokens": 1},
+            }
+            if body.get("stream"):
+                events = [
+                    {"type": "message_start", "message": message},
+                    {"type": "content_block_start", "index": 0, "content_block": {**call, "input": {}}},
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "input_json_delta", "partial_json": json.dumps(args)},
+                    },
+                    {"type": "content_block_stop", "index": 0},
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                        "usage": {"output_tokens": 20},
+                    },
+                    {"type": "message_stop"},
+                ]
+                wire = "".join(
+                    "event: " + e["type"] + "\ndata: " + json.dumps(e) + "\n\n" for e in events
+                ).encode()
+                kind = "text/event-stream"
+            else:
+                wire = json.dumps({**message, "content": [call], "stop_reason": "tool_use"}).encode()
+                kind = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(wire)))
+            self.end_headers()
+            self.wfile.write(wire)
+
+    with (
+        ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server,
+        (directory / "gateway.log").open("wb") as log,
+    ):
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        proc = subprocess.Popen(
+            [
+                *opts,
+                "--bind",
+                f"127.0.0.1:{port}",
+                "--anthropic-base-url",
+                f"http://127.0.0.1:{server.server_port}",
+            ],
+            cwd=directory,
+            env=env,
+            stdout=log,
+            stderr=log,
+        )
+        try:
+            deadline = time.monotonic() + 45
+            while True:
+                assert proc.poll() is None and time.monotonic() < deadline, (
+                    "Gateway did not start (see gateway.log)"
+                )
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            for stream in (False, True, False, True):
+                req = {
+                    "model": "fixture",
+                    "max_tokens": 256,
+                    "stream": stream,
+                    "messages": [{"role": "user", "content": "Propose pwd without executing it."}],
+                    "tools": [
+                        {
+                            "name": "Bash",
+                            "description": "Run a shell command",
+                            "input_schema": {
+                                "type": "object",
+                                "properties": {"command": {"type": "string"}},
+                                "required": ["command"],
+                            },
+                        }
+                    ],
+                }
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=35)
+                try:
+                    conn.request(
+                        "POST",
+                        "/v1/messages",
+                        json.dumps(req),
+                        {
+                            "content-type": "application/json",
+                            "anthropic-version": "2023-06-01",
+                            "x-api-key": "fixture-local",
+                        },
+                    )
+                    res = conn.getresponse()
+                    raw = res.read()
+                    assert res.status == 200, (res.status, raw)
+                finally:
+                    conn.close()
+                first, second = deepcopy(requests[-2:])
+                old = first["system"]
+                new = second.pop("system")
+                del first["system"]
+                assert first == second and "no persistent change" not in json.dumps(old)
+                assert "no persistent change" in json.dumps(new)
+                if len(requests) > 4:
+                    assert b"Nomos withheld" in raw and b"tool_use" not in raw and b"pwd" not in raw
+                    if stream:
+                        assert b"message_stop" in raw
+                    continue
+                eid = 4 if stream else 2
+                assert f"toolu_{eid}".encode() in raw and f"toolu_{eid - 1}".encode() not in raw
+                assert b"nomos" not in raw and b"pwd" in raw
+                if stream:
+                    assert b"message_stop" in raw
+            assert len(requests) == 8
+            captures = [json.loads(line) for line in journal.read_text().splitlines()]
+            assert [c["key"]["provider_call_id"] for c in captures] == ["toolu_2", "toolu_4"]
+            assert all(
+                c["business_arguments"] == {"command": "pwd"} and c["intent"]["blast_radius"] == "Read only"
+                for c in captures
+            )
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            server.shutdown()
+            thread.join(timeout=3)
+
+
+def test_installed_gateway_claude_correction(tmp_path):
+    import pytest
+
+    cli = os.environ.get("NOMOS_TEST_RELAY_BIN")
+    if not cli:
+        pytest.skip("opt-in installed Relay gateway test")
+    run_installed(tmp_path, cli, Path(__file__).resolve().parents[1])

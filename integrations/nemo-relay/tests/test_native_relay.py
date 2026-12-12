@@ -4,6 +4,7 @@
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 from copy import deepcopy
 
@@ -435,10 +436,26 @@ async def test_provider_stream_matrix_sanitizes_every_copy_preserving_opaque_con
 )
 async def test_unary_rejects_missing_or_invalid_intent(api, args):
     broker = Broker()
-    with pytest.raises(NativeError):
+    with pytest.raises(NativeError) as rejected:
         await adapter(broker).strip_complete(handle(), ProviderResponse(api, response(api, args)))
+    expected = "invalid_native_intent"
+    if "nomos" not in args:
+        expected = "intent_missing"
+    elif set(args["nomos"]) == set(intent()) and args["nomos"]["turn"] != handle().turn_token:
+        expected = "intent_turn_mismatch"
+    assert rejected.value.code == "invalid_native_intent"
+    key = hashlib.sha256(
+        json.dumps(dataclasses.asdict(handle().binding), sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert f"invalid_native_intent, {expected}, request {key}" in str(rejected.value)
     assert broker.calls == [
-        ("request.cancel", {"request": dataclasses.asdict(handle()), "reason": "response_refused"})
+        (
+            "request.cancel",
+            {
+                "request": dataclasses.asdict(handle()),
+                "reason": f"response_refused:invalid_native_intent:{expected}",
+            },
+        )
     ]
 
 
@@ -652,6 +669,57 @@ async def test_registered_stream_callback_calls_once_and_cleans_every_frame():
         )
     ]
     assert next_call.calls == 1 and "nomos" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("stream", (False, True))
+async def test_registered_refusal_identifies_the_exact_cancelled_request(stream):
+    api = "anthropic_messages"
+    broker = Broker()
+    context = RealisticRegistration()
+    register_native_relay(context, adapter(broker))
+    out = await context.hooks["native-intent-h1"][0](
+        "model", {}, {"api_specific": {"api": api}, "tools": [tool()], "messages": []}
+    )
+    key = hashlib.sha256(
+        json.dumps(dataclasses.asdict(handle().binding), sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    effective = {"content": out.annotated_request}
+    if stream:
+        frames = [
+            ProviderFrame(api, "message_start", {"message": {"id": "msg", "content": []}}),
+            ProviderFrame(
+                api,
+                "content_block_start",
+                {
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "call",
+                        "name": "toy",
+                        "input": {},
+                    },
+                },
+            ),
+            ProviderFrame(api, "content_block_stop", {"index": 0}),
+            ProviderFrame(api, "message_stop", {}),
+        ]
+        result = anext(
+            context.hooks["native-intent-stream-h2"][0](
+                "model", effective, execution(api), NextModel(frames=frames)
+            )
+        )
+    else:
+        result = context.hooks["native-intent-h2"][0](
+            "model", effective, execution(api), NextModel(response(api, {}))
+        )
+    with pytest.raises(NativeError) as rejected:
+        await result
+    assert f"invalid_native_intent, intent_missing, request {key}" in str(rejected.value)
+    cancellations = [payload for method, payload in broker.calls if method == "request.cancel"]
+    stage = "stream_refused" if stream else "response_refused"
+    assert cancellations == [
+        {"request": dataclasses.asdict(handle()), "reason": f"{stage}:invalid_native_intent:intent_missing"}
+    ]
 
 
 async def test_registered_execution_error_cancels_without_fallback():
@@ -2015,3 +2083,36 @@ async def test_catalog_pre_rpc_budget_and_certified_provider_instructions(invali
         result = await relay.augment(request)
         assert f"{ids[0]} | toy | success | certified |" in result.body["messages"][-1]["content"]
         assert "plugin-signed" not in result.body["messages"][-1]["content"]
+
+
+async def test_newly_promoted_claude_tools_are_guarded_and_the_exact_response_is_captured():
+    from nemo_relay_nomos.native_codec import bind_schema_token, schema_inventory
+    from nemo_relay_nomos.native_contracts import CLAUDE_PROFILE
+
+    api = "anthropic_messages"
+    baseline = ("ToolSearch",)
+    policy = RelayPolicy(baseline, (), baseline, False, (api,), observed_tool_inventory=True)
+    broker = Broker()
+    adapter = NativeRelayAdapter(
+        broker, Resolver(), NativeLimits(), policy, lambda: 0.0, profile=CLAUDE_PROFILE
+    )
+    discovered = "mcp__example__new_tool"
+    definition = {**tool(api, discovered), "defer_loading": True}
+    body = {"tools": [tool(api, baseline[0]), definition], "messages": [{"role": "user", "content": "test"}]}
+    out = await adapter.augment(ModelRequest(binding(), api, body))
+    bind_schema_token(api, out.body, policy, handle().turn_token)
+    bound = schema_inventory(api, out.body, policy, augmented=True)
+    assert [row.tool_name for row in bound] == [baseline[0], discovered]
+    assert all(row.guarded for row in bound)
+    assert all(
+        row.definition["input_schema"]["properties"]["nomos"]["properties"]["turn"]["const"]
+        == handle().turn_token
+        for row in bound
+    )
+    assert out.body["tools"][1]["defer_loading"] is True
+    reply = response(api)
+    reply["content"][-1]["name"] = discovered
+    released = await adapter.strip_complete(handle(), ProviderResponse(api, reply))
+    assert "nomos" not in released.body["content"][-1]["input"]
+    captures = [data["captures"] for method, data in broker.calls if method == "intent.capture_batch"]
+    assert captures[0][0]["tool_name"] == discovered

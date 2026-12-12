@@ -56,7 +56,7 @@ PREDICATES = {
 
 
 class Council:
-    def __init__(self):
+    def __init__(self, harness="claude", *, cwd="/fixture/work"):
         self.writ = make_tool_call_writ(
             {
                 "agent_id": "agent-test",
@@ -64,7 +64,7 @@ class Council:
                 "tool_call": {
                     "schema_version": 1,
                     "tool_name": TOOL_NAME,
-                    "arguments": ARGUMENTS,
+                    "arguments": {**ARGUMENTS, "nomos": {"cwd": cwd}} if harness == "claude" else ARGUMENTS,
                     "subject": "subject-test",
                 },
             },
@@ -92,10 +92,14 @@ class Council:
 
 @pytest.fixture
 def fixture(request):
-    yield from native_case(getattr(request, "param", None))
+    if getattr(request, "param", None) == "observed-claude":
+        schema = {"name": TOOL_NAME, "input_schema": TOOL_SCHEMA["function"]["parameters"]}
+        yield from native_case(schema=schema, observed_inventory=True)
+    else:
+        yield from native_case(getattr(request, "param", None))
 
 
-def native_case(option=None, *, harness="claude", schema=TOOL_SCHEMA):
+def native_case(option=None, *, harness="claude", schema=TOOL_SCHEMA, observed_inventory=False):
     """Build an isolated native activation around the harness's pinned provider tool definition."""
     profile, version = {
         "claude": ("native-claude-2.1.318-cooperative-v1", "2.1.318"),
@@ -140,6 +144,7 @@ def native_case(option=None, *, harness="claude", schema=TOOL_SCHEMA):
         c.NativeLimits(),
         "00" * 32,
         "own-test-v1",
+        observed_tool_inventory=observed_inventory,
     )
     if isinstance(option, str):
         if option == "short-trust":
@@ -154,7 +159,7 @@ def native_case(option=None, *, harness="claude", schema=TOOL_SCHEMA):
             settings = dataclasses.replace(
                 settings, observer_trust=dataclasses.replace(settings.observer_trust, status=option)
             )
-    council = Council()
+    council = Council(harness)
     counter = itertools.count()
     core = NativeCore(
         settings, store, council, signer, lambda: now[0], lambda: str(next(counter)), ("toy-secret",)
@@ -230,7 +235,10 @@ async def test_real_signed_writ_exact_claim_observation_and_scoped_catalog(fixtu
     assert core.resolve_native(f["session"], "call-test-1").call == f["capture"].key
     decision = await core.authorize(f["invocation"])
     assert decision.status == "authorized" and decision.permit_id
-    assert f["council"].calls[0]["tool_call"]["arguments"] == ARGUMENTS
+    assert f["council"].calls[0]["tool_call"]["arguments"] == {
+        **ARGUMENTS,
+        "nomos": {"cwd": "/fixture/work"},
+    }
     assert f["council"].calls[0]["evidence"] == []
     claim = core.claim(decision.permit_id, f["invocation"])
     assert claim.boundary == "prehook_claimed"
@@ -271,7 +279,7 @@ async def test_actual_invocation_mismatch_denies_before_council(fixture, change)
         invocation = dataclasses.replace(invocation, arguments={"value": "other"})
     if change == "cwd":
         invocation = dataclasses.replace(
-            invocation, context=dataclasses.replace(invocation.context, cwd="/other")
+            invocation, context=dataclasses.replace(invocation.context, cwd="relative")
         )
     if change == "pty":
         invocation = dataclasses.replace(
@@ -294,6 +302,50 @@ async def test_actual_invocation_mismatch_denies_before_council(fixture, change)
     decision = await core.authorize(invocation)
     assert decision.status == "denied" and decision.permit_id is None
     assert not f["council"].calls
+
+
+async def test_claude_preserves_native_cwd_argument_and_refuses_reserved_namespace(fixture):
+    f = fixture
+    core = f["core"]
+    with pytest.raises(c.NativeError) as refused:
+        core.capture(dataclasses.replace(f["capture"], business_arguments={"nomos": {"cwd": "/other"}}))
+    assert refused.value.code == "invalid_native_intent"
+    assert not f["council"].calls
+    business = {**ARGUMENTS, "cwd": "application argument", "tool_input": {"cwd": "nested"}}
+    core.capture(dataclasses.replace(f["capture"], business_arguments=business))
+    f["council"].reply = {"status": "denied"}
+    invocation = dataclasses.replace(f["invocation"], arguments=business)
+    assert (await core.authorize(invocation)).status == "denied"
+    assert f["council"].calls[-1]["tool_call"]["arguments"] == {
+        **business,
+        "nomos": {"cwd": invocation.context.cwd},
+    }
+
+
+async def test_claude_writ_and_permit_are_bound_to_pre_hook_cwd(fixture):
+    f = fixture
+    core = f["core"]
+    core.capture(f["capture"])
+    original = f["invocation"]
+    moved = dataclasses.replace(original, context=dataclasses.replace(original.context, cwd="/other"))
+    # This Council signed for the launch cwd, but the call will run elsewhere.
+    refused = await core.authorize(moved)
+    assert f["council"].calls[-1]["tool_call"]["arguments"]["nomos"]["cwd"] == "/other"
+    assert refused.status == "denied" and refused.permit_id is None
+
+
+async def test_changed_cwd_cannot_claim_another_cwd_permit(fixture):
+    f = fixture
+    core = f["core"]
+    core.capture(f["capture"])
+    original = f["invocation"]
+    allowed = await core.authorize(original)
+    moved = dataclasses.replace(original, context=dataclasses.replace(original.context, cwd="/other"))
+    with pytest.raises(c.NativeError) as refused:
+        core.claim(allowed.permit_id, moved)
+    assert refused.value.code == "native_binding_mismatch"
+    claim = core.claim(allowed.permit_id, original)
+    assert claim.native == original.native
 
 
 async def test_full_council_denial_is_bounded_redacted_and_usable(fixture):
@@ -323,6 +375,30 @@ async def test_changed_capture_and_alias_ambiguity_are_sticky(fixture):
         core.capture(dataclasses.replace(f["capture"], business_arguments={"value": "changed"}))
     assert (await core.authorize(f["invocation"])).status == "denied"
     assert not f["council"].calls
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        (
+            "stream_refused:invalid_native_intent:intent_turn_mismatch",
+            {"stage": "stream_refused", "reason": "invalid_native_intent", "code": "intent_turn_mismatch"},
+        ),
+        ("stream_refused:invalid_native_intent:private-data", None),
+        ("stream_refused:private-data:invalid_native_intent", None),
+        ("private-data:response_size_exceeded", None),
+    ],
+)
+def test_cancellation_preserves_only_safe_response_diagnostics(fixture, reason, expected):
+    core = fixture["core"]
+    request = fixture["request"]
+    core.cancel_request(request, reason)
+    row = fixture["store"].native_get("request", core._key(request.binding), now=fixture["now"][0])
+    assert row["state"] == "CANCELLED"
+    if expected is not None:
+        expected = {**expected, "request_id": row["key"]}
+    assert row["value"].get("cancellation") == expected
+    assert "private-data" not in str(row["value"])
 
 
 async def test_cancel_during_council_never_produces_permit(fixture):
@@ -1281,3 +1357,121 @@ async def test_ambient_entry_budget_does_not_change_explicit_selection_and_bad_s
         with pytest.raises(c.NativeError) as refused:
             operation(f["session"], ids)
         assert refused.value.code == "evidence_integrity_failure"
+
+
+async def test_observed_claude_request_binds_the_revised_definition_to_the_certified_result():
+    from contextlib import contextmanager
+
+    from nemo_relay_nomos.tool_call import canonical_tool_arguments
+
+    schema = {"name": TOOL_NAME, "input_schema": TOOL_SCHEMA["function"]["parameters"]}
+    with contextmanager(native_case)(schema=schema, observed_inventory=True) as f:
+        core = f["core"]
+        core.cancel_request(f["request"], "new_request")
+        new_schema = {**schema, "description": "revised documentation"}
+        request = core.open_request(
+            dataclasses.replace(f["request"].binding, request_id="next", attempt_id="next-try"),
+            (c.ToolSchema(TOOL_NAME, new_schema, True),),
+            "use the tool",
+        )
+        key = dataclasses.replace(f["capture"].key, request=request.binding)
+        capture = dataclasses.replace(
+            f["capture"], key=key, request=request, intent={**INTENT, "turn": request.turn_token}
+        )
+        core.capture(capture)
+        resolved = core.resolve_native(f["session"], "call-test-1")
+        digest = sha256_hex(canonical(new_schema))
+        assert isinstance(resolved, c.ObservedInvocationBinding)
+        assert (resolved.observed_tool_name, resolved.observed_schema_sha256) == (TOOL_NAME, digest)
+        invocation = dataclasses.replace(
+            f["invocation"],
+            call=key,
+            context=dataclasses.replace(f["invocation"].context, schema_sha256=digest),
+        )
+        decision = await core.authorize(invocation)
+        claim = core.claim(decision.permit_id, invocation)
+        observation = observed({**f, "capture": capture, "invocation": invocation}, claim)
+        with pytest.raises(c.NativeError) as refused:
+            core.observe(dataclasses.replace(observation, executed_arguments_sha256="00" * 32))
+        assert refused.value.code == "observation_binding_mismatch"
+        receipt = core.observe(
+            dataclasses.replace(
+                observation, executed_arguments_sha256=sha256_hex(canonical_tool_arguments(ARGUMENTS))
+            )
+        )
+        assert receipt.citable and receipt.evidence_status == "plugin_certified"
+
+
+async def test_completed_claude_batch_releases_only_its_exact_pending_claim_without_certifying_execution():
+    from contextlib import contextmanager
+
+    from nemo_relay_nomos.tool_call import canonical_tool_arguments
+
+    schema = {"name": TOOL_NAME, "input_schema": TOOL_SCHEMA["function"]["parameters"]}
+    with contextmanager(native_case)(schema=schema, observed_inventory=True) as f:
+        core, session = f["core"], f["session"]
+        core.capture(f["capture"])
+        decision = await core.authorize(f["invocation"])
+        claim = core.claim(decision.permit_id, f["invocation"])
+        row = {
+            "tool_use_id": claim.native.native_call_id,
+            "tool_name": TOOL_NAME,
+            "arguments_sha256": sha256_hex(canonical_tool_arguments(ARGUMENTS)),
+        }
+
+        def batch(*rows):
+            core.complete_claude_batch(session, list(rows), deadline=1020.0)
+
+        batch({**row, "tool_use_id": "different"})
+        for change in ({"arguments_sha256": "f" * 64}, {"tool_name": "other"}):
+            with pytest.raises(c.NativeError):
+                batch({**row, **change})
+        with pytest.raises(c.NativeError):
+            batch(row, row)
+        assert core._session(session)["state"] == "CLAIMED"
+        batch(row)
+        batch(row)
+        state = core._get("call", core._key(claim.call))
+        assert state["state"] == "BATCH_COMPLETED_UNKNOWN"
+        assert state["value"]["receipt"] is None and state["value"]["observation"] is None
+        assert state["value"]["batch_completion"]["outcome"] == "unknown"
+        assert core._session(session)["state"] == "ACTIVE"
+        assert core.catalog(session, ()) == ()
+        with pytest.raises(c.NativeError):
+            core.observe(observed(f, claim))
+        with pytest.raises(c.NativeError):
+            core.claim(decision.permit_id, f["invocation"])
+        assert not core.store.native_scan("evidence", core._key(session), now=core.clock())
+        core.cancel_request(f["request"], "late transport cancellation")
+        assert core._get("call", core._key(claim.call))["state"] == "BATCH_COMPLETED_UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    "outcome, finality", [("success", "terminal"), ("unknown", "launch"), ("cancelled", "unknown")]
+)
+async def test_completed_batch_preserves_prior_observation_and_its_reconciliation_state(outcome, finality):
+    from contextlib import contextmanager
+
+    from nemo_relay_nomos.tool_call import canonical_tool_arguments
+
+    schema = {"name": TOOL_NAME, "input_schema": TOOL_SCHEMA["function"]["parameters"]}
+    with contextmanager(native_case)(schema=schema, observed_inventory=True) as f:
+        core, session = f["core"], f["session"]
+        core.capture(f["capture"])
+        decision = await core.authorize(f["invocation"])
+        claim = core.claim(decision.permit_id, f["invocation"])
+        receipt = core.observe(dataclasses.replace(observed(f, claim), outcome=outcome, finality=finality))
+        before = core._session(session)
+        core.complete_claude_batch(
+            session,
+            [
+                {
+                    "tool_use_id": claim.native.native_call_id,
+                    "tool_name": TOOL_NAME,
+                    "arguments_sha256": sha256_hex(canonical_tool_arguments(ARGUMENTS)),
+                }
+            ],
+            deadline=1020.0,
+        )
+        assert core._session(session) == before
+        assert core._get("call", core._key(claim.call))["value"]["receipt"] == dataclasses.asdict(receipt)

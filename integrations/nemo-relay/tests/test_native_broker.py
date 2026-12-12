@@ -948,3 +948,72 @@ async def test_catalog_suggestions_fit_exact_response_frame_and_continue_after_l
     relay = BrokerClient(cfg.socket_path, "relay", cfg.role_credentials["relay"], f["activation"], cfg.limits)
     result = await relay.call("evidence.catalog", {"binding": _marshal(f["session"]), "visible_ids": ids})
     assert [entry["evidence_id"] for entry in result["entries"]] == [ids[0], ids[2]]
+
+
+async def test_broker_extends_deadline_only_after_native_authorization_authenticates(broker, monkeypatch):
+    import base64
+
+    f, cfg = broker
+    used = []
+    original = c.NativeLimits.rpc_timeout
+
+    def checked(limits, method):
+        used.append(method)
+        return original(limits, method)
+
+    monkeypatch.setattr(c.NativeLimits, "rpc_timeout", checked)
+    for role in ("relay", "native"):
+        request = {
+            "v": "nomos-native-rpc/v1",
+            "id": ("45" if role == "relay" else "46") * 16,
+            "role": role,
+            "auth": base64.b64encode(cfg.role_credentials[role]).decode(),
+            "activation": f["activation"].activation_id,
+            "epoch": f["activation"].epoch,
+            "method": "call.authorize",
+            "payload": {},
+        }
+        await raw_call(cfg, request)
+        assert used == ([] if role == "relay" else ["call.authorize"])
+
+
+async def test_batch_rpc_requires_the_native_role_and_observed_claude_profile(broker):
+    f, cfg = broker
+    payload = {"binding": _marshal(f["session"]), "calls": [], "deadline": f["now"][0] + 10}
+    for role, code in (("relay", "rpc_role_denied"), ("native", "unsupported_native_path")):
+        client = BrokerClient(cfg.socket_path, role, cfg.role_credentials[role], f["activation"], cfg.limits)
+        with pytest.raises(c.NativeError) as rejected:
+            await client.call("batch.complete", payload)
+        assert rejected.value.code == code
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+async def test_batch_completion_crosses_the_authenticated_socket_and_cannot_issue_evidence(broker):
+    from nemo_relay_nomos.tool_call import canonical_tool_arguments
+    from nemo_relay_nomos.wire import sha256_hex
+
+    f, cfg = broker
+    core = f["core"]
+    core.capture(f["capture"])
+    decision = await core.authorize(f["invocation"])
+    claim = core.claim(decision.permit_id, f["invocation"])
+    native = BrokerClient(
+        cfg.socket_path, "native", cfg.role_credentials["native"], f["activation"], cfg.limits
+    )
+    result = await native.call(
+        "batch.complete",
+        {
+            "binding": _marshal(f["session"]),
+            "calls": [
+                {
+                    "tool_use_id": claim.native.native_call_id,
+                    "tool_name": f["invocation"].tool_name,
+                    "arguments_sha256": sha256_hex(canonical_tool_arguments(f["invocation"].arguments)),
+                }
+            ],
+            "deadline": f["now"][0] + 10,
+        },
+    )
+    assert result == {"recorded": True}
+    assert core._get("call", core._key(claim.call))["state"] == "BATCH_COMPLETED_UNKNOWN"
+    assert core.catalog(f["session"], ()) == ()

@@ -204,6 +204,11 @@ def _decode(kind: Any, value: Any) -> Any:
             raise _error()
         return tuple(_decode(args[0], item) for item in value)
     if is_dataclass(kind):
+        if kind is HookBinding and type(value) is dict:
+            # Existing manifests predate the Claude-only per-request inventory option.
+            if value.get("observed_tool_inventory", False) is not False:
+                raise _error("unsupported_runtime_capability")
+            value = {**value, "observed_tool_inventory": False}
         if type(value) is not dict or set(value) != {field.name for field in fields(kind)}:
             raise _error()
         hints = get_type_hints(kind)

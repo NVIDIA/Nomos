@@ -293,7 +293,7 @@ class _NativeBindingResolver:
             _join_fail()
         for text in (*asdict(session).values(), route_id):
             _join_text(text)
-        defaults = NativeLimits()
+        defaults = NativeLimits.for_profile(activation.profile)
         for field in fields(defaults):
             value, maximum = getattr(limits, field.name), getattr(defaults, field.name)
             if (
@@ -317,6 +317,16 @@ class _NativeBindingResolver:
                 _join_fail()
         if (
             not policy.guarded_tools
+            or type(policy.observed_tool_inventory) is not bool
+            or (
+                policy.observed_tool_inventory
+                and (
+                    activation.profile != "native-claude-2.1.318-cooperative-v1"
+                    or policy.allowed_apis != ("anthropic_messages",)
+                    or policy.control_tools
+                    or policy.excluded_offers
+                )
+            )
             or set(policy.guarded_tools) & set(policy.control_tools)
             or set(policy.guarded_tools) | set(policy.control_tools) != set(policy.supported_tools)
             or type(policy.evidence_enabled) is not bool
@@ -351,7 +361,7 @@ class _NativeBindingResolver:
         return value
 
     def _schemas(self, value: Any, *, augmented: bool) -> tuple[list[dict], bytes]:
-        if type(value) is not list or not value:
+        if type(value) is not list or (not value and not self._policy.observed_tool_inventory):
             _join_fail()
         encoded = _join_json(value)
         if len(encoded) > self._limits.schema_bytes:
@@ -362,7 +372,10 @@ class _NativeBindingResolver:
             name = _join_text(row["tool_name"])
             if name in seen or type(row["guarded"]) is not bool or type(row["definition"]) is not dict:
                 _join_fail()
-            if name not in self._policy.supported_tools or row["guarded"] != (
+            if self._policy.observed_tool_inventory:
+                if not row["guarded"] or "input_schema" not in row["definition"]:
+                    _join_fail()
+            elif name not in self._policy.supported_tools or row["guarded"] != (
                 name in self._policy.guarded_tools
             ):
                 _join_fail()
@@ -377,7 +390,7 @@ class _NativeBindingResolver:
                 _join_fail()
             guarded |= row["guarded"]
             seen.add(name)
-        if not guarded:
+        if not guarded and not self._policy.observed_tool_inventory:
             _join_fail()
         return deepcopy(value), encoded
 
@@ -410,7 +423,13 @@ class _NativeBindingResolver:
         }
         if phase not in extra:
             _join_fail()
-        _join_object(scope, ("phase", "scope_stack_id", "parent_scope_id", "scopes", *extra[phase]))
+        tool_free = (
+            self._policy.observed_tool_inventory
+            and phase in ("complete", "stream")
+            and scope.get("augmented_schemas") == []
+        )
+        keys = ("phase", "scope_stack_id", "parent_scope_id", "scopes", *extra[phase])
+        _join_object(scope, (*keys, "tool_free_turn") if tool_free else keys)
         for key in ("scope_stack_id", "parent_scope_id"):
             if scope[key] is not None:
                 _join_text(scope[key])
@@ -422,6 +441,11 @@ class _NativeBindingResolver:
             _join_text(record["scope_type"])
         _join_json(scope)
         data: dict[str, Any] = {}
+        if tool_free:
+            token = _join_text(scope["tool_free_turn"])
+            if not re.fullmatch(r"nt_[0-9a-f]{32}", token):
+                _join_fail()
+            data["tool_free_turn"] = token
         if "original_schemas" in scope:
             data["original"], data["original_bytes"] = self._schemas(
                 scope["original_schemas"], augmented=False
@@ -575,7 +599,7 @@ class _NativeBindingResolver:
                 self._bytes += len(entry.augmented)
                 return entry.binding
             if phase in ("complete", "stream"):
-                tokens = set()
+                tokens = {data["tool_free_turn"]} if "tool_free_turn" in data else set()
                 for row in data["augmented"]:
                     if row["guarded"]:
                         _, _, schema = _join_parameters(row["definition"])
@@ -839,14 +863,34 @@ class _NativeWorkerFactory:
                 "binding_evidence_file",
             ),
             "native-relay-activation",
-            optional=("excluded_offers_sha256",),
+            optional=("excluded_offers_sha256", "observed_tool_inventory"),
         )
         if record["binding_mode"] != "h1-token-v1":
             _join_fail("native_binding_unavailable")
         activation, session = _worker_activation(record["activation"]), _join_session(record["session"])
         route = _join_text(record["route_id"])
         _worker_digest(record["config_sha256"])
-        policy = _worker_policy(record["relay_policy"])
+        observed = record.get("observed_tool_inventory", False)
+        policy_record = record["relay_policy"]
+        if isinstance(policy_record, dict) and "observed_tool_inventory" in policy_record:
+            policy_record = dict(policy_record)
+            if policy_record.pop("observed_tool_inventory") is not observed:
+                _join_fail("invalid_native_configuration")
+        policy = _worker_policy(policy_record)
+        if type(observed) is not bool or (
+            observed
+            and (
+                activation.profile != "native-claude-2.1.318-cooperative-v1"
+                or policy.allowed_apis != ("anthropic_messages",)
+                or policy.control_tools
+                or policy.excluded_offers
+            )
+        ):
+            _join_fail("invalid_native_configuration")
+        if observed:
+            from dataclasses import replace
+
+            policy = replace(policy, observed_tool_inventory=True)
         if type(record["tool_bindings"]) is not list or not record["tool_bindings"]:
             _join_fail("invalid_native_configuration")
         bindings = tuple(_worker_tool_binding(row) for row in record["tool_bindings"])
@@ -970,7 +1014,9 @@ class _NativeWorkerFactory:
             clock=time.monotonic,
             random_id=lambda: str(uuid4()),
         )
-        adapter = NativeRelayAdapter(broker, resolver, limits, policy, time.monotonic)
+        adapter = NativeRelayAdapter(
+            broker, resolver, limits, policy, time.monotonic, profile=activation.profile
+        )
         # Deny-only durable restart fence: never reconstruct authority from a prior worker.
         fence = registration.parent / (
             ".native-worker-"

@@ -1,0 +1,113 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Hold a client's first Messages request until its immutable activation is ready."""
+
+import asyncio
+import contextlib
+import http.client
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+
+class FirstOffer:
+    def __init__(self, counter_url):
+        # Only a token count can use this route. Inference waits for the governed gateway.
+        self.count_port = urlsplit(counter_url).port
+        self.offered = threading.Event()
+        self.ready = threading.Event()
+        self.lock = threading.Lock()
+        self.tools = None
+        self.port = None
+
+    def release(self, port):
+        with self.lock:
+            if self.port is not None or self.tools is None:
+                raise RuntimeError("Unobserved or previously released Claude activation")
+            self.port = port
+            self.ready.set()
+
+    async def first(self):
+        while not self.offered.is_set():
+            await asyncio.sleep(0.05)
+        return self.tools
+
+    @contextlib.contextmanager
+    def listen(self):
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                path = urlsplit(self.path).path
+                if path not in ("/v1/messages", "/v1/messages/count_tokens"):
+                    return self.send_error(404)
+                try:
+                    length = int(self.headers.get("content-length", "0"))
+                    if not 0 < length <= 8_388_608:
+                        return self.send_error(413)
+                    raw = self.rfile.read(length)
+                    if len(raw) != length:
+                        return self.send_error(400)
+                    if path == "/v1/messages":
+                        if not owner.offered.is_set():
+                            body = json.loads(raw)
+                            if not isinstance(body, dict) or not isinstance(body.get("tools", []), list):
+                                return self.send_error(400, "Invalid Messages request")
+                            with owner.lock:
+                                if not owner.offered.is_set():
+                                    owner.tools = body.get("tools", [])
+                                    owner.offered.set()
+                        # Startup has to finish before even a byte of inference is forwarded.
+                        if not owner.ready.wait(480) or owner.port is None:
+                            return self.send_error(503, "Native activation has not completed")
+                        port = owner.port
+                    else:
+                        port = owner.count_port
+                    with contextlib.closing(
+                        http.client.HTTPConnection("127.0.0.1", port, timeout=180)
+                    ) as conn:
+                        headers = {
+                            key: value
+                            for key, value in self.headers.items()
+                            if key.lower()
+                            not in (
+                                "host",
+                                "connection",
+                                "transfer-encoding",
+                                "content-length",
+                                "proxy-connection",
+                            )
+                        }
+                        conn.request("POST", self.path, raw, headers)
+                        response = conn.getresponse()
+                        self.send_response(response.status)
+                        for key, value in response.getheaders():
+                            if key.lower() in (
+                                "content-type",
+                                "content-encoding",
+                                "request-id",
+                                "retry-after",
+                            ):
+                                self.send_header(key, value)
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        while block := response.read1(65536):
+                            self.wfile.write(block)
+                            self.wfile.flush()
+                except (ValueError, ConnectionError, OSError, http.client.HTTPException):
+                    self.close_connection = True
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server.server_port
+        finally:
+            self.ready.set()
+            server.shutdown()
+            server.server_close()
+            thread.join()

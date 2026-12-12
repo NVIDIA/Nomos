@@ -47,12 +47,16 @@ class Broker:
         return {"cancelled": True}
 
 
-def setup_resolver(*, random_id=None, **limits):
+def setup_resolver(*, random_id=None, observed=False, **limits):
     clock, broker = Clock(), Broker()
     serial = count(1)
     activation = Activation("activation", "epoch", "native-claude-2.1.318-cooperative-v1", "cooperative")
     session = SessionBinding("activation", "epoch", "subject", "session", "agent")
     policy = RelayPolicy(("toy_append",), ("toy_read",), ("toy_append", "toy_read"), False, ("openai_chat",))
+    if observed:
+        policy = RelayPolicy(
+            ("initial",), (), ("initial",), False, ("anthropic_messages",), observed_tool_inventory=True
+        )
     resolver = worker._NativeBindingResolver(
         broker,
         activation=activation,
@@ -1792,3 +1796,79 @@ async def test_cancelled_waiter_after_open_reply_cancels_exact_handle_and_drains
         ("request.open", {"binding": asdict(handle.binding)}),
         ("request.cancel", {"request": asdict(handle), "reason": "native_binding_uncertain"}),
     ]
+
+
+async def test_tool_free_claude_attempts_require_the_live_turn_and_exact_inventory():
+    resolver, _, _ = setup_resolver(observed=True)
+    handles = []
+    for number in (1, 2):
+        binding = await resolver.resolve(scope("request", original_schemas=[]))
+        handle = RequestHandle(binding, "nt_" + f"{number:032x}", "11" * 32, "22" * 32, "33" * 32)
+        await resolver.resolve(
+            scope("request_bound", request=asdict(handle), original_schemas=[], augmented_schemas=[])
+        )
+        handles.append(handle)
+    for invalid in ({}, {"tool_free_turn": "nt_" + "f" * 32}):
+        with pytest.raises(NativeError):
+            await resolver.resolve(scope("stream", augmented_schemas=[], **invalid))
+    for handle in reversed(handles):
+        admitted = await resolver.resolve(
+            scope("stream", augmented_schemas=[], tool_free_turn=handle.turn_token)
+        )
+        assert admitted == handle.binding
+
+
+@pytest.mark.parametrize(
+    "change", [None, "old_nested", "conflicting_flag", "wrong_api", "wrong_profile", "controls"]
+)
+def test_observed_inventory_worker_requires_matching_trusted_claude_policy(operator_files, change):
+    _, record, config, settings, _ = operator_files
+    record["observed_tool_inventory"] = True
+    policy = record["relay_policy"]
+    policy.update(
+        observed_tool_inventory=True,
+        allowed_apis=["anthropic_messages"],
+        control_tools=[],
+        guarded_tools=list(policy["supported_tools"]),
+    )
+    config["guard"] = {"tools": policy["guarded_tools"]}
+    if change == "old_nested":
+        del policy["observed_tool_inventory"]
+    if change == "conflicting_flag":
+        policy["observed_tool_inventory"] = False
+    if change == "wrong_api":
+        policy["allowed_apis"] = ["openai_chat"]
+    if change == "wrong_profile":
+        record["activation"]["profile"] = "native-codex-0.166-cooperative-v1"
+    if change == "controls":
+        policy["control_tools"] = [policy["guarded_tools"].pop()]
+    if change in (None, "old_nested"):
+        adapter = worker._NativeWorkerFactory().create(settings())
+        assert adapter.policy.observed_tool_inventory and adapter.policy.control_tools == ()
+    else:
+        with pytest.raises(NativeError):
+            worker._NativeWorkerFactory().create(settings())
+
+
+@pytest.mark.parametrize("change", [None, "unmarked", "wrong_form"])
+async def test_observed_inventory_worker_admits_promoted_local_schema_only(change):
+    resolver, _, _ = setup_resolver(observed=True)
+    name = "mcp__custom__lookup"
+    row = {
+        "tool_name": name,
+        "guarded": True,
+        "definition": {
+            "name": name,
+            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+        },
+    }
+    if change == "unmarked":
+        row["guarded"] = False
+    if change == "wrong_form":
+        row["definition"] = {"name": name, "type": "web_search_20250305"}
+    if change is None:
+        result = await resolver.resolve(scope("request", original_schemas=[row]))
+        assert result.session == resolver._session
+    else:
+        with pytest.raises(NativeError):
+            await resolver.resolve(scope("request", original_schemas=[row]))

@@ -15,7 +15,8 @@ import json
 import re
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import PurePosixPath
 from typing import Literal, Protocol, TypeAlias
 
 from .settings import Limits as StoreLimits
@@ -26,7 +27,23 @@ JsonObject: TypeAlias = dict[str, JsonValue]
 Api: TypeAlias = Literal["openai_chat", "openai_responses", "anthropic_messages"]
 Outcome: TypeAlias = Literal["success", "failure", "cancelled", "unknown"]
 
+CLAUDE_PROFILE = "native-claude-2.1.318-cooperative-v1"
+CLAUDE_CWD_SCOPE = "claude_tool_input_cwd_v2"
+
+
+def valid_working_directory(value: object) -> bool:
+    """Recognize an absolute hook-reported cwd without resolving paths on the broker host."""
+    if not isinstance(value, str) or not value.startswith("/") or "\x00" in value:
+        return False
+    path = PurePosixPath(value)
+    return str(path) == value and ".." not in path.parts
+
+
 __all__ = (
+    "RESPONSE_DIAGNOSTICS",
+    "CLAUDE_PROFILE",
+    "CLAUDE_CWD_SCOPE",
+    "valid_working_directory",
     "JsonValue",
     "JsonObject",
     "Api",
@@ -51,6 +68,7 @@ __all__ = (
     "CapturedCall",
     "CaptureReceipt",
     "InvocationBinding",
+    "ObservedInvocationBinding",
     "ExecutionContext",
     "NativeInvocation",
     "GateDecision",
@@ -91,6 +109,16 @@ class NativeLimits:
     council_seconds: float = 10.0
     retention_seconds: int = 3600
 
+    @classmethod
+    def for_profile(cls, profile: str) -> NativeLimits:
+        # The shipped Council configuration allows a two-minute LLM review.
+        return cls(council_seconds=120.0) if profile == CLAUDE_PROFILE else cls()
+
+    def rpc_timeout(self, method: str) -> float:
+        if method == "call.authorize" and self.council_seconds > NativeLimits.council_seconds:
+            return self.council_seconds + self.rpc_seconds
+        return self.rpc_seconds
+
 
 @dataclass(frozen=True)
 class NativeSettings:
@@ -108,6 +136,7 @@ class NativeSettings:
     policy_digest: str
     observer_version: str
     excluded_offers: tuple[ExcludedToolOffer, ...] = ()
+    observed_tool_inventory: bool = False
 
     def __post_init__(self) -> None:
         """Detach caller-owned data before crossing a native boundary."""
@@ -259,6 +288,12 @@ class InvocationBinding:
     call: CallKey
     native: NativeKey | None
     claim_id: str | None
+
+
+@dataclass(frozen=True)
+class ObservedInvocationBinding(InvocationBinding):
+    observed_schema_sha256: str
+    observed_tool_name: str
 
 
 @dataclass(frozen=True)
@@ -432,6 +467,7 @@ class HookBinding:
     effective_config_sha256: str
     supported_tools: tuple[str, ...]
     limits: NativeLimits
+    observed_tool_inventory: bool = False
 
 
 @dataclass(frozen=True)
@@ -529,6 +565,7 @@ class RelayPolicy:
     evidence_enabled: bool
     allowed_apis: tuple[Api, ...]
     excluded_offers: tuple[ExcludedToolOffer, ...] = ()
+    observed_tool_inventory: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "excluded_offers", tuple(self.excluded_offers))
@@ -564,6 +601,61 @@ class NativeToolBinding:
     argument_projection: Literal["identity"]
     context: ExecutionContext
 
+    def for_observed_schema(self, name: str, digest: str) -> NativeToolBinding:
+        """Bind a local Claude tool to this request's exact offer and launch environment."""
+        return NativeToolBinding(name, name, digest, "identity", replace(self.context, schema_sha256=digest))
+
+
+RESPONSE_DIAGNOSTICS = (
+    "broker_protocol_error",
+    "duplicate_argument_key",
+    "duplicate_tool_schema",
+    "excluded_offer_mismatch",
+    "intent_missing",
+    "intent_schema_collision",
+    "intent_turn_mismatch",
+    "invalid_content_block_type",
+    "invalid_content_delta_type",
+    "invalid_json",
+    "invalid_native_intent",
+    "invalid_relay_policy",
+    "invalid_tool_arguments",
+    "json_complexity_exceeded",
+    "missing_provider_identity",
+    "missing_tool_arguments",
+    "native_binding_unavailable",
+    "native_capture_failed",
+    "native_execution_failed",
+    "native_registration_conflict",
+    "native_registration_unavailable",
+    "native_request_capacity",
+    "native_request_failed",
+    "native_route_closed",
+    "native_stream_close_failed",
+    "provider_arguments_conflict",
+    "provider_event_conflict",
+    "provider_identity_conflict",
+    "provider_incomplete",
+    "request_conflict",
+    "request_expired",
+    "response_call_limit",
+    "response_deadline_exceeded",
+    "response_size_exceeded",
+    "schema_size_exceeded",
+    "tool_arguments_not_object",
+    "tool_arguments_too_large",
+    "unexpected_native_intent",
+    "unsupported_native_path",
+    "unsupported_provider_api",
+    "unsupported_provider_event",
+    "unsupported_provider_response",
+    "unsupported_request_shape",
+    "unsupported_stop_reason",
+    "unsupported_tool_choice",
+    "unsupported_tool_schema",
+    "user_context_size_exceeded",
+)
+
 
 class NativeError(ValueError):
     """Safe public refusal diagnostic; never includes caught exception details."""
@@ -573,3 +665,4 @@ class NativeError(ValueError):
         self.code = code
         self.execution_status = execution_status
         self.message = message
+        self.diagnostic = code if code in RESPONSE_DIAGNOSTICS else "native_capture_failed"

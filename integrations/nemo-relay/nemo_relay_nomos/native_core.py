@@ -183,7 +183,7 @@ class NativeCore:
             s = self._s
             for value in (s.agent_id, s.council_id, s.subject, s.profile, s.observer_version):
                 _identifier(value)
-            defaults = c.NativeLimits()
+            defaults = c.NativeLimits.for_profile(s.profile)
             actual, maximum = _data(s.limits), _data(defaults)
             if any(
                 type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= maximum[key]
@@ -191,6 +191,10 @@ class NativeCore:
             ):
                 raise ValueError()
             if not _hex(s.policy_digest) or not isinstance(s.tool_bindings, tuple) or not s.tool_bindings:
+                raise ValueError()
+            if type(s.observed_tool_inventory) is not bool or (
+                s.observed_tool_inventory and s.profile != c.CLAUDE_PROFILE
+            ):
                 raise ValueError()
             providers, native = set(), set()
             for item in s.tool_bindings:
@@ -217,6 +221,13 @@ class NativeCore:
                     or context.stdin_mode != "none"
                     or not isinstance(context.shell_argv, tuple)
                     or not all(isinstance(arg, str) for arg in context.shell_argv)
+                ):
+                    raise ValueError()
+            if s.observed_tool_inventory:
+                environment = s.tool_bindings[0]
+                if any(
+                    item != environment.for_observed_schema(item.provider_name, item.schema_sha256)
+                    for item in s.tool_bindings
                 ):
                     raise ValueError()
             if (
@@ -344,7 +355,7 @@ class NativeCore:
             raise _error("unsupported_runtime_capability")
         profiles = {
             "native-codex-0.166-cooperative-v1": ("codex", "0.166.0"),
-            "native-claude-2.1.318-cooperative-v1": ("claude", "2.1.318"),
+            c.CLAUDE_PROFILE: ("claude", "2.1.318"),
         }
         predicates = (
             "scratch_path_conformance",
@@ -449,7 +460,11 @@ class NativeCore:
             raise _error("native_session_mismatch")
         if session["value"]["blocked"]:
             raise _error("session_requires_reconciliation", "unknown")
-        if not isinstance(schemas, tuple) or not schemas or type(evidence_enabled) is not bool:
+        if (
+            not isinstance(schemas, tuple)
+            or (not schemas and not self._s.observed_tool_inventory)
+            or type(evidence_enabled) is not bool
+        ):
             raise _error("native_binding_mismatch")
         catalog = [_data(item) for item in schemas]
         _json_bounds(catalog, bytes_limit=self._s.limits.schema_bytes)
@@ -461,8 +476,18 @@ class NativeCore:
             name = definition.get("name") or (definition.get("function") or {}).get("name")
             if type(schema.guarded) is not bool or name != schema.tool_name:
                 raise _error("native_binding_mismatch")
+            if self._s.observed_tool_inventory and (
+                not schema.guarded
+                or definition.get("type", "custom") != "custom"
+                or not isinstance(definition.get("input_schema"), dict)
+            ):
+                raise _error("native_binding_mismatch")
             if schema.guarded:
                 template = self._tools.get(schema.tool_name)
+                if self._s.observed_tool_inventory:
+                    template = self._s.tool_bindings[0].for_observed_schema(
+                        schema.tool_name, _hash(definition)
+                    )
                 if template is None or template.schema_sha256 != _hash(definition):
                     raise _error("native_binding_mismatch")
                 selected.append(_data(template))
@@ -569,6 +594,12 @@ class NativeCore:
                 "observation": None,
                 "receipt": None,
             }
+            if self._s.observed_tool_inventory:
+                data["observed_schema_sha256"] = next(
+                    item["schema_sha256"]
+                    for item in held["value"]["bindings"]
+                    if item["provider_name"] == capture.tool_name
+                )
             scope = self._key(capture.key.request.session)
             changes.extend(
                 [
@@ -619,7 +650,22 @@ class NativeCore:
                 [self._change("call", call["key"], call["scope"], value, call["state"], call)],
                 reserved_rpc=reserved_rpc,
             )
-        return c.InvocationBinding(callkey, nativekey, claim["claim_id"] if claim else None)
+        claim_id = claim["claim_id"] if claim else None
+        if self._s.observed_tool_inventory:
+            return c.ObservedInvocationBinding(
+                callkey,
+                nativekey,
+                claim_id,
+                call["value"]["observed_schema_sha256"],
+                call["value"]["capture"]["tool_name"],
+            )
+        return c.InvocationBinding(callkey, nativekey, claim_id)
+
+    def _captured_tool(self, data: dict) -> c.NativeToolBinding:
+        name = data["capture"]["tool_name"]
+        if self._s.observed_tool_inventory:
+            return self._s.tool_bindings[0].for_observed_schema(name, data["observed_schema_sha256"])
+        return self._tools[name]
 
     def _actual(self, invocation: c.NativeInvocation) -> tuple[dict, dict]:
         session = self._session(invocation.native.session)
@@ -630,15 +676,20 @@ class NativeCore:
             raise _error("native_binding_mismatch")
         row = self._get("call", self._key(invocation.call))
         capture = row["value"]["capture"]
-        template = self._tools[capture["tool_name"]]
+        template = self._captured_tool(row["value"])
         _identifier(invocation.native.invocation_attempt_id)
         _json_bounds(invocation.arguments)
+        expected_context = template.context
+        if self._s.profile == c.CLAUDE_PROFILE:
+            if not c.valid_working_directory(invocation.context.cwd):
+                raise _error("native_binding_mismatch")
+            expected_context = dataclasses.replace(expected_context, cwd=invocation.context.cwd)
         if (
             invocation.tool_name != template.native_name
             or type(invocation.arguments) is not dict
             or canonical_tool_arguments(invocation.arguments)
             != canonical_tool_arguments(capture["business_arguments"])
-            or canonical(_data(invocation.context)) != canonical(_data(template.context))
+            or canonical(_data(invocation.context)) != canonical(_data(expected_context))
         ):
             raise _error("native_binding_mismatch")
         # A request may have been cancelled after the claim. Its cancellation cannot
@@ -756,7 +807,15 @@ class NativeCore:
                     return self._deny("session_busy")
             # Resolve deterministic local prerequisites before reserving this lane.
             capture = data["capture"]
-            operation = StructuredToolCall.build(capture["tool_name"], invocation.arguments, self._s.subject)
+            arguments = invocation.arguments
+            if self._s.profile == c.CLAUDE_PROFILE:
+                # Capture and the hook forbid this reserved business key. Keep all native
+                # fields at the top level for the Council and configured OPA projections.
+                if "nomos" in arguments:
+                    raise _error("native_binding_mismatch")
+                arguments = {**arguments, "nomos": {"cwd": invocation.context.cwd}}
+                data["authorization_scope"] = c.CLAUDE_CWD_SCOPE
+            operation = StructuredToolCall.build(capture["tool_name"], arguments, self._s.subject)
             request = self._get("request", self._key(invocation.call.request))
             intent = capture["intent"]
             certified = self._certificates(invocation.native.session, tuple(intent.get("evidence", [])))
@@ -918,6 +977,67 @@ class NativeCore:
         )
         return claim
 
+    def complete_claude_batch(
+        self,
+        binding: c.SessionBinding,
+        calls: list[dict],
+        *,
+        deadline: float,
+        reserved_rpc: tuple | None = None,
+    ) -> None:
+        """Close only the matching unresolved foreground claim, without asserting execution or issuing evidence."""
+        if self._s.profile != c.CLAUDE_PROFILE or not self._s.observed_tool_inventory:
+            raise _error("unsupported_native_path")
+        if not self.clock() < deadline:
+            raise _error("observation_deadline_expired", "unknown")
+        session = self._session(binding)
+        if type(calls) is not list or len(calls) > self._s.limits.calls_per_response:
+            raise _error("invalid_native_observation", "unknown")
+        by_id = {}
+        for call in calls:
+            if type(call) is not dict or set(call) != {"tool_use_id", "tool_name", "arguments_sha256"}:
+                raise _error("invalid_native_observation", "unknown")
+            _identifier(call["tool_use_id"])
+            _identifier(call["tool_name"])
+            if not _hex(call["arguments_sha256"]) or call["tool_use_id"] in by_id:
+                raise _error("invalid_native_observation", "unknown")
+            by_id[call["tool_use_id"]] = call
+        state = session["value"]
+        if session["state"] != "CLAIMED" or not state["busy"]:
+            if reserved_rpc is not None:
+                raise _error("storage_quota_exceeded", "unknown")
+            return
+        row = self._get("call", state["busy"])
+        value = row["value"]
+        claim = value["claim"]
+        if row["state"] != "CLAIMED" or value["observation"] is not None or not claim:
+            raise _error("observation_binding_mismatch", "unknown")
+        match = by_id.get(claim["native"]["native_call_id"])
+        if match is None:
+            if reserved_rpc is not None:
+                raise _error("storage_quota_exceeded", "unknown")
+            return
+        if (
+            claim["native"]["session"] != _data(binding)
+            or match["tool_name"] != value["invocation"]["tool_name"]
+            or match["arguments_sha256"]
+            != sha256_hex(canonical_tool_arguments(value["invocation"]["arguments"]))
+        ):
+            raise _error("observation_binding_mismatch", "unknown")
+        # A completed native batch proves the harness resumed. Missing per-call
+        # output cannot establish whether the tool ran or what effects it had.
+        value["batch_completion"] = {**match, "source": "claude.PostToolBatch", "outcome": "unknown"}
+        state.update(blocked=False, busy=None)
+        scope = self._key(binding)
+        self._commit(
+            [
+                self._change("call", row["key"], scope, value, "BATCH_COMPLETED_UNKNOWN", row),
+                self._change("session", scope, scope, state, "ACTIVE", session),
+            ],
+            deadline=deadline,
+            reserved_rpc=reserved_rpc,
+        )
+
     def _observer_accepted(self) -> bool:
         observer = self._s.observer_trust
         trust_until = self._s.trust["valid_until"]
@@ -961,7 +1081,8 @@ class NativeCore:
         data = row["value"]
         claim = data["claim"]
         if (
-            claim is None
+            row["state"] == "BATCH_COMPLETED_UNKNOWN"
+            or claim is None
             or claim["claim_id"] != observation.claim_id
             or claim["native"] != _data(observation.native)
             or claim["call"] != _data(observation.call)
@@ -1001,7 +1122,7 @@ class NativeCore:
             digest = preview.artifact_digest
             if (
                 observation.source != "claude.PostToolUse"
-                or self._tools[data["capture"]["tool_name"]].native_name != "Bash"
+                or self._captured_tool(data).native_name != "Bash"
                 or preview.cli_preview is not True
                 or observation.complete
                 or (
@@ -1054,8 +1175,14 @@ class NativeCore:
                 deadline=deadline,
             )
             return receipt
-        if observation.executed_arguments_sha256 not in (None, data["operation"]["arguments_sha256"]):
+        if (
+            observation.executed_arguments_sha256 is not None
+            and observation.executed_arguments_sha256
+            != sha256_hex(canonical_tool_arguments(data["capture"]["business_arguments"]))
+        ):
             raise _error("observation_binding_mismatch", "unknown")
+        tool_binding = _data(self._captured_tool(data))
+        tool_binding["context"] = data["invocation"]["context"]
         metadata = {
             "version": 1,
             "observer": self.signer.executor_id if self.signer else None,
@@ -1071,7 +1198,8 @@ class NativeCore:
             "native": _data(observation.native),
             "claim_id": observation.claim_id,
             "request": data["capture"]["request"],
-            "tool_binding": _data(self._tools[data["capture"]["tool_name"]]),
+            "tool_binding": tool_binding,
+            **({"authorization_scope": data["authorization_scope"]} if "authorization_scope" in data else {}),
             "operation": data["operation"],
             "writ_sha256": data["writ_sha256"],
             "observation": {**snapshot, "captured": base64.b64encode(observation.captured).decode()},
@@ -1227,6 +1355,19 @@ class NativeCore:
         held = self._request(request, cleanup=True)
         value = held["value"]
         value["cancelled"] = True
+        stage, _, detail = reason.partition(":")
+        original, _, diagnostic = detail.partition(":")
+        if (
+            stage in ("response_refused", "stream_refused")
+            and original in c.RESPONSE_DIAGNOSTICS
+            and diagnostic in c.RESPONSE_DIAGNOSTICS
+        ):
+            value["cancellation"] = {
+                "stage": stage,
+                "reason": original,
+                "code": diagnostic,
+                "request_id": held["key"],
+            }
         scope = self._key(request.binding.session)
         session = self._get("session", scope)
         state = session["value"]
@@ -1235,7 +1376,7 @@ class NativeCore:
         for row in self.store.native_scan("call", scope, now=self.clock()):
             if row["value"]["capture"]["key"]["request"] != _data(request.binding):
                 continue
-            if row["state"] in ("CERTIFIED", "OBSERVED", "DENIED", "QUARANTINED"):
+            if row["state"] in ("CERTIFIED", "OBSERVED", "DENIED", "QUARANTINED", "BATCH_COMPLETED_UNKNOWN"):
                 continue
             unknown = row["value"]["claim"] is not None
             changes.append(
