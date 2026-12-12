@@ -281,3 +281,15 @@ def test_exact_native_exclusion_settings(tmp_path, mutation):
     else:
         with pytest.raises(SettingsError):
             Settings.from_config(cfg)
+
+
+def test_legacy_native_limits_use_selected_profile(tmp_path):
+    cfg = native_config(tmp_path)
+    cfg["native"]["limits"] = {"response_seconds": 90, "council_seconds": 60}
+    assert Settings.from_config(cfg).native.limits == cfg["native"]["limits"]
+
+    cfg["native"]["profile"] = "native-codex-0.166-cooperative-v1"
+    assert {d.field for d in diagnostics(cfg)} == {
+        "native.limits.response_seconds",
+        "native.limits.council_seconds",
+    }
