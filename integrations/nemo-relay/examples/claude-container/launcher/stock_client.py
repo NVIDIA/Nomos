@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 
+from bridge import LOCAL_RELAY_MARKER
+
 from nemo_relay_nomos.native_claude_bootstrap import claude_bootstrap_argv
 
 
@@ -29,7 +31,7 @@ def main():
         XDG_CACHE_HOME=str(root / "cache"),
         CLAUDE_CONFIG_DIR=str(root / "claude-config"),
         ANTHROPIC_BASE_URL="http://127.0.0.1:28411",
-        ANTHROPIC_API_KEY="local-relay-placeholder-not-a-secret",
+        ANTHROPIC_API_KEY=LOCAL_RELAY_MARKER,
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
         DISABLE_AUTOUPDATER="1",
         DISABLE_TELEMETRY="1",

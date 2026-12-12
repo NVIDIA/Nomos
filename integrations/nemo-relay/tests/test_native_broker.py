@@ -1017,3 +1017,25 @@ async def test_batch_completion_crosses_the_authenticated_socket_and_cannot_issu
     assert result == {"recorded": True}
     assert core._get("call", core._key(claim.call))["state"] == "BATCH_COMPLETED_UNKNOWN"
     assert core.catalog(f["session"], ()) == ()
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+async def test_real_pending_claim_open_ack_is_distinguishable_from_uncertain_transport(broker):
+    f, cfg = broker
+    f["core"].capture(f["capture"])
+    decision = await f["core"].authorize(f["invocation"])
+    f["core"].claim(decision.permit_id, f["invocation"])
+    relay = BrokerClient(cfg.socket_path, "relay", cfg.role_credentials["relay"], f["activation"], cfg.limits)
+    with pytest.raises(c.BrokerRefusal) as blocked:
+        await relay.call(
+            "request.open",
+            {
+                "binding": _marshal(
+                    dataclasses.replace(f["request"].binding, request_id="pending", attempt_id="pending-try")
+                ),
+                "schemas": [],
+                "user_context": "next",
+            },
+        )
+    assert blocked.value.code == "session_requires_reconciliation"
+    assert blocked.value.execution_status == "unknown"

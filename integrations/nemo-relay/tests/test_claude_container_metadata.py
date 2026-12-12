@@ -12,7 +12,7 @@ MODULE = run_path(
 
 
 def test_metadata_preserves_only_proposal_shape_across_fragment_boundaries():
-    secret = "private fixture value"
+    sentinel = "private fixture value"
     request = MODULE["request_metadata"](
         json.dumps(
             {
@@ -20,24 +20,27 @@ def test_metadata_preserves_only_proposal_shape_across_fragment_boundaries():
                 "tools": [
                     {
                         "name": "Read",
-                        "description": secret,
+                        "description": sentinel,
                         "input_schema": {"properties": {"nomos": {}}, "required": ["nomos"]},
                     }
                 ],
                 "system": [{"type": "text", "text": MODULE["CORRECTION_PREFIX"]}],
-                "messages": [{"role": "user", "content": secret}],
+                "messages": [{"role": "user", "content": sentinel}],
             }
         )
     )
     projection = MODULE["ResponseMetadata"](request, True)
     events = [
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": secret}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": sentinel}},
         {"type": "content_block_stop", "index": 0},
         {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "name": "Read"}},
         {
             "type": "content_block_delta",
             "index": 1,
-            "delta": {"type": "input_json_delta", "partial_json": json.dumps({"file": secret, "nomos": {}})},
+            "delta": {
+                "type": "input_json_delta",
+                "partial_json": json.dumps({"file": sentinel, "nomos": {}}),
+            },
         },
         {"type": "content_block_stop", "index": 1},
         {"type": "message_stop"},
@@ -55,7 +58,7 @@ def test_metadata_preserves_only_proposal_shape_across_fragment_boundaries():
         "call_count": 1,
         "calls": [{"name": "Read", "private_field": True}],
     }
-    assert secret not in json.dumps([request, result])
+    assert sentinel not in json.dumps([request, result])
     assert not projection.pending and not projection.buffer
 
 

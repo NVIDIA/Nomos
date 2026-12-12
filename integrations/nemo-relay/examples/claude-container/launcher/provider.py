@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from bridge import LOCAL_RELAY_MARKER
 from provider_metadata import ResponseMetadata, request_metadata
 
 
@@ -127,7 +128,7 @@ def canary(port, model, stream, *, adverse=False, governed=False):
             json.dumps(req),
             {
                 "content-type": "application/json",
-                "x-api-key": "local-relay-placeholder-not-a-secret",
+                "x-api-key": LOCAL_RELAY_MARKER,
                 "anthropic-version": "2023-06-01",
             },
         )

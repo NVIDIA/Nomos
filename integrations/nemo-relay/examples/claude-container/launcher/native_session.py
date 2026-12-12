@@ -86,7 +86,7 @@ class Session:
         )
         if (
             runtime.version != "2.1.318"
-            or runtime.executable_sha256 != "708c77b204db30086ff6f1ed34577bda03e1be74ced80557cbf7b54249ebf0bd"
+            or runtime.executable_sha256 != Path("/kit/claude.sha256").read_text().split()[0]
         ):
             raise ValueError("Claude artifact mismatch")
         names = tuple(t["name"] for t in offer)

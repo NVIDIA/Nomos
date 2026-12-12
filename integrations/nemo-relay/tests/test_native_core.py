@@ -1475,3 +1475,114 @@ async def test_completed_batch_preserves_prior_observation_and_its_reconciliatio
         )
         assert core._session(session) == before
         assert core._get("call", core._key(claim.call))["value"]["receipt"] == dataclasses.asdict(receipt)
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+async def test_messages_error_closes_only_exact_unobserved_claim_with_successful_next_admission(fixture):
+    from nemo_relay_nomos.tool_call import canonical_tool_arguments
+
+    f = fixture
+    core = f["core"]
+    core.capture(f["capture"])
+    decision = await core.authorize(f["invocation"])
+    claim = core.claim(decision.permit_id, f["invocation"])
+    row = {
+        "tool_use_id": claim.native.native_call_id,
+        "tool_name": TOOL_NAME,
+        "arguments_sha256": sha256_hex(canonical_tool_arguments(ARGUMENTS)),
+    }
+    bound = dataclasses.replace(f["request"].binding, request_id="r-next", attempt_id="a-next")
+    for values in ([], [{**row, "tool_use_id": "elsewhere"}], [{**row, "arguments_sha256": "00" * 32}]):
+        with pytest.raises(c.NativeError):
+            core.open_request(bound, (), "followup", previous_tool_errors=values)
+    with pytest.raises(c.NativeError):
+        core.open_request(bound, (c.ToolSchema(TOOL_NAME, {}, True),), "followup", previous_tool_errors=[row])
+    assert core._session(f["session"])["state"] == "CLAIMED"
+    core.open_request(
+        bound, (), "followup", previous_tool_errors=[{**row, "tool_use_id": "completed_other_call"}, row]
+    )
+    state = core._get("call", core._key(claim.call))
+    assert state["state"] == "MESSAGES_ERROR_OUTCOME_UNKNOWN"
+    assert state["value"]["batch_completion"]["source"] == "claude.Messages.tool_result"
+    assert state["value"]["receipt"] is None
+    assert core._session(f["session"])["state"] == "ACTIVE"
+    with pytest.raises(c.NativeError):
+        core.observe(observed(f, claim))
+    core.cancel_request(f["request"], "late")
+    assert core._get("call", core._key(claim.call))["state"] == "MESSAGES_ERROR_OUTCOME_UNKNOWN"
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+def test_batch_reconciliation_bounds_reservation_and_deadline(fixture):
+    f = fixture
+    core, session = f["core"], f["session"]
+    for calls in (
+        {},
+        [None],
+        [{}],
+        [{"tool_name": TOOL_NAME, "tool_use_id": "i", "arguments_sha256": "not-a-digest"}],
+        [{}] * (f["settings"].limits.calls_per_response + 1),
+    ):
+        with pytest.raises(c.NativeError) as refused:
+            core.complete_claude_batch(session, calls, deadline=1020.0)
+        assert refused.value.code == "invalid_native_observation"
+    with pytest.raises(c.NativeError) as expired:
+        core.complete_claude_batch(session, [], deadline=f["now"][0])
+    assert expired.value.code == "observation_deadline_expired"
+    with pytest.raises(c.NativeError) as quota:
+        core.complete_claude_batch(session, [], deadline=1020.0, reserved_rpc=())
+    assert quota.value.code == "storage_quota_exceeded"
+    assert core._session(session)["state"] == "ACTIVE"
+
+
+def test_fixed_inventory_cannot_select_interactive_observed_mode_from_a_request(fixture):
+    f = fixture
+    binding = dataclasses.replace(f["request"].binding, request_id="other", attempt_id="next")
+    with pytest.raises(c.NativeError) as caught:
+        f["core"].open_request(binding, (), "next", previous_tool_errors=[])
+    assert caught.value.code == "unsupported_native_path"
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+async def test_uncertain_interrupted_claim_ignores_subsequent_matching_messages_error(fixture):
+    from nemo_relay_nomos.tool_call import canonical_tool_arguments
+
+    f = fixture
+    core = f["core"]
+    core.capture(f["capture"])
+    decision = await core.authorize(f["invocation"])
+    claim = core.claim(decision.permit_id, f["invocation"])
+    core.observe(dataclasses.replace(observed(f, claim), outcome="cancelled", finality="unknown"))
+    state = core._session(f["session"])
+    row = {
+        "tool_use_id": claim.native.native_call_id,
+        "tool_name": TOOL_NAME,
+        "arguments_sha256": sha256_hex(canonical_tool_arguments(ARGUMENTS)),
+    }
+    binding = dataclasses.replace(f["request"].binding, request_id="later", attempt_id="later-try")
+    with pytest.raises(c.NativeError) as caught:
+        core.open_request(binding, (), "next", previous_tool_errors=[row])
+    assert caught.value.code == "session_requires_reconciliation"
+    assert core._session(f["session"]) == state
+
+
+@pytest.mark.parametrize("change", ["codex", "different_environment"])
+def test_observed_tools_cannot_select_another_profile_or_weaker_environment(fixture, change):
+    f = fixture
+    settings = dataclasses.replace(f["settings"], observed_tool_inventory=True)
+    if change == "codex":
+        settings = dataclasses.replace(settings, profile="native-codex-0.166-cooperative-v1")
+    else:
+        first = settings.tool_bindings[0]
+        extra = dataclasses.replace(
+            first,
+            provider_name="extra",
+            native_name="extra",
+            context=dataclasses.replace(first.context, environment_policy_sha256="a1" * 32),
+        )
+        settings = dataclasses.replace(
+            settings, tool_bindings=(first, extra), supported_tools=(first.provider_name, "extra")
+        )
+    with pytest.raises(c.NativeError) as caught:
+        NativeCore(settings, f["store"], f["council"], f["signer"], lambda: 1001, lambda: "other", ())
+    assert caught.value.code == "invalid_native_configuration"

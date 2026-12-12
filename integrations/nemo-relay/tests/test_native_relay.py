@@ -7,10 +7,14 @@ import dataclasses
 import hashlib
 import json
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
+from nemo_relay import AnnotatedLLMRequest, LLMRequest
+from nemo_relay.codecs import AnthropicMessagesCodec
 
 from nemo_relay_nomos.native_contracts import (
+    CLAUDE_PROFILE,
     ModelRequest,
     NativeError,
     NativeLimits,
@@ -2116,3 +2120,426 @@ async def test_newly_promoted_claude_tools_are_guarded_and_the_exact_response_is
     assert "nomos" not in released.body["content"][-1]["input"]
     captures = [data["captures"] for method, data in broker.calls if method == "intent.capture_batch"]
     assert captures[0][0]["tool_name"] == discovered
+
+
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        (None, True),
+        ("trailing_system", True),
+        ("fresh_user", True),
+        ("free_text", False),
+        ("wrong_id", False),
+        ("success", False),
+        ("duplicate_proposal", False),
+        ("duplicate_result", False),
+        ("not_adjacent", False),
+        ("reversed", False),
+        ("oversize", False),
+    ],
+)
+def test_claude_continuation_accepts_only_adjacent_unique_structured_error_pair(change, expected):
+    from nemo_relay_nomos.native_relay import _previous_claude_errors
+    from nemo_relay_nomos.tool_call import canonical_tool_arguments
+    from nemo_relay_nomos.wire import sha256_hex
+
+    args = {"command": "pwd", "description": "Show the 日本語 directory"}
+    call = {"type": "tool_use", "caller": {"type": "direct"}, "id": "toolu_1", "name": "Bash", "input": args}
+    error = {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "is_error": True,
+        "content": "arbitrary wording",
+    }
+    assistant = {"role": "assistant", "content": [{"type": "thinking"}, call]}
+    user = {"role": "user", "content": [error, {"type": "text", "text": "ordinary next request"}]}
+    messages = [assistant, user]
+    if change == "free_text":
+        user["content"] = [{"type": "text", "text": json.dumps(error)}]
+    if change == "wrong_id":
+        error["tool_use_id"] = "other"
+    if change == "success":
+        error["is_error"] = False
+    if change == "duplicate_proposal":
+        assistant["content"].append(call)
+    if change == "duplicate_result":
+        user["content"].append(error)
+    if change == "not_adjacent":
+        messages.insert(1, {"role": "assistant", "content": "other"})
+    if change == "trailing_system":
+        messages.append({"role": "system", "content": [{"type": "text", "text": "cached session metadata"}]})
+    if change == "fresh_user":
+        messages.append({"role": "user", "content": "an ordinary follow-up"})
+    if change == "reversed":
+        messages.reverse()
+    out = _previous_claude_errors({"messages": messages}, 0 if change == "oversize" else 64)
+    assert out == (
+        [
+            {
+                "tool_use_id": "toolu_1",
+                "tool_name": "Bash",
+                "arguments_sha256": sha256_hex(canonical_tool_arguments(args)),
+            }
+        ]
+        if expected
+        else []
+    )
+
+
+@pytest.mark.parametrize("raw_available", [True, False])
+async def test_registered_claude_h1_joins_an_actual_error_to_the_original_native_proposal(raw_available):
+    from nemo_relay_nomos.native_contracts import CLAUDE_PROFILE
+    from nemo_relay_nomos.tool_call import canonical_tool_arguments
+    from nemo_relay_nomos.wire import sha256_hex
+
+    context = RealisticRegistration()
+    broker = Broker()
+    api = "anthropic_messages"
+    policy = RelayPolicy(("toy",), (), ("toy",), False, (api,), observed_tool_inventory=True)
+    relay = NativeRelayAdapter(
+        broker, Resolver(), NativeLimits(), policy, lambda: 0.0, profile=CLAUDE_PROFILE
+    )
+    register_native_relay(context, relay)
+    messages = [
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "call-1", "name": "Read", "input": {"name": "42"}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "call-1", "is_error": True, "content": "x"},
+                {"type": "text", "text": "new question"},
+            ],
+        },
+    ]
+    annotated = {"api_specific": {"api": api}, "tools": [tool()], "messages": deepcopy(messages)}
+    if raw_available:
+        # A lossy canonical annotation must not erase the actual provider error.
+        annotated["messages"][-1]["content"][0].pop("is_error")
+    raw = {"content": {"messages": messages}} if raw_available else {}
+    await context.hooks["native-intent-h1"][0]("model", raw, annotated)
+    assert broker.calls[0][1]["previous_tool_errors"] == [
+        {
+            "tool_use_id": "call-1",
+            "tool_name": "Read",
+            "arguments_sha256": sha256_hex(canonical_tool_arguments({"name": "42"})),
+        }
+    ]
+
+
+# Exercise the registered Claude callbacks with the installed Messages request codec.
+API = "anthropic_messages"
+IDS = ["ev_" + "b" * 32, "ev_" + "a" * 32]
+
+
+class CatalogBroker(Broker):
+    async def call(self, method, payload):
+        reply = await super().call(method, payload)
+        if method == "evidence.catalog":
+            assert set(payload["visible_ids"]) == set(IDS)
+            return {
+                "entries": [
+                    {
+                        "evidence_id": eid,
+                        "tool_name": "Bash",
+                        "arguments": {"command": command},
+                        "outcome": "success",
+                        "created_at": 1,
+                    }
+                    for eid, command in zip(IDS, ["pwd", "ls -1"], strict=True)
+                ]
+            }
+        return reply
+
+
+class ExecutionCodec:
+    codec = SimpleNamespace(kind="builtin", id=API)
+
+    def __init__(self):
+        self.sdk = AnthropicMessagesCodec()
+
+    def resolve_codec(self):
+        return self
+
+    async def decode(self, request):
+        value = self.sdk.decode(LLMRequest(request["headers"], request["content"]))
+        return {
+            key: getattr(value, key)
+            for key in (
+                "messages",
+                "instructions",
+                "model",
+                "params",
+                "tools",
+                "tool_choice",
+                "api_specific",
+                "extra",
+            )
+            if getattr(value, key) is not None
+        }
+
+
+async def registered(profile, *, followup=False, observed=False):
+    context = RealisticRegistration()
+    broker = CatalogBroker()
+    relay = NativeRelayAdapter(
+        broker,
+        Resolver(),
+        NativeLimits(),
+        RelayPolicy(("Bash",), (), ("Bash",), True, (API,), observed_tool_inventory=observed),
+        lambda: 0.0,
+        profile=profile,
+    )
+    register_native_relay(context, relay)
+    request = {
+        "headers": {"anthropic-version": "2023-06-01"},
+        "content": {
+            "model": "test",
+            "system": [{"type": "text", "text": "Governed session."}],
+            "max_tokens": 256,
+            "messages": [{"role": "user", "content": "List the files. Earlier receipts: " + ", ".join(IDS)}],
+            "tools": [
+                {
+                    "name": "Bash",
+                    "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}},
+                }
+            ],
+        },
+    }
+    if followup:
+        request["content"]["messages"].append(
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "prior", "content": "observed"}],
+            }
+        )
+    codec = ExecutionCodec()
+    effective = await context.hooks["native-intent-h1"][0]("test", request, await codec.decode(request))
+    raw = LLMRequest(request["headers"], request["content"])
+    encoded = codec.sdk.encode(AnnotatedLLMRequest(**effective.annotated_request), raw)
+    return (
+        context,
+        broker,
+        SimpleNamespace(request_codec=codec, response_codec=codec),
+        {
+            "headers": encoded.headers,
+            "content": encoded.content,
+        },
+    )
+
+
+class Proposals:
+    def __init__(self, stream, proposals, stop="tool_use"):
+        self.stream = stream
+        self.proposals = iter(proposals)
+        self.requests = []
+        self.closed = []
+        self.stop = stop
+
+    def call(self, request):
+        seq = len(self.requests) + 1
+        self.requests.append(deepcopy(request))
+        selected = next(self.proposals)
+        entries = selected if isinstance(selected, list) else [selected]
+        blocks = [
+            {
+                "type": "tool_use",
+                "id": f"toolu_{seq}" if index == 0 else f"toolu_{seq}_{index}",
+                "name": "Bash",
+                "input": value,
+            }
+            for index, value in enumerate(entries)
+        ]
+        if self.stream:
+
+            async def events():
+                try:
+                    yield {"type": "message_start", "message": {"id": f"msg_{seq}", "content": []}}
+                    for index, block in enumerate(blocks):
+                        yield {
+                            "type": "content_block_start",
+                            "index": index,
+                            "content_block": {**block, "input": {}},
+                        }
+                        yield {
+                            "type": "content_block_delta",
+                            "index": index,
+                            "delta": {"type": "input_json_delta", "partial_json": json.dumps(block["input"])},
+                        }
+                        yield {"type": "content_block_stop", "index": index}
+                    yield {"type": "message_delta", "delta": {"stop_reason": self.stop}}
+                    yield {"type": "message_stop"}
+                finally:
+                    self.closed.append(seq)
+
+            return events()
+
+        async def complete():
+            return {"type": "message", "id": f"msg_{seq}", "content": blocks, "stop_reason": self.stop}
+
+        return complete()
+
+
+async def invoke(context, execution, request, model):
+    if model.stream:
+        return [
+            part
+            async for part in context.hooks["native-intent-stream-h2"][0]("test", request, execution, model)
+        ]
+    return await context.hooks["native-intent-h2"][0]("test", request, execution, model)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("fault", ["blank_blast_radius", "missing", "wrong_turn", "malformed_evidence"])
+async def test_one_correction_preserves_bound_request_and_only_captures_valid_proposal(stream, fault):
+    context, broker, execution, request = await registered(CLAUDE_PROFILE)
+    original = deepcopy(request)
+    good = {"command": "ls -1", "nomos": {**intent(), "evidence": IDS}}
+    bad = deepcopy(good)
+    if fault == "missing":
+        del bad["nomos"]
+    else:
+        bad["nomos"].update(
+            {
+                "blank_blast_radius": {"blast_radius": " "},
+                "wrong_turn": {"turn": "nt_" + "e" * 32},
+                "malformed_evidence": {"evidence": [IDS[0], IDS[0]]},
+            }[fault]
+        )
+    model = Proposals(stream, [bad, good])
+    result = await invoke(context, execution, request, model)
+    assert "toolu_2" in json.dumps(result) and "toolu_1" not in json.dumps(result)
+    assert "nomos" not in json.dumps(result)
+    assert len(model.requests) == 2
+    first, second = deepcopy(model.requests)
+    assert request == original == first
+    system1 = first["content"].pop("system")
+    system2 = second["content"].pop("system")
+    assert first == second
+    assert all(eid in json.dumps(system1) for eid in IDS)
+    assert system2[:-1] == system1 and "no persistent change" in system2[-1]["text"]
+    assert intent()["turn"] in system2[-1]["text"] and '"nomos" inside its input' in system2[-1]["text"]
+    (capture,) = [p["captures"][0] for m, p in broker.calls if m == "intent.capture_batch"]
+    assert capture["intent"] == good["nomos"]
+    assert (
+        capture["key"]["provider_response_id"] == "msg_2" and capture["key"]["provider_call_id"] == "toolu_2"
+    )
+    assert not any(m == "request.cancel" for m, _ in broker.calls)
+    if stream:
+        assert model.closed == [1, 2]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "case,attempts", [("twice_bad", 2), ("bad_ack", 1), ("other_profile", 1), ("ambiguous_stop", 1)]
+)
+async def test_terminal_and_ambiguous_cases_fail_closed(stream, case, attempts):
+    profile = None if case == "other_profile" else CLAUDE_PROFILE
+    context, broker, execution, request = await registered(profile)
+    args = {"command": "pwd", "nomos": {**intent(), "blast_radius": ""}}
+    if case == "bad_ack":
+        args["nomos"] = intent()
+        broker.bad = {"receipts": []}
+    model = Proposals(stream, [args, args], "end_turn" if case == "ambiguous_stop" else "tool_use")
+    if case == "twice_bad":
+        outcome = await invoke(context, execution, request, model)
+        assert "Nomos withheld" in json.dumps(outcome) and "tool_use" not in json.dumps(outcome)
+        assert "pwd" not in json.dumps(outcome)
+    else:
+        with pytest.raises(NativeError):
+            await invoke(context, execution, request, model)
+    assert len(model.requests) == attempts
+    assert [m for m, _ in broker.calls].count("request.cancel") == 1
+    assert [m for m, _ in broker.calls].count("intent.capture_batch") == int(case == "bad_ack")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_failed_sibling_holds_entire_batch_and_operator_context(stream):
+    context, broker, execution, request = await registered(CLAUDE_PROFILE, followup=True)
+    good = {"command": "pwd", "nomos": intent()}
+    bad = {"command": "ls"}
+    model = Proposals(stream, [[good, bad], [bad, good]])
+    reply = await invoke(context, execution, request, model)
+    assert "Nomos withheld" in json.dumps(reply) and "tool_use" not in json.dumps(reply)
+    assert len(model.requests) == 2
+    assert [payload["user_context"] for method, payload in broker.calls if method == "request.open"] == [
+        "List the files. Earlier receipts: " + ", ".join(IDS)
+    ]
+    assert not any(method == "intent.capture_batch" for method, _ in broker.calls)
+    assert [p["reason"] for m, p in broker.calls if m == "request.cancel"] == [
+        "proposal_withheld:intent_missing"
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_uncertain_cancellation_never_emits_withheld_status(stream):
+    context, broker, execution, request = await registered(CLAUDE_PROFILE)
+    call = broker.call
+
+    async def unacknowledged(method, payload):
+        if method == "request.cancel":
+            return {"cancelled": False}
+        return await call(method, payload)
+
+    broker.call = unacknowledged
+    with pytest.raises(NativeError):
+        await invoke(context, execution, request, Proposals(stream, [{"command": "pwd"}] * 2))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("choice", [None, {"type": "tool", "name": "Bash"}, {"type": "none"}])
+async def test_observed_provider_respects_single_claim_capacity(stream, choice):
+    context, _, execution, request = await registered(CLAUDE_PROFILE, observed=True)
+    if choice is not None:
+        request["content"]["tool_choice"] = choice
+    original = deepcopy(request)
+    model = Proposals(stream, [{"command": "pwd", "nomos": intent()}])
+    await invoke(context, execution, request, model)
+    assert request == original
+    (actual,) = model.requests
+    expected = choice or {"type": "auto"}
+    if expected["type"] != "none":
+        expected = {**expected, "disable_parallel_tool_use": True}
+    assert actual["content"]["tool_choice"] == expected
+    assert actual["content"]["tools"] == original["content"]["tools"]
+
+
+@pytest.mark.parametrize("failure", ["confirmed", "unverified", "other", "malformed", "lost"])
+async def test_only_confirmed_precommit_reconciliation_refusal_preserves_the_claude_route(failure):
+    from nemo_relay_nomos.native_contracts import CLAUDE_PROFILE, BrokerRefusal
+
+    class Pending(Broker):
+        failed = False
+
+        async def call(self, method, payload):
+            if method == "request.open" and not self.failed:
+                self.failed = True
+                if failure == "malformed":
+                    return {"request": {"unexpected": True}}
+                if failure == "lost":
+                    raise OSError("lost reply")
+                kind = NativeError if failure == "unverified" else BrokerRefusal
+                code = "storage_unavailable" if failure == "other" else "session_requires_reconciliation"
+                raise kind(code, "unknown", "refused")
+            return await super().call(method, payload)
+
+    broker = Pending()
+    policy = RelayPolicy(("toy",), (), ("toy",), False, ("anthropic_messages",), observed_tool_inventory=True)
+    relay = NativeRelayAdapter(
+        broker, Resolver(), NativeLimits(), policy, lambda: 0.0, profile=CLAUDE_PROFILE
+    )
+    request = ModelRequest(
+        binding(), "anthropic_messages", {"tools": [tool("anthropic_messages")], "messages": []}
+    )
+    with pytest.raises(NativeError):
+        await relay.augment(request)
+    errors = [{"tool_use_id": "call-pending", "tool_name": "toy", "arguments_sha256": "33" * 32}]
+    if failure == "confirmed":
+        result = await relay.augment(request, previous_tool_errors=errors)
+        assert result.request == handle()
+        assert broker.calls[0][1]["previous_tool_errors"] == errors
+    else:
+        with pytest.raises(NativeError):
+            await relay.augment(request, previous_tool_errors=errors)
+        assert not broker.calls

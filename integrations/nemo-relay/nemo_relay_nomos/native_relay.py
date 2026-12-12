@@ -36,6 +36,7 @@ from .native_contracts import (
     AugmentedRequest,
     BindingResolver,
     BrokerPort,
+    BrokerRefusal,
     CapturedCall,
     ExcludedToolOffer,
     JsonObject,
@@ -50,6 +51,7 @@ from .native_contracts import (
     RequestBinding,
     RequestHandle,
 )
+from .tool_call import canonical_tool_arguments
 from .wire import canonical, sha256_hex
 
 
@@ -112,6 +114,65 @@ def _user_text(body: JsonObject, api: Api, *, claude: bool = False) -> str:
     return ""
 
 
+def _previous_claude_errors(body: dict, limit: int) -> list[dict]:
+    """Join the immediately prior assistant proposal to the native client's structured error result."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return []
+    # Claude can append system metadata or a new operator message after the
+    # rejected result. Locate its latest native tool-result turn, then require
+    # the immediately preceding conversation message to be the assistant proposal.
+    results = None
+    proposed = None
+    for message in reversed(messages):
+        if not isinstance(message, dict):
+            return []
+        role, content = message.get("role"), message.get("content")
+        if role == "system":
+            continue
+        if results is not None:
+            if role == "assistant" and isinstance(content, list):
+                proposed = content
+            break
+        if (
+            role == "user"
+            and isinstance(content, list)
+            and any(isinstance(block, dict) and block.get("type") == "tool_result" for block in content)
+        ):
+            results = content
+    if proposed is None or results is None:
+        return []
+    errors: set[str] = set()
+    seen_results: set[str] = set()
+    for result in results:
+        if isinstance(result, dict) and result.get("type") == "tool_result":
+            ident = result.get("tool_use_id")
+            if not isinstance(ident, str) or ident in seen_results or len(seen_results) >= limit:
+                return []
+            seen_results.add(ident)
+            if result.get("is_error") is True:
+                errors.add(ident)
+    if not errors:
+        return []
+    calls = {}
+    for block in proposed:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            ident = block.get("id")
+            if not isinstance(ident, str):
+                return []
+            if ident not in errors:
+                continue
+            name, args = block.get("name"), block.get("input")
+            if not isinstance(name, str) or not isinstance(args, dict) or ident in calls:
+                return []
+            try:
+                digest = sha256_hex(canonical_tool_arguments(args))
+            except (TypeError, ValueError, RecursionError):
+                return []
+            calls[ident] = {"tool_use_id": ident, "tool_name": name, "arguments_sha256": digest}
+    return list(calls.values())
+
+
 def _instruct(body: JsonObject, api: Api, text: str) -> None:
     if api == "anthropic_messages":
         system = body.get("system", "")
@@ -143,6 +204,18 @@ def _finish_proposal(
         if allow_correction and codec.calls and exc.code == "invalid_native_intent":
             raise _CorrectableProposal(exc.diagnostic) from None
         raise
+
+
+def _serial_claude_request(request: dict) -> dict:
+    # The broker holds one native claim per session. Signal that capacity at
+    # the actual Messages transport, preserving the caller's tool selection.
+    body = obj(request["content"])
+    if not body.get("tools"):
+        return request
+    choice = body.get("tool_choice", {"type": "auto"})
+    if not isinstance(choice, dict) or choice.get("type") not in ("auto", "any", "tool"):
+        return request
+    return {**request, "content": {**body, "tool_choice": {**choice, "disable_parallel_tool_use": True}}}
 
 
 def _correction_request(request: dict, turn: str) -> dict:
@@ -291,7 +364,9 @@ class NativeRelayAdapter:
         if request is not None and id(request) in self._cancelled:
             raise refuse("request_expired")
 
-    async def augment(self, request: ModelRequest) -> AugmentedRequest:
+    async def augment(
+        self, request: ModelRequest, *, previous_tool_errors: list[dict] | None = None
+    ) -> AugmentedRequest:
         await self._expire()
         self._check_route()
         if request.binding in self._opening or request.binding in self._requests:
@@ -300,11 +375,11 @@ class NativeRelayAdapter:
             raise refuse("native_request_capacity")
         self._opening.add(request.binding)
         try:
-            return await self._open(request)
+            return await self._open(request, previous_tool_errors)
         finally:
             self._opening.remove(request.binding)
 
-    async def _open(self, request: ModelRequest) -> AugmentedRequest:
+    async def _open(self, request: ModelRequest, previous_tool_errors: list[dict] | None) -> AugmentedRequest:
         if request.api not in self.policy.allowed_apis:
             raise refuse("unsupported_provider_api")
         body = deepcopy(request.body)
@@ -325,12 +400,26 @@ class NativeRelayAdapter:
                         "schemas": [_record(s) for s in schemas],
                         "user_context": user_text,
                         "evidence_enabled": self.policy.evidence_enabled,
+                        **(
+                            {"previous_tool_errors": cast(Any, previous_tool_errors)}
+                            if previous_tool_errors
+                            else {}
+                        ),
                     },
                 ),
                 {"request"},
             )
             handle = _request_handle(reply["request"], request.binding)
         except BaseException as exc:
+            if (
+                self.policy.observed_tool_inventory
+                and isinstance(exc, BrokerRefusal)
+                and exc.code == "session_requires_reconciliation"
+                and exc.execution_status == "unknown"
+            ):
+                # The protected broker confirms that request.open refused before committing.
+                # A later native completion can still reconcile the earlier claim.
+                raise
             # A lost/malformed open reply may have created a broker request whose handle we cannot cancel.
             self._closed = True
             if isinstance(exc, asyncio.CancelledError | NativeError):
@@ -359,6 +448,13 @@ class NativeRelayAdapter:
                         raise refuse("broker_protocol_error")
                     offered.remove(entry["evidence_id"])
                 text = render_message(handle.turn_token, [{**e, "certified": True} for e in entries])
+            if self.profile == CLAUDE_PROFILE and request.api == "anthropic_messages" and tools:
+                text += (
+                    "\nEach tool whose input schema requires nomos needs that object inside its input, "
+                    "alongside its ordinary arguments. Fill in description, justification, target_resource "
+                    "and blast_radius for that specific action and set turn to the value above. "
+                    "Use prior tool results to answer directly when you already have the requested information."
+                )
             self._check_route(handle)
             body["tools"] = cast(Any, tools)
             _instruct(body, request.api, text)
@@ -767,7 +863,19 @@ def register_native_relay(
         scope = await _scope(context, "request")
         scope["original_schemas"] = [_record(schema) for schema in original]
         binding = await adapter.bindings.resolve(scope)
-        augmented = await adapter.augment(ModelRequest(binding, api, body))
+        model_request = ModelRequest(binding, api, body)
+        if adapter.policy.observed_tool_inventory:
+            # Use the actual Claude provider envelope before Relay's canonical decode can normalize is_error.
+            raw_body = request.get("content")
+            previous = _previous_claude_errors(
+                raw_body
+                if isinstance(raw_body, dict) and isinstance(raw_body.get("messages"), list)
+                else body,
+                adapter.limits.calls_per_response,
+            )
+            augmented = await adapter.augment(model_request, previous_tool_errors=previous)
+        else:
+            augmented = await adapter.augment(model_request)
         try:
             body = deepcopy(augmented.body)
             bind_schema_token(api, body, adapter.policy, augmented.request.turn_token)
@@ -858,6 +966,8 @@ def register_native_relay(
 
     async def reviewed(handle, api, request, attempt, *, stream):
         repair = adapter.profile == CLAUDE_PROFILE and api == "anthropic_messages"
+        if repair and adapter.policy.observed_tool_inventory:
+            request = _serial_claude_request(request)
         try:
             return await attempt(request, allow_correction=repair), "finished"
         except _CorrectableProposal:

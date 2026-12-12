@@ -154,7 +154,8 @@ async def _dispatch(
         return {"closed": True}
     if method == "request.open":
         fields = ("binding", "schemas", "user_context")
-        _keys(payload, (*fields, "evidence_enabled") if "evidence_enabled" in payload else fields)
+        optional = tuple(name for name in ("evidence_enabled", "previous_tool_errors") if name in payload)
+        _keys(payload, (*fields, *optional))
         binding = _record(c.RequestBinding, payload["binding"])
         _session_scope(binding.session, activation, epoch)
         if not isinstance(payload["schemas"], list) or not isinstance(payload["user_context"], str):
@@ -166,6 +167,7 @@ async def _dispatch(
                     tuple(_record(c.ToolSchema, item) for item in payload["schemas"]),
                     payload["user_context"],
                     evidence_enabled=payload.get("evidence_enabled", False),
+                    previous_tool_errors=payload.get("previous_tool_errors"),
                 )
             )
         }

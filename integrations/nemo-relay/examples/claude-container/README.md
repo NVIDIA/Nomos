@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Claude Code with a local Nomos Council
 
 Run the stock Claude Code terminal inside a network-isolated container. A second container runs NeMo Relay, the Nomos native broker and the connection to your Council. Interact with Claude normally, including its directory trust and tool permission prompts. The wrapper learns tool definitions from the actual Anthropic Messages requests in each session. Print mode, interactive mode and deferred tool discovery can offer different tools. The first Messages request must offer at least one local tool to establish the activation. Later requests may be tool-free.

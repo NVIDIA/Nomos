@@ -8,6 +8,9 @@ import os
 import sys
 from pathlib import Path
 
+# Claude sends this public marker only to its local, network-isolated transport.
+LOCAL_RELAY_MARKER = "local-relay-placeholder-not-a-secret"
+
 # Stream protocols can release their final reference while a half-closed MCP response
 # still has a live peer. Keep each forwarding task until both directions finish.
 connections = set()

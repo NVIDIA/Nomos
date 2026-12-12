@@ -666,3 +666,7 @@ class NativeError(ValueError):
         self.execution_status = execution_status
         self.message = message
         self.diagnostic = code if code in RESPONSE_DIAGNOSTICS else "native_capture_failed"
+
+
+class BrokerRefusal(NativeError):
+    """Application refusal from the broker's validated reply to this exact RPC."""

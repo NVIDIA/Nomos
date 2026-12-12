@@ -364,7 +364,7 @@ class BrokerClient:
                     or error["execution_status"] not in ("not_executed", "unknown")
                 ):
                     raise _refuse()
-                broker_refusal = c.NativeError(
+                broker_refusal = c.BrokerRefusal(
                     error["code"],
                     "unknown" if error["execution_status"] == "unknown" else "not_executed",
                     error["message"],

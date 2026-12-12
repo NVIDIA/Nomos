@@ -1831,7 +1831,7 @@ def test_observed_inventory_worker_requires_matching_trusted_claude_policy(opera
         control_tools=[],
         guarded_tools=list(policy["supported_tools"]),
     )
-    config["guard"] = {"tools": policy["guarded_tools"]}
+    config["guard"] = {"include": policy["guarded_tools"]}
     if change == "old_nested":
         del policy["observed_tool_inventory"]
     if change == "conflicting_flag":

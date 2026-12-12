@@ -452,13 +452,19 @@ class NativeCore:
         user_context: str,
         *,
         evidence_enabled: bool = False,
+        previous_tool_errors: list[dict] | None = None,
     ) -> c.RequestHandle:
         session = self._session(binding.session)
         for identity in (binding.request_id, binding.attempt_id, binding.route_id):
             _identifier(identity)
         if binding.route_id != self._activation(binding.session.activation_id)["value"]["spec"]["route_id"]:
             raise _error("native_session_mismatch")
-        if session["value"]["blocked"]:
+        completion = []
+        if previous_tool_errors is not None:
+            completion = self._claude_completion_changes(
+                binding.session, session, previous_tool_errors, "claude.Messages.tool_result"
+            )
+        if session["value"]["blocked"] and not completion:
             raise _error("session_requires_reconciliation", "unknown")
         if (
             not isinstance(schemas, tuple)
@@ -509,7 +515,12 @@ class NativeCore:
             "user": user,
             "cancelled": False,
         }
-        self._commit([self._change("request", self._key(binding), self._key(binding.session), value, "OPEN")])
+        self._commit(
+            [
+                *completion,
+                self._change("request", self._key(binding), self._key(binding.session), value, "OPEN"),
+            ]
+        )
         return handle
 
     def _request(self, handle: c.RequestHandle, *, cleanup: bool = False) -> dict:
@@ -986,11 +997,25 @@ class NativeCore:
         reserved_rpc: tuple | None = None,
     ) -> None:
         """Close only the matching unresolved foreground claim, without asserting execution or issuing evidence."""
-        if self._s.profile != c.CLAUDE_PROFILE or not self._s.observed_tool_inventory:
-            raise _error("unsupported_native_path")
         if not self.clock() < deadline:
             raise _error("observation_deadline_expired", "unknown")
-        session = self._session(binding)
+        changes = self._claude_completion_changes(
+            binding, self._session(binding), calls, "claude.PostToolBatch"
+        )
+        if changes:
+            self._commit(changes, deadline=deadline, reserved_rpc=reserved_rpc)
+        elif reserved_rpc is not None:
+            raise _error("storage_quota_exceeded", "unknown")
+
+    def _claude_completion_changes(
+        self,
+        binding: c.SessionBinding,
+        session: dict,
+        calls: list[dict],
+        source: Literal["claude.PostToolBatch", "claude.Messages.tool_result"],
+    ) -> list[tuple]:
+        if self._s.profile != c.CLAUDE_PROFILE or not self._s.observed_tool_inventory:
+            raise _error("unsupported_native_path")
         if type(calls) is not list or len(calls) > self._s.limits.calls_per_response:
             raise _error("invalid_native_observation", "unknown")
         by_id = {}
@@ -1004,9 +1029,7 @@ class NativeCore:
             by_id[call["tool_use_id"]] = call
         state = session["value"]
         if session["state"] != "CLAIMED" or not state["busy"]:
-            if reserved_rpc is not None:
-                raise _error("storage_quota_exceeded", "unknown")
-            return
+            return []
         row = self._get("call", state["busy"])
         value = row["value"]
         claim = value["claim"]
@@ -1014,9 +1037,7 @@ class NativeCore:
             raise _error("observation_binding_mismatch", "unknown")
         match = by_id.get(claim["native"]["native_call_id"])
         if match is None:
-            if reserved_rpc is not None:
-                raise _error("storage_quota_exceeded", "unknown")
-            return
+            return []
         if (
             claim["native"]["session"] != _data(binding)
             or match["tool_name"] != value["invocation"]["tool_name"]
@@ -1024,19 +1045,20 @@ class NativeCore:
             != sha256_hex(canonical_tool_arguments(value["invocation"]["arguments"]))
         ):
             raise _error("observation_binding_mismatch", "unknown")
-        # A completed native batch proves the harness resumed. Missing per-call
-        # output cannot establish whether the tool ran or what effects it had.
-        value["batch_completion"] = {**match, "source": "claude.PostToolBatch", "outcome": "unknown"}
+        # Both surfaces prove the harness finished processing this exact proposal;
+        # neither establishes whether the tool executed or which effects followed.
+        value["batch_completion"] = {**match, "source": source, "outcome": "unknown"}
         state.update(blocked=False, busy=None)
         scope = self._key(binding)
-        self._commit(
-            [
-                self._change("call", row["key"], scope, value, "BATCH_COMPLETED_UNKNOWN", row),
-                self._change("session", scope, scope, state, "ACTIVE", session),
-            ],
-            deadline=deadline,
-            reserved_rpc=reserved_rpc,
+        status = (
+            "BATCH_COMPLETED_UNKNOWN"
+            if source == "claude.PostToolBatch"
+            else "MESSAGES_ERROR_OUTCOME_UNKNOWN"
         )
+        return [
+            self._change("call", row["key"], scope, value, status, row),
+            self._change("session", scope, scope, state, "ACTIVE", session),
+        ]
 
     def _observer_accepted(self) -> bool:
         observer = self._s.observer_trust
@@ -1081,7 +1103,7 @@ class NativeCore:
         data = row["value"]
         claim = data["claim"]
         if (
-            row["state"] == "BATCH_COMPLETED_UNKNOWN"
+            row["state"] in ("BATCH_COMPLETED_UNKNOWN", "MESSAGES_ERROR_OUTCOME_UNKNOWN")
             or claim is None
             or claim["claim_id"] != observation.claim_id
             or claim["native"] != _data(observation.native)
@@ -1376,7 +1398,14 @@ class NativeCore:
         for row in self.store.native_scan("call", scope, now=self.clock()):
             if row["value"]["capture"]["key"]["request"] != _data(request.binding):
                 continue
-            if row["state"] in ("CERTIFIED", "OBSERVED", "DENIED", "QUARANTINED", "BATCH_COMPLETED_UNKNOWN"):
+            if row["state"] in (
+                "CERTIFIED",
+                "OBSERVED",
+                "DENIED",
+                "QUARANTINED",
+                "BATCH_COMPLETED_UNKNOWN",
+                "MESSAGES_ERROR_OUTCOME_UNKNOWN",
+            ):
                 continue
             unknown = row["value"]["claim"] is not None
             changes.append(
