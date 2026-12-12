@@ -1,14 +1,58 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The council sizes NAT's per-tool workflow concurrency from the environment."""
+"""The council sizes per-tool MCP concurrency from the environment and redacts secrets."""
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import time
+from contextlib import asynccontextmanager
+
+import anyio
+import httpx
 import pytest
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from pydantic import BaseModel, Field, ValidationError
 
-pytest.importorskip("nat.plugins.mcp.server.front_end_plugin_worker")
+from nomos.mcp_server import app as mcp_app
+from nomos.mcp_server import security
+from nomos.service import registry as service_registry
+from nomos.service.schemas import CouncilManagementOutput
+from tests.test_council_registry import _write_catalog
 
-from nomos.nat import stateless_worker as sw
+
+@asynccontextmanager
+async def _run_asgi_lifespan(app):
+    startup_complete = anyio.Event()
+    shutdown_trigger = anyio.Event()
+    startup_error: BaseException | None = None
+
+    async def receive():
+        if not startup_complete.is_set():
+            return {"type": "lifespan.startup"}
+        await shutdown_trigger.wait()
+        return {"type": "lifespan.shutdown"}
+
+    async def send(message):
+        nonlocal startup_error
+        msg_type = message["type"]
+        if msg_type == "lifespan.startup.complete":
+            startup_complete.set()
+        elif msg_type == "lifespan.startup.failed":
+            startup_error = RuntimeError(message.get("message", "lifespan startup failed"))
+            startup_complete.set()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(app, {"type": "lifespan"}, receive, send)
+        await startup_complete.wait()
+        if startup_error is not None:
+            raise startup_error
+        try:
+            yield
+        finally:
+            shutdown_trigger.set()
 
 
 @pytest.mark.parametrize(
@@ -17,42 +61,84 @@ from nomos.nat import stateless_worker as sw
 )
 def test_workflow_max_concurrency_reads_the_environment(monkeypatch, raw, expected) -> None:
     if raw is None:
-        monkeypatch.delenv(sw.WORKFLOW_MAX_CONCURRENCY_ENV, raising=False)
+        monkeypatch.delenv(security.WORKFLOW_MAX_CONCURRENCY_ENV, raising=False)
     else:
-        monkeypatch.setenv(sw.WORKFLOW_MAX_CONCURRENCY_ENV, raw)
-    assert sw.workflow_max_concurrency() == expected
+        monkeypatch.setenv(security.WORKFLOW_MAX_CONCURRENCY_ENV, raw)
+    assert security.workflow_max_concurrency() == expected
 
 
 @pytest.mark.asyncio
-async def test_sized_session_manager_passes_the_configured_limit(monkeypatch) -> None:
-    seen: dict[str, object] = {}
+async def test_per_tool_concurrency_cap_honors_env_and_explicit_override(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr(service_registry, "_registries", {})
+    monkeypatch.delenv("NOMOS_DELIVERY_TRACE", raising=False)
+    catalog = str(_write_catalog(tmp_path))
 
-    async def fake_create(cls, *args, **kwargs):
-        seen.update(kwargs)
-        return "manager"
+    active = 0
+    max_active = 0
 
-    monkeypatch.setattr(sw.SessionManager, "create", classmethod(fake_create))
-    monkeypatch.setenv(sw.WORKFLOW_MAX_CONCURRENCY_ENV, "24")
+    def slow_list(self, input_data):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            time.sleep(0.05)
+            return CouncilManagementOutput(success=True, default_council_id="council-a")
+        finally:
+            active -= 1
 
-    assert await sw._SizedSessionManager.create(config=None, shared_builder=None) == "manager"
-    assert seen["max_concurrency"] == 24
+    monkeypatch.setattr(
+        "nomos.service.management.CatalogManagementService.list_councils", slow_list
+    )
 
-    # An explicit caller value is left alone.
-    await sw._SizedSessionManager.create(config=None, shared_builder=None, max_concurrency=3)
-    assert seen["max_concurrency"] == 3
+    # 1. Env var COUNCIL_WORKFLOW_MAX_CONCURRENCY=2 caps in-flight calls to 2.
+    monkeypatch.setenv(security.WORKFLOW_MAX_CONCURRENCY_ENV, "2")
+    app = mcp_app.create_asgi_app(catalog, host="127.0.0.1")
+    async with _run_asgi_lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:9901") as http:
+            async with (
+                streamable_http_client("http://127.0.0.1:9901/mcp", http_client=http) as streams,
+                ClientSession(streams[0], streams[1]) as session,
+            ):
+                await session.initialize()
+                results_1 = await asyncio.gather(
+                    *(session.call_tool("council_list_councils", {}) for _ in range(4))
+                )
+    assert len(results_1) == 4
+    assert all(not r.isError for r in results_1)
+    assert max_active <= 2
+
+    # 2. Explicit max_concurrency=1 overrides the environment setting.
+    active = 0
+    max_active = 0
+    explicit_app = mcp_app.create_asgi_app(catalog, host="127.0.0.1", max_concurrency=1)
+    async with _run_asgi_lifespan(explicit_app):
+        transport = httpx.ASGITransport(app=explicit_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:9901") as http:
+            async with (
+                streamable_http_client("http://127.0.0.1:9901/mcp", http_client=http) as streams,
+                ClientSession(streams[0], streams[1]) as session,
+            ):
+                await session.initialize()
+                results_2 = await asyncio.gather(
+                    *(session.call_tool("council_list_councils", {}) for _ in range(3))
+                )
+    assert len(results_2) == 3
+    assert all(not r.isError for r in results_2)
+    assert max_active == 1
 
 
-def test_credentials_are_redacted_from_nat_error_logs(caplog) -> None:
-    import logging
+def test_credentials_are_redacted_from_mcp_error_logs(caplog) -> None:
+    security.install_credential_redaction()
+    security.install_credential_redaction()  # idempotent
+    mcp_logger = logging.getLogger("mcp.server.lowlevel.server")
+    assert sum(isinstance(f, security.RedactCredentials) for f in mcp_logger.filters) == 1
 
-    sw.install_credential_redaction()
-    sw.install_credential_redaction()  # idempotent
-    nat_logger = logging.getLogger("nat.builder.function")
-    assert sum(isinstance(f, sw.RedactCredentials) for f in nat_logger.filters) == 1
-
-    with caplog.at_level(logging.ERROR, logger="nat.builder.function"):
-        nat_logger.error(
-            "Error with ainvoke in function with input: %s",
+    with caplog.at_level(logging.ERROR, logger="mcp.server.lowlevel.server"):
+        mcp_logger.error(
+            "Error executing tool with input: %s",
             "api_version='v1' auth_token='not-a-real-token' agent_id='agent-developer'",
         )
     text = caplog.records[-1].getMessage()
@@ -61,14 +147,11 @@ def test_credentials_are_redacted_from_nat_error_logs(caplog) -> None:
     assert "agent_id='agent-developer'" in text
 
 
-def _nat_error_text(caplog, *args: object) -> str:
-    import logging
-
-    sw.install_credential_redaction()
-    nat_logger = logging.getLogger("nat.builder.function")
-    with caplog.at_level(logging.ERROR, logger="nat.builder.function"):
-        # The statement NAT runs when a tool call raises.
-        nat_logger.error("Error with ainvoke in function with input: %s. Error: %s", *args)
+def _mcp_error_text(caplog, *args: object) -> str:
+    security.install_credential_redaction()
+    mcp_logger = logging.getLogger("mcp.server.lowlevel.server")
+    with caplog.at_level(logging.ERROR, logger="mcp.server.lowlevel.server"):
+        mcp_logger.error("Error executing tool with input: %s. Error: %s", *args)
     return caplog.records[-1].getMessage()
 
 
@@ -90,8 +173,7 @@ def _failed_authorize_input() -> dict[str, object]:
 
 @pytest.mark.parametrize("as_model", [False, True])
 def test_a_failed_authorize_logs_no_credential_or_environment_value(caplog, as_model) -> None:
-    """NAT passes the tool input itself to the logger, as a mapping or a model."""
-    from pydantic import BaseModel
+    """The tool input may be logged as a mapping or a Pydantic model."""
 
     class Input(BaseModel):
         auth_token: str
@@ -101,7 +183,7 @@ def test_a_failed_authorize_logs_no_credential_or_environment_value(caplog, as_m
         tool_call: dict[str, dict[str, str]]
 
     value = _failed_authorize_input()
-    text = _nat_error_text(caplog, Input(**value) if as_model else value, RuntimeError("boom"))
+    text = _mcp_error_text(caplog, Input(**value) if as_model else value, RuntimeError("boom"))
 
     assert "CANARY" not in text
     # What identifies the failed call stays readable.
@@ -121,7 +203,7 @@ def test_a_failed_authorize_logs_no_credential_or_environment_value(caplog, as_m
     ],
 )
 def test_already_formatted_input_is_redacted_by_pattern(caplog, logged) -> None:
-    text = _nat_error_text(caplog, logged, RuntimeError("boom"))
+    text = _mcp_error_text(caplog, logged, RuntimeError("boom"))
 
     assert "CANARY" not in text
     assert "agent-developer" in text and "boom" in text
@@ -147,7 +229,7 @@ def test_credentials_under_other_names_and_shapes_are_masked(caplog) -> None:
             }
         },
     }
-    text = _nat_error_text(caplog, value, RuntimeError("boom"))
+    text = _mcp_error_text(caplog, value, RuntimeError("boom"))
 
     assert "CANARY" not in text
     assert "agent-developer" in text and "/srv" in text and "registry.invalid" in text
@@ -163,7 +245,7 @@ def test_credentials_under_other_names_and_shapes_are_masked(caplog) -> None:
     ],
 )
 def test_bracketed_and_hyphenated_text_forms_are_masked(caplog, logged) -> None:
-    text = _nat_error_text(caplog, logged, RuntimeError("boom"))
+    text = _mcp_error_text(caplog, logged, RuntimeError("boom"))
 
     assert "CANARY" not in text
     assert "agent-developer" in text and "boom" in text
@@ -184,14 +266,14 @@ def test_bracketed_and_hyphenated_text_forms_are_masked(caplog, logged) -> None:
 )
 def test_a_credential_that_follows_its_scheme_word_is_masked(caplog, logged) -> None:
     """Header text carries the scheme first: the value after it is the credential."""
-    text = _nat_error_text(caplog, logged, RuntimeError("boom"))
+    text = _mcp_error_text(caplog, logged, RuntimeError("boom"))
 
     assert "CANARY" not in text
     assert "agent-developer" in text and "boom" in text
 
 
 def test_the_ordinary_word_basic_is_left_alone(caplog) -> None:
-    text = _nat_error_text(caplog, "a basic check of agent-developer failed", RuntimeError("boom"))
+    text = _mcp_error_text(caplog, "a basic check of agent-developer failed", RuntimeError("boom"))
 
     assert "a basic check of agent-developer failed" in text
 
@@ -209,25 +291,18 @@ def test_the_ordinary_word_basic_is_left_alone(caplog) -> None:
     ids=["schemes", "scheme-spaces", "scheme-runs", "field-spaces", "field-runs", "fields"],
 )
 def test_scheme_redaction_time_stays_linear_on_hostile_text(caplog, hostile) -> None:
-    import time
-
     started = time.perf_counter()
-    text = _nat_error_text(caplog, "agent-developer " + hostile, RuntimeError("boom"))
+    text = _mcp_error_text(caplog, "agent-developer " + hostile, RuntimeError("boom"))
 
     assert time.perf_counter() - started < 5
     assert "agent-developer" in text
 
 
 def test_redaction_time_stays_linear_on_hostile_text(caplog) -> None:
-    """A long unbroken run of credential words must not stall the event loop.
-
-    An unbounded name pattern took about 20 s on 80 KB of this input.
-    """
-    import time
-
+    """A long unbroken run of credential words must not stall the event loop."""
     hostile = {"description": "token" * 80_000, "agent_id": "agent-developer"}  # 400 KB
     started = time.perf_counter()
-    text = _nat_error_text(caplog, hostile, RuntimeError("boom"))
+    text = _mcp_error_text(caplog, hostile, RuntimeError("boom"))
 
     assert time.perf_counter() - started < 5
     assert "agent-developer" in text
@@ -237,15 +312,14 @@ def test_a_failing_redaction_withholds_the_record_and_never_raises(caplog) -> No
     cyclic: dict[str, object] = {"auth_token": "CANARY"}
     cyclic["self"] = cyclic
 
-    text = _nat_error_text(caplog, cyclic, RuntimeError("boom"))
+    text = _mcp_error_text(caplog, cyclic, RuntimeError("boom"))
 
     assert "CANARY" not in text
     assert "redaction failed" in text
 
 
 def test_the_input_a_validation_error_quotes_is_masked(caplog) -> None:
-    """NAT logs the error beside the input, and a validation error repeats the input."""
-    from pydantic import BaseModel, Field, ValidationError
+    """Validation errors repeat input values; log redaction strips them."""
 
     class Input(BaseModel):
         auth_token: str = Field(max_length=8)
@@ -262,7 +336,7 @@ def test_the_input_a_validation_error_quotes_is_masked(caplog) -> None:
         Input(**value)
     assert str(raised.value).count("CANARY") == 3
 
-    text = _nat_error_text(caplog, {"agent_id": "agent-developer"}, raised.value)
+    text = _mcp_error_text(caplog, {"agent_id": "agent-developer"}, raised.value)
 
     assert "CANARY" not in text
     # Which field failed, and why, stays readable.
@@ -271,34 +345,29 @@ def test_the_input_a_validation_error_quotes_is_masked(caplog) -> None:
 
 
 def test_quoted_input_redaction_time_stays_linear_on_hostile_text(caplog) -> None:
-    import time
-
     hostile = "agent-developer " + "input_value=" * 40_000  # 480 KB, never terminated
     started = time.perf_counter()
-    text = _nat_error_text(caplog, hostile, RuntimeError("boom"))
+    text = _mcp_error_text(caplog, hostile, RuntimeError("boom"))
 
     assert time.perf_counter() - started < 5
     assert "agent-developer" in text
 
 
-def _nat_exception_output(caplog, argument: object, error: Exception) -> str:
+def _mcp_exception_output(caplog, argument: object, error: Exception) -> str:
     """What a handler writes for a record logged with the active exception."""
-    import logging
-
-    sw.install_credential_redaction()
-    nat_logger = logging.getLogger("nat.builder.function")
-    with caplog.at_level(logging.ERROR, logger="nat.builder.function"):
+    security.install_credential_redaction()
+    mcp_logger = logging.getLogger("mcp.server.lowlevel.server")
+    with caplog.at_level(logging.ERROR, logger="mcp.server.lowlevel.server"):
         try:
             raise error
         except Exception:
-            nat_logger.exception("Error with ainvoke in function with input: %s", argument)
+            mcp_logger.exception("Error executing tool with input: %s", argument)
     # The handler's formatter appends the traceback to the message.
     return caplog.text
 
 
 def test_a_logged_traceback_carries_no_credential(caplog) -> None:
     """The traceback is rendered from the exception, after the filter has run."""
-    from pydantic import BaseModel, Field, ValidationError
 
     class Input(BaseModel):
         auth_token: str = Field(max_length=8)
@@ -309,10 +378,10 @@ def test_a_logged_traceback_carries_no_credential(caplog) -> None:
         error = exc
     assert "CANARY" in str(error)  # the error quotes the input it rejected
 
-    output = _nat_exception_output(caplog, {"agent_id": "agent-developer"}, error)
+    output = _mcp_exception_output(caplog, {"agent_id": "agent-developer"}, error)
 
     assert "CANARY" not in output
-    assert "Error with ainvoke in function with input" in output
+    assert "Error executing tool with input" in output
     assert "agent-developer" in output
 
 
@@ -320,52 +389,33 @@ def test_a_withheld_record_carries_no_traceback_either(caplog) -> None:
     cyclic: dict[str, object] = {"auth_token": "CANARY"}
     cyclic["self"] = cyclic
 
-    output = _nat_exception_output(caplog, cyclic, RuntimeError("refused token CANARY-ERROR"))
+    output = _mcp_exception_output(caplog, cyclic, RuntimeError("refused token CANARY-ERROR"))
 
     assert "CANARY" not in output
     assert "redaction failed" in output
 
 
 @pytest.mark.asyncio
-async def test_a_failed_authorize_call_through_the_worker_logs_no_credential(
+async def test_a_failed_authorize_call_through_the_server_logs_no_credential(
     caplog, monkeypatch, tmp_path
 ) -> None:
-    """The worker's route setup installs the filter that NAT's failure log passes through.
-
-    council_authorize is called over the streamable-HTTP transport, in process,
-    for a council that does not exist: the tool raises and NAT logs its input.
-    """
-    import asyncio
-    import logging
-
-    import httpx
-    import nat.plugins.mcp.server.register_frontend  # noqa: F401 - registers the mcp front end
-    from mcp import ClientSession
-    from mcp.client.streamable_http import streamable_http_client
-    from nat.builder.workflow_builder import WorkflowBuilder
-    from nat.data_models.config import Config, GeneralConfig
-    from nat.plugins.mcp.server.front_end_config import MCPFrontEndConfig
-
-    from nomos.nat.plugin import AuthorizeConfig
-    from tests.test_council_registry import _write_catalog
-
-    # Start without the filter, and put back what route setup replaces.
-    nat_loggers = [
-        logging.getLogger(name) for name in ("nat.builder.function", "nat.runtime.runner")
+    """Server setup installs RedactCredentials so failed MCP tool calls never log secrets."""
+    watched_loggers = [
+        logging.getLogger(name) for name in ("mcp.server.lowlevel.server", "nomos.mcp_server")
     ]
-    for nat_logger in nat_loggers:
-        monkeypatch.setattr(nat_logger, "filters", [])
-    monkeypatch.setattr(sw._nat_mcp_worker, "SessionManager", sw._nat_mcp_worker.SessionManager)
-    monkeypatch.setattr("nomos.nat.registry._registries", {})
+    for watched in watched_loggers:
+        monkeypatch.setattr(watched, "filters", [])
+    monkeypatch.setattr(service_registry, "_registries", {})
     monkeypatch.delenv("NOMOS_DELIVERY_TRACE", raising=False)
     caplog.set_level(logging.DEBUG)
 
     catalog = str(_write_catalog(tmp_path))
-    config = Config(
-        general=GeneralConfig(front_end=MCPFrontEndConfig(host="127.0.0.1", port=8000)),
-        functions={"council_authorize": AuthorizeConfig(council_config_file=catalog)},
-        workflow=AuthorizeConfig(council_config_file=catalog),
+    app = mcp_app.create_asgi_app(catalog, host="127.0.0.1", port=8000)
+    assert all(
+        any(isinstance(f, security.RedactCredentials) for f in watched.filters)
+        for watched in watched_loggers
     )
+
     arguments = {
         "api_version": "v1",
         "auth_token": "CANARY-TOKEN",
@@ -375,30 +425,34 @@ async def test_a_failed_authorize_call_through_the_worker_logs_no_credential(
         "working_directory": "/srv",
         "env": {"API_KEY": "CANARY-API", "REGION": "CANARY-PLAIN"},  # pragma: allowlist secret
     }
-    async with WorkflowBuilder.from_config(config=config) as builder:
-        worker = sw.StatelessMCPWorker(config)
-        mcp = await worker.create_mcp_server()
-        await worker.add_routes(mcp, builder)
-        assert all(
-            any(isinstance(f, sw.RedactCredentials) for f in nat_logger.filters)
-            for nat_logger in nat_loggers
-        )
-        transport = httpx.ASGITransport(app=mcp.streamable_http_app())
+    bad_validation_args = {
+        "api_version": "v1",
+        "auth_token": "CANARY-VAL-TOKEN",
+        "agent_id": "agent-developer",
+        "command": "",
+        "working_directory": "",
+        "env": {"API_KEY": "CANARY-VAL-ENV"},  # pragma: allowlist secret
+    }
+
+    async with _run_asgi_lifespan(app):
+        transport = httpx.ASGITransport(app=app)
         async with (
             asyncio.timeout(10),
-            mcp.session_manager.run(),
-            httpx.AsyncClient(transport=transport) as client,
-            streamable_http_client("http://localhost:8000/mcp", http_client=client) as streams,
+            httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client,
+            streamable_http_client("http://127.0.0.1:8000/mcp", http_client=client) as streams,
             ClientSession(streams[0], streams[1]) as session,
         ):
             await session.initialize()
             result = await session.call_tool("council_authorize", arguments)
+            bad = await session.call_tool("council_authorize", bad_validation_args)
 
     assert result.isError and "Unknown council_id" in result.content[0].text
+    assert bad.isError and "Input validation error" in bad.content[0].text
     # This test's own client traces the request it sends; that is not the server's log.
     logged = "\n".join(
         record.getMessage() for record in caplog.records if not record.name.startswith("mcp.client")
     )
-    assert "Error with ainvoke in function with input" in logged
-    assert "agent-developer" in logged and "deploy --region us-west" in logged
+    assert "Error executing tool council_authorize" in logged
+    assert "Input validation failed for tool council_authorize" in logged
+    assert "Unknown council_id" in logged
     assert "CANARY" not in logged

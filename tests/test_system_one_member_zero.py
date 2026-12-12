@@ -36,8 +36,9 @@ from nomos.level_0.types import Attestation, AttestationVector, CouncilMember, I
 from nomos.level_1.ledger import LedgerEntryType
 from nomos.level_1.policy import DecisionType, PolicyRule
 from nomos.llm.council_agent import IntentEvaluation, _format_intent_for_review
-from nomos.nat.functions import AuthorizeInput, CouncilService
 from nomos.opa import OPAEvaluationError, OPAPolicyDecision
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput
 from nomos.system_one import (
     SystemOneChairmanAgent,
     SystemOneClient,
@@ -207,6 +208,7 @@ class TestFastPathRouter:
             ({"policy_allows": False}, "policy rule"),
             ({"floor_fired": True}, "floor"),
             ({"has_packaged_files": True}, "packaged files"),
+            ({"shell_analysis_ready": False}, "shell analysis"),
         ],
     )
     def test_each_deterministic_exclusion_blocks(self, override, reason):
@@ -597,7 +599,13 @@ class TestMutationFastPathRouter:
         assert "risk_level confidence 0.85 < 0.90" in result.failed
 
     @pytest.mark.parametrize(
-        "override", [{"authenticated": False}, {"policy_allows": False}, {"floor_fired": True}]
+        "override",
+        [
+            {"authenticated": False},
+            {"policy_allows": False},
+            {"floor_fired": True},
+            {"shell_analysis_ready": False},
+        ],
     )
     def test_deterministic_exclusions_block(self, override):
         config = SystemOneMutationFastPathConfig(enabled=True, question_limits=_MUTATION_LIMITS)

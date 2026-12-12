@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# For new workers, use harnesses.example.toml. Existing native configurations can use this table.
+# Insert this table under the nomos.council [[plugins.dynamic]] entry in plugins.toml.
+[plugins.dynamic.config.native]
+enabled = false
+acknowledge_cooperative_limits = false
+
+# The Claude Code and Codex profiles are experimental. For Codex, set both booleans above to true,
+# uncomment the settings below, and supply your own protected paths and inventory.
+# Codex can dispatch when a hook fails and can finish a call without reporting its outcome.
+# profile = "native-codex-0.166-cooperative-v1"
+# broker_socket = "/run/nomos/native/broker.sock"
+# broker_auth = { file = "/run/nomos/native/relay-role" }
+# activation_manifest = { file = "/run/nomos/native/activation.json" }
+# supported_tools = ["mcp__markers__marker"]
+
+# Keep Council credentials and the signing key in the broker configuration.
+# The worker guard must match the guarded subset of the activation's tool inventory.
