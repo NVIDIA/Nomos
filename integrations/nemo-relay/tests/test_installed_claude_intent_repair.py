@@ -18,7 +18,7 @@ import subprocess
 import threading
 import time
 import tomllib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from copy import deepcopy
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -70,7 +70,12 @@ class FixtureWorker(WorkerPlugin):
             while (directory / ("hold-" + phase)).exists():
                 await asyncio.sleep(0.01)
         with (directory / "acknowledgements.jsonl").open("a") as journal:
-            print(json.dumps({"phase": phase, "request": request, "ack": accepted}), file=journal)
+            print(
+                json.dumps(
+                    {"phase": phase, "request": request, "ack": accepted, "at_ns": time.monotonic_ns()}
+                ),
+                file=journal,
+            )
 
     async def resolve(self, scope):
         if scope["phase"] == "cancelled":
@@ -105,6 +110,64 @@ class FixtureWorker(WorkerPlugin):
 
 async def worker_main():
     await serve_plugin(FixtureWorker())
+
+
+def first_payload_offset(body, stream):
+    """Ignore SSE comments, blank lines and ping frames. Count partial payloads from their first byte."""
+    if not stream:
+        return 0
+    offset = 0
+    fields = []
+    start = 0
+    for line in [*body.splitlines(keepends=True), b"\n"]:
+        value = line.rstrip(b"\r\n")
+        if value.startswith(b":"):
+            pass
+        elif value:
+            if not fields:
+                start = offset
+            key, _, content = value.partition(b":")
+            fields.append((key, content.lstrip(b" ")))
+        elif fields:
+            events = [v for k, v in fields if k == b"event"]
+            data = b"\n".join(v for k, v in fields if k == b"data")
+            if events not in ([], [b"ping"]):
+                return start
+            if data:
+                try:
+                    ping = json.loads(data) == {"type": "ping"}
+                except (ValueError, UnicodeDecodeError):
+                    ping = False
+                if not ping:
+                    return start
+            elif any(k not in (b"event", b"retry", b"id", b"data") for k, _ in fields):
+                return start
+            fields.clear()
+        offset += len(line)
+    return len(body)
+
+
+def first_payload_time(chunks, raw, stream):
+    offset = first_payload_offset(raw, stream)
+    for at_ns, chunk in chunks:
+        if offset < len(chunk):
+            return at_ns
+        offset -= len(chunk)
+    return None
+
+
+def test_first_payload_time_handles_fragmented_events_and_keepalives():
+    keepalive = b': heartbeat\r\n\r\nevent: ping\ndata: {"type": "ping"}\n\n: next event\n'
+    for payload in (b"eve", b"event: message_start\n", b'data: {"type":"message_start"}\n\n'):
+        assert first_payload_offset(keepalive + payload, True) == len(keepalive)
+    assert first_payload_offset(keepalive, True) == len(keepalive)
+    payload = b'event: message_start\ndata: {"type":"message_start"}\n\n'
+    # A single byte leaked before ACK must be attributed to the earlier read.
+    chunks = [(10, keepalive + payload[:1]), (30, payload[1:])]
+    assert first_payload_time(chunks, keepalive + payload, True) == 10
+    assert first_payload_time([(10, keepalive), (30, payload)], keepalive + payload, True) == 30
+    assert first_payload_time([(10, keepalive)], keepalive, True) is None
+    assert first_payload_time([(10, b"{"), (30, b"}")], b"{}", False) == 10
 
 
 def run_installed(directory, cli, package):
@@ -291,7 +354,7 @@ def run_installed(directory, cli, package):
                     )
                     reply = conn.getresponse()
                     while chunk := reply.read1():
-                        chunks.append(chunk)
+                        chunks.append((time.monotonic_ns(), chunk))
                     return reply.status
                 finally:
                     conn.close()
@@ -367,11 +430,12 @@ def run_installed(directory, cli, package):
                             ):
                                 assert not result.done() and time.monotonic() < deadline
                                 time.sleep(0.01)
-                            assert not result.done()
-                            assert b"msg_nomos_" not in b"".join(chunks)
+                            # Keep the HTTP reader running while each obligation is held. A premature
+                            # completed reply or a prefix that arrives while the gate opens must fail.
+                            assert not wait((result,), timeout=0.2).done
                             (directory / ("hold-" + phase)).unlink()
                     status = result.result(timeout=35)
-                    raw = b"".join(chunks)
+                    raw = b"".join(chunk for _, chunk in chunks)
                 events = acknowledgements()[ack_before:]
                 if missing_ack:
                     assert status >= 400 or b'"type":"error"' in raw, (status, raw)
@@ -389,6 +453,11 @@ def run_installed(directory, cli, package):
                         ("retirement", None),
                         ("retirement", True),
                     ]
+                    # The reader and the worker use the same host monotonic clock. Attribute a
+                    # partial first frame to its original read, even when it completed after the ACK.
+                    first_ns = first_payload_time(chunks, raw, stream)
+                    assert first_ns is not None
+                    assert events[1]["at_ns"] <= events[-1]["at_ns"] <= first_ns
                     assert all(e["request"] == events[0]["request"] for e in events)
                     assert events[0]["request"]["binding"]["request_id"] == "req"
                     assert events[0]["request"]["turn_token"] == f"nt_{response_index + 1:032x}"

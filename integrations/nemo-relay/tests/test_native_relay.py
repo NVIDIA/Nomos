@@ -2829,42 +2829,68 @@ async def test_waiter_cancellation_does_not_erase_or_repeat_the_owner_ack(interr
 
     broker = PausingBroker("request.cancel")
     relay = adapter(broker)
-    exact = (await relay.augment(admission("same"))).request
+    exact = (await asyncio.wait_for(relay.augment(admission("same")), 2)).request
     marker = weakref.ref(exact)
-    owner = asyncio.create_task(relay._cancel(exact, "first"))
-    await asyncio.wait_for(broker.started.wait(), 2)
-    with pytest.raises(NativeError, match="request_conflict"):
-        await relay.augment(admission("same"))
-
     waiter_started = asyncio.Event()
 
     async def join_cancellation(request):
         waiter_started.set()
         return await relay._cancel(request, "late")
 
-    interrupted_waiter = asyncio.create_task(join_cancellation(exact))
-    await waiter_started.wait()
-    interrupted_waiter.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await interrupted_waiter
-    waiter = asyncio.create_task(relay._cancel(exact, "last"))
-    await asyncio.sleep(0)
-    assert not waiter.done() and not owner.done()
-    if interrupt_owner:
-        owner.cancel()
+    tasks = []
+
+    def start(awaitable):
+        task = asyncio.create_task(awaitable)
+        tasks.append(task)
+        return task
+
+    async def exercise(request):
+        owner = start(relay._cancel(request, "first"))
+        await broker.started.wait()
+        with pytest.raises(NativeError, match="request_conflict"):
+            await relay.augment(admission("same"))
+        interrupted_waiter = start(join_cancellation(request))
+        await waiter_started.wait()
+        interrupted_waiter.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await owner
-    else:
+            await interrupted_waiter
+        waiter = start(relay._cancel(request, "last"))
+        await asyncio.sleep(0)
+        assert not waiter.done() and not owner.done()
+        if interrupt_owner:
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+        else:
+            broker.resume.set()
+            assert await owner
+        assert await waiter is not interrupt_owner
+        assert (await relay._cancel(request, "duplicate")) is not interrupt_owner
+        assert relay._closed is interrupt_owner and not relay._pending_cancellations
+        assert [m for m, _ in broker.calls].count("request.cancel") == 1
+
+    scenario = start(exercise(exact))
+    try:
+        # A hard deadline on the entire interleaving also bounds a broken owner
+        # that waits forever or suppresses cancellation while a waiter joins it.
+        done, _ = await asyncio.wait([scenario], timeout=2)
+        assert done, "Cancellation participants did not finish within the test deadline"
+        scenario.result()
+    finally:
         broker.resume.set()
-        assert await owner
-    assert await waiter is not interrupt_owner
-    assert (await relay._cancel(exact, "duplicate")) is not interrupt_owner
-    assert relay._closed is interrupt_owner and not relay._pending_cancellations
-    assert [m for m, _ in broker.calls].count("request.cancel") == 1
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        settled, pending = await asyncio.wait(tasks, timeout=2)
+        for task in settled:
+            if not task.cancelled():
+                task.exception()
+        assert not pending, "Cancellation test tasks did not terminate during cleanup"
 
     # The completed receipt cannot keep the handle or future alive after all
     # callbacks finish; a distinct handle never inherits another identity's result.
-    del exact, interrupted_waiter, owner, waiter
+    tasks.clear()
+    del exact, done, settled, task, scenario
     await asyncio.sleep(0)
     gc.collect()
     assert marker() is None and not relay._cancelled
