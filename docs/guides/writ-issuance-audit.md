@@ -43,11 +43,11 @@ payload:
 | Observation | Interpretation |
 | --- | --- |
 | `outcome: failed`, `stage: signing` | The service obtained no usable signature and did not attempt either storage write. |
-| `writ_storage: uncertain` | The Writ write did not return a success acknowledgment. The write may have committed. |
+| `writ_storage: uncertain` | The service could not confirm the Writ write. It may have committed. |
 | `writ_storage: acknowledged`, `intent_link: uncertain` | The service confirmed the Writ write. It could not confirm the intent link. |
 | Both writes `acknowledged` | Both operations returned success under the configured store's durability settings. |
 | Both writes `not_attempted`, `outcome: completed` | The service minted a signed Writ with no Writ store configured. |
-| A start has no completion or failure entry | The final outcome is unknown. The process may have stopped or lost an audit acknowledgment. |
+| A start has no completion or failure entry | The outcome is unknown. The process may have stopped or lost an audit acknowledgment. |
 
 `completed` describes minting inside the service. Ordinary authorizations
 can return a Writ even if optional storage or issuance audit is unavailable.
@@ -94,12 +94,18 @@ reopen a file ledger containing the new type.
 
 1. Before an upgraded Council Service can mint Writs against a shared ledger,
    upgrade or stop every incompatible Council instance and typed ledger reader
-   using it. Resume issuance once the readers that remain understand the new
-   entry type.
-2. After the first issuance event has been written, keep a compatible build
-   available for rollback. Only roll back to a build that can read the new type
-   while continuing to use that ledger. Changing the PostgreSQL index does not
-   make existing issuance events readable by older builds.
+   using it.
+2. Before the first issuance event is written, check every `council_check_writ_status`
+   endpoint that can read the same Writ store, including Councils that use a
+   different ledger chain. PostgreSQL looks up a stored Writ by ID across the
+   store. Upgrade older endpoints or take them out of service. If an older
+   endpoint must stay online, set `require_auth: true` and verify that requests
+   without a valid token are rejected.
+3. If a ledger already contains `writ_issuance_recorded`, use a rollback build
+   that can read those entries. The PostgreSQL index does not
+   change which entry types a build can read. Keep the status endpoint
+   safeguards in step 2 in place for any service that can still read the Writ
+   store, including services rolled back to an older build.
 
 ### PostgreSQL retry protection
 
