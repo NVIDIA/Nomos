@@ -198,9 +198,13 @@ def _record(cls: Any, value: Any) -> Any:
             raise _refuse()
         value["captured"] = value.pop("captured_base64")
         value.setdefault("claude_capture", None)
+    if cls is c.InvocationBinding and "observed_schema_sha256" in value:
+        cls = c.ObservedInvocationBinding
     expected = {field.name for field in dataclasses.fields(cls)}
     if cls in (c.NativeSettings, c.RelayPolicy) and "excluded_offers" not in value:
         value["excluded_offers"] = []
+    if cls in (c.NativeSettings, c.RelayPolicy):
+        value.setdefault("observed_tool_inventory", False)
     if cls is c.StoreLimits:
         # Existing native broker manifests predate the LangChain replay reservation.
         value.setdefault("langchain_results", False)
@@ -222,8 +226,9 @@ def _result(method: str, value: Any) -> c.JsonObject:
         "result.observe": ("receipt", c.ObservationReceipt),
         "evidence.catalog": ("entries", c.EvidenceEntry),
     }
-    if method in ("request.cancel", "activation.close"):
-        key = "cancelled" if method == "request.cancel" else "closed"
+    keys = {"request.cancel": "cancelled", "activation.close": "closed", "batch.complete": "recorded"}
+    if method in keys:
+        key = keys[method]
         if not isinstance(value, dict) or set(value) != {key} or value[key] is not True:
             raise _refuse()
         return value
@@ -278,6 +283,10 @@ class BrokerClient:
             or role not in ("supervisor", "relay", "native")
             or not credential
             or not 0 < limits.rpc_seconds <= 15
+            or type(limits.council_seconds) not in (int, float)
+            or not 0
+            < limits.council_seconds
+            <= c.NativeLimits.for_profile(activation.profile if activation else "").council_seconds
             or not 0 < limits.rpc_bytes <= 1048576
         ):
             raise _refuse("invalid_native_configuration")
@@ -304,7 +313,7 @@ class BrokerClient:
         role_methods = {
             "supervisor": ("activation.open", "session.bind", "activation.close"),
             "relay": ("request.open", "request.cancel", "intent.capture_batch", "evidence.catalog"),
-            "native": ("native.resolve", "call.authorize", "call.claim", "result.observe"),
+            "native": ("native.resolve", "call.authorize", "call.claim", "result.observe", "batch.complete"),
         }
         if method not in role_methods[self.role] or (self.activation is None and method != "activation.open"):
             raise _refuse("rpc_role_denied")
@@ -313,8 +322,8 @@ class BrokerClient:
         writer = None
         sent = False
         broker_refusal = None
-        may_commit = method in ("call.authorize", "call.claim", "result.observe")
-        deadline = asyncio.get_running_loop().time() + self.limits.rpc_seconds
+        may_commit = method in ("call.authorize", "call.claim", "result.observe", "batch.complete")
+        deadline = asyncio.get_running_loop().time() + self.limits.rpc_timeout(method)
         try:
             async with asyncio.timeout_at(deadline):
                 reader, writer = await asyncio.open_unix_connection(self.socket_path)
@@ -355,7 +364,7 @@ class BrokerClient:
                     or error["execution_status"] not in ("not_executed", "unknown")
                 ):
                     raise _refuse()
-                broker_refusal = c.NativeError(
+                broker_refusal = c.BrokerRefusal(
                     error["code"],
                     "unknown" if error["execution_status"] == "unknown" else "not_executed",
                     error["message"],

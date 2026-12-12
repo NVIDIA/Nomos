@@ -108,7 +108,7 @@ Codex’s model traffic at that worker alone leaves Codex in control of local to
 |---|---|
 | Hermes | Built-in Relay dispatch. Hermes can continue after Relay initialization fails, and can skip middleware for overlapping turns or calls nested inside a managed callback. [Hermes coverage](https://hermes-agent.nousresearch.com/docs/integrations/nemo-relay) |
 | LangChain | Relay’s `NemoRelayMiddleware` wraps the agent’s model and tool calls. Nomos decides whether the wrapped tool handler may run. |
-| Claude Code 2.1.318 on Linux | Experimental cooperative profile for Anthropic Messages. The adapter handles `PreToolUse`, `PostToolUse` and `PostToolUseFailure`. |
+| Claude Code 2.1.318 on Linux | Experimental cooperative profile for Anthropic Messages. The wrapper observes each Messages request’s local tools, checks native calls before execution and records completed tool results. [Run stock Claude Code in a container](examples/claude-container/README.md). |
 | Codex CLI 0.166.0 on Linux | Experimental cooperative profile for OpenAI Responses, including supported namespaced MCP tools. The adapter uses `PreToolUse` and `PostToolUse`. Responses streaming requires the patched gateway. |
 | Pi and other CLI versions | Relay 0.11.2 includes a Pi launcher. Nomos has no Pi native profile. Each native profile admits its configured runtime version and tool inventory. |
 
@@ -371,6 +371,8 @@ Every direct-mode governed result carries `contract_version: "nomos-plugin/v1"`,
 A dedicated worker captures proposals and a separately supervised broker holds Council credentials,
 claims and observation records. Select the cooperative profile for the installed CLI and its supported
 tool inventory. See the [native workflow and harness coverage](#native-cli-mode-for-claude-code-and-codex).
+
+The [Claude container example](examples/claude-container/README.md) starts stock Claude with its normal tool inventory and local permission prompts. When Claude discovers a tool, Relay guards its actual schema on the next request. The model adds intent and selects any certified evidence; the operator types ordinary requests. A Council approval lets Claude continue its own permission check. If the individual outcome is missing, the broker can close the exact claim as indeterminate when Claude reports the completed batch or sends a matching structured error result on its next request. It issues no certificate for that outcome. See the [Claude observer and permission lifecycle](docs/native-governance-integrator.md#stock-claude-tool-discovery-and-native-permissions).
 
 Enforced profiles refuse activation. Native OpenAI Responses streaming requires a patched
 Relay 0.11.2 binary. Before launch the operator must verify the binary and route, run

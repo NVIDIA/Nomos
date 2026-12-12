@@ -948,3 +948,102 @@ async def test_catalog_suggestions_fit_exact_response_frame_and_continue_after_l
     relay = BrokerClient(cfg.socket_path, "relay", cfg.role_credentials["relay"], f["activation"], cfg.limits)
     result = await relay.call("evidence.catalog", {"binding": _marshal(f["session"]), "visible_ids": ids})
     assert [entry["evidence_id"] for entry in result["entries"]] == [ids[0], ids[2]]
+
+
+async def test_broker_extends_deadline_only_after_native_authorization_authenticates(broker, monkeypatch):
+    import base64
+
+    f, cfg = broker
+    used = []
+    original = c.NativeLimits.rpc_timeout
+
+    def checked(limits, method):
+        used.append(method)
+        return original(limits, method)
+
+    monkeypatch.setattr(c.NativeLimits, "rpc_timeout", checked)
+    for role, auth, request_id in (
+        ("relay", cfg.role_credentials["relay"], "45"),
+        ("native", cfg.role_credentials["relay"], "46"),
+        ("native", cfg.role_credentials["native"], "47"),
+    ):
+        request = {
+            "v": "nomos-native-rpc/v1",
+            "id": request_id * 16,
+            "role": role,
+            "auth": base64.b64encode(auth).decode(),
+            "activation": f["activation"].activation_id,
+            "epoch": f["activation"].epoch,
+            "method": "call.authorize",
+            "payload": {},
+        }
+        reply = await raw_call(cfg, request)
+        if request_id == "46":
+            assert reply["error"]["code"] == "rpc_auth_denied"
+        assert used == (["call.authorize"] if request_id == "47" else [])
+
+
+async def test_batch_rpc_requires_the_native_role_and_observed_claude_profile(broker):
+    f, cfg = broker
+    payload = {"binding": _marshal(f["session"]), "calls": [], "deadline": f["now"][0] + 10}
+    for role, code in (("relay", "rpc_role_denied"), ("native", "unsupported_native_path")):
+        client = BrokerClient(cfg.socket_path, role, cfg.role_credentials[role], f["activation"], cfg.limits)
+        with pytest.raises(c.NativeError) as rejected:
+            await client.call("batch.complete", payload)
+        assert rejected.value.code == code
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+async def test_batch_completion_crosses_the_authenticated_socket_and_cannot_issue_evidence(broker):
+    from nemo_relay_nomos.tool_call import canonical_tool_arguments
+    from nemo_relay_nomos.wire import sha256_hex
+
+    f, cfg = broker
+    core = f["core"]
+    core.capture(f["capture"])
+    decision = await core.authorize(f["invocation"])
+    claim = core.claim(decision.permit_id, f["invocation"])
+    native = BrokerClient(
+        cfg.socket_path, "native", cfg.role_credentials["native"], f["activation"], cfg.limits
+    )
+    scope = core._key(f["session"])
+    evidence_before = f["store"].native_scan("evidence", scope, now=f["now"][0])
+    result = await native.call(
+        "batch.complete",
+        {
+            "binding": _marshal(f["session"]),
+            "calls": [
+                {
+                    "tool_use_id": claim.native.native_call_id,
+                    "tool_name": f["invocation"].tool_name,
+                    "arguments_sha256": sha256_hex(canonical_tool_arguments(f["invocation"].arguments)),
+                }
+            ],
+            "deadline": f["now"][0] + 10,
+        },
+    )
+    assert result == {"recorded": True}
+    assert core._get("call", core._key(claim.call))["state"] == "BATCH_COMPLETED_UNKNOWN"
+    assert f["store"].native_scan("evidence", scope, now=f["now"][0]) == evidence_before
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+async def test_real_pending_claim_open_ack_is_distinguishable_from_uncertain_transport(broker):
+    f, cfg = broker
+    f["core"].capture(f["capture"])
+    decision = await f["core"].authorize(f["invocation"])
+    f["core"].claim(decision.permit_id, f["invocation"])
+    relay = BrokerClient(cfg.socket_path, "relay", cfg.role_credentials["relay"], f["activation"], cfg.limits)
+    with pytest.raises(c.BrokerRefusal) as blocked:
+        await relay.call(
+            "request.open",
+            {
+                "binding": _marshal(
+                    dataclasses.replace(f["request"].binding, request_id="pending", attempt_id="pending-try")
+                ),
+                "schemas": [],
+                "user_context": "next",
+            },
+        )
+    assert blocked.value.code == "session_requires_reconciliation"
+    assert blocked.value.execution_status == "unknown"

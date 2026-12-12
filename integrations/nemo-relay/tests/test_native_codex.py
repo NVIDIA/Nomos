@@ -11,7 +11,7 @@ import json
 from dataclasses import asdict, replace
 
 import pytest
-from test_native_core import fixture as fixture
+from test_native_core import native_case
 
 from nemo_relay_nomos.native_codex import codex_post, codex_pre
 from nemo_relay_nomos.native_contracts import (
@@ -1749,11 +1749,16 @@ async def test_unrecognized_mcp_result_stays_unknown(binding, response):
     assert broker.calls[-1][1]["observation"]["outcome"] == "unknown"
 
 
+@pytest.fixture
+def codex_service():
+    yield from native_case(harness="codex")
+
+
 @pytest.mark.parametrize("representable", [True, False])
-async def test_next_governed_call_requires_representable_mcp_outcome(binding, fixture, representable):
+async def test_next_governed_call_requires_representable_mcp_outcome(binding, codex_service, representable):
     from nemo_relay_nomos.native_broker import _dispatch
 
-    service = fixture
+    service = codex_service
     core, activation = service["core"], service["activation"]
     (tool,) = service["settings"].tool_bindings
     binding = replace(
@@ -1782,7 +1787,7 @@ async def test_next_governed_call_requires_representable_mcp_outcome(binding, fi
     }
     assert (await codex_post(post, binding, broker)).decision == "observed"
     # Each fresh approval gets a distinct signed writ/nonce from the fixture Council.
-    service["council"].reply = type(service["council"])().reply
+    service["council"].reply = type(service["council"])("codex").reply
     following = await codex_pre(pre | {"tool_use_id": second.native_call_alias}, binding, broker)
     assert following.decision == ("allow" if representable else "deny")
     assert len(service["council"].calls) == (2 if representable else 1)
@@ -1974,3 +1979,14 @@ def test_main_codex_post_enforces_protected_expiry(operator, monkeypatch, capsys
     assert capsys.readouterr().err == "Nomos could not confirm the tool outcome."
     assert waiting == ([1000.05] if delay_stage == "receipt" else [])
     assert cancelled == ([True] if delay_stage == "receipt" else [])
+
+
+def test_persisted_codex_launch_accepts_older_hook_binding_and_refuses_claude_observed_mode(binding):
+    from nemo_relay_nomos import native_codex
+    from nemo_relay_nomos.native_contracts import HookBinding, NativeError
+
+    legacy = json.loads(canonical(asdict(binding)))
+    del legacy["observed_tool_inventory"]
+    assert native_codex._decode(HookBinding, legacy) == binding
+    with pytest.raises(NativeError):
+        native_codex._decode(HookBinding, {**legacy, "observed_tool_inventory": True})

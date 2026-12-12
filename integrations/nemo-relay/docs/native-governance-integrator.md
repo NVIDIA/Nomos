@@ -102,8 +102,12 @@ record only after the SDK registrations return.
 
 ## Council authorization deadline
 
-The broker waits up to 10 seconds by default for authorization. A native hook's broker RPC has a
-separate 15-second default. Increasing `connection.timeout_s` leaves both limits in place.
+The base native profile allows 10 seconds for Council authorization and 15 seconds for the
+hook’s broker RPC. The Claude container supervisor selects the Claude profile when it constructs
+the broker and the hooks. In this example the broker and its Council client each allow 120 seconds
+for authorization, the pre-tool RPC allows 135 seconds, and the Claude hook allows 147 seconds.
+These deadlines come from the supervisor. Changing the worker’s `harnesses.claude.limits` or the
+connection timeout alone leaves the example’s broker and hook deadlines in place.
 If the Council deadline expires before approval, the broker returns `council_unavailable` and
 issues no permit. In the pinned Claude trials the pre-hook stopped the invocation. The Council
 may still record a decision after the client stops waiting. Use the ledger to check that decision.
@@ -149,6 +153,42 @@ matches the reported size and it stayed stable while being read. A missing, inac
 oversized or changed file yields no artifact digest. The signed inline excerpt remains
 available under the usual evidence policy. The artifact digest describes the saved file.
 It does not establish the completeness of the original command's output.
+
+In the experimental Claude Code profile, the worker validates every local tool proposal in a Messages response before capturing the batch. If model-authored Nomos intent fails that check, the entire batch stays withheld. The worker asks the model to correct it once, using the same turn, tool schemas, evidence catalog and response deadline. Only a fully validated batch can reach the native hooks and Council.
+
+The [container supervisor](../examples/claude-container/README.md) first checks whether the actual upstream accepts strict, closed tool schemas. For the exact model that passed this probe, a single withheld call can use a stricter definition of its existing tool for that one correction. The definition contains the proposed business field names and types. Claude receives the withheld values as transient correction data and must supply its own intent and evidence selection. The wrapper appends this data after any tool results in the existing user message so native system metadata retains its original position. Other tools, tool-search references and native permission settings stay in place. In observed mode the worker compares the corrected names and canonical business arguments with the entire original proposal before capture, and verifies any cited IDs were in that request’s offered catalog. A different selected model, an unsupported shape or an unsuccessful capability probe keep the ordinary correction path. When the Relay SDK reports a failed optional strict correction before any provider response, Nomos releases a labeled status only after closing that continuation and confirming broker cancellation and route retirement. No local call is released. A partial stream or an unconfirmed closure remains a transport error.
+
+If the corrected batch still has invalid intent, the worker confirms cancellation with the broker and retires the exact request binding. Claude then receives a text-only Nomos status explaining that the proposal was withheld and no action was released. The request key links the status to the broker audit record. A Council denial follows the regular hook guidance path. A malformed provider response, ambiguous completion, failed cancellation or uncertain transport remains a protocol error. Text-only provider refusals and token or context stops keep their original provider content.
+
+The Claude worker and its transport binding allow 120 seconds for a model response, including a single correction. An integrator can lower this worker deadline with `harnesses.claude.limits.response_seconds`. The supervisor sets the separate [Council authorization deadline](#council-authorization-deadline). The example's provider connection has a 90-second socket timeout, and the client forwarder has a 180-second read timeout. The first applicable deadline governs each request. If an admitted response expires before any provider content, or its buffered result expires at the final binding check, the wrapper discards it. Claude receives a time-limit status only after the wrapper confirms cancellation, transport cleanup and retirement of that exact request. A timeout during a partial stream fails the request; a later request can proceed when cleanup is confirmed. Failed cleanup keeps the activation closed.
+
+Claude Code can expand a relative tool argument before its native hook runs. The broker withholds a mismatched proposal before Council submission. When the only differences match lexical expansion from the hook’s actual working directory, the model receives that directory and can propose the exact native spelling on a fresh call. This applies across the tool inventory and does not authorize either version silently.
+
+Claude Code can change its working directory between tool calls and during a Bash call.
+For each authorization the broker sends the Council the original tool arguments and adds
+the absolute directory reported by `PreToolUse` under the reserved `nomos.cwd` field.
+OPA can still inspect a configured shell command or workspace argument at its original
+top-level key. The writ binds the digest of the entire object. The claim must match the same
+directory and tool input. A terminal hook joins its pre-hook claim by the session and native
+tool-use ID, even when a successful `cd` changes the directory reported by `PostToolUse`.
+The signed observation records the starting directory. The next call is reviewed in its own
+reported directory. The configured tool directory supplies the launch location.
+
+## Stock Claude tool discovery and native permissions
+
+The [container example](../examples/claude-container/README.md) starts a stock Claude Code 2.1.318 process on Linux with its own permissions and available tools. Its supervisor holds the first Messages request, reads the client’s actual tool offer, binds the session and registers the worker before releasing the request. The observed-inventory protocol is specific to the experimental Claude profile. A launcher that supplies an explicit fixed inventory retains its existing admission rules.
+
+For every model request, Relay snapshots the offered local tool definitions, including tools promoted by Claude’s tool search. Relay adds the current Nomos turn and intent schema to those definitions and supplies the available certified-evidence catalog. A model response can select only tools from that request. The wrapper removes the private intent before Claude receives the call. `PreToolUse` joins the native tool-use ID to the captured provider response, confirms the tool name, arguments and schema digest, and requests a Council decision for the actual working directory. Council approval consumes a one-use writ and returns a neutral hook response so Claude still applies its native permissions.
+
+| Native event | What the broker records |
+|---|---|
+| Council refuses the pre-hook request | The invocation receives a denial and guidance. No execution claim is issued. |
+| `PostToolUse` or `PostToolUseFailure` arrives | The wrapper binds the native ID, claim and argument digest. A qualifying terminal observation can become signed evidence and appear in Claude’s subsequent catalog. |
+| Claude resolves the batch without an individual terminal callback | `PostToolBatch` supplies the native call IDs, tool names and inputs. Only the exact outstanding claim can close with outcome **unknown**. The broker retains the claim and audit record, issues no evidence and allows the next request. This covers native permission vetoes where Claude omits the individual callback. |
+| A manual permission veto interrupts the turn before the batch hook fires | On the next Claude Messages request, Relay pairs the immediately preceding assistant tool-use ID, name and arguments with the following structured error result for that ID. The broker compares that pair with the outstanding claim. It records an indeterminate outcome and admits the new request atomically, without signing evidence. |
+| Claude exits before either continuation arrives, or an observation reports interruption or background execution | The broker retains the unresolved outcome for reconciliation. An unrelated batch or call cannot clear it. |
+
+A late matching native batch after cancellation can close an unobserved foreground claim as indeterminate. An already observed interruption or background launch keeps its reconciliation requirement. The batch observer does not interpret tool-result prose or read transcripts. A batch completion reports what Claude’s harness finished processing. It cannot establish downstream effects. The root session covers local tools for which Claude emits matching hooks; child agents with a different native identity require separately bound sessions. Provider-hosted tools have no local hook boundary and their offers are refused. [Claude hook events](https://code.claude.com/docs/en/hooks#posttoolbatch)
 
 ## Prepare and launch a test session
 
