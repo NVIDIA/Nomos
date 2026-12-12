@@ -35,7 +35,9 @@ class SignerLike(Protocol):
 
     Satisfied by the local Signer below and by the signer providers in
     nomos.crypto.signer_provider (including Vault transit, which never
-    exposes private key bytes).
+    exposes private key bytes). A signer backing a LedgerChain must also
+    expose public_key_bytes() returning its raw 32-byte Ed25519 public key
+    so the ledger can independently verify signatures.
     """
 
     @property
@@ -128,6 +130,10 @@ class Signer:
     def key_id(self) -> str:
         return self._key_pair.key_id
 
+    def public_key_bytes(self) -> bytes:
+        """Raw public key, so holders can register it for verification."""
+        return self._key_pair.public_key
+
     def sign(self, data: bytes) -> Signature:
         """Sign raw bytes and return signature."""
         sig_bytes = self._private_key.sign(data)
@@ -142,31 +148,37 @@ class Verifier:
     """Verifies Ed25519 signatures."""
 
     def __init__(self):
-        self._public_keys: dict[str, bytes] = {}
+        self._public_keys: dict[str, tuple[bytes, ...]] = {}
 
     def register_public_key(self, key_id: str, public_key: bytes) -> None:
         """Register a public key for verification."""
-        self._public_keys[key_id] = public_key
+        self.register_public_keys(key_id, (public_key,))
+
+    def register_public_keys(self, key_id: str, public_keys: tuple[bytes, ...]) -> None:
+        """Replace the allowed public keys for an identity that has rotated keys."""
+        self._public_keys[key_id] = public_keys
 
     def register_key_pair(self, key_pair: KeyPair) -> None:
         """Register public key from a key pair."""
-        self._public_keys[key_pair.key_id] = key_pair.public_key
+        self.register_public_key(key_pair.key_id, key_pair.public_key)
+
+    def key_ids(self) -> list[str]:
+        """Key ids this verifier can check signatures against."""
+        return list(self._public_keys)
 
     def verify(self, data: bytes, signature: Signature) -> bool:
         """Verify signature against registered public key."""
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-        public_key_bytes = self._public_keys.get(signature.signer_id)
-        if public_key_bytes is None:
-            return False
-
-        try:
-            public_key = Ed25519PublicKey.from_public_bytes(public_key_bytes)
-            public_key.verify(signature.signature_bytes, data)
-            return True
-        except InvalidSignature:
-            return False
+        for public_key_bytes in self._public_keys.get(signature.signer_id, ()):
+            try:
+                public_key = Ed25519PublicKey.from_public_bytes(public_key_bytes)
+                public_key.verify(signature.signature_bytes, data)
+                return True
+            except InvalidSignature:
+                continue
+        return False
 
     def verify_hex(self, hex_data: str, signature: Signature) -> bool:
         """Verify signature against hex-encoded data."""

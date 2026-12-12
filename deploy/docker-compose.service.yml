@@ -107,6 +107,9 @@ services:
     environment:
       MONITOR_LEDGER_SOURCE: api
       MONITOR_LEDGER_API_URL: http://council:9901
+      # Vault does not export the local signer's key file. Set the transit
+      # public key explicitly to verify signatures in service mode.
+      MONITOR_LEDGER_PUBLIC_KEYS: ${MONITOR_LEDGER_PUBLIC_KEYS:-}
 
   agent-signup:
     depends_on:

@@ -25,9 +25,12 @@ import argparse
 import logging
 import os
 import re
+import secrets
 import time
 from pathlib import Path
 from typing import Any
+
+from nomos_runtime import TLSConfigurationError, require_strict_postgres, strict_transport_profile
 
 logger = logging.getLogger(__name__)
 
@@ -184,9 +187,37 @@ def _acquire_migration_lock(conn: Any, key: int) -> None:
         conn.autocommit = False
 
 
+def _require_same_migration_target(owner: Any, runtime: Any) -> None:
+    """Confirm both roles resolve the same database and relations before DDL."""
+    # Advisory locks are database-local. This works with role-specific DSNs
+    # and aliases, without relying on server addresses or a privileged query.
+    probe_key = secrets.randbits(63)
+    owner.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)", (probe_key,))
+    runtime_probe = runtime.execute(
+        "SELECT pg_catalog.pg_try_advisory_xact_lock(%s)", (probe_key,)
+    ).fetchone()
+    if runtime_probe != (False,):
+        raise ValueError("PostgreSQL migration and runtime DSNs must select the same database")
+
+    # Compare resolved relations as well as the schema for newly created tables.
+    target = """
+        SELECT pg_catalog.current_schema(),
+               pg_catalog.to_regclass('schema_migrations')::oid,
+               pg_catalog.to_regclass('accounts')::oid,
+               pg_catalog.to_regclass('council_workflows')::oid,
+               pg_catalog.to_regclass('ledger_chains')::oid,
+               pg_catalog.to_regclass('ledger_entries')::oid
+    """
+    owner_target = owner.execute(target).fetchone()
+    runtime_target = runtime.execute(target).fetchone()
+    if owner_target is None or owner_target[0] is None or owner_target != runtime_target:
+        raise ValueError("PostgreSQL migration and runtime DSNs must resolve the same schema")
+
+
 def run_migrations(
     dsn: str,
     *,
+    runtime_dsn: str | None = None,
     migrations_dir: Path = DEFAULT_MIGRATIONS_DIR,
     dry_run: bool = False,
 ) -> list[str]:
@@ -196,7 +227,8 @@ def run_migrations(
     make losers wait (see ``_acquire_migration_lock``), and they observe the
     winner's rows in schema_migrations. The run lock is taken first and held
     throughout; the migration lock, which earlier runners also take, is never
-    held while waiting for the run lock.
+    held while waiting for the run lock. Set runtime_dsn when startup uses a
+    separate owner role to verify that migrations target the runtime store.
     """
     import psycopg
 
@@ -204,6 +236,13 @@ def run_migrations(
     with psycopg.connect(dsn) as conn:
         _acquire_migration_lock(conn, MIGRATION_RUN_LOCK_KEY)
         _acquire_migration_lock(conn, MIGRATION_LOCK_KEY)
+        if runtime_dsn and runtime_dsn != dsn:
+            # Compare under the migration locks so another replica cannot
+            # change the set of visible relations midway through the check.
+            with psycopg.connect(runtime_dsn) as runtime:
+                _require_same_migration_target(conn, runtime)
+            conn.commit()  # Release the target probe's transaction lock.
+
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -250,8 +289,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Apply Nomos PostgreSQL schema migrations")
     parser.add_argument(
         "--dsn",
-        default=os.environ.get("COUNCIL_DATABASE_URL", ""),
-        help="PostgreSQL DSN (default: COUNCIL_DATABASE_URL)",
+        default=os.environ.get("COUNCIL_DATABASE_MIGRATION_URL")
+        or os.environ.get("COUNCIL_DATABASE_URL", ""),
+        help="PostgreSQL DSN (default: COUNCIL_DATABASE_MIGRATION_URL, else COUNCIL_DATABASE_URL)",
     )
     parser.add_argument(
         "--dir",
@@ -266,7 +306,13 @@ def main() -> int:
     )
     args = parser.parse_args()
     if not args.dsn:
-        parser.error("--dsn or COUNCIL_DATABASE_URL is required")
+        parser.error("--dsn, COUNCIL_DATABASE_MIGRATION_URL, or COUNCIL_DATABASE_URL is required")
+    try:
+        require_strict_postgres(
+            args.dsn, strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE"))
+        )
+    except TLSConfigurationError as exc:
+        parser.error(str(exc))
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     applied = run_migrations(args.dsn, migrations_dir=args.dir, dry_run=args.dry_run)
     verb = "would apply" if args.dry_run else "applied"

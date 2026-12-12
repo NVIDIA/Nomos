@@ -41,6 +41,9 @@ class TestPendingMigrations:
     def test_packaged_migrations_present_and_ordered(self):
         names = [p.stem for p in pending_migrations(set())]
         assert names[:2] == ["0001_durable_store", "0002_ledger"]
+        assert "0005_ledger_append_only" in names
+        assert "0006_ledger_genesis_guard" in names
+        assert "0007_ledger_head_consistency" in names
         assert names == sorted(names)
 
 
@@ -211,6 +214,27 @@ def _applied(dsn: str) -> set[str]:
 @pytest.mark.skipif(_PG_SKIP is not None, reason=_PG_SKIP or "")
 class TestConcurrentIndexBuilds:
     """The no-transaction path against a real PostgreSQL, in a scratch schema."""
+
+    @pytest.mark.parametrize("mismatch", ["database", "schema"])
+    def test_startup_target_mismatch_prevents_ddl(self, scratch_schema, mismatch):
+        import psycopg
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+        from nomos.store.migrate import run_migrations
+
+        if mismatch == "database":
+            # Both databases belong to the disposable test PostgreSQL instance.
+            # Keep the logical schema name constant so only the database differs.
+            dbname = conninfo_to_dict(scratch_schema)["dbname"]
+            other_dbname = "postgres" if dbname != "postgres" else "template1"
+            runtime_dsn = make_conninfo(scratch_schema, dbname=other_dbname)
+        else:
+            runtime_dsn = make_conninfo(scratch_schema, options="-c search_path=public")
+
+        with pytest.raises(ValueError, match=rf"migration and runtime DSNs.*same {mismatch}"):
+            run_migrations(scratch_schema, runtime_dsn=runtime_dsn)
+        with psycopg.connect(scratch_schema) as conn:
+            assert conn.execute("SELECT to_regclass('schema_migrations')").fetchone() == (None,)
 
     def test_fresh_database_gets_both_workflow_indexes_valid(self, scratch_schema):
         from nomos.store.migrate import run_migrations
@@ -453,12 +477,11 @@ class TestConcurrentIndexBuilds:
             scratch_schema,
             options=f"{options} -c lock_timeout=45000 -c statement_timeout=45000",
         )
+        runtime = make_conninfo(bounded, application_name="migration-runtime")
         pool = ThreadPoolExecutor(max_workers=3)
         try:
-            results = [
-                future.result(timeout=60)
-                for future in [pool.submit(run_migrations, bounded) for _ in range(3)]
-            ]
+            futures = [pool.submit(run_migrations, bounded, runtime_dsn=runtime) for _ in range(3)]
+            results = [future.result(timeout=60) for future in futures]
         finally:
             # Not waited for: a runner that never returns must fail the test at
             # the timeout above, not hold it here.
@@ -541,3 +564,59 @@ class TestConcurrentIndexBuilds:
         ]
         assert blocked_runner.result(timeout=30) is None
         assert _index_validity(scratch_schema)["t_v_idx"] is True
+
+
+@pytest.mark.parametrize("migration_dsn", ["postgresql://owner/store", ""])
+def test_cli_prefers_migration_dsn(monkeypatch, migration_dsn):
+    import sys
+    from unittest.mock import Mock
+
+    from nomos.store import migrate
+
+    runtime_dsn = "postgresql://runtime/store"
+    monkeypatch.setattr(sys, "argv", ["nomos.store.migrate"])
+    monkeypatch.setenv("COUNCIL_DATABASE_MIGRATION_URL", migration_dsn)
+    monkeypatch.setenv("COUNCIL_DATABASE_URL", runtime_dsn)
+    run_migrations = Mock(return_value=[])
+    monkeypatch.setattr(migrate, "run_migrations", run_migrations)
+
+    assert migrate.main() == 0
+    assert run_migrations.call_args.args == (migration_dsn or runtime_dsn,)
+
+
+@pytest.mark.parametrize(
+    "source", ["--dsn", "COUNCIL_DATABASE_MIGRATION_URL", "COUNCIL_DATABASE_URL"]
+)
+@pytest.mark.parametrize("secure", [False, True])
+def test_standalone_migration_validates_the_effective_dsn_before_connecting(
+    monkeypatch, capsys, source, secure
+):
+    import sys
+    from unittest.mock import Mock
+
+    from nomos.store import migrate
+
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "production")
+    monkeypatch.delenv("COUNCIL_DATABASE_MIGRATION_URL", raising=False)
+    monkeypatch.delenv("COUNCIL_DATABASE_URL", raising=False)
+    dsn = "host=db.example dbname=nomos user=owner"
+    if secure:
+        dsn += " sslmode=verify-full sslrootcert=ca.pem sslcert=client.pem sslkey=client.key"
+    argv = ["nomos.store.migrate", "--dry-run"]
+    if source == "--dsn":
+        argv.extend([source, dsn])
+    else:
+        monkeypatch.setenv(source, dsn)
+    monkeypatch.setattr(sys, "argv", argv)
+    run_migrations = Mock(return_value=[])
+    monkeypatch.setattr(migrate, "run_migrations", run_migrations)
+
+    if secure:
+        assert migrate.main() == 0
+        assert run_migrations.call_args.args == (dsn,)
+    else:
+        with pytest.raises(SystemExit) as error:
+            migrate.main()
+        assert error.value.code == 2
+        assert "sslmode=verify-full" in capsys.readouterr().err
+        run_migrations.assert_not_called()
