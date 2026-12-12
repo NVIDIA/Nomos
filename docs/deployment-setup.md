@@ -132,7 +132,6 @@ There are five layers of configuration:
      PVCs, NetworkPolicies, ConfigMaps, and Secret references.
 
 5. Application config files
-   - `configs/council_nat_workflow.yaml`
    - `configs/local_council_catalog.yaml`
    - `configs/council.yaml`
    - `deploy/dynamic-config/`
@@ -267,6 +266,11 @@ uv run ./scripts/run_test_suite.py \
   --suite mcp-live \
   --require-deployed
 ```
+
+The live MCP suite discovers the local Council Gateway on port 9900, or uses
+`COUNCIL_GATEWAY_PORT` to discover a different port. Set `NOMOS_MCP_LIVE_URL` to
+test an explicit MCP endpoint. The MCP suite can run while the Monitor
+dashboard is offline.
 
 Compose-only deep validation:
 
@@ -882,13 +886,9 @@ Council OPA values:
 
 ## Application Config Flow
 
-NAT starts from:
-
-```text
-configs/council_nat_workflow.yaml
-```
-
-It points each tool at:
+The council MCP server (`python -m nomos.mcp_server` / `nomos-mcp-server`) loads
+the `--config` (or `--config-file`) CLI path when supplied, and otherwise falls
+back to:
 
 ```text
 ${COUNCIL_CATALOG_PATH:-configs/local_council_catalog.yaml}

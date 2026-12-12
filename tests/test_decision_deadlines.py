@@ -31,7 +31,8 @@ from nomos.level_1.ledger import LedgerEntry
 from nomos.level_2.quorum.vote import VoteType
 from nomos.level_4.council.workflow import IntentWorkflow, WorkflowState
 from nomos.llm.council_agent import ChairmanDecision, ChairmanPreAuthDecision, IntentEvaluation
-from nomos.nat.functions import AuthorizeInput, CouncilService
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput
 from tests.postgres_test_support import (
     ensure_migrated_and_clean,
     postgres_dsn_for_tests,
@@ -680,7 +681,7 @@ async def test_expired_review_whose_record_fails_is_recorded_on_the_next_pass(ca
     service._append_review_entry = append_after_the_outage  # type: ignore[method-assign]
     clock.advance(seconds=_PAST_FALLBACK_DEADLINE)
 
-    with caplog.at_level(logging.ERROR, logger="nomos.nat.functions"):
+    with caplog.at_level(logging.ERROR, logger="nomos.service.council_service"):
         await service._record_expired_reviews()
     assert "Expired review audit failed" in caplog.text
     assert _review_records(service) == []
@@ -873,7 +874,7 @@ async def test_expired_review_is_recorded_only_if_the_shared_store_has_no_decisi
         expected = [(decided_elsewhere.value, decision)]
 
     clock.advance(seconds=_PAST_FALLBACK_DEADLINE)
-    with caplog.at_level(logging.ERROR, logger="nomos.nat.functions"):
+    with caplog.at_level(logging.ERROR, logger="nomos.service.council_service"):
         await holder._record_expired_reviews()
     workflow = holder.council._workflows[undecided]
     await holder._workflow_runtime.flush(undecided, workflow.logical_version)
@@ -924,7 +925,7 @@ async def _denied_elsewhere_with_the_store_unreadable() -> tuple[
 async def test_expiry_record_refused_for_a_review_decided_elsewhere_is_not_retried(caplog):
     """With the store unreadable, the ledger's refusal is what ends the attempts."""
     holder, other, _undecided = await _denied_elsewhere_with_the_store_unreadable()
-    with caplog.at_level(logging.ERROR, logger="nomos.nat.functions"):
+    with caplog.at_level(logging.ERROR, logger="nomos.service.council_service"):
         await holder._record_expired_reviews()
 
     assert "Expired review audit failed" in caplog.text

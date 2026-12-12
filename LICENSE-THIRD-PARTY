@@ -114,10 +114,6 @@ Packages under the Apache License, Version 2.0:
   grpcio                              1.80.0
   grpcio-tools                        1.80.0
   jsonpath-ng                         1.8.0
-  nvidia-nat                          1.9.0
-  nvidia-nat-atif                     1.9.0
-  nvidia-nat-core                     1.9.0
-  nvidia-nat-mcp                      1.9.0
   openai                              2.31.0
   pymilvus                            2.6.9
   pytest-asyncio                      1.3.0
@@ -983,7 +979,7 @@ Mixed / Multi-License Packages
 The following packages declare multiple licenses and should be reviewed using
 their upstream `LICENSE` and `NOTICE` files:
 
-  cryptography     48.0.1       Apache-2.0 OR BSD-3-Clause
+  cryptography     51.0.1       Apache-2.0 OR BSD-3-Clause
   librt            0.8.1        MIT AND PSF-2.0
   orjson           3.11.8       Apache-2.0 OR MIT
   packaging        26.0         Apache-2.0 AND BSD-2-Clause

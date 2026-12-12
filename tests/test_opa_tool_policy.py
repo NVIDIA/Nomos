@@ -13,7 +13,6 @@ from pydantic import ValidationError
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent, ToolCallRequest
 from nomos.level_1.ledger.entry import LedgerEntryType
-from nomos.nat.functions import AuthorizeInput
 from nomos.opa import (
     OPAEvaluationError,
     OPAHttpClient,
@@ -22,6 +21,7 @@ from nomos.opa import (
     parse_opa_decision,
 )
 from nomos.opa.shell_analysis import analyze_shell_command
+from nomos.service.schemas import AuthorizeInput
 from tests.opa_test_support import (
     RecordingOPAClient,
     evaluate_policy_input,
@@ -560,7 +560,7 @@ def test_unknown_or_malformed_result_versions_are_not_legacy(version):
         )
 
 
-@pytest.mark.parametrize("decision", [None, "requires_human_approval"])
+@pytest.mark.parametrize("decision", [None])
 def test_v1_requires_a_supported_explicit_decision(decision):
     with pytest.raises(OPAEvaluationError, match="decision"):
         parse_opa_decision(

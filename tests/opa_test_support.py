@@ -12,8 +12,8 @@ import pytest
 
 from nomos.config.settings import CouncilSettings, OPAConfig
 from nomos.level_0.types import Intent, ToolCallRequest
-from nomos.nat.functions import CouncilService
 from nomos.opa import OPAPolicyDecision, build_intent_filter_input
+from nomos.service.council_service import CouncilService
 
 
 class RecordingOPAClient:

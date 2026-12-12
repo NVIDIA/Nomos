@@ -10,7 +10,7 @@ import pytest
 
 from nomos.auth.authenticator import AgentIdentity
 from nomos.auth.permissions import PermissionScope, permissions_for_role
-from nomos.nat.functions import CouncilService
+from nomos.service.council_service import CouncilService
 
 
 @pytest.mark.asyncio
@@ -34,4 +34,6 @@ async def test_ledger_access_is_independent_of_optional_agent_auth(permissions, 
 
 def test_ledger_read_requires_an_explicit_grant():
     assert PermissionScope.LEDGER_READ == "ledger:read"
-    assert PermissionScope.LEDGER_READ not in permissions_for_role("admin")
+    admin = permissions_for_role("admin")
+    assert PermissionScope.LEDGER_READ not in admin
+    assert PermissionScope.RUNTIME_CONTEXT_ATTEST not in admin

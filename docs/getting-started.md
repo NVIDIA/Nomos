@@ -294,7 +294,7 @@ Role presets:
 | `readonly` | `shell:read`, `file:read` |
 | `developer` | `shell:read`, `shell:write`, `file:read`, `file:write` |
 | `operator` | developer permissions plus `infra:deploy` |
-| `admin` | all permission scopes |
+| `admin` | All action scopes, including `infra:destroy`. Runtime reporting requires an explicit grant. |
 
 ## 6. Make an End-to-End Request
 

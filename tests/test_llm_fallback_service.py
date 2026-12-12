@@ -10,8 +10,9 @@ import yaml
 
 from nomos.config.settings import load_config
 from nomos.llm.limiter import EndpointLimiter, LimiterPool
-from nomos.nat import functions
-from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
+from nomos.service import council_service as functions
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
 STUB_API_KEY = "<local-http-stub>"
 

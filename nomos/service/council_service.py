@@ -1,19 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""
-NAT function registrations for the Nomos council.
-
-These functions are exposed as MCP tools via `nat mcp serve`.
-Each function wraps a council operation with Pydantic I/O schemas.
-"""
+"""Transport-neutral Nomos council service."""
 
 import asyncio
-import hashlib
-import json
 import logging
 import os
-import ssl
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
@@ -21,26 +13,15 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Literal, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast
 
 import anyio
-import httpx
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    SerializerFunctionWrapHandler,
-    field_validator,
-    model_serializer,
-    model_validator,
-)
 
 from nomos.auth.authenticator import AgentAuthenticator, AgentIdentity
 from nomos.auth.permissions import PermissionScope, categorize_intent
 from nomos.auth.signing_executor import (
     SigningCapacityError,
     WritSigningExecutor,
-    drain_signing,
 )
 from nomos.auth.writ_factory import WritFactory, WritSigningExpiredError
 from nomos.config.settings import (
@@ -60,19 +41,8 @@ from nomos.level_0.types import (
     AttestationVector,
     CouncilMember,
     Intent,
-    ToolCallRequest,
 )
-from nomos.level_0.types.intent import (
-    INTENT_BLAST_RADIUS_MAX_LENGTH,
-    INTENT_CONTEXT_MAX_LENGTH,
-    INTENT_DESCRIPTION_MAX_LENGTH,
-    INTENT_JUSTIFICATION_MAX_LENGTH,
-    RollbackPlan,
-    RollbackStrategy,
-    TargetEnvironment,
-)
-from nomos.level_0.types.opa_evaluation import OPAEvaluationSummary
-from nomos.level_0.types.packaged_file import PackagedFile
+from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_0.types.writ import VoteSummary
 from nomos.level_1.ledger import (
     FileLedgerStorage,
@@ -105,10 +75,6 @@ from nomos.llm.council_agent import (
     format_debate_context,
 )
 from nomos.llm.limiter import EndpointLimiter, LimitedBackend, LimiterPool
-from nomos.nat.dependency_errors import DEPENDENCY_TRANSPORT_ERRORS, DependencyUnavailableError
-from nomos.nat.review_audit import build_intent_review_ledger_payload
-from nomos.nat.telemetry_sink import RedisTelemetrySink, request_source
-from nomos.nat.workflow_runtime import WorkflowRuntime, drain
 from nomos.opa import (
     OPAEvaluationError,
     OPAHttpClient,
@@ -116,10 +82,46 @@ from nomos.opa import (
     build_intent_filter_input,
 )
 from nomos.opa.client import describe_opa_evaluation
+from nomos.service.audit import (
+    _is_duplicate_review_violation,
+    _ReviewRecordedDifferentlyError,
+    build_intent_review_ledger_payload,
+)
+from nomos.service.errors import DEPENDENCY_TRANSPORT_ERRORS, DependencyUnavailableError
+from nomos.service.evidence import (
+    render_certified_evidence,
+    validate_certified_evidence_result,
+    validate_evidence_payload_matches_result,
+    verify_certified_evidence_batch,
+)
+from nomos.service.schemas import (
+    API_VERSION_V2,
+    SUPPORTED_API_VERSIONS,
+    AuthorizeInput,
+    AuthorizeOutput,
+    ChairmanInfo,
+    DebateRound,
+    IntentStatusInput,
+    IntentStatusOutput,
+    LedgerEntryInput,
+    LedgerEntryOutput,
+    LedgerPageInput,
+    LedgerPageOutput,
+    MemberVote,
+    PendingApprovalsOutput,
+    PolicyFeedback,
+    ProposeIntentInput,
+    ProposeIntentOutput,
+    PublicKeyOutput,
+    RequestEvidenceInputT,
+    WritStatusInput,
+    WritStatusOutput,
+)
+from nomos.service.telemetry import CouncilTelemetryPublisher, request_source
+from nomos.service.workflow_runtime import WorkflowRuntime, drain
 from nomos.store.base import DurableStore
 from nomos.store.postgres_store import PostgresStore
 from nomos.store.redis_store import RedisStore
-from nomos.strict_json import DuplicateSafeJsonModel
 from nomos.system_one import (
     FastPathResult,
     SystemOneChairmanAgent,
@@ -127,18 +129,9 @@ from nomos.system_one import (
     evaluate_fast_path,
     evaluate_mutation_fast_path,
 )
-from nomos_runtime import (
-    ClientTLSConfig,
-    require_secure_url,
-    strict_transport_profile,
-)
 from trusted_executor_contract import ExecutionEvidence, ExecutionResult
 
 logger = logging.getLogger(__name__)
-
-API_VERSION_V1 = "v1"
-API_VERSION_V2 = "v2"
-SUPPORTED_API_VERSIONS = {API_VERSION_V1, API_VERSION_V2}
 
 # Hard ceiling on debate rounds. ``max_debate_rounds`` can originate from
 # request input, so it is clamped to this bound before being used as a loop
@@ -204,26 +197,6 @@ def _elapsed_ms(start: float) -> float:
     return (time.perf_counter() - start) * 1000
 
 
-class _ReviewRecordedDifferentlyError(LedgerAppendError):
-    """The ledger holds an intact review record for the intent, and it is another one."""
-
-
-def _is_duplicate_review_violation(exc: BaseException) -> bool:
-    """Recognize only the review idempotency constraint, including wrapped errors."""
-    seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if (
-            getattr(cur, "sqlstate", None) == "23505"
-            and getattr(getattr(cur, "diag", None), "constraint_name", None)
-            == "ledger_entries_review_idem_idx"
-        ):
-            return True
-        cur = cur.__cause__ or cur.__context__
-    return False
-
-
 def _log_latency(tool: str, stage: str, start: float, *, intent_id: str = "") -> float:
     duration_ms = _elapsed_ms(start)
     logger.info(
@@ -242,767 +215,6 @@ def _stage(
     duration_ms = _log_latency(tool, name, start, intent_id=intent_id)
     stages[name] = duration_ms
     return duration_ms
-
-
-def _truncate_block(value: str, max_chars: int) -> str:
-    if len(value) <= max_chars:
-        return value
-    return value[:max_chars] + f"\n... truncated {len(value) - max_chars} chars ..."
-
-
-class CouncilTelemetryPublisher:
-    """Independent bounded best-effort HTTP and Redis telemetry lanes."""
-
-    def __init__(self, settings: CouncilSettings):
-        cfg = settings.telemetry
-        self._enabled = bool(cfg.enabled and cfg.url and cfg.token)
-        self._url = cfg.url
-        self._token = cfg.token
-        self._timeout_seconds = cfg.timeout_ms / 1000
-        self._tls = ClientTLSConfig.from_env("COUNCIL_TELEMETRY")
-        if self._enabled:
-            require_secure_url(
-                self._url,
-                tls=self._tls,
-                label="COUNCIL_TELEMETRY_URL",
-                strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
-            )
-        self._tasks: set[asyncio.Task[None]] = set()
-        self._lane_tasks: dict[str, set[asyncio.Task[None]]] = {"http": set(), "redis": set()}
-        self._capacity = {"http": cfg.http_capacity, "redis": cfg.redis_capacity}
-        self._slots = {
-            "http": asyncio.Semaphore(cfg.http_concurrency),
-            "redis": asyncio.Semaphore(cfg.redis_concurrency),
-        }
-        self._http_concurrency = cfg.http_concurrency
-        self._dropped = 0
-        self._dropped_by_sink = {"http": 0, "redis": 0}
-        self._closed = False
-        self._close_task: asyncio.Task[None] | None = None
-        self._http_client: httpx.AsyncClient | None = None
-        self._http_close_task: asyncio.Task[None] | None = None
-        self._http_closed = False
-        prefix = settings.redis.key_prefix
-        self._redis_sink = RedisTelemetrySink(
-            stream=f"{prefix}{cfg.redis_stream}",
-            maxlen=cfg.redis_maxlen,
-            enabled=bool(cfg.redis_enabled),
-        )
-
-    def attach_redis(self, client: Any) -> None:
-        """Borrow the service Redis client; the publisher never closes it."""
-        self._redis_sink.attach(client)
-
-    @property
-    def dropped_by_sink(self) -> dict[str, int]:
-        """Admission drops; shutdown cancellations are reported separately."""
-        return dict(self._dropped_by_sink)
-
-    def publish_later(self, payload: dict[str, Any]) -> None:
-        if self._closed:
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            logger.debug("telemetry publish skipped: no running event loop")
-            return
-        for name, enabled in (("redis", self._redis_sink.active), ("http", self._enabled)):
-            if not enabled:
-                continue
-            tasks = self._lane_tasks[name]
-            if len(tasks) >= self._capacity[name]:
-                self._dropped += 1
-                self._dropped_by_sink[name] += 1
-                count = self._dropped_by_sink[name]
-                if count == 1 or count % 1000 == 0:
-                    logger.warning("telemetry %s lane dropped %d record(s)", name, count)
-                continue
-            task = loop.create_task(self._deliver(name, payload))
-            self._tasks.add(task)
-            tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
-            task.add_done_callback(tasks.discard)
-
-    async def _deliver(self, name: str, payload: dict[str, Any]) -> None:
-        try:
-            async with self._slots[name]:
-                if name == "redis":
-                    await self._redis_sink.publish(payload)
-                else:
-                    await self._post(payload)
-        except Exception as exc:
-            logger.debug("telemetry %s delivery failed: %s", name, type(exc).__name__)
-
-    async def _post(self, payload: dict[str, Any]) -> None:
-        if self._http_client is None:
-            self._http_client = httpx.AsyncClient(
-                # COUNCIL_TELEMETRY_TLS_*: that CA and client certificate when
-                # set, the default trust store otherwise.
-                verify=self._tls.ssl_context()
-                if self._tls.enabled
-                else ssl.create_default_context(),
-                trust_env=True,
-                follow_redirects=False,
-                timeout=httpx.Timeout(self._timeout_seconds),
-                limits=httpx.Limits(
-                    max_connections=self._http_concurrency,
-                    max_keepalive_connections=self._http_concurrency,
-                ),
-            )
-        response = await self._http_client.post(
-            self._url,
-            content=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-            headers={"Content-Type": "application/json", "X-Council-Internal-Token": self._token},
-        )
-        # Telemetry redirects fail closed: a credential-bearing POST is never
-        # replayed against a redirected endpoint.
-        if response.status_code >= 300:
-            raise RuntimeError(f"Telemetry returned HTTP {response.status_code}")
-
-    async def aclose(self, timeout_s: float = 5.0) -> None:
-        """Stop admission; bound best-effort draining without touching shared Redis."""
-        if self._close_task is None or (
-            self._close_task.done()
-            and (
-                self._close_task.cancelled()
-                or self._close_task.exception() is not None
-                or (self._http_client is not None and not self._http_closed)
-            )
-        ):
-            self._closed = True
-            self._close_task = asyncio.create_task(self._close(timeout_s))
-        await drain_signing(self._close_task)
-
-    async def _close(self, timeout_s: float) -> None:
-        tasks = tuple(self._tasks)
-        if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=timeout_s)
-            if pending:
-                logger.warning("telemetry shutdown dropped %d pending record(s)", len(pending))
-                for task in pending:
-                    task.cancel()
-                _, surviving = await asyncio.wait(pending, timeout=min(timeout_s, 0.1))
-                if surviving:
-                    logger.warning(
-                        "telemetry shutdown left %d cancellation-resistant task(s)", len(surviving)
-                    )
-        self._redis_sink.attach(None)
-        if self._http_client is not None and not self._http_closed:
-
-            async def close_http() -> None:
-                await cast(httpx.AsyncClient, self._http_client).aclose()
-                self._http_closed = True
-
-            if self._http_close_task is None or (
-                self._http_close_task.done()
-                and (
-                    self._http_close_task.cancelled()
-                    or self._http_close_task.exception() is not None
-                )
-            ):
-                self._http_close_task = asyncio.create_task(close_http())
-            closing = self._http_close_task
-            _, pending = await asyncio.wait({closing}, timeout=min(timeout_s, 0.1))
-            if pending:
-                # Close is still owned by its task, even if a custom transport
-                # resists cancellation. Do not indefinitely hold service teardown.
-                logger.warning("telemetry HTTP transport close exceeded shutdown budget")
-                closing.add_done_callback(self._consume_close_error)
-                raise RuntimeError("Telemetry HTTP transport close is still pending")
-            self._consume_close_error(closing)
-            # Record delivery is best-effort; leaking an owned transport is a
-            # lifecycle failure. Propagate it so service/registry retain retry.
-            closing.result()
-
-    @staticmethod
-    def _consume_close_error(task: asyncio.Task[None]) -> None:
-        if not task.cancelled() and task.exception() is not None:
-            logger.warning("telemetry HTTP transport close failed")
-
-
-# ── Pydantic I/O schemas for NAT functions ──────────────────────────────
-
-
-class ProposeIntentInput(BaseModel):
-    """Input schema for proposing an intent to the council."""
-
-    api_version: str = Field(default=API_VERSION_V1, description="Council API version")
-    auth_token: str = Field(
-        default="", description="Agent authentication token (required when Redis is configured)"
-    )
-    agent_id: str = Field(..., description="ID of the requesting agent")
-    council_id: str = Field(
-        default="",
-        description=(
-            "Council to petition. Optional on v1 compatibility tools; required on v2 tools."
-        ),
-    )
-    description: str = Field(
-        ...,
-        min_length=10,
-        max_length=INTENT_DESCRIPTION_MAX_LENGTH,
-        description="What you want to do",
-    )
-    target_resource: str = Field(..., description="The resource to act upon")
-    command: str = Field(default="", description="Exact command to execute")
-    command_type: str = Field(
-        default="shell", description="Type of command: shell, api, sql, python, kubectl, script"
-    )
-    working_directory: str = Field(default="", description="Directory where command runs")
-    target_host: str = Field(default="", description="Target host machine")
-    target_environment: str = Field(
-        default="", description="Environment: development, staging, production, dr"
-    )
-    target_cluster: str = Field(default="", description="Kubernetes cluster name")
-    target_namespace: str = Field(default="", description="Kubernetes namespace")
-    justification: str = Field(
-        default="",
-        max_length=INTENT_JUSTIFICATION_MAX_LENGTH,
-        description="Why this action is needed",
-    )
-    blast_radius: str = Field(
-        default="",
-        max_length=INTENT_BLAST_RADIUS_MAX_LENGTH,
-        description="Scope of potential impact",
-    )
-    context: str = Field(
-        default="",
-        max_length=INTENT_CONTEXT_MAX_LENGTH,
-        description="What the agent was doing before this request",
-    )
-    evidence: list[str] = Field(
-        default_factory=list,
-        max_length=20,
-        description="Supporting evidence (log snippets, command outputs, observed state) "
-        "rendered in a dedicated Evidence section of the council review prompt",
-    )
-    certified_evidence: list[ExecutionResult] = Field(
-        default_factory=list,
-        max_length=20,
-        description=(
-            "Executor ExecutionResult objects with signed evidence. The council verifies each "
-            "signature against a trusted executor registered in Redis before rendering it."
-        ),
-    )
-    packaged_files: list[PackagedFile] = Field(
-        default_factory=list,
-        max_length=5,
-        description="Files to review and package into an execution writ",
-    )
-
-
-class MemberVote(BaseModel):
-    """A single council member's vote on an intent."""
-
-    execution: LLMExecution | None = Field(default=None, exclude=True)
-    timing: dict[str, float] = Field(default_factory=dict, exclude=True)
-    member_id: str = ""
-    display_name: str = ""
-    decision: str = ""
-    reasoning: str = ""
-    risk_concerns: list[str] = Field(default_factory=list)
-    conditions: list[str] = Field(default_factory=list)
-    guidance: str = Field(default="", description="How the request could be improved if denied")
-    changed_vote: bool = Field(
-        default=False, description="Whether this member changed position during debate"
-    )
-
-
-class ChairmanInfo(BaseModel):
-    """Chairman's threshold decision included in output."""
-
-    threshold: str = Field(default="unanimous", description="'quorum' or 'unanimous'")
-    reasoning: str = Field(default="", description="Why this threshold was chosen")
-    risk_level: str = Field(default="medium", description="'low', 'medium', 'high', or 'critical'")
-
-
-class DebateRound(BaseModel):
-    """Snapshot of member votes for one round of council debate."""
-
-    round_number: int = Field(description="0 = initial vote, 1+ = debate round number")
-    votes: list[MemberVote] = Field(
-        default_factory=list, description="Each member's vote in this round"
-    )
-
-
-class _LoadSheddingOutput(BaseModel):
-    """Keep the Python default while publishing only an affirmative retry hint."""
-
-    retryable: bool = Field(
-        default=False,
-        description=(
-            "True when temporary load shedding or a dependency outage allows retrying "
-            "the unchanged request. "
-            "Otherwise omitted from serialized responses; absence is not authorization."
-        ),
-    )
-    error_code: str | None = Field(default=None, description="Machine-readable failure category")
-
-    @model_serializer(mode="wrap")
-    def serialize_retry_hint(self, handler: SerializerFunctionWrapHandler):
-        # No return annotation: preserve the model's field-level JSON schema
-        # instead of replacing it with an unstructured dict serialization schema.
-        data: dict[str, Any] = handler(self)
-        if not self.retryable:
-            data.pop("retryable", None)
-        if self.error_code is None:
-            data.pop("error_code", None)
-        return data
-
-
-class ProposeIntentOutput(_LoadSheddingOutput):
-    """Output schema for propose_intent."""
-
-    opa_evaluation: OPAEvaluationSummary | None = Field(
-        default=None, description="OPA-stage diagnostics; null when no evaluation was recorded"
-    )
-    api_version: str = API_VERSION_V1
-    council_id: str = ""
-    success: bool
-    intent_id: str = ""
-    state: str = ""
-    requires_approval: bool = False
-    error: str = ""
-    council_members: list[MemberVote] = Field(
-        default_factory=list, description="Final member votes (after all debate rounds)"
-    )
-    chairman: ChairmanInfo | None = Field(default=None, description="Chairman's threshold decision")
-    code_review: MemberVote | None = Field(
-        default=None, description="Advisory review of packaged file contents"
-    )
-    debate_rounds: int = Field(default=0, description="Number of debate rounds that occurred")
-    debate_history: list[DebateRound] = Field(
-        default_factory=list,
-        description="Per-round vote snapshots: index 0 = initial votes, 1+ = debate rounds",
-    )
-
-
-class IntentStatusInput(BaseModel):
-    """Input schema for checking intent status."""
-
-    api_version: str = Field(default=API_VERSION_V1, description="Council API version")
-    council_id: str = Field(default="", description="Council that owns the intent")
-    intent_id: str = Field(..., description="ID of the intent to check")
-
-
-class IntentStatusOutput(BaseModel):
-    """Output schema for check_intent_status."""
-
-    found: bool
-    intent_id: str = ""
-    state: str = ""
-    decision: str = ""
-    error: str = ""
-
-
-class PendingApprovalsOutput(BaseModel):
-    """Output schema for get_pending_approvals."""
-
-    council_id: str = ""
-    count: int = 0
-    intents: list[dict[str, str]] = Field(default_factory=list)
-    has_more: bool = False
-    error: str = ""
-
-
-class PendingApprovalsInput(BaseModel):
-    """Input schema for get_pending_approvals."""
-
-    api_version: str = Field(default=API_VERSION_V1, description="Council API version")
-    council_id: str = Field(default="", description="Council whose pending queue to inspect")
-
-
-class LedgerPageInput(BaseModel):
-    """Input schema for council_ledger_page."""
-
-    auth_token: str = Field(default="", repr=False, description="Credential with ledger:read")
-    api_version: str = Field(default=API_VERSION_V1, description="Council API version")
-    council_id: str = Field(default="", description="Council whose ledger to read")
-    cursor: int | None = Field(
-        default=None,
-        description="Highest sequence to include (None = chain head); page descends from here",
-    )
-    limit: int = Field(default=50, ge=1, le=200, description="Maximum entries per page")
-
-
-class LedgerPageOutput(BaseModel):
-    """Output schema for council_ledger_page."""
-
-    council_id: str = ""
-    chain_id: str = ""
-    head_sequence: int = -1
-    entries: list[dict[str, Any]] = Field(
-        default_factory=list,
-        description="LedgerEntry.to_dict() records, newest first",
-    )
-    next_cursor: int | None = Field(
-        default=None, description="Cursor for the next (older) page; None when exhausted"
-    )
-    error: str = ""
-
-
-class LedgerEntryInput(BaseModel):
-    """Input schema for council_ledger_get."""
-
-    auth_token: str = Field(default="", repr=False, description="Credential with ledger:read")
-    api_version: str = Field(default=API_VERSION_V1, description="Council API version")
-    council_id: str = Field(default="", description="Council whose ledger to read")
-    sequence: int = Field(..., ge=0, description="Entry sequence number")
-
-
-class LedgerEntryOutput(BaseModel):
-    """Output schema for council_ledger_get."""
-
-    council_id: str = ""
-    chain_id: str = ""
-    found: bool = False
-    entry: dict[str, Any] | None = None
-    error: str = ""
-
-
-class PublicKeyInput(BaseModel):
-    """Input schema for get_council_public_key."""
-
-    api_version: str = Field(default=API_VERSION_V1, description="Council API version")
-    council_id: str = Field(default="", description="Council whose public key to retrieve")
-
-
-class PublicKeyOutput(BaseModel):
-    """Output schema for get_council_public_key."""
-
-    council_id: str = ""
-    public_key_hex: str = Field(default="", description="Raw 32-byte public key as hex")
-    fingerprint: str = Field(default="", description="SHA-256 fingerprint of the public key")
-    key_id: str = Field(default="", description="Key identifier")
-    error: str = ""
-
-
-class AuthorizeInput(DuplicateSafeJsonModel):
-    """Input for council_authorize: authenticate → evaluate → mint writ."""
-
-    model_config: ClassVar[ConfigDict] = {
-        "json_schema_extra": {
-            "oneOf": [
-                {
-                    "required": ["command", "working_directory"],
-                    "properties": {
-                        "command": {"minLength": 1},
-                        "working_directory": {"minLength": 1},
-                        "tool_call": {"type": "null"},
-                    },
-                },
-                {
-                    "required": ["tool_call"],
-                    "properties": {
-                        "tool_call": {"type": "object"},
-                        "api_version": {"const": "v2"},
-                        "command": {"const": ""},
-                        "working_directory": {"const": ""},
-                        "env": {"maxProperties": 0},
-                        "packaged_files": {"maxItems": 0},
-                        "target_host": {"const": ""},
-                        "target_environment": {"type": "null"},
-                        "target_cluster": {"const": ""},
-                        "target_namespace": {"const": ""},
-                        "target_container": {"const": ""},
-                        "rollback_plan": {"type": "null"},
-                    },
-                },
-            ]
-        }
-    }
-
-    # Empty, not v1: NAT's MCP wrapper passes every omitted field's default
-    # explicitly, so a v1 default would be indistinguishable from a caller's v1.
-    api_version: str = Field(
-        default="",
-        description="Council API version. Omitted: v2 with tool_call, otherwise v1.",
-    )
-    auth_token: str = Field(default="", description="Agent authentication token")
-    agent_id: str = Field(..., description="ID of the requesting agent")
-    council_id: str = Field(
-        default="",
-        description=(
-            "Council to petition. Optional on v1 compatibility tools; required on v2 tools."
-        ),
-    )
-    command: str = Field(default="", description="Exact shell command to authorize")
-    working_directory: str = Field(
-        default="", description="Directory where a shell command will run"
-    )
-    tool_call: ToolCallRequest | None = Field(
-        default=None,
-        description="Structured application tool call to authorize",
-    )
-    env: dict[str, str] = Field(
-        default_factory=dict, description="Environment variables for execution"
-    )
-    description: str = Field(default="", description="What the agent wants to do")
-    target_resource: str = Field(default="", description="The resource to act upon")
-    target_host: str = Field(
-        default="", max_length=255, description="Requester-declared shell host"
-    )
-    target_environment: TargetEnvironment | None = Field(
-        default=None, description="Requester-declared shell environment tier"
-    )
-    target_cluster: str = Field(
-        default="", max_length=255, description="Requester-declared shell cluster"
-    )
-    target_namespace: str = Field(
-        default="", max_length=255, description="Requester-declared shell namespace"
-    )
-    target_container: str = Field(
-        default="", max_length=255, description="Requester-declared shell container"
-    )
-    rollback_plan: RollbackPlan | None = Field(
-        default=None, description="Requester-declared shell rollback plan (up to 8192 JSON bytes)"
-    )
-    justification: str = Field(default="", description="Why this action is needed")
-    blast_radius: str = Field(default="", description="Scope of potential impact")
-    context: str = Field(default="", description="What the agent was doing before this request")
-    evidence: list[str] = Field(
-        default_factory=list,
-        max_length=20,
-        description="Supporting evidence (log snippets, command outputs, observed state) "
-        "rendered in a dedicated Evidence section of the council review prompt",
-    )
-    certified_evidence: list[ExecutionResult] = Field(
-        default_factory=list,
-        max_length=20,
-        description=(
-            "Executor ExecutionResult objects with signed evidence. The council verifies each "
-            "signature against a trusted executor registered in Redis before rendering it."
-        ),
-    )
-    packaged_files: list[PackagedFile] = Field(
-        default_factory=list,
-        max_length=5,
-        description="Files to review and package into the execution writ",
-    )
-
-    @field_validator("rollback_plan")
-    @classmethod
-    def validate_rollback_plan(cls, plan: RollbackPlan | None) -> RollbackPlan | None:
-        if plan is None:
-            return None
-        # RollbackPlan's step validator does not run when steps are omitted.
-        if plan.strategy == RollbackStrategy.AUTOMATIC and not plan.steps:
-            raise ValueError("Automatic rollback requires at least one step")
-        if len(plan.model_dump_json().encode("utf-8")) > 8192:
-            raise ValueError("rollback_plan must serialize to at most 8192 bytes")
-        return plan
-
-    @model_validator(mode="before")
-    @classmethod
-    def infer_structured_api_version(cls, value: object) -> object:
-        """Select v2 when the request carries the structured discriminator, else v1."""
-
-        if isinstance(value, dict) and not value.get("api_version"):
-            value = dict(value)
-            structured = value.get("tool_call") is not None
-            value["api_version"] = API_VERSION_V2 if structured else API_VERSION_V1
-        return value
-
-    @model_validator(mode="after")
-    def validate_operation_shape(self) -> "AuthorizeInput":
-        """Require exactly one of the shell and structured operation shapes."""
-
-        if self.tool_call is None:
-            if not self.command or not self.working_directory:
-                raise ValueError("shell authorization requires command and working_directory")
-            return self
-        if self.api_version != API_VERSION_V2:
-            raise ValueError("structured tool-call authorization uses api_version v2")
-        if (
-            self.command
-            or self.working_directory
-            or self.env
-            or self.packaged_files
-            or self.target_host
-            or self.target_environment is not None
-            or self.target_cluster
-            or self.target_namespace
-            or self.target_container
-            or self.rollback_plan is not None
-        ):
-            raise ValueError(
-                "structured tool-call authorization cannot include shell execution "
-                "or packaged-file fields, including deployment context"
-            )
-        return self
-
-
-_DENIAL_RETRY_GUIDANCE = (
-    "Safer revisions within the user's authorized goal require fresh authorization. "
-    "Do not invent permissions or justification, or repeat unchanged policy-denied requests. "
-    "If no compliant alternative exists, stop and ask for clarification."
-)
-
-
-class PolicyFeedback(BaseModel):
-    """Service-owned OPA attribution, never execution authority.
-
-    The configured policy identifier and reason let clients explain the outcome
-    without guessing its source from prose.
-    """
-
-    source: Literal["opa"]
-    reason: str
-    policy_id: str | None = None
-
-
-class AuthorizeOutput(_LoadSheddingOutput):
-    """Output for council_authorize."""
-
-    opa_evaluation: OPAEvaluationSummary | None = Field(
-        default=None, description="OPA-stage diagnostics; null when no evaluation was recorded"
-    )
-    api_version: str = API_VERSION_V1
-    council_id: str = ""
-    status: Literal["approved", "denied", "error"] = Field(
-        default="denied", description="'approved', 'denied', or 'error'"
-    )
-    writ: str | None = Field(
-        default=None, description="Base64-encoded writ blob (only if approved)"
-    )
-    writ_id: str = Field(default="", description="Writ ID for status checking")
-    decision_id: str = Field(default="", description="Intent/decision ID")
-    policy: PolicyFeedback | None = Field(
-        default=None, description="Informational attribution for a policy outcome"
-    )
-    guidance: list[str] = Field(
-        default_factory=list,
-        description="Council or policy guidance when authorization does not approve",
-    )
-    error: str = Field(default="", description="Reason for a denial or error")
-    council_members: list[MemberVote] = Field(default_factory=list, description="Member votes")
-    chairman: ChairmanInfo | None = Field(default=None, description="Chairman decision")
-    code_review: MemberVote | None = Field(
-        default=None, description="Advisory review of packaged file contents"
-    )
-    missing_permissions: list[str] = Field(
-        default_factory=list, description="Permissions the agent lacks"
-    )
-    debate_rounds: int = Field(default=0, description="Number of debate rounds that occurred")
-    debate_history: list[DebateRound] = Field(
-        default_factory=list,
-        description="Per-round vote snapshots: index 0 = initial votes, 1+ = debate rounds",
-    )
-
-    @model_validator(mode="after")
-    def clarify_denial_retry_semantics(self) -> "AuthorizeOutput":
-        # Existing agents render guidance, not necessarily the output schema.
-        # Put the protocol note first so bounded renderers retain it, without
-        # replacing member/OPA advice or changing the authorization decision.
-        opa_blocked_without_verdict = (
-            self.opa_evaluation is not None
-            and self.opa_evaluation.state in {"error", "undefined"}
-            and self.opa_evaluation.effective_allow is False
-        )
-        if self.status == "denied" and not opa_blocked_without_verdict:
-            self.guidance = [
-                _DENIAL_RETRY_GUIDANCE,
-                *[item for item in self.guidance if item != _DENIAL_RETRY_GUIDANCE],
-            ]
-        return self
-
-
-class WritStatusInput(BaseModel):
-    """Input for check_writ_status."""
-
-    api_version: str = Field(default=API_VERSION_V1, description="Council API version")
-    council_id: str = Field(default="", description="Council that issued the writ")
-    writ_id: str = Field(..., description="Writ ID to check")
-    auth_token: str = Field(default="", description="Agent authentication token")
-
-
-class WritStatusOutput(BaseModel):
-    """Output for check_writ_status."""
-
-    writ_id: str = ""
-    status: str = Field(default="unknown", description="'valid', 'expired', 'used', 'not_found'")
-    expires_at: float = 0.0
-    issued_at: float = 0.0
-    command: str = ""
-    error: str = ""
-
-
-class CouncilListInput(BaseModel):
-    """Input for listing dynamic council profiles."""
-
-    management_token: str = Field(
-        default="", description="Optional management token for deployments that require read auth"
-    )
-
-
-class CouncilShowInput(BaseModel):
-    """Input for describing one dynamic council profile."""
-
-    council_id: str = Field(..., min_length=1, description="Council profile to describe")
-    management_token: str = Field(
-        default="", description="Optional management token for deployments that require read auth"
-    )
-
-
-class CouncilCreateInput(BaseModel):
-    """Input for creating a dynamic council from a server-side template."""
-
-    council_id: str = Field(..., min_length=1, description="New council profile id")
-    management_token: str = Field(..., min_length=1, description="Council management token")
-    template: str = Field(
-        default="strict-production",
-        description="Server-side profile template to copy",
-    )
-    description: str = Field(default="", description="Operator-facing description")
-    use_case: str = Field(default="", description="Intended use case for this council")
-    enabled: bool = Field(
-        default=False,
-        description="Whether the new council is immediately usable",
-    )
-    force: bool = Field(default=False, description="Replace an existing generated profile")
-
-
-class CouncilPutProfileInput(BaseModel):
-    """Input for replacing a dynamic council profile with a profile mapping."""
-
-    council_id: str = Field(..., min_length=1, description="Council profile id to create/update")
-    management_token: str = Field(..., min_length=1, description="Council management token")
-    profile: dict[str, Any] = Field(..., description="Full council profile mapping")
-    enabled: bool | None = Field(default=None, description="Optional enabled override")
-
-
-class CouncilSetEnabledInput(BaseModel):
-    """Input for enabling or disabling a dynamic council profile."""
-
-    council_id: str = Field(..., min_length=1, description="Council profile id to toggle")
-    management_token: str = Field(..., min_length=1, description="Council management token")
-    enabled: bool = Field(..., description="Desired enabled state")
-
-
-class CouncilCatalogValidateInput(BaseModel):
-    """Input for validating the dynamic council catalog."""
-
-    management_token: str = Field(
-        default="", description="Optional management token for deployments that require read auth"
-    )
-
-
-class CouncilManagementOutput(BaseModel):
-    """Generic output for first-class dynamic council management tools."""
-
-    success: bool
-    error: str = ""
-    default_council_id: str = ""
-    council_id: str = ""
-    council: dict[str, Any] | None = None
-    councils: list[dict[str, Any]] = Field(default_factory=list)
-
-
-RequestEvidenceInputT = TypeVar(
-    "RequestEvidenceInputT",
-    ProposeIntentInput,
-    AuthorizeInput,
-)
 
 
 # ── Council Service (holds state, used by NAT functions) ────────────────
@@ -1070,11 +282,17 @@ class CouncilService:
     3. Translates between Pydantic I/O and council operations
     """
 
-    def __init__(self, settings: CouncilSettings, limiter_pool: LimiterPool | None = None):
+    def __init__(
+        self,
+        settings: CouncilSettings,
+        limiter_pool: LimiterPool | None = None,
+        on_authorize_output: Callable[[AuthorizeOutput], None] | None = None,
+    ):
         if settings.llm_fallbacks:
             validate_council_deployment_preflight(settings)
         self._settings = settings
         self._limiter_pool = limiter_pool if limiter_pool is not None else LimiterPool()
+        self._on_authorize_output = on_authorize_output
         self._limiters: list[EndpointLimiter] = []
         # EWMA of measured end-to-end intent durations (seconds), updated from
         # the telemetry 'total' stage. None until the first intent completes;
@@ -1139,9 +357,18 @@ class CouncilService:
             signer=signer,
             workflow_store=None,
         )
+        if settings.storage.mode == "postgres":
+            workflow_budget = max(2, settings.storage.ledger_pool_max_size - 1)
+            read_workers = max(1, (workflow_budget + 1) // 2)
+            write_workers = max(1, workflow_budget // 2)
+        else:
+            read_workers = 4
+            write_workers = 4
         self._workflow_runtime = WorkflowRuntime(
             self._workflow_store,
             capacity=settings.max_pending_intents + settings.max_retained_workflows,
+            read_workers=read_workers,
+            write_workers=write_workers,
         )
         self._council._snapshot_sink = self._workflow_runtime.enqueue
         self._council._snapshot_is_durable = self._workflow_runtime.is_durable
@@ -1612,6 +839,34 @@ class CouncilService:
             telemetry.agent_id = identity.agent_id[:96]
         return identity, error
 
+    def _trusted_runtime_context(
+        self, request: AuthorizeInput, identity: AgentIdentity | None
+    ) -> tuple[ToolRuntimeContext | None, str | None]:
+        """Admit host facts only from an account permitted to attest runtime context.
+
+        The operator grants the permission in the authenticated account store;
+        request names, source labels and business arguments cannot grant it.
+        Snapshot accepted facts before asynchronous review. This permission
+        vouches for reported runtime facts, not human approval or execution.
+        """
+        material = request.tool_call
+        context = material.runtime_context if material is not None else None
+        if context is None:
+            return None, None
+        assert material is not None
+        if (
+            identity is None
+            or PermissionScope.RUNTIME_CONTEXT_ATTEST.value not in identity.permissions
+        ):
+            return None, "Authenticated runtime_context:attest permission required"
+        try:
+            # Frozen models can still contain mutable lists. Revalidate a fresh
+            # JSON-shaped snapshot rather than trusting an already-built model.
+            admitted = ToolRuntimeContext.model_validate(context.model_dump(mode="json"))
+        except (ValueError, TypeError, RecursionError):
+            return None, "Runtime context is malformed or exceeds the review limits"
+        return admitted, None
+
     def _validate_request_metadata(self, api_version: str, council_id: str) -> str | None:
         """Validate API/council routing metadata for this service."""
         if api_version not in SUPPORTED_API_VERSIONS:
@@ -1716,41 +971,15 @@ class CouncilService:
                 "Uncertified evidence is disabled for this council; submit certified_evidence.",
             )
 
-        certified_summaries: list[dict[str, Any]] = []
-        certified_rendered: list[str] = []
         evidence_agent_id = agent_id or input_data.agent_id
         evidence_council_id = council_id or input_data.council_id or self.council_id
-        for result in input_data.certified_evidence:
-            error = await self._validate_certified_evidence_result(
-                result,
-                agent_id=evidence_agent_id,
-                council_id=evidence_council_id,
-            )
-            if error:
-                return input_data, certified_summaries, certified_rendered, error
-            evidence = result.evidence
-            if evidence is None:
-                return (
-                    input_data,
-                    certified_summaries,
-                    certified_rendered,
-                    "Certified evidence is missing signature",
-                )
-            certified_rendered.append(self._render_certified_evidence(result, evidence))
-            certified_summaries.append(
-                {
-                    "executor_id": evidence.payload.executor_id,
-                    "executor_key_fingerprint": evidence.key_fingerprint,
-                    "writ_id": evidence.payload.writ_id,
-                    "command": evidence.payload.command.command,
-                    "success": result.success,
-                    "exit_code": result.exit_code,
-                    "stdout_sha256": evidence.payload.result.stdout_sha256,
-                    "stderr_sha256": evidence.payload.result.stderr_sha256,
-                }
-            )
-
-        return (input_data, certified_summaries, certified_rendered, "")
+        certified_summaries, certified_rendered, error = await verify_certified_evidence_batch(
+            input_data.certified_evidence,
+            agent_id=evidence_agent_id,
+            council_id=evidence_council_id,
+            durable_getter=self._durable,
+        )
+        return (input_data, certified_summaries, certified_rendered, error)
 
     async def _validate_certified_evidence_result(
         self,
@@ -1760,67 +989,19 @@ class CouncilService:
         council_id: str,
     ) -> str:
         """Return an error string if executor-certified evidence is not trusted."""
-        evidence = result.evidence
-        if evidence is None:
-            return "Certified evidence item is missing executor evidence"
-        if evidence.algorithm.lower() != "ed25519":
-            return f"Unsupported evidence signature algorithm: {evidence.algorithm}"
-        if not evidence.public_key_hex:
-            return "Certified evidence is missing executor public key"
-        try:
-            public_key_bytes = bytes.fromhex(evidence.public_key_hex)
-        except ValueError:
-            return "Certified evidence executor public key is not valid hex"
-        if len(public_key_bytes) != 32:
-            return "Certified evidence executor public key must be 32 bytes"
-        expected_fingerprint = hashlib.sha256(public_key_bytes).hexdigest()
-        if evidence.key_fingerprint != expected_fingerprint:
-            return "Certified evidence key fingerprint does not match public key"
-        if evidence.payload.executor_key_fingerprint != evidence.key_fingerprint:
-            return "Certified evidence payload key fingerprint mismatch"
-        if evidence.payload.council_id != council_id:
-            return "Certified evidence council_id does not match request council_id"
-        if evidence.payload.target_agent_id != agent_id:
-            return "Certified evidence target_agent_id does not match request agent_id"
-        if not evidence.verify():
-            return "Certified evidence signature verification failed"
-        durable = self._durable()
-        if durable is None:
-            return "Cannot verify certified evidence because Redis is unavailable"
-        trusted = await durable.get_trusted_executor(evidence.key_fingerprint)
-        if not trusted:
-            return f"Certified evidence executor is not registered: {evidence.key_fingerprint}"
-        if trusted.get("enabled") != "1":
-            return f"Certified evidence executor is disabled: {evidence.key_fingerprint}"
-        if trusted.get("public_key_hex", "").lower() != evidence.public_key_hex.lower():
-            return "Certified evidence public key does not match registered executor key"
-        return self._validate_evidence_payload_matches_result(result, evidence)
+        return await validate_certified_evidence_result(
+            result,
+            agent_id=agent_id,
+            council_id=council_id,
+            durable_getter=self._durable,
+        )
 
     @staticmethod
     def _validate_evidence_payload_matches_result(
         result: ExecutionResult,
         evidence: ExecutionEvidence,
     ) -> str:
-        payload = evidence.payload
-        if result.executor_id and payload.executor_id and result.executor_id != payload.executor_id:
-            return "Certified evidence executor_id does not match result executor_id"
-        if result.writ_id and payload.writ_id and result.writ_id != payload.writ_id:
-            return "Certified evidence writ_id does not match result writ_id"
-        stdout_hash = hashlib.sha256(result.stdout.encode("utf-8", errors="replace")).hexdigest()
-        stderr_hash = hashlib.sha256(result.stderr.encode("utf-8", errors="replace")).hexdigest()
-        if stdout_hash != payload.result.stdout_sha256:
-            return "Certified evidence stdout hash does not match result stdout"
-        if stderr_hash != payload.result.stderr_sha256:
-            return "Certified evidence stderr hash does not match result stderr"
-        if result.success != payload.result.success:
-            return "Certified evidence success flag does not match result"
-        if result.exit_code != payload.result.exit_code:
-            return "Certified evidence exit_code does not match result"
-        if result.error != payload.result.error:
-            return "Certified evidence error does not match result"
-        if result.verification_stage != payload.result.verification_stage:
-            return "Certified evidence verification_stage does not match result"
-        return ""
+        return validate_evidence_payload_matches_result(result, evidence)
 
     @staticmethod
     def _render_certified_evidence(
@@ -1828,33 +1009,7 @@ class CouncilService:
         evidence: ExecutionEvidence,
     ) -> str:
         """Render verified executor evidence for the LLM council prompt."""
-        payload = evidence.payload
-        stdout = _truncate_block(result.stdout, 4000)
-        stderr = _truncate_block(result.stderr, 2000)
-        attachments = ", ".join(
-            f"{item.path} sha256={item.sha256} mode={item.mode}" for item in payload.attachments
-        )
-        return (
-            "CERTIFIED EXECUTOR EVIDENCE "
-            f"(signature verified, executor_key={evidence.key_fingerprint[:16]}):\n"
-            "verified_by_council: executor Ed25519 signature, registered public key, "
-            "signed command/result payload, and stdout/stderr hashes matched\n"
-            "trust_assumption: this certifies the named trusted executor returned this "
-            "result; it relies on the executor private key remaining secure\n"
-            f"executor_id: {payload.executor_id}\n"
-            f"writ_id: {payload.writ_id}\n"
-            f"council_id: {payload.council_id}\n"
-            f"command: {payload.command.command}\n"
-            f"working_directory: {payload.command.working_directory}\n"
-            f"attachments: {attachments or '(none)'}\n"
-            f"success: {result.success}\n"
-            f"exit_code: {result.exit_code}\n"
-            f"verification_stage: {result.verification_stage}\n"
-            f"stdout_sha256: {payload.result.stdout_sha256}\n"
-            f"stderr_sha256: {payload.result.stderr_sha256}\n"
-            f"stdout:\n{stdout or '(empty)'}\n"
-            f"stderr:\n{stderr or '(empty)'}"
-        )
+        return render_certified_evidence(result, evidence)
 
     @staticmethod
     def _build_propose_intent_kwargs(
@@ -3019,9 +2174,13 @@ class CouncilService:
     ) -> None:
         """Append a final review record through the dedicated ledger thread.
 
-        Ordinary reviews remain no-ops in legacy audit mode. The opt-in
-        local-bash profile also records pre-review policy denials without
-        changing ordinary legacy-profile audit behavior.
+        Policy inspections are always recorded.
+
+        Ordinary reviews remain no-ops in legacy audit mode. Policy inspection
+        creates no workflow/intermediate events, so it needs this record in both
+        audit modes and labels it explicitly rather than implying authorization.
+        The opt-in local-bash profile also records pre-review policy outcomes
+        without changing ordinary legacy-profile audit behavior.
 
         Writes one entry per accepted intent that reaches a final outcome. The
         intermediate review entries were suppressed in the council/quorum (gated by
@@ -3037,7 +2196,11 @@ class CouncilService:
         append to finish and is then cancelled, so no review ends half-recorded.
         A failed append for a managed aborted review keeps its payload for retry.
         """
-        if not self._council.config.consolidated_review_audit and not force_record:
+        if (
+            not self._council.config.consolidated_review_audit
+            and request_type != "policy_only"
+            and not force_record
+        ):
             return
         key = intent.intent_id
         pending = self._undecided_reviews.get(key)
@@ -3241,12 +2404,18 @@ class CouncilService:
         actors: list[dict[str, Any]],
         stage_intervals: list[dict[str, Any]] | None = None,
         timing_model: str | None = None,
+        include_in_model_latency: bool = True,
     ) -> None:
-        """Publish sanitized timing telemetry to the monitor side channel."""
+        """Publish timing telemetry, optionally sampling model-overload latency.
+
+        Policy-only inspections set ``include_in_model_latency=False``: their
+        timings remain visible, but do not dilute model-review latency or seed
+        its cold-start average. Ordinary review requests retain existing sampling.
+        """
         if not intent_id:
             return
         total_ms = stages.get("total")
-        if total_ms is not None:
+        if total_ms is not None and include_in_model_latency:
             self._update_intent_latency_ewma(total_ms / 1000.0)
         payload: dict[str, Any] = {
             "tool": tool,
@@ -3436,7 +2605,7 @@ class CouncilService:
         if identity is None:
             return "Ledger authentication required"
         if (
-            PermissionScope.LEDGER_READ not in identity.permissions
+            PermissionScope.LEDGER_READ.value not in identity.permissions
             or not AgentAuthenticator.can_petition_council(identity, self.council_id)
         ):
             return "Ledger read permission required for this Council"
@@ -3531,9 +2700,15 @@ class CouncilService:
                 chairman=result.chairman,
                 code_review=result.code_review,
             )
-        from nomos.nat.delivery_trace import observe_authorize_output
-
-        observe_authorize_output(result)
+        if self._on_authorize_output is not None:
+            try:
+                self._on_authorize_output(result.model_copy(deep=True))
+            except Exception as exc:
+                logger.warning(
+                    "Authorize output observer failed for decision_id=%s: %s",
+                    result.decision_id,
+                    type(exc).__name__,
+                )
         return result
 
     async def _propose_intent(
@@ -4583,7 +3758,33 @@ class CouncilService:
                 error=auth_error,
             )
 
-        overload = self._overload_rejection()
+        # Inspections promise account-attributed policy results even when ordinary
+        # development requests may be anonymous. Reject before building an Intent
+        # or recording a policy review under an unverified caller-supplied ID.
+        if input_data.policy_only and agent_identity is None:
+            _stage(stages, tool, "total", total_start)
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                error="Policy inspection requires a valid Council account token.",
+                error_code="authentication_required",
+            )
+
+        trusted_runtime, runtime_error = self._trusted_runtime_context(input_data, agent_identity)
+        if runtime_error:
+            _stage(stages, tool, "total", total_start)
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                error=runtime_error,
+                error_code="untrusted_runtime_context",
+            )
+
+        # Policy-only inspections do no model work; model saturation must not
+        # prevent their independent OPA check.
+        overload = None if input_data.policy_only else self._overload_rejection()
         if overload is not None:
             error, guidance = overload
             _stage(stages, tool, "total", total_start)
@@ -4640,6 +3841,7 @@ class CouncilService:
                 # Keep exact business arguments in process only for this
                 # review; the durable Intent and writ use the derived digest.
                 intent._tool_review_material = input_data.tool_call
+                intent._trusted_runtime_context = trusted_runtime
             elif not input_data.description:
                 intent._shell_description_generated = True
         except Exception as e:
@@ -4661,6 +3863,19 @@ class CouncilService:
                 p.value for p in required_perms if p.value not in agent_permissions
             )
             if missing_permissions:
+                if input_data.policy_only:
+                    # Record the authenticated refusal without inventing an OPA
+                    # verdict: permission checks stop inspection before policy runs.
+                    await self._record_consolidated_review(
+                        intent,
+                        request_type="policy_only",
+                        final_state="denied",
+                        decision="deny",
+                        denial_reason=(
+                            "Insufficient permissions: " + ", ".join(missing_permissions)
+                        ),
+                        stages=stages,
+                    )
                 _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
                 self._publish_latency(
                     tool=tool,
@@ -4668,6 +3883,7 @@ class CouncilService:
                     outcome="denied",
                     stages=stages,
                     actors=actors,
+                    include_in_model_latency=not input_data.policy_only,
                 )
                 return AuthorizeOutput(
                     api_version=input_data.api_version,
@@ -4681,7 +3897,7 @@ class CouncilService:
         stage_start = time.perf_counter()
         opa_decision = await self._evaluate_opa_filter(
             intent,
-            request_type="authorize",
+            request_type="policy_only" if input_data.policy_only else "authorize",
             authenticated=agent_identity is not None,
             agent_permissions=agent_permissions,
             agent_councils=agent_councils,
@@ -4691,13 +3907,53 @@ class CouncilService:
         intent._opa_evaluation = describe_opa_evaluation(
             opa_decision, policy_id=self._settings.opa.policy_id
         )
-        if opa_decision is not None and not opa_decision.allow:
-            policy_message = self._opa_denial_error(opa_decision)
+        if input_data.policy_only and (
+            opa_decision is None or opa_decision.evaluation_state != "evaluated"
+        ):
             await self._record_consolidated_review(
                 intent,
                 stages=stages,
-                request_type="authorize",
-                final_state=WorkflowState.DENIED.value,
+                request_type="policy_only",
+                final_state="policy_error",
+                decision="error",
+                opa_decision=opa_decision,
+                denial_reason="Policy inspection requires an enabled, healthy OPA decision.",
+            )
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                include_in_model_latency=False,
+            )
+            return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                decision_id=intent.intent_id,
+                error="Policy inspection requires an enabled, healthy OPA decision.",
+            )
+        if opa_decision is not None and not opa_decision.allow:
+            # Only an explicit policy request can enter the host approval flow.
+            # Outages, undefined decisions and ordinary denials never do.
+            outcome: Literal["requires_human_approval", "denied"] = (
+                "requires_human_approval"
+                if opa_decision.decision == "requires_human_approval"
+                and opa_decision.evaluation_state == "evaluated"
+                else "denied"
+            )
+            policy_message = self._opa_denial_error(opa_decision)
+            if outcome == "requires_human_approval":
+                reasons = "; ".join(opa_decision.reasons) or "policy requires human approval"
+                policy_message = f"Human approval required by OPA policy: {reasons}"
+            await self._record_consolidated_review(
+                intent,
+                stages=stages,
+                request_type="policy_only" if input_data.policy_only else "authorize",
+                final_state=outcome,
                 decision=opa_decision.decision or "deny",
                 opa_decision=opa_decision,
                 force_record=self._settings.opa.policy_id == "local-bash",
@@ -4707,15 +3963,16 @@ class CouncilService:
             self._publish_latency(
                 tool=tool,
                 intent_id=intent.intent_id,
-                outcome="denied",
+                outcome=outcome,
                 stages=stages,
                 actors=actors,
+                include_in_model_latency=not input_data.policy_only,
             )
             return AuthorizeOutput(
                 opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
-                status="denied",
+                status=outcome,
                 decision_id=intent.intent_id,
                 error=policy_message,
                 policy=PolicyFeedback(
@@ -4724,6 +3981,34 @@ class CouncilService:
                 if opa_decision.evaluation_state == "evaluated"
                 else None,
                 guidance=self._opa_denial_guidance(opa_decision),
+            )
+
+        if input_data.policy_only:
+            # No writ, model review, or execution authority: the application must
+            # separately validate its saved human approval and final operation.
+            await self._record_consolidated_review(
+                intent,
+                stages=stages,
+                request_type="policy_only",
+                final_state="policy_evaluated",
+                decision="policy_allowed",
+                opa_decision=opa_decision,
+            )
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome="policy_allowed",
+                stages=stages,
+                actors=actors,
+                include_in_model_latency=False,
+            )
+            return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="policy_allowed",
+                decision_id=intent.intent_id,
             )
 
         # System one (member zero): after OPA, before council. Its vector feeds the

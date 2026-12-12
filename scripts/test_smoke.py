@@ -51,7 +51,7 @@ from mcp.client.streamable_http import streamablehttp_client
 
 from nomos.auth.account_integrity import ACCOUNT_INTEGRITY_FIELD, sign_account_record
 
-MCP_URL = "http://localhost:9900/mcp"
+MCP_URL = os.environ.get("NOMOS_MCP_LIVE_URL") or "http://localhost:9900/mcp"
 EXECUTOR_URL = os.environ.get("NOMOS_EXECUTOR_URL", "http://localhost:9907")
 REDIS_PASSWORD = os.environ.get("REDIS_PASSWORD", "nomos-dev")
 ACCOUNT_INTEGRITY_KEY = os.environ.get("COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY") or os.environ.get(
