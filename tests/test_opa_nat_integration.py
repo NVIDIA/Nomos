@@ -9,8 +9,9 @@ import pytest
 from nomos.config.settings import CouncilSettings, OPAConfig
 from nomos.level_1.policy import paths
 from nomos.level_4.council.workflow import WorkflowState
-from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
 from nomos.opa import OPAEvaluationError, OPAHttpClient, OPAPolicyDecision
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
 
 class RecordingOPAClient:

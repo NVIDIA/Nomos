@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 from nomos.config.settings import CouncilSettings
-from nomos.nat.functions import CouncilService, CouncilTelemetryPublisher
+from nomos.service.council_service import CouncilService
+from nomos.service.telemetry import CouncilTelemetryPublisher
 
 
 def _settings():
@@ -230,7 +231,7 @@ async def test_service_init_disposes_redis_before_forgetting_it(monkeypatch, hea
         async def close(self):
             closed.set()
 
-    monkeypatch.setattr("nomos.nat.functions.RedisStore", lambda config: Store())
+    monkeypatch.setattr("nomos.service.council_service.RedisStore", lambda config: Store())
     initialization = asyncio.create_task(service.init_stores())
     await entered.wait()
     if health_mode == "cancel":

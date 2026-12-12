@@ -16,7 +16,8 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from nomos.auth.authenticator import AgentIdentity
 from nomos.config.settings import CouncilSettings, OPAConfig
-from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
 
 @pytest_asyncio.fixture

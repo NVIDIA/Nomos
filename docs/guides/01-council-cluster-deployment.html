@@ -437,7 +437,7 @@ code_review:
     <div>
       <h5>2. The council answers MCP</h5>
       <p><code>curl -s https://nomos.example.com/debug/tools/list | jq '.tools[].name'</code><br>
-      Expected: the 18 <code>council_*</code> tools declared in <code>configs/council_nat_workflow.yaml</code> — <code>council_authorize</code>, <code>council_propose_intent</code>, <code>council_check_status</code>, <code>council_get_public_key</code>, <code>council_check_writ_status</code>, the <code>council_v1_*</code> / <code>council_v2_*</code> aliases, the two ledger readers and the six council-management tools. This endpoint is <strong>unauthenticated</strong> — it proves the council is answering, not that your proxy token is right. Step 3 is what exercises the token.</p>
+      Expected: the 18 <code>council_*</code> tools exposed by <code>nomos.mcp_server</code> — <code>council_authorize</code>, <code>council_propose_intent</code>, <code>council_check_status</code>, <code>council_get_public_key</code>, <code>council_check_writ_status</code>, the <code>council_v1_*</code> / <code>council_v2_*</code> aliases, the two ledger readers and the six council-management tools. This endpoint is <strong>unauthenticated</strong> — it proves the council is answering, not that your proxy token is right. Step 3 is what exercises the token.</p>
     </div>
   </div>
 

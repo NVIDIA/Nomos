@@ -6,6 +6,43 @@ package nomos.intent_test
 import rego.v1
 import data.nomos.intent
 
+# A filename after the first -- must never become an option, even if another
+# delimiter follows. Empty and undelimited argument lists retain their order.
+test_option_arguments_preserve_first_delimiter_boundary if {
+	intent.option_arguments([]) == []
+	intent.option_arguments(["-r", "-f", "output"]) == ["-r", "-f", "output"]
+	intent.option_arguments(["--", "-rf"]) == []
+	intent.option_arguments(["-r", "--", "-f", "--"]) == ["-r"]
+}
+
+test_chmod_reference_options_distinguish_numeric_filenames if {
+	intent.chmod_uses_reference(["--reference=template", "777"])
+	intent.chmod_uses_reference(["--reference", "template", "777"])
+	intent.chmod_uses_reference(["--reference", "777", "target"])
+	intent.chmod_uses_reference(["-R", "--reference=template", "--", "777"])
+}
+
+test_chmod_reference_options_respect_delimiters_and_exact_names if {
+	not intent.chmod_uses_reference(["777", "file"])
+	not intent.chmod_uses_reference(["777", "--", "--reference=template"])
+	not intent.chmod_uses_reference(["--", "777", "--reference", "template"])
+	not intent.chmod_uses_reference(["777", "--reference-other=template"])
+	not intent.chmod_uses_reference(["777", "file--reference=template"])
+	not intent.chmod_uses_reference(["777", "target", "--reference=template"])
+	not intent.chmod_uses_reference(["777", "target", "--reference", "template"])
+}
+
+test_rm_long_option_prefixes_respect_delimiters if {
+	intent.rm_recursive(["--rec", "output"])
+	intent.rm_recursive(["--r", "output"])
+	intent.rm_force(["--for", "output"])
+	intent.rm_force(["--f", "output"])
+	not intent.rm_recursive(["--", "--rec", "--"])
+	not intent.rm_force(["--rec", "--", "--for"])
+	not intent.rm_recursive(["--"])
+	not intent.rm_force(["--"])
+}
+
 base_intent := {
 	"intent_id": "intent-test",
 	"agent_id": "agent-1",
@@ -369,6 +406,27 @@ test_denies_packaged_file_without_hash if {
 	"Packaged files must include SHA-256 digests." in decision.reasons
 }
 
+test_local_bash_rejects_an_incompatible_input_producer if {
+	document := object.union(base_input, {"council": {"opa_policy_id": "local-bash"}})
+	result := intent.decision with input as document
+	not result.allow
+	"The local-bash policy requires a compatible structured-tool input producer." in result.reasons
+}
+
+test_local_bash_keeps_ordinary_review_for_an_unbound_tool if {
+	document := object.union(base_input, {"council": {"opa_policy_id": "local-bash", "opa_tool_input_version": 1}})
+	result := intent.decision with input as document
+	result.allow
+}
+
+
+test_local_bash_rejects_unsupported_input_versions if {
+	every version in [null, 0, 2, "1"] {
+		document := object.union(base_input, {"council": {"opa_policy_id": "local-bash", "opa_tool_input_version": version}})
+		result := intent.decision with input as document
+		not result.allow
+	}
+}
 
 # Override the protected set so bundled absolute roots cannot hide a dotfile gap.
 test_overflow_with_dotfile_only_protection if {
