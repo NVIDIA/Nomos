@@ -152,6 +152,23 @@ def run_installed(directory, cli, package):
             attempt = len(requests)
             turn = re.search(r"nt_[0-9a-f]{32}", json.dumps(body["system"])).group(0)
             corrected = "no persistent change" in json.dumps(body["system"])
+            schema_refusal = attempt > 16 and any(tool.get("strict") for tool in body["tools"])
+            if schema_refusal:
+                wire = json.dumps(
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": "Unsupported schema combination",
+                        },
+                    }
+                ).encode()
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(wire)))
+                self.end_headers()
+                self.wfile.write(wire)
+                return
             intent = {
                 "turn": turn,
                 "description": "Print current directory",
@@ -160,7 +177,7 @@ def run_installed(directory, cli, package):
                 "blast_radius": "Read only" if corrected and (attempt <= 4 or attempt >= 9) else "",
                 "evidence": [],
             }
-            args = {"command": "whoami" if corrected and attempt >= 13 else "pwd", "nomos": intent}
+            args = {"command": "whoami" if corrected and 13 <= attempt <= 16 else "pwd", "nomos": intent}
             call = {"type": "tool_use", "id": f"toolu_{attempt}", "name": "Bash", "input": args}
             message = {
                 "type": "message",
@@ -235,7 +252,7 @@ def run_installed(directory, cli, package):
                         break
                 except OSError:
                     time.sleep(0.1)
-            for response_index, stream in enumerate((False, True) * 4):
+            for response_index, stream in enumerate((False, True) * 5):
                 strict = response_index >= 4
                 withheld = response_index in (2, 3, 6, 7)
                 req = {
@@ -255,6 +272,37 @@ def run_installed(directory, cli, package):
                         }
                     ],
                 }
+                if response_index % 2:
+                    req["messages"].extend(
+                        [
+                            {
+                                "role": "assistant",
+                                "content": [
+                                    {
+                                        "type": "tool_use",
+                                        "name": "Bash",
+                                        "id": "prior",
+                                        "input": {"command": "date"},
+                                    }
+                                ],
+                            },
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "tool_result",
+                                        "tool_use_id": "prior",
+                                        "content": "Previously observed date.",
+                                    },
+                                    {"type": "text", "text": "Continue with the requested check."},
+                                ],
+                            },
+                            {
+                                "role": "system",
+                                "content": [{"type": "text", "text": "Stock native metadata."}],
+                            },
+                        ]
+                    )
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=35)
                 try:
                     conn.request(
@@ -269,7 +317,7 @@ def run_installed(directory, cli, package):
                     )
                     res = conn.getresponse()
                     raw = res.read()
-                    assert res.status == 200, (res.status, raw)
+                    assert res.status == 200, (response_index, res.status, raw)
                 finally:
                     conn.close()
                 first, second = deepcopy(requests[-2:])
@@ -297,11 +345,19 @@ def run_installed(directory, cli, package):
                         "evidence",
                     }
                     assert "pwd" not in json.dumps(corrected_tool) and "pwd" not in json.dumps(new)
-                    assert second["messages"][:-1] == first["messages"] and "pwd" in json.dumps(
-                        second["messages"][-1]
-                    )
+                    assert [m["role"] for m in second["messages"]] == [m["role"] for m in first["messages"]]
+                    user_index = -2 if response_index % 2 else -1
+                    before = first["messages"][user_index]["content"]
+                    blocks = [{"type": "text", "text": before}] if isinstance(before, str) else before
+                    assert second["messages"][user_index]["content"][:-1] == blocks
+                    assert "pwd" in json.dumps(second["messages"][user_index]["content"][-1])
+                    if user_index == -2:
+                        assert first["messages"][-1] == second["messages"][-1] == req["messages"][-1]
                     del first["messages"], second["messages"]
                 assert first == second
+                if response_index >= 8:
+                    assert b"could not verify the model correction" in raw and b"tool_use" not in raw
+                    continue
                 if withheld:
                     assert b"Nomos withheld" in raw and b"tool_use" not in raw and b"pwd" not in raw
                     if stream:
@@ -312,7 +368,7 @@ def run_installed(directory, cli, package):
                 assert b"nomos" not in raw and b"pwd" in raw
                 if stream:
                     assert b"message_stop" in raw
-            assert len(requests) == 16
+            assert len(requests) == 20
             captures = [json.loads(line) for line in journal.read_text().splitlines()]
             assert [c["key"]["provider_call_id"] for c in captures] == [
                 "toolu_2",

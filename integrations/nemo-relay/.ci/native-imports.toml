@@ -33,6 +33,7 @@ writs = ["langchain_result", "nomos_client", "records", "repository", "settings"
 # Only these modules may import a particular external package.
 [vendor_allowlist]
 cryptography = ["signing", "verify"]
+grpc = ["native_relay"]
 httpx = ["nomos_client"]
 mcp = ["native_codex", "nomos_client"]
 jsonschema = ["settings", "verify"]

@@ -9,6 +9,102 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 CORRECTION_PREFIX = "Nomos withheld the entire previous proposal before any tool ran."
 
 
+MAX_ERROR_BYTES = 8192
+# Only protocol vocabulary can enter diagnostics. Unknown words (including user data and tool arguments) are discarded.
+_ERROR_FIELDS = {
+    "messages",
+    "content",
+    "system",
+    "tools",
+    "tool_choice",
+    "input_schema",
+    "properties",
+    "items",
+    "required",
+    "additionalproperties",
+    "maxitems",
+    "minimum",
+    "maximum",
+    "pattern",
+    "strict",
+    "defer_loading",
+    "tool_reference",
+    "tool_result",
+    "tool_use",
+    "tool_use_id",
+    "cache_control",
+    "thinking",
+    "redacted_thinking",
+    "budget_tokens",
+    "max_tokens",
+    "output_config",
+    "type",
+    "name",
+    "betas",
+    "anthropic-beta",
+    "signature",
+    "temperature",
+    "effort",
+    "role",
+    "description",
+    "nomos",
+}
+_ERROR_TERMS = _ERROR_FIELDS | {
+    "structured outputs",
+    "not supported",
+    "not allowed",
+    "must be",
+    "invalid",
+    "invalid_request_error",
+    "cache breakpoint",
+    "cache control",
+    "tool search",
+    "consecutive",
+    "immediately follow",
+    "too many",
+    "not found",
+    "missing",
+    "must match",
+    "parallel tool",
+    "same",
+    "extended thinking",
+    "tool reference",
+    "unknown tool",
+    "all tools",
+    "context",
+    "schema",
+    "beta",
+}
+_PATH = re.compile(
+    r"(?<![\w-])(?:messages|tools|system|tool_choice|output_config)(?:[.\[]+[a-zA-Z0-9_-]+\]?)+", re.I
+)
+
+
+def error_metadata(raw):
+    """Classify a bounded provider error using only fixed-vocabulary codes and numeric protocol indices."""
+    if raw is None:
+        return {}
+    try:
+        error = json.loads(raw)["error"]
+        message = error.get("message", "") if isinstance(error, dict) else ""
+        if not isinstance(message, str):
+            return {}
+        message = message.lower()
+        paths = set()
+        for match in _PATH.finditer(message):
+            parts = re.findall(r"[a-z0-9_-]+", match.group())
+            safe = []
+            for part in parts[:12]:
+                if part not in _ERROR_FIELDS and not (part.isdecimal() and len(part) <= 4):
+                    break
+                safe.append(part)
+            if len(safe) > 1:
+                paths.add(".".join(safe))
+        return {"terms": sorted(term for term in _ERROR_TERMS if term in message), "paths": sorted(paths)[:8]}
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return {}
+
+
 def request_metadata(raw):
     try:
         body = json.loads(raw)

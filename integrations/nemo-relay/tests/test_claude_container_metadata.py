@@ -153,3 +153,19 @@ def test_malformed_stream_permanently_disables_diagnostics_and_discards_partial_
     assert not projection.enabled and not projection.pending and not projection.buffer
     projection.feed(b'data: {"type":"message_stop"}\n\n')
     assert projection.result() == {"metadata_complete": False}
+
+
+def test_provider_error_diagnostics_discard_unknown_words_values_and_paths():
+    raw = json.dumps(
+        {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "messages.13.content.0.tool_use: cache_control not supported. token-private, /private/file.md, tools.4.untrustedValue",
+            }
+        }
+    )
+    fields = MODULE["error_metadata"](raw)
+    assert "messages.13.content.0.tool_use" in fields["paths"]
+    assert "cache_control" in fields["terms"]
+    assert not any(v in json.dumps(fields) for v in ("token-private", "private/file", "untrusted"))
+    assert MODULE["error_metadata"](b"malformed") == {}

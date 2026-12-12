@@ -1600,3 +1600,30 @@ def test_observed_tools_cannot_select_another_profile_or_weaker_environment(fixt
     with pytest.raises(c.NativeError) as caught:
         NativeCore(settings, f["store"], f["council"], f["signer"], lambda: 1001, lambda: "other", ())
     assert caught.value.code == "invalid_native_configuration"
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+@pytest.mark.parametrize("change", ["expanded", "other", "extra", "type"])
+async def test_model_and_native_arguments_must_match_after_path_expansion(fixture, change):
+    f = fixture
+    core = f["core"]
+    original = {"arbitrary_key": [{"selected": "./notes.md"}, 2]}
+    core.capture(dataclasses.replace(f["capture"], business_arguments=original))
+    cwd = "/project with spaces/nested"
+    actual = {"arbitrary_key": [{"selected": cwd + "/notes.md"}, 2]}
+    if change == "other":
+        actual["arbitrary_key"][0]["selected"] = "/elsewhere/notes.md"
+    elif change == "extra":
+        actual["other"] = True
+    elif change == "type":
+        actual["arbitrary_key"][1] = "2"
+    invocation = dataclasses.replace(
+        f["invocation"], arguments=actual, context=dataclasses.replace(f["invocation"].context, cwd=cwd)
+    )
+    decision = await core.authorize(invocation)
+    assert decision.status == "denied" and decision.permit_id is None and f["council"].calls == []
+    assert decision.feedback["code"] == (
+        "native_path_expanded" if change == "expanded" else "native_binding_mismatch"
+    )
+    if change == "expanded":
+        assert cwd in decision.feedback["message"] and "new proposal" in decision.feedback["message"]

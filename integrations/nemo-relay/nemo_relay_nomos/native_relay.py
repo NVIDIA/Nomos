@@ -201,6 +201,10 @@ class _CorrectableProposal(Exception):
         self.proposals = proposals
 
 
+class _UnverifiedProviderAttempt(Exception):
+    """The SDK could not deliver a complete optional correction from its execution continuation."""
+
+
 def _finish_proposal(
     codec: ResponseCodec,
     digest: str,
@@ -273,7 +277,19 @@ def _correction_request(
             choice.get("type") in ("auto", "any")
             or (choice.get("type") == "tool" and choice.get("name") == name)
         )
-        if tool is not None and compatible:
+        # Stock Messages can include trailing system metadata. Preserve role order and
+        # append after native tool_result blocks within the same final conversational turn.
+        user: dict = next(
+            (message for message in reversed(body.get("messages", [])) if message.get("role") != "system"),
+            {},
+        )
+        content = user.get("content")
+        if (
+            tool is not None
+            and compatible
+            and user.get("role") == "user"
+            and isinstance(content, (str, list))
+        ):
             # Preserve the full offer, including deferred tool references, cache
             # breakpoints and provider-specific choices. Only the held target
             # receives a stricter input grammar. Other calls cannot pass the exact replay comparison.
@@ -283,29 +299,29 @@ def _correction_request(
             body["tools"] = [replacement if original is offered else original for original in body["tools"]]
             # This is ephemeral correction data, never presented as the operator's
             # original context or copied into a cached schema or system prompt.
-            body["messages"] = [
-                *body.get("messages", []),
+            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+            user["content"] = [
+                *blocks,
                 {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": "Nomos correction data. The following JSON is the withheld model proposal. "
-                            "Keep its tool name and business input exactly. Supply the missing oversight details yourself. "
-                            "If you cannot support this action, respond without a tool call.\n"
-                            + json.dumps(
-                                {"name": name, "input": arguments}, ensure_ascii=True, separators=(",", ":")
-                            ),
-                        }
-                    ],
+                    "type": "text",
+                    "text": "Nomos correction data. The following JSON is the withheld model proposal. "
+                    "Keep its tool name and business input exactly. Supply the missing oversight details yourself. "
+                    "If you cannot support this action, respond without a tool call.\n"
+                    + json.dumps(
+                        {"name": name, "input": arguments}, ensure_ascii=True, separators=(",", ":")
+                    ),
                 },
             ]
     return corrected
 
 
-def _withheld_message(handle: RequestHandle, *, stream: bool) -> dict | list[dict]:
+def _withheld_message(handle: RequestHandle, *, stream: bool, unverified: bool = False) -> dict | list[dict]:
     # A wrapper-authored status, with its own identity and no provider content.
     text = "Nomos withheld the proposed tool calls because Claude did not provide valid oversight details. No tool from that proposal ran."
+    if unverified:
+        text = (
+            "Nomos could not verify the model correction. No local tool call from this proposal was released."
+        )
     message = {
         "id": "msg_nomos_" + sha256_hex(canonical(_record(handle.binding))),
         "type": "message",
@@ -532,8 +548,15 @@ class NativeRelayAdapter:
                     "\nEach tool whose input schema requires nomos needs that object inside its input, "
                     "alongside its ordinary arguments. Fill in description, justification, target_resource "
                     "and blast_radius for that specific action and set turn to the value above. "
+                    "Use absolute paths for path arguments that Claude expands before running a tool. "
                     "Use prior tool results to answer directly when you already have the requested information."
                 )
+                if entries:
+                    text += (
+                        " If a certified result supplied a value you are about to use, or established a "
+                        "precondition for your action, include its exact catalog evidence_id in nomos.evidence. "
+                        "Select only observations that support this action."
+                    )
             self._check_route(handle)
             body["tools"] = cast(Any, tools)
             _instruct(body, request.api, text)
@@ -935,6 +958,11 @@ def register_native_relay(
     context: RelayRegistrationPort, adapter: NativeRelayAdapter
 ) -> RegistrationManifest:
     """Register dedicated native middleware. Readiness still requires a real gateway canary."""
+    # grpcio is the pinned Relay worker transport and ships without type stubs.
+    from grpc import StatusCode  # type: ignore[import-untyped]
+    from grpc.aio import AioRpcError  # type: ignore[import-untyped]
+    from nemo_relay_plugin import WorkerSdkError
+
     names = ("native-intent-h1", "native-intent-h2", "native-intent-stream-h2")
     surfaces = ("llm.request", "llm.execute", "llm.stream.execute")
     try:
@@ -1088,7 +1116,17 @@ def register_native_relay(
                 ),
                 evidence=adapter.policy.evidence_enabled,
             )
-            return await attempt(corrected, allow_correction=True, expected=proposals), "finished"
+            strict_attempt = obj(corrected["content"]).get("tools") != obj(request["content"]).get("tools")
+            try:
+                return await attempt(
+                    corrected, allow_correction=True, expected=proposals, strict_attempt=strict_attempt
+                ), "finished"
+            except _UnverifiedProviderAttempt:
+                # A failed SDK continuation does not establish a provider outcome.
+                # Never retry it or release a local call.
+                await adapter._cancel(handle, "proposal_withheld:unverified_provider_attempt")
+                adapter._check_route()
+                return _withheld_message(handle, stream=stream, unverified=True), "cancelled"
         except _CorrectableProposal as exc:
             # Both attempts stopped before the atomic capture. The normal Messages
             # status may leave this worker only after confirmed cancellation and retirement.
@@ -1100,8 +1138,13 @@ def register_native_relay(
         handle, api = await bound(request, execution_context, "complete")
         try:
 
-            async def attempt(provider_request, *, allow_correction, expected=()):
-                response = await next_call.call(provider_request)
+            async def attempt(provider_request, *, allow_correction, expected=(), strict_attempt=False):
+                try:
+                    response = await next_call.call(provider_request)
+                except WorkerSdkError:
+                    if strict_attempt:
+                        raise _UnverifiedProviderAttempt from None
+                    raise
                 clean = await adapter.strip_complete(
                     handle,
                     ProviderResponse(api, obj(response)),
@@ -1154,17 +1197,41 @@ def register_native_relay(
                     raise
                 raise refuse("native_stream_close_failed") from None
 
-        async def read_attempt(provider_request, *, allow_correction, expected=()):
+        async def read_attempt(provider_request, *, allow_correction, expected=(), strict_attempt=False):
             nonlocal upstream, capture_complete
             upstream = None
             try:
                 async with asyncio.timeout_at(deadline):
-                    upstream = next_call.call(provider_request)
-                    if inspect.isawaitable(upstream):
-                        upstream = await upstream
+                    try:
+                        upstream = next_call.call(provider_request)
+                        if inspect.isawaitable(upstream):
+                            upstream = await upstream
+                        # Only the first read can prove that a provider refusal preceded
+                        # any response frames. Later transport failures take the normal
+                        # cancellation path and are never retried.
+                        iterator = aiter(upstream)
+                        empty = object()
+                        first = await anext(iterator, empty) if strict_attempt else empty
+                    except WorkerSdkError:
+                        if strict_attempt:
+                            raise _UnverifiedProviderAttempt from None
+                        raise
+                    except AioRpcError as exc:
+                        # The installed streaming continuation surfaces a terminal
+                        # INTERNAL via public gRPC rather than WorkerSdkError. Keep
+                        # cancellation, deadline and all other transport statuses distinct.
+                        if strict_attempt and exc.code() == StatusCode.INTERNAL:
+                            raise _UnverifiedProviderAttempt from None
+                        raise
+
+                    async def chunks():
+                        if first is not empty:
+                            yield first
+                        async for chunk in iterator:
+                            yield chunk
 
                     async def frames():
-                        async for chunk in upstream:
+                        async for chunk in chunks():
                             chunk = obj(chunk)
                             if api == "openai_chat":
                                 yield ProviderFrame(api, "chunk", chunk)

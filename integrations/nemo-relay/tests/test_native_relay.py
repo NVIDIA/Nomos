@@ -2614,7 +2614,9 @@ def test_strict_correction_preserves_discovery_transcript_other_tools_and_provid
             }
         ],
     }
-    body = {"tools": [discovery, tool], "messages": [reference], "tool_choice": choice}
+    system = {"role": "system", "content": [{"type": "text", "text": "native trailing metadata"}]}
+    body = {"tools": [discovery, tool], "messages": [reference, system], "tool_choice": choice}
+    original = deepcopy(body)
     corrected = _correction_request(
         {"content": body},
         "nt_" + "a" * 32,
@@ -2623,7 +2625,11 @@ def test_strict_correction_preserves_discovery_transcript_other_tools_and_provid
         evidence=True,
     )["content"]
     assert corrected["tool_choice"] == choice
-    assert corrected["messages"][0] == reference
+    assert body == original
+    assert [message["role"] for message in corrected["messages"]] == ["user", "system"]
+    assert corrected["messages"][1] == system
+    assert corrected["messages"][0]["content"][0] == reference["content"][0]
+    assert ("private" in json.dumps(corrected["messages"][0]["content"][1:])) == strict
     assert corrected["tools"][0] == discovery
     assert corrected["tools"][1]["defer_loading"] is True
     assert (corrected["tools"][1].get("strict") is True) == strict
@@ -2656,3 +2662,90 @@ async def test_registered_observed_tool_free_turn_round_trips_with_catalog(strea
     assert model.calls == 1
     assert [p["schemas"] for m, p in broker.calls if m == "request.open"] == [[]]
     assert not any(m == "intent.capture_batch" for m, _ in broker.calls)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "failure", ["sdk", "program", "internal", "deadline", "cancelled", "cancel_unconfirmed"]
+)
+async def test_unverified_strict_correction_never_retries_or_releases(stream, failure):
+    from grpc import StatusCode
+    from grpc.aio import AioRpcError, Metadata
+    from nemo_relay_plugin import WorkerSdkError
+
+    class Gateway(Proposals):
+        def call(self, request):
+            if not self.requests:
+                return super().call(request)
+            self.requests.append(deepcopy(request))
+            if failure in ("sdk", "cancel_unconfirmed"):
+                error = WorkerSdkError("provider unavailable")
+            elif failure == "program":
+                error = ValueError("invalid program")
+            else:
+                statuses = {
+                    "internal": StatusCode.INTERNAL,
+                    "deadline": StatusCode.DEADLINE_EXCEEDED,
+                    "cancelled": StatusCode.CANCELLED,
+                }
+                error = AioRpcError(statuses[failure], Metadata(), Metadata())
+
+            if self.stream:
+
+                async def refused_frames():
+                    raise error
+                    yield  # An async generator that errors before its first frame.
+
+                return refused_frames()
+
+            async def refused():
+                raise error
+
+            return refused()
+
+    context, broker, execution, request = await registered(
+        CLAUDE_PROFILE, observed=True, strict_recovery=True
+    )
+    model = Gateway(stream, [{"command": "pwd"}])
+    if failure == "cancel_unconfirmed":
+        call = broker.call
+
+        async def unacknowledged(method, payload):
+            if method == "request.cancel":
+                return {"cancelled": False}
+            return await call(method, payload)
+
+        broker.call = unacknowledged
+    if failure == "sdk" or (failure == "internal" and stream):
+        out = await invoke(context, execution, request, model)
+        assert "could not verify the model correction" in json.dumps(out)
+    else:
+        with pytest.raises(NativeError):
+            await invoke(context, execution, request, model)
+    assert len(model.requests) == 2
+    assert model.requests[1]["content"]["tools"][0]["strict"] is True
+    assert all(m != "intent.capture_batch" for m, _ in broker.calls)
+
+
+async def test_partial_strict_stream_is_never_replayed_on_late_schema_error():
+    from nemo_relay_plugin import WorkerSdkError
+
+    class Partial(Proposals):
+        def call(self, request):
+            if not self.requests:
+                return super().call(request)
+            self.requests.append(deepcopy(request))
+
+            async def events():
+                yield {"type": "message_start", "message": {"id": "partial", "content": []}}
+                raise WorkerSdkError('HTTP 400: {"type":"error","error":{"type":"invalid_request_error"}}')
+
+            return events()
+
+    context, broker, execution, request = await registered(
+        CLAUDE_PROFILE, observed=True, strict_recovery=True
+    )
+    model = Partial(True, [{"command": "pwd"}])
+    with pytest.raises(NativeError):
+        await invoke(context, execution, request, model)
+    assert len(model.requests) == 2 and all(m != "intent.capture_batch" for m, _ in broker.calls)

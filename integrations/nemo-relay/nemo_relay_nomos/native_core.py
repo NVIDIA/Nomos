@@ -3,7 +3,7 @@
 
 """Private native authorization authority. This service never executes a tool.
 
-Runtime state is persisted only in the injected broker-owned in-memory store.
+Runtime state is persisted in the injected broker-owned store.
 All native identity joins are exact, and no lock crosses a Council await.
 """
 
@@ -34,6 +34,29 @@ from .wire import canonical, sha256_hex
 def _error(code: str, execution: Literal["not_executed", "unknown"] = "not_executed") -> c.NativeError:
     return c.NativeError(
         code, execution, "Native governance refused this operation; inspect the decision code"
+    )
+
+
+def _only_path_expansions(original: Any, actual: Any, cwd: str) -> bool:
+    """Classify a mismatch for model feedback only. This comparison never permits execution."""
+    if type(original) is not type(actual):
+        return False
+    if isinstance(original, dict):
+        return original.keys() == actual.keys() and all(
+            _only_path_expansions(value, actual[key], cwd) for key, value in original.items()
+        )
+    if isinstance(original, list):
+        return len(original) == len(actual) and all(
+            _only_path_expansions(left, right, cwd) for left, right in zip(original, actual, strict=True)
+        )
+    if original == actual:
+        return True
+    return (
+        isinstance(original, str)
+        and bool(original)
+        and not original.startswith("/")
+        and c.valid_working_directory(actual)
+        and actual == cwd.rstrip("/") + "/" + original.removeprefix("./")
     )
 
 
@@ -698,10 +721,20 @@ class NativeCore:
         if (
             invocation.tool_name != template.native_name
             or type(invocation.arguments) is not dict
-            or canonical_tool_arguments(invocation.arguments)
-            != canonical_tool_arguments(capture["business_arguments"])
             or canonical(_data(invocation.context)) != canonical(_data(expected_context))
         ):
+            raise _error("native_binding_mismatch")
+        if canonical_tool_arguments(invocation.arguments) != canonical_tool_arguments(
+            capture["business_arguments"]
+        ):
+            if (
+                self._s.observed_tool_inventory
+                and row["value"]["claim"] is None
+                and _only_path_expansions(
+                    capture["business_arguments"], invocation.arguments, invocation.context.cwd
+                )
+            ):
+                raise _error("native_path_expanded")
             raise _error("native_binding_mismatch")
         # A request may have been cancelled after the claim. Its cancellation cannot
         # establish a prior execution outcome or authorize the same action again.
@@ -929,6 +962,13 @@ class NativeCore:
             return c.GateDecision("authorized", {}, permit, writ_digest, "cooperative")
         except c.NativeError as exc:
             denied = self._deny(exc.code, execution=exc.execution_status)
+            if exc.code == "native_path_expanded":
+                denied.feedback["message"] = (
+                    "Claude Code expanded a relative argument before execution. Submit a new proposal "
+                    "using the full absolute path for that argument. The working directory for this call was "
+                    + invocation.context.cwd
+                    + "."
+                )
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             denied = self._deny("invalid_native_invocation")
         if reservation_key is not None:

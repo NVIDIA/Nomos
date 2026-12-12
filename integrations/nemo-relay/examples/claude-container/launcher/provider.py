@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from bridge import LOCAL_RELAY_MARKER
-from provider_metadata import ResponseMetadata, request_metadata
+from provider_metadata import MAX_ERROR_BYTES, ResponseMetadata, error_metadata, request_metadata
 
 from nemo_relay_nomos.llm_request import intent_problems
 from nemo_relay_nomos.native_claude_recovery import strict_recovery_tool
@@ -70,6 +70,9 @@ def provider(options, *, governed=False, strict_offer=None):
                     metadata,
                     path == "/v1/messages" and res.status == 200 and not res.getheader("content-encoding"),
                 )
+                error_body = (
+                    bytearray() if res.status >= 400 and not res.getheader("content-encoding") else None
+                )
                 self.send_response(res.status)
                 for k, v in res.getheaders():
                     if k.lower() in ("content-type", "content-encoding", "request-id", "retry-after"):
@@ -80,7 +83,14 @@ def provider(options, *, governed=False, strict_offer=None):
                     self.wfile.write(block)
                     self.wfile.flush()
                     projection.feed(block)
+                    if error_body is not None:
+                        if len(error_body) + len(block) <= MAX_ERROR_BYTES:
+                            error_body.extend(block)
+                        else:
+                            error_body = None
                 summary.update(projection.result())
+                if error_body is not None:
+                    summary["provider_error"] = error_metadata(error_body)
                 with Path("/audit/provider-schema.jsonl").open("a") as record:
                     record.write(json.dumps(summary) + "\n")
 
