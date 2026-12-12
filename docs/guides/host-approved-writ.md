@@ -1,0 +1,602 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Signed authorization after host-verified human approval
+
+An application can keep its existing human-approval interface and still require an
+execution grant signed by the Nomos Council service before a tool runs. After the
+application validates a saved approval, the Nomos Relay worker asks the Nomos Council
+service to recheck current policy and issue that grant. The worker verifies the returned
+grant before allowing the application to execute the tool.
+
+**The Council service owns the database transaction and Writ signing. The Relay worker
+calls Council's API; it does not connect to Council's PostgreSQL database.**
+
+## Who does what, and what the terms mean
+
+| Name | Meaning in this guide |
+| --- | --- |
+| **Host application** | The application that authenticates the person, displays the approval UI, saves the approval and ultimately runs the tool. "Host" means this application, not necessarily a particular computer. |
+| **Nomos Relay worker** | The Nomos middleware plugin. It checks the application's approval assertion, calls Council and verifies the returned grant before calling the remaining middleware and the application's tool-execution callback. |
+| **Nomos Council service** | The API service that authenticates the worker's account, checks permissions and policy, records consumed approvals in PostgreSQL, and signs Writs. This host-approved path does not repeat full Council-member voting. |
+| **OPA** (Open Policy Agent) | The policy engine Council consults for configured rules, including hard denials and requirements for human approval. |
+| **Writ** | A Council-signed execution grant for an exact operation, recipient, runtime context when supplied, and validity window. A Writ is permission to execute, not proof that execution happened. |
+| **Approval assertion / attestation** | The worker's short-lived statement that the host application verified human approval for the exact operation. Council accepts it only from an authenticated account with delegated authority. |
+| **Runtime context** | Host-reported execution facts, such as the initial working directory and mappings between logical and execution-side workspace paths. These facts do not prove filesystem confinement. |
+| **Approval claim** | A permanent database row recording that one approval has been consumed. It prevents issuing another Writ from the same approval. |
+| **Deployment administrator / operator** | The person or team configuring Council, account permissions and the database deployment. |
+
+To configure the feature, start with [account
+permissions](#permission-reuse-the-existing-account-system) and [approval-claim
+storage](#enable-durable-approval-claims). For database replication examples, see
+[Examples A–D](#postgresql-terms-and-configuration-examples).
+
+## Before and after
+
+**Policy-only inspection** checks current policy without issuing a signed execution
+grant. This feature adds a separate host-approved authorization path:
+
+| Policy inspection only | Host-approved authorization |
+| --- | --- |
+| `policy_only: true` checks current policy and never issues a Writ. | An explicit `host_approval` assertion requests an execution grant. It cannot be combined with `policy_only`. |
+| `policy_allowed` and `requires_human_approval` describe policy; neither grants permission to execute a tool. | Only `approved` with a matching, verified Writ can let the worker continue to the application's tool-execution callback. |
+| The application still needs a valid basis to execute. | The worker uses an account allowed to attest the application's approval checks; Council binds that basis, operation and runtime into its signed grant. |
+
+**Figure 1 — From a saved human approval to a verified execution grant.**
+
+```mermaid
+sequenceDiagram
+    participant Host as Host application
+    participant Worker as Relay worker
+    participant Council as Nomos Council service
+    Host->>Host: Validate saved human approval and exact final operation
+    Host->>Worker: Tool call + private execution_context
+    Worker->>Worker: Validate host assertion, call binding and configured source
+    Worker->>Council: Authenticate + attest approval for exact operation/runtime
+    Council->>Council: Check attestation permission and current policy
+    Council->>Council: Consume approval ID in shared durable storage
+    Council->>Council: Audit the approval and mint attempt
+    Council->>Council: Sign, persist and audit the mint result
+    Council-->>Worker: Signed Writ with host-approval authorization basis
+    Worker->>Worker: Verify signature, basis, operation, runtime, expiry and replay
+    Worker->>Host: Continue through remaining middleware
+    Host->>Host: Revalidate approval and execution conditions before effect
+```
+
+The tool-execution callback runs only if every applicable check permits it. The Council
+service relies on the trusted application's approval assertion; it does not
+independently observe the human approval or the host filesystem.
+
+## Request: assert approval for the exact structured operation
+
+The Nomos Relay worker validates the host's `execution_context.data.host_approval`
+locally, then calls the existing `council_authorize` API with a **separate top-level**
+`host_approval`. It constructs that short-lived assertion; the model does not. The raw
+Relay envelope and full saved approval record are not forwarded.
+
+The following example shows selected fields in the **worker-to-Council API request**. It
+uses illustrative placeholders for the argument hash and times:
+
+```json
+{
+  "api_version": "v2",
+  "agent_id": "example-worker",
+  "council_id": "operations",
+  "tool_call": {
+    "schema_version": 1,
+    "tool_name": "shell.run",
+    "subject": "example-user",
+    "arguments": {
+      "command": "rm note.txt",
+      "cwd": "/Users/example/project"
+    },
+    "runtime_context": {
+      "version": 1,
+      "source": "example.application",
+      "runtime": {
+        "working_directory": "/Users/example/project",
+        "workspace_mappings": []
+      }
+    }
+  },
+  "host_approval": {
+    "version": 1,
+    "source": "example.application",
+    "approval_id": "approval-123",
+    "operation": {
+      "kind": "tool_call",
+      "schema_version": 1,
+      "tool_name": "shell.run",
+      "subject": "example-user",
+      "arguments_sha256": "<nomos-json-v1 digest of those exact arguments>",
+      "canonicalization": "nomos-json-v1"
+    },
+    "attested_at": "<current numeric Unix time>",
+    "expires_at": "<numeric Unix time at most 120 seconds later>"
+  }
+}
+```
+
+Supply the normal authentication credential and review fields as well. Placeholders
+illustrate the contract; real digests are 64 lowercase hex characters and times are
+finite numbers. When supplied, `tool_call.runtime_context` carries the full runtime
+facts separately from the approval assertion. Council admits those facts and includes
+them in the signed Writ; the worker compares the signed context with the context held
+for execution. The worker uses a 60-second assertion window. The Council service accepts
+at most 120 seconds, allowing up to five seconds of future clock skew. These are
+assertion times, not a claim about when the user clicked Approve. The host still owns
+the saved approval's actual expiry.
+
+The Council service rejects mismatched operations, untrusted runtime context, stale
+assertions, unauthenticated callers and accounts missing `host_approval:attest`. It
+reauthenticates after inspection and rechecks runtime-reporting authority when runtime
+context is present, so revoking either required attestation permission prevents approval
+consumption and Writ issuance on that request.
+
+## What Council returns, and what the worker verifies
+
+After all checks pass, the Council service returns a response like this (selected fields
+with illustrative IDs):
+
+```yaml
+status: approved
+decision_id: intent-456  # The host-approved authorization request.
+writ_id: writ-789       # The resulting execution grant.
+writ: "<serialized Council-signed Writ>"
+```
+
+Inside that signed Writ, `authorization_basis` records why this operation was
+authorized. If the request supplied accepted runtime facts, the full normalized
+`runtime_context` is a separate signed field:
+
+```yaml
+# Selected fields inside the signed Writ payload:
+threshold_used: host_human_approval
+runtime_context:  # Omitted when no runtime context was supplied.
+  version: 1
+  source: example.application
+  runtime:
+    working_directory: /Users/example/project
+    workspace_mappings: []
+authorization_basis:
+  kind: host_human_approval
+  authenticated_agent_id: example-worker
+  approval_id: approval-123
+  policy_check_id: intent-100  # Council-generated ID of this request's policy recheck.
+  policy_decision: requires_human_approval
+  # Also contains the assertion's source, exact operation and validity times.
+```
+
+`policy_check_id` identifies the **internal policy recheck the Council service
+performs during this same `council_authorize` request**, before issuing the Writ.
+Council generates that check's ID and includes it in the signed approval basis
+so the grant can be traced to its policy-check audit record. The application and
+Relay worker do not supply it or make an extra API call to obtain it. It is not
+the ID of the human's approval.
+
+The example uses different IDs for these different records:
+
+| Field | Example | What it identifies |
+| --- | --- | --- |
+| `approval_id` | `approval-123` | The host application's saved human approval, reported by the worker. |
+| `authorization_basis.policy_check_id` | `intent-100` | Council's internal policy-recheck record for this request. |
+| Response `decision_id` / claim row `intent_id` | `intent-456` | The host-approved authorization request that consumes the approval and can produce a Writ. |
+| `writ_id` | `writ-789` | The resulting signed execution grant. |
+
+Here, `policy_decision: requires_human_approval` records what OPA required.
+The accepted host approval satisfies that requirement; `status: approved` in the
+API response means Council issued the execution grant after all checks passed.
+
+The worker verifies the signature, authenticated account, approval basis, exact
+operation, expected runtime, recipient, Council, expiry and replay protection before
+proceeding. The approval basis and runtime facts are both covered by the Council
+signature. No Council-member votes or chairman assessment are invented. The grant lasts
+at most 30 seconds and cannot outlive the assertion.
+
+## Policy, consumption and signing
+
+A saved human approval does not bypass current policy. For this path, the **Council
+service asks OPA for an execution-authorization decision**. The public policy-inspection
+API still cannot issue a Writ:
+
+| Council request | OPA `request.type` | Can this flow issue a Writ? |
+| --- | --- | --- |
+| Standalone `policy_only: true` | `policy_only` | No. |
+| Authorization with an accepted `host_approval` | `authorize` | Yes, after all remaining checks pass. |
+
+Internally, the Council service reuses the inspection stages to avoid repeating full
+Council voting. That implementation detail does not change the OPA request type shown
+above.
+
+This distinction matters for custom policies that allow inspection but prohibit
+execution. For example, a deletion denied for `request.type: authorize` must not receive
+a Writ just because inspecting that deletion is permitted.
+
+OPA must be enabled and return a real usable verdict. A fail-open error, undefined
+result or disabled OPA cannot authorize this path. If decision-model screening is
+installed and configured, its hard-denial checks also apply; questions used only to
+request human approval are not asked again.
+
+An OPA `requires_human_approval` requirement can be satisfied by the accepted assertion.
+A hard deny still stops the operation. Existing deterministic Council hard denials,
+multi-party/quorum requirements, escalation requirements and additional policy
+conditions also cannot be waived by a single host approval.
+
+Before signing, the Council service must also commit an approval claim, as explained in
+[approval-claim storage](#enable-durable-approval-claims). Policy acceptance alone is
+not proof that a Writ was signed, stored or delivered.
+
+## Permission: reuse the existing account system
+
+Run the account command from a Nomos checkout in the operator environment, with
+`COUNCIL_DATABASE_URL` pointing to the same PostgreSQL account store that Council
+uses. Add `host_approval:attest` to the worker's registered account, retaining its
+existing operation permissions and Council memberships. This is the worker's
+service account, not the human user's sign-in account. If that worker also reports runtime
+context, it independently needs
+[`runtime_context:attest`](tool-runtime-context.md#grant-runtime-reporting-through-the-account-cli).
+For example, when the complete intended permission set is these three scopes:
+
+```sh
+python scripts/agent_accounts.py set-permissions example-worker \
+  --permission tool:write \
+  --permission host_approval:attest \
+  --permission runtime_context:attest
+```
+
+`set-permissions` replaces the set; retain every permission the account still needs.
+Council uses the existing account store and permissions for this delegation; there is no
+separate Council-side trusted-worker registry. Enable approval-claim storage separately
+below, and configure the [worker's trusted application source and
+tools](https://github.com/NVIDIA/Nomos/blob/feat/relay-host-approved-writ/integrations/nemo-relay/docs/host-human-approval.md).
+Existing tool permissions still apply. The runtime-reporting permission is unnecessary
+for calls without runtime context; neither attestation permission substitutes for the
+other. Account presets, including `admin`, omit both attestation permissions.
+Grant each permission explicitly to the accounts that need it. The preset
+change applies when provisioning or resetting a role, and existing account grants persist.
+
+The grant relies on the identity resolved from the authentication token, not a
+caller-supplied `agent_id` string or `source` label. Possession of a normal operation
+permission does not grant attestation authority.
+
+## Enable durable approval claims
+
+The same human approval must not produce two Writs, even when two Council instances receive it
+concurrently. The database therefore records **a claim**: a permanent row saying that
+this account/source/approval ID has been consumed. A unique key allows only one request
+to insert that row. The additional requirement is **durability**: the claim must survive
+recovery, including any supported failover, after the Council service has acknowledged
+it and issued a Writ. Refreshing assertion times, restarting a process or using another
+Council instance must not permit reuse. Use a new ID for a new approval; rotating an
+account's credential does not reset consumed approvals.
+
+Host-approved issuance is **disabled by default**. Enable it in the **Council YAML
+configuration** (not Relay's `plugins.toml`):
+
+```yaml
+storage:
+  mode: postgres
+  dsn: "${COUNCIL_DATABASE_URL}"  # PostgreSQL connection string / writer endpoint.
+  host_approval_claims: enabled
+```
+
+Enabling claims with `storage.mode: redis` is a startup configuration error:
+
+```text
+storage.host_approval_claims=enabled requires storage.mode=postgres; received redis
+```
+
+Redis also refuses claims at runtime, so it cannot issue a host-approved Writ through a
+configuration bypass. Ordinary Redis-backed authorization is unchanged. Redis support
+would require its own persistence and recovery implementation; atomic `SET NX` alone
+does not ensure that a claim survives failover.
+
+**Database migrations run automatically by default.** With PostgreSQL storage, Council
+initialization applies pending migrations, including
+[`0009_host_approval_claims.sql`](../../nomos/store/migrations/0009_host_approval_claims.sql),
+which adds the **`host_approval_claims` database table** used when
+`storage.host_approval_claims: enabled`. The configuration setting enables host-approved
+issuance; the migration creates the database schema that stores consumed approvals:
+
+| Column in `host_approval_claims` | Purpose |
+| --- | --- |
+| `approval_key` (`TEXT PRIMARY KEY`) | Unique key derived from the authenticated account, source and approval ID; prevents consuming that approval twice. |
+| `intent_id` (`TEXT NOT NULL`) | Council-generated ID of the host-approved authorization request that consumed this approval. Also returned as that response's `decision_id`; distinct from the human `approval_id` and the `writ_id`. |
+| `consumed_at` (`TIMESTAMPTZ NOT NULL DEFAULT now()`) | Records when the claim was inserted. |
+
+For example, the application supplies human approval ID `approval-123`. Council creates
+authorization request `intent-456` and claims the approval with a row like this (IDs and
+hash are illustrative):
+
+```yaml
+# One row in the host_approval_claims table:
+approval_key: "<hash of authenticated account + source + approval-123>"
+intent_id: intent-456
+consumed_at: "<database insertion timestamp>"
+```
+
+The unique `approval_key` prevents reuse. `intent_id` links the claim to the Council
+request that consumed it; it is not the ID of the earlier policy inspection. If issuance
+succeeds, the response identifies that request with `decision_id: intent-456` and
+identifies the resulting Writ separately with `writ_id`.
+
+Startup migrations create this table even while `storage.host_approval_claims` is
+`disabled`; creating the table does not enable issuance. The existing setting
+`storage.run_migrations_on_startup` defaults to `true`, so you normally do not need to
+run this SQL manually. The database account must have the required schema creation
+permissions. Applied migrations are recorded and skipped on later starts; database locks
+coordinate concurrent Council instances.
+
+If your deployment disables startup migrations, an operator must apply pending
+migrations before starting Council with host-approved issuance enabled:
+
+```bash
+# Uses the PostgreSQL connection string in COUNCIL_DATABASE_URL.
+python -m nomos.store.migrate --dry-run  # Preview pending migrations.
+python -m nomos.store.migrate            # Apply them.
+```
+
+Several Council instances may share the same PostgreSQL writer endpoint. Before changing
+stores, stop older Council instances from accepting new writes and preserve their
+consumed-approval history. An empty database or an old backup must not make a consumed
+approval usable again. This feature does not automatically migrate Redis claims or
+change running deployments.
+
+### Who guarantees what?
+
+| Component | Responsibility |
+| --- | --- |
+| **Nomos Council service / `PostgresStore`** | Insert the unique claim in an independent transaction; set `synchronous_commit = on`; wait for successful COMMIT before signing; withhold the Writ on an error, cancellation or uncertain commit. |
+| **Nomos Relay worker** | Call Council's API and verify its returned Writ before continuing. The worker does not run Council's SQL or connect to its PostgreSQL database. |
+| **PostgreSQL deployment** | Keep the claims table logged and storage durable (`fsync=on`, `full_page_writes=on`). Preserve acknowledged commits across recovery. If failover is supported, configure synchronous standbys and safe promotion. |
+| **Database HA operator or managed service** | Select a standby containing acknowledged claims, prevent the old primary accepting writes, route the writer endpoint to the new primary, and maintain synchronous replication after promotion. |
+
+**Figure 2 — The approval claim must commit before Writ signing.**
+
+```mermaid
+sequenceDiagram
+    participant N as Nomos Council service
+    participant P as PostgreSQL primary
+    participant S as Required synchronous standby
+    N->>P: BEGIN
+    N->>P: SET LOCAL synchronous_commit = on
+    N->>P: INSERT unique claim
+    N->>P: COMMIT
+    P->>P: Flush claim WAL to durable storage
+    P->>S: Replicate WAL (when synchronous replication is configured)
+    S-->>P: Confirm durable WAL flush
+    P-->>N: COMMIT succeeded (new claim)
+    N->>N: Continue audit, signing and Writ persistence
+```
+
+If a synchronous standby is not configured, PostgreSQL waits only for the primary's
+local flush. **`synchronous_commit = on` alone does not guarantee survival of
+failover.** The figure's standby acknowledgment applies only when synchronous
+replication is configured. The Council service does not configure or certify the
+database topology and does not implement a failover manager.
+
+### PostgreSQL terms and configuration examples
+
+| Term / setting | Meaning | Where it is set |
+| --- | --- | --- |
+| **WAL** (write-ahead log) | PostgreSQL's durable record of changes, used for crash recovery and replication. | Managed internally by PostgreSQL. |
+| **Primary / standby** | The primary accepts writes; a standby receives WAL and can be promoted to replace it. | PostgreSQL deployment and HA management. |
+| `synchronous_commit` | Controls what a transaction waits for before COMMIT succeeds. With `on`, wait for local WAL flush and, when configured, the required synchronous standbys' WAL flush. | The Council service's `PostgresStore` sets it for each claim transaction using `SET LOCAL`. |
+| `synchronous_standby_names` | Names eligible synchronous standbys and specifies how many must acknowledge. It does not create replicas or elect a primary. Names match standby replication connections' `application_name`. | Database administrator: `postgresql.conf`, managed-service equivalent, or HA manager configuration on servers that can become primary. |
+| **Failover / fencing** | Promote a suitable standby and prevent the old primary from continuing to accept writes. | External HA management / managed database service. |
+
+#### Example A — Record an approval as consumed before signing a Writ
+
+Suppose Council receives an authorization request using human approval `approval-123`.
+Before signing a Writ, the Council service must record that this approval has been
+consumed, so a concurrent or later request cannot use it for another Writ.
+**The Nomos Council service runs this SQL automatically**, through its PostgreSQL
+storage component (`PostgresStore`). Operators do not run it for individual
+approvals, and it is not an extra Council API parameter. The example key and
+intent ID are illustrative.
+
+```sql
+BEGIN;
+-- Require durable commit even if this connection normally uses async commits.
+SET LOCAL synchronous_commit = 'on';
+
+-- Only one request can insert the unique key for this approval.
+INSERT INTO host_approval_claims (approval_key, intent_id)
+VALUES ('example-approval-key', 'example-intent-id')
+ON CONFLICT (approval_key) DO NOTHING
+RETURNING approval_key;
+
+-- The Council service must wait for successful commit before proceeding to Writ signing.
+COMMIT;
+```
+
+| Database outcome | What the Council service does next |
+| --- | --- |
+| INSERT returns a row **and COMMIT succeeds**. | The request owns the new claim. Council may proceed with audit, signing and Writ persistence; those checks must also succeed before returning a Writ. |
+| INSERT returns no row. | The approval was already consumed. Stop without issuing another Writ. |
+| The transaction fails, is cancelled, or its COMMIT acknowledgment is lost. | Withhold the Writ. The claim may have committed despite a lost acknowledgment; do not automatically release it or retry issuance. |
+
+`SET LOCAL` changes only this transaction, so unrelated uses of the pooled connection
+retain their normal commit settings. The durability achieved by `on` depends on the
+PostgreSQL deployment: local primary storage alone, or local storage plus the required
+synchronous standbys configured in Example B or C.
+
+Examples B–D are **alternative PostgreSQL deployments**, not settings to apply together.
+The database administrator chooses and operates the deployment; the Relay worker always
+uses the Council API.
+
+#### Example B — Require both standbys before acknowledging a claim
+
+Start with primary A and standbys B and C, with streaming replication and authentication
+already configured. Give each standby a distinct replication `application_name`
+(`standby_b` and `standby_c`). PostgreSQL does not enforce that those names are unique.
+The database administrator can then set:
+
+```conf
+# postgresql.conf on A (or the managed-service / HA-manager equivalent):
+# Require durable acknowledgment from BOTH named standbys.
+synchronous_standby_names = 'ANY 2 (standby_b, standby_c)'
+```
+
+For a directly administered server, reload the configuration after the edit:
+
+```sql
+SELECT pg_reload_conf();
+SHOW synchronous_standby_names;
+SELECT application_name, state, sync_state, flush_lsn
+FROM pg_stat_replication;
+```
+
+These observations help verify the live configuration; they do not prove future
+promotion safety. With `ANY 2`, a successfully acknowledged claim is durable on both B
+and C. If either required standby is unavailable, the claim commit waits (or the request
+fails/times out); it does not silently fall back to local-only durability. After
+promoting B, the HA deployment must redirect C to B and configure B's required standby
+appropriately, for example `ANY 1 (standby_c)`. Keeping the old two-standby requirement
+would block new commits until two eligible standbys were available.
+
+#### Example C — Require one of two standbys before acknowledging a claim
+
+```conf
+# Alternative to Example B, configured on primary A:
+synchronous_standby_names = 'ANY 1 (standby_b, standby_c)'
+```
+
+Either standby may acknowledge each commit, so claims can continue when one standby is
+unavailable. If neither can acknowledge, the claim commit waits. After primary failure,
+however, the failover system must identify a candidate containing **all acknowledged
+claims**; it must not promote an arbitrary lagging replica. Choosing and testing that
+promotion policy belongs to the database deployment.
+
+#### Example D — Standalone PostgreSQL without failover
+
+```conf
+# Standalone server's postgresql.conf: durable local commits, no standby wait.
+fsync = on
+full_page_writes = on
+synchronous_standby_names = ''
+```
+
+The Council service still sets `synchronous_commit = on` for each approval claim.
+PostgreSQL waits for its local WAL flush, without a replica acknowledgment. Claims can
+survive a primary restart using the same durable data. This example does not provide
+protection against loss of that storage or promotion of another server lacking the
+claims.
+
+For every deployment, preserve consumed claims. Restoring older state, deleting claims,
+or losing all copies can invalidate replay protection. Do not prune claims when a Writ
+expires. A failover-capable deployment must preserve acknowledged claims through
+synchronous replication and safe promotion without silently switching to asynchronous
+commits.
+
+See PostgreSQL's authoritative references for
+[`synchronous_commit`](https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT),
+[`synchronous_standby_names`](https://www.postgresql.org/docs/18/runtime-config-replication.html#GUC-SYNCHRONOUS-STANDBY-NAMES),
+[synchronous
+replication](https://www.postgresql.org/docs/18/warm-standby.html#SYNCHRONOUS-REPLICATION),
+and [failover
+responsibilities](https://www.postgresql.org/docs/18/warm-standby-failover.html).
+
+Consumption is conservative. If signing, audit or delivery fails after a claim, the
+Council service does not automatically release it or issue a second grant. Reconcile the
+uncertain outcome and obtain a fresh approval when necessary. No automatic retry is
+added.
+
+To investigate, look up the response's `decision_id` as the host-approved review's
+`intent_id`. The review records the approval ID, while the linked
+`writ_issuance_recorded` entries show the allocated Writ ID, signing result, and
+whether the Writ and its intent link were acknowledged. Council withholds the Writ
+unless the start and completion entries and both storage writes are acknowledged
+while the grant is still valid. A start without a result leaves the outcome
+unknown. See [Writ issuance audit](writ-issuance-audit.md) for a query and examples.
+
+### Recover the audit reference after a lost response
+
+Suppose the first request consumed the approval and stored a signed Writ, but
+the caller never received the response. An authenticated retry with the same
+current approval can return the original decision ID for audit lookup:
+
+```json
+{
+  "status": "error",
+  "error_code": "host_approval_already_consumed",
+  "decision_id": "intent-123",
+  "writ": null,
+  "writ_id": ""
+}
+```
+
+Look up `intent-123` as the original review and issuance records' `intent_id`.
+The duplicate response does not report whether signing or storage succeeded.
+Check the audit events for that outcome. Council returns the reference only if
+the committed review matches the authenticated account, Council, approval and
+tool operation. If the original review is unavailable or the scope cannot be
+verified, `decision_id` is empty. The original claim remains consumed in either
+case, and the retry cannot mint or retrieve a Writ.
+
+## Why a separate host signature or JWT is not required here
+
+This is **delegated authorization**, not independent certification of a human approval.
+The operator explicitly authorizes an authenticated account to vouch for the
+application's approval checks. Council authenticates that account, requires the
+attestation permission and still applies current policy.
+
+The supported trust boundary requires:
+
+1. The application owns a trustworthy approval record, authenticates the person,
+   checks the person's authority and validates the record, validity/expiry and
+   exact operation before entering Relay. It repeats relevant checks immediately
+   before the tool-execution callback, including if middleware waited or changed
+   arguments.
+2. The application supplies approval and runtime context through the protected application
+   interface, not model arguments, model-generated text or arbitrary event data.
+   The Relay host-to-worker channel must prevent unauthorized callers from
+   manufacturing application execution context. A source string is not a credential.
+3. The account credential is available only to components trusted to attest
+   approval. Council authenticates an account, **not a worker binary**. Another
+   process holding the same credential has the same account authority.
+4. Worker-to-Council requests use an authenticated, confidential channel:
+   verified HTTPS for remote services, or an appropriately protected local
+   development boundary. A plaintext remote bearer token is not an acceptable
+   substitute for protected transport.
+5. The Relay worker verifies Council's signature and exact grant bindings
+   before allowing the application to execute the tool. Council signing records
+   its delegated authorization; it does not make the original host assertion
+   independently observed evidence.
+
+Within these assumptions, a second token signed by the same already-trusted component
+does not establish an additional independent approval authority. It adds key
+provisioning, rotation and verification without proving what the person saw or whether
+the filesystem facts are accurate. The existing account permission expresses the
+delegation, and the Council Writ is the signed execution authority.
+
+This is not a claim that signatures are never useful. A separate trusted approval
+service, untrusted intermediaries, independently verifiable approval provenance, or a
+requirement to resist misuse of the worker credential would need a stronger proof
+mechanism, such as an independent issuer's signature or stronger client authentication.
+This feature does not implement that trust model. It does not protect against an
+application/account that the operator deliberately trusted making a false assertion.
+
+Runtime reporting remains separate. The Relay worker checks its configured application
+source and tools. The Council service independently requires the authenticated account's
+`runtime_context:attest` permission and validates the runtime fields; it does not
+maintain a source/tool allowlist for that permission. A `source` string is a provenance
+label, not an identity credential. See the [runtime-context
+contract](tool-runtime-context.md). No new application runtime or approval signing key
+is introduced.
+
+## Compatibility and deployment
+
+Update Council and the worker together for this opt-in path. The worker requires
+`approved` **and** a valid signed Writ carrying the matching approval basis; inspection
+statuses, an old ordinary Writ or an older service that ignores the new field cannot
+dispatch the tool. The normal signature, recipient, Council, operation, runtime, expiry
+and replay checks remain in force.
+
+The new signed basis is optional for ordinary structured grants. Without it, the
+existing v2 payload shape/bytes remain unchanged; legacy command grants are unchanged.
+Older strict verifiers reject new host-approved grants, with no silent fallback.
+`policy_only: true` still never issues a Writ. The application remains responsible for
+final execution and approval checks.

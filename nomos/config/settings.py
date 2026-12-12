@@ -490,6 +490,14 @@ class StorageConfig(BaseModel):
         validate_default=True,
         description="Durable storage backend: redis or postgres",
     )
+    host_approval_claims: Literal["disabled", "enabled"] = Field(
+        default="disabled",
+        description=(
+            "Enable PostgreSQL approval claims before issuing host-approved Writs. "
+            "Claims use synchronous_commit=on; the database deployment must preserve "
+            "acknowledged commits across recovery and any failover."
+        ),
+    )
     dsn: str = Field(
         default="${COUNCIL_DATABASE_URL:-}",
         validate_default=True,
@@ -528,6 +536,11 @@ class StorageConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_postgres_requirements(self) -> "StorageConfig":
+        if self.host_approval_claims != "disabled" and self.mode != "postgres":
+            raise ValueError(
+                "storage.host_approval_claims=enabled requires storage.mode=postgres; "
+                f"received {self.mode}"
+            )
         if self.mode == "postgres" and not self.dsn:
             raise ValueError(
                 "storage.dsn (or COUNCIL_DATABASE_URL) is required when storage.mode=postgres"

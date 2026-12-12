@@ -37,7 +37,7 @@ async def store(request):
 
         dsn = postgres_dsn_for_tests()
         ensure_migrated_and_clean(dsn)
-        pg = PostgresStore(dsn, account_integrity_key=INTEGRITY_KEY)
+        pg = PostgresStore(dsn, account_integrity_key=INTEGRITY_KEY, host_approval_claims="enabled")
         await pg.connect()
         yield pg
         await pg.close()
@@ -223,3 +223,119 @@ class TestAccountAdminParity:
         await store.delete_token_index("hash-8")
         assert await store.find_agent_by_token_hash("hash-8") is None
         assert "agent-8" in await store.list_account_ids()
+
+
+@pytest.mark.parametrize("store", [BACKENDS[0]], indirect=True)
+@pytest.mark.asyncio
+async def test_host_approval_consumption_has_one_concurrent_winner(store):
+    import asyncio
+
+    results = await asyncio.gather(
+        *[store.claim_host_approval("opaque-approval-key", f"intent-{i}") for i in range(12)]
+    )
+    assert results.count(True) == 1
+    assert results.count(False) == 11
+    assert await store.claim_host_approval("opaque-approval-key", "fresh-assertion") is False
+    assert await store.get_host_approval_intent_id("opaque-approval-key") == (
+        f"intent-{results.index(True)}"
+    )
+    assert await store.get_host_approval_intent_id("unclaimed-approval") is None
+    assert await store.claim_host_approval("different-approval", "intent-other") is True
+
+
+@pytest.mark.parametrize("store", [BACKENDS[0]], indirect=True)
+@pytest.mark.asyncio
+async def test_host_approval_retry_recovers_original_audit_after_lost_response(
+    store, tmp_path, monkeypatch
+):
+    from nomos.level_1.ledger import LedgerEntryType
+    from tests.test_host_approved_writ import request, service
+
+    council = service(tmp_path, monkeypatch, store=store)
+    approval_request = request()
+    store_intent = store.store_intent
+
+    async def commit_link_then_lose_ack(intent_id, record):
+        await store_intent(intent_id, record)
+        raise TimeoutError("simulated lost intent-link acknowledgment")
+
+    monkeypatch.setattr(store, "store_intent", commit_link_then_lose_ack)
+    try:
+        await council.authorize(approval_request)  # The caller loses this response.
+        retry = await council.authorize(approval_request)
+        assert retry.error_code == "host_approval_already_consumed"
+        assert retry.writ is None
+        assert not retry.writ_id
+        attempts = [
+            entry.payload
+            for entry in council.council.ledger.query_by_intent(retry.decision_id)
+            if entry.entry_type == LedgerEntryType.WRIT_ISSUANCE_RECORDED
+        ]
+        assert [attempt["outcome"] for attempt in attempts] == ["started", "failed"]
+        assert attempts[-1]["writ_storage"] == "acknowledged"
+        assert attempts[-1]["intent_link"] == "uncertain"
+        assert await store.get_writ(attempts[-1]["writ_id"]) is not None
+        async with store.pool.connection() as conn:
+            claims = await conn.execute("SELECT intent_id FROM host_approval_claims")
+            assert await claims.fetchall() == [(retry.decision_id,)]
+            writs = await conn.execute("SELECT writ_id FROM writs")
+            assert await writs.fetchall() == [(attempts[-1]["writ_id"],)]
+    finally:
+        await council.aclose()
+
+
+@pytest.mark.parametrize("store", [BACKENDS[0]], indirect=True)
+@pytest.mark.asyncio
+async def test_host_approval_claim_is_visible_to_an_independent_store(store):
+    from nomos.store.postgres_store import PostgresStore
+
+    other = PostgresStore(postgres_dsn_for_tests(), host_approval_claims="enabled")
+    await other.connect()
+    try:
+        assert await store.claim_host_approval("independent-claim", "intent-first")
+        assert not await other.claim_host_approval("independent-claim", "intent-second")
+    finally:
+        await other.close()
+
+
+@pytest.mark.parametrize("store", [BACKENDS[0]], indirect=True)
+@pytest.mark.asyncio
+async def test_host_approval_claim_overrides_inherited_async_commit(store):
+    """A trigger checks the actual setting on a deliberately weakened connection."""
+    from nomos.store.postgres_store import PostgresStore
+
+    # The fixture supplies a clean database. A separate one-connection pool makes
+    # the weakened session and the claim session provably the same connection.
+    single = PostgresStore(
+        postgres_dsn_for_tests(),
+        pool_min_size=1,
+        pool_max_size=1,
+        host_approval_claims="enabled",
+    )
+    await single.connect()
+    try:
+        async with single.pool.connection() as conn:
+            await conn.execute("SET synchronous_commit = 'off'")
+            assert await (await conn.execute("SHOW synchronous_commit")).fetchone() == ("off",)
+            await conn.execute(
+                "CREATE OR REPLACE FUNCTION test_claim_sync_commit() RETURNS trigger "
+                "LANGUAGE plpgsql AS $$ BEGIN "
+                "IF current_setting('synchronous_commit') <> 'on' THEN "
+                "RAISE EXCEPTION 'claim did not force synchronous commit'; END IF; "
+                "RETURN NEW; END $$"
+            )
+            await conn.execute(
+                "CREATE TRIGGER test_claim_sync_commit BEFORE INSERT ON host_approval_claims "
+                "FOR EACH ROW EXECUTE FUNCTION test_claim_sync_commit()"
+            )
+        try:
+            assert await single.claim_host_approval("async-default-claim", "intent-first")
+            async with single.pool.connection() as conn:
+                # SET LOCAL must not change unrelated transactions in this pool.
+                assert await (await conn.execute("SHOW synchronous_commit")).fetchone() == ("off",)
+        finally:
+            async with single.pool.connection() as conn:
+                await conn.execute("DROP TRIGGER test_claim_sync_commit ON host_approval_claims")
+                await conn.execute("DROP FUNCTION test_claim_sync_commit()")
+    finally:
+        await single.close()

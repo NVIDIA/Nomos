@@ -30,6 +30,9 @@ class RecordingOPAClient:
             raise self.error
         return self.decision
 
+    async def aclose(self) -> None:
+        """Match the service's shutdown interface without opening a connection."""
+
 
 def make_opa_service(tmp_path, *, fail_closed: bool = True) -> CouncilService:
     """Build an isolated no-model service for authorization boundary tests."""

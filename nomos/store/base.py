@@ -27,6 +27,10 @@ from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 
+class HostApprovalDurabilityError(RuntimeError):
+    """Approval consumption cannot satisfy the supported durability contract."""
+
+
 @dataclass(frozen=True)
 class AccountAuthSnapshot:
     """Owned account data from one backend read; no shared mutable state."""
@@ -126,6 +130,18 @@ class DurableStore(Protocol):
     async def get_trusted_executor(self, key_fingerprint: str) -> dict[str, str] | None: ...
 
     async def list_trusted_executors(self) -> list[dict[str, str]]: ...
+
+    async def claim_host_approval(self, approval_key: str, intent_id: str) -> bool:
+        """Consume approval only after the configured durability barrier completes.
+
+        Unsupported deployments raise HostApprovalDurabilityError. An ambiguous
+        commit must propagate without reporting success or automatically retrying.
+        """
+        ...
+
+    async def get_host_approval_intent_id(self, approval_key: str) -> str | None:
+        """Find the original intent for a consumed approval key."""
+        ...
 
     # ── writs / outcomes / intents ────────────────────────────────────
     async def store_writ(self, writ_id: str, writ_data: dict[str, Any]) -> None: ...

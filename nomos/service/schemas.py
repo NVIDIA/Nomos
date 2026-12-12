@@ -18,6 +18,7 @@ from pydantic import (
 )
 
 from nomos.level_0.types import ToolCallRequest
+from nomos.level_0.types.host_approval import HostApprovalAttestation
 from nomos.level_0.types.intent import (
     INTENT_BLAST_RADIUS_MAX_LENGTH,
     INTENT_CONTEXT_MAX_LENGTH,
@@ -342,6 +343,10 @@ class AuthorizeInput(DuplicateSafeJsonModel):
             "Council to petition. Optional on v1 compatibility tools; required on v2 tools."
         ),
     )
+    host_approval: HostApprovalAttestation | None = Field(
+        default=None,
+        description="Permission-gated assertion requesting a host-approved execution Writ",
+    )
     policy_only: bool = Field(
         default=False,
         strict=True,
@@ -429,6 +434,10 @@ class AuthorizeInput(DuplicateSafeJsonModel):
     @model_validator(mode="after")
     def validate_operation_shape(self) -> AuthorizeInput:
         """Require exactly one of the shell and structured operation shapes."""
+        if self.host_approval is not None and (self.policy_only or self.tool_call is None):
+            raise ValueError(
+                "host approval requires a structured authorization, not policy inspection"
+            )
         if self.tool_call is None:
             if not self.command or not self.working_directory:
                 raise ValueError("shell authorization requires command and working_directory")
