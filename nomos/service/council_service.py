@@ -2371,7 +2371,7 @@ class CouncilService:
         decision: str,
         workflow: Any | None,
         opa_decision: Any | None,
-        guardrails_decision: GuardrailsScreenDecision | None,
+        guardrails_decision: GuardrailsScreenDecision | None = None,
         votes: list[MemberVote] | None,
         chairman: ChairmanInfo | None,
         code_review: Any | None,
