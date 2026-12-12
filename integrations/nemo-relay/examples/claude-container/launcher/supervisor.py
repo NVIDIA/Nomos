@@ -8,8 +8,8 @@ import json
 import os
 import signal
 import socket
-import sqlite3
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -25,10 +25,11 @@ from native_session import (
     RELAY,
     Session,
     digest,
+    durable_store,
     file_digest,
     write,
 )
-from provider import canary, provider
+from provider import canary, provider, strict_recovery_probe
 
 from nemo_relay_nomos import native_contracts as c
 from nemo_relay_nomos.native_broker import _CredentialCouncil, serve_broker
@@ -146,11 +147,15 @@ async def probes(port, model, governed=False):
     return result
 
 
-def snapshot(session):
-    path = AUDIT / "native.sqlite.next"
-    with contextlib.closing(sqlite3.connect(path)) as db:
-        session.store.db.backup(db)
-    path.replace(AUDIT / "native.sqlite")
+def require_admission(previous, expires_at, stop, proc, broker):
+    if (
+        stop.is_set()
+        or time.time() >= expires_at
+        or proc.returncode is not None
+        or broker.done()
+        or any(file_digest(p) != v for p, v in previous.items())
+    ):
+        raise RuntimeError("admission evidence or service changed")
 
 
 async def main():
@@ -196,7 +201,8 @@ async def main():
         cfg.write_text('insecure_http_model_hosts = ["127.0.0.1"]\n')
         bare = CTRL / "bare.toml"
         bare.write_text("")
-        with provider(options) as upstream:
+        strict_offer = threading.Event()
+        with provider(options, strict_offer=strict_offer) as upstream:
             async with gateway(
                 [RELAY, "--config", str(cfg), "--plugin-config-path", str(bare)],
                 upstream,
@@ -204,7 +210,10 @@ async def main():
             ) as (port, _):
                 binding = await probes(port, options["model"])
                 write(AUDIT / "prebinding.json", binding)
-        with provider(options, governed=True) as upstream:
+                support = await asyncio.to_thread(strict_recovery_probe, port, options["model"], strict_offer)
+                write(AUDIT / "strict-recovery.json", support)
+                options["claude_strict_recovery"] = support["compatible"]
+        with provider(options, governed=True) as upstream, contextlib.ExitStack() as resources:
             gate = FirstOffer(upstream)
             with gate.listen() as ingress:
                 async with await unix_to_tcp(str(CASE / "relay.sock"), "127.0.0.1", ingress):
@@ -222,7 +231,17 @@ async def main():
                         },
                     )
                     try:
-                        offer = await gate.first()
+                        offer = await gate.first(stop, options["expires_at"])
+                        if offer is None:
+                            return
+                        store = resources.enter_context(
+                            contextlib.closing(
+                                durable_store(
+                                    (identity["agent"], identity["council"], "native-operator"),
+                                    AUDIT / "native.sqlite",
+                                )
+                            )
+                        )
                         session = Session(
                             options,
                             AuditCouncil(transport),
@@ -231,6 +250,7 @@ async def main():
                             trace,
                             digest(acceptance),
                             offer,
+                            store,
                         )
                         ended = asyncio.Event()
                         broker = asyncio.create_task(
@@ -281,25 +301,18 @@ async def main():
                                         )
                                     check["capture_id"] = match["capture_id"]
                                 write(AUDIT / "gateway-canaries.json", checks)
+                                require_admission(previous, options["expires_at"], stop, proc, broker)
                                 session.ready(digest(checks))
                                 gate.release(port)
                                 while not stop.is_set():
-                                    if (
-                                        proc.returncode is not None
-                                        or broker.done()
-                                        or any(file_digest(p) != v for p, v in previous.items())
-                                    ):
-                                        raise RuntimeError("admission evidence or service changed")
+                                    require_admission(previous, options["expires_at"], stop, proc, broker)
                                     session.ready(digest(checks))
-                                    snapshot(session)
                                     with contextlib.suppress(TimeoutError):
                                         await asyncio.wait_for(stop.wait(), 2)
                         finally:
                             (CASE / "native-readiness.json").unlink(missing_ok=True)
                             ended.set()
                             await broker
-                            snapshot(session)
-                            session.store.close()
                     finally:
                         gate.ready.set()
 

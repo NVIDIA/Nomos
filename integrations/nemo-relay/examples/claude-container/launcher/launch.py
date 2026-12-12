@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -101,6 +102,65 @@ def inspect_client(name, image, expected):
     }
 
 
+def workspace_mount(value):
+    guest = Path(value)
+    if guest == Path("/case/work"):
+        return guest
+    # These paths contain entry points, system libraries, credential/control sockets or container devices.
+    reserved = (
+        "/case",
+        "/kit",
+        "/opt",
+        "/scratch",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/etc",
+        "/dev",
+        "/sys",
+        "/proc",
+    )
+    if (
+        guest.anchor != "/"
+        or guest == Path("/")
+        or ".." in guest.parts
+        or "," in value
+        or any(ord(ch) < 32 for ch in value)
+        or any(guest.is_relative_to(path) for path in reserved)
+    ):
+        raise ValueError("select an absolute workspace mount outside runtime and control directories")
+    return guest
+
+
+@contextlib.contextmanager
+def launch_scratch(parent):
+    if parent.resolve(strict=True) != parent or parent.stat().st_uid != os.getuid():
+        raise ValueError("launch scratch parent must be an owned directory")
+    path = Path(tempfile.mkdtemp(prefix="claude-", dir=parent))
+    identity = path.stat(follow_symlinks=False)
+    active = set()
+    try:
+        yield path, active
+    finally:
+        if active:
+            print(
+                "Retained private launch scratch because container cleanup was not confirmed.",
+                file=sys.stderr,
+            )
+        else:
+            current = path.stat(follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino) or not stat.S_ISDIR(
+                current.st_mode
+            ):
+                raise RuntimeError("launch scratch identity changed")
+            # rmtree is fd-based on the supported Linux hosts and does not follow nested symlinks.
+            if not shutil.rmtree.avoids_symlink_attacks:
+                raise RuntimeError("secure directory cleanup unavailable")
+            shutil.rmtree(path)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--case", required=True)
@@ -117,15 +177,7 @@ def main():
     modes.add_argument("--print", dest="print_prompt")
     modes.add_argument("--interactive-prompt")
     args = ap.parse_args()
-    guest = Path(args.workdir)
-    control = Path("/case")
-    if (
-        not guest.is_absolute()
-        or ".." in guest.parts
-        or guest == Path("/")
-        or (guest.is_relative_to(control) and guest != control / "work")
-    ):
-        ap.error("select an absolute container path distinct from the control mount")
+    guest = workspace_mount(args.workdir)
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", args.case):
         ap.error("invalid case name")
     if args.print_prompt is None and not args.inspect and not sys.stdin.isatty():
@@ -144,7 +196,11 @@ def main():
     expected_root = {"device": work_stat.st_dev, "inode": work_stat.st_ino, "owner_uid": os.getuid()}
     audit = case / "audit"
     audit.mkdir(mode=0o700)
-    scratch = Path(tempfile.mkdtemp(prefix="claude-", dir=root / "tmp"))
+    with launch_scratch(root / "tmp") as (scratch, active):
+        return run_session(args, guest, root, image, work, expected_root, audit, scratch, active)
+
+
+def run_session(args, guest, root, image, work, expected_root, audit, scratch, active):
     cli = scratch / "client"
     ctrl = scratch / "control"
     inputs = scratch / "inputs"
@@ -212,10 +268,17 @@ def main():
     with contextlib.ExitStack() as close:
 
         def cleanup(name):
-            subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            result = subprocess.run(
+                ["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+            )
+            if result.returncode == 0 or b"No such container:" in result.stderr:
+                active.discard(name)
+            else:
+                print(f"Could not confirm removal of {name}.", file=sys.stderr)
 
-        run(*client, image, "/kit/runtime/bridge.py", "client", stdout=subprocess.DEVNULL)
+        active.add(cname)
         close.callback(cleanup, cname)
+        run(*client, image, "/kit/runtime/bridge.py", "client", stdout=subprocess.DEVNULL)
         trace = inspect_client(cname, image, mounts)
         probe = "import os,json; s=os.stat(__import__('sys').argv[1],follow_symlinks=False); print(json.dumps(dict(device=s.st_dev,inode=s.st_ino,owner_uid=s.st_uid)))"
         trace["workspace_root"] = json.loads(
@@ -351,6 +414,8 @@ def main():
             (inputs / key).touch(mode=0o600, exist_ok=False)
             supervisor += mount(src, "/inputs/" + key)
         with (audit / "supervisor.log").open("wb") as log:
+            active.add(sname)
+            close.callback(cleanup, sname)
             sv = subprocess.Popen([*supervisor, image, "/kit/runtime/supervisor.py"], stdout=log, stderr=log)
 
             def stop_supervisor():
@@ -359,7 +424,6 @@ def main():
                 )
                 if sv.poll() is None:
                     sv.wait(timeout=12)
-                cleanup(sname)
 
             close.callback(stop_supervisor)
             until = time.monotonic() + 600

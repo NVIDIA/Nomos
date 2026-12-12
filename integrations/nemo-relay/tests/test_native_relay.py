@@ -2280,7 +2280,7 @@ class ExecutionCodec:
         }
 
 
-async def registered(profile, *, followup=False, observed=False):
+async def registered(profile, *, followup=False, observed=False, strict_recovery=False, tool_free=False):
     context = RealisticRegistration()
     broker = CatalogBroker()
     relay = NativeRelayAdapter(
@@ -2290,6 +2290,7 @@ async def registered(profile, *, followup=False, observed=False):
         RelayPolicy(("Bash",), (), ("Bash",), True, (API,), observed_tool_inventory=observed),
         lambda: 0.0,
         profile=profile,
+        claude_strict_recovery_model="test" if strict_recovery else None,
     )
     register_native_relay(context, relay)
     request = {
@@ -2307,6 +2308,8 @@ async def registered(profile, *, followup=False, observed=False):
             ],
         },
     }
+    if tool_free:
+        del request["content"]["tools"]
     if followup:
         request["content"]["messages"].append(
             {
@@ -2543,3 +2546,113 @@ async def test_only_confirmed_precommit_reconciliation_refusal_preserves_the_cla
         with pytest.raises(NativeError):
             await relay.augment(request, previous_tool_errors=errors)
         assert not broker.calls
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "case", ["exact", "changed", "unknown_citation", "unsupported_provider", "changed_model"]
+)
+async def test_observed_claude_strict_repair_only_releases_exact_local_business_arguments(stream, case):
+    strict = case != "unsupported_provider"
+    context, broker, execution, request = await registered(
+        CLAUDE_PROFILE, observed=True, strict_recovery=strict
+    )
+    if case == "changed_model":
+        request["content"]["model"] = "different"
+    command = "printf 'private-marker-42'"
+    first = {"command": command}
+    second = {
+        "command": command if case != "changed" else "different",
+        "nomos": {**intent(), "evidence": ["ev_" + "9" * 32] if case == "unknown_citation" else [IDS[0]]},
+    }
+    model = Proposals(stream, [first, second])
+    out = await invoke(context, execution, request, model)
+    assert len(model.requests) == 2
+    retry = model.requests[1]["content"]
+    assert command not in json.dumps(retry["tools"]) and command not in json.dumps(retry["system"])
+    only = retry["tools"][0]
+    if strict and case != "changed_model":
+        assert only["name"] == "Bash" and only["strict"] is True
+        assert set(only["input_schema"]["required"]) == {"command", "nomos"}
+        assert command in json.dumps(retry["messages"][-1])
+    else:
+        assert only.get("strict") is not True
+    captures = [p["captures"] for m, p in broker.calls if m == "intent.capture_batch"]
+    if case in ("changed", "unknown_citation"):
+        assert not captures and "Nomos withheld" in json.dumps(out)
+        assert any(m == "request.cancel" for m, _ in broker.calls)
+    else:
+        assert captures[0][0]["business_arguments"] == first
+        assert captures[0][0]["key"]["provider_response_id"] == "msg_2"
+
+
+@pytest.mark.parametrize(
+    "choice, strict",
+    [
+        ({"type": "auto", "disable_parallel_tool_use": True}, True),
+        ({"type": "tool", "name": "Selected"}, True),
+        ({"type": "tool", "name": "Discovery"}, False),
+        ({"type": "future_provider_choice", "options": ["Discovery"]}, False),
+    ],
+)
+def test_strict_correction_preserves_discovery_transcript_other_tools_and_provider_choice(choice, strict):
+    from nemo_relay_nomos.native_relay import _correction_request
+
+    tool = {
+        "name": "Selected",
+        "input_schema": {"type": "object", "properties": {"label": {"type": "string"}}},
+        "defer_loading": True,
+    }
+    discovery = {"name": "Discovery", "input_schema": {"type": "object", "properties": {}}}
+    reference = {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "prev",
+                "content": [{"type": "tool_reference", "tool_name": "Selected"}],
+            }
+        ],
+    }
+    body = {"tools": [discovery, tool], "messages": [reference], "tool_choice": choice}
+    corrected = _correction_request(
+        {"content": body},
+        "nt_" + "a" * 32,
+        proposals=(("Selected", b'{"label":"private"}'),),
+        strict_recovery=True,
+        evidence=True,
+    )["content"]
+    assert corrected["tool_choice"] == choice
+    assert corrected["messages"][0] == reference
+    assert corrected["tools"][0] == discovery
+    assert corrected["tools"][1]["defer_loading"] is True
+    assert (corrected["tools"][1].get("strict") is True) == strict
+    assert "private" not in json.dumps(corrected["tools"])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_registered_observed_tool_free_turn_round_trips_with_catalog(stream):
+    context, broker, execution, request = await registered(CLAUDE_PROFILE, observed=True, tool_free=True)
+    frames = [
+        ProviderFrame(API, "message_start", {"message": {"id": "m1"}}),
+        ProviderFrame(
+            API, "content_block_start", {"index": 0, "content_block": {"type": "text", "text": "done"}}
+        ),
+        ProviderFrame(API, "content_block_stop", {"index": 0}),
+        ProviderFrame(API, "message_delta", {"delta": {"stop_reason": "end_turn"}}),
+        ProviderFrame(API, "message_stop", {}),
+    ]
+    response = {
+        "type": "message",
+        "id": "m1",
+        "content": [{"type": "text", "text": "done"}],
+        "stop_reason": "end_turn",
+    }
+    model = NextModel(response, frames if stream else None)
+    key = "native-intent-stream-h2" if stream else "native-intent-h2"
+    result = context.hooks[key][0]("test", request, execution, model)
+    actual = [frame async for frame in result] if stream else await result
+    assert "done" in json.dumps(actual)
+    assert model.calls == 1
+    assert [p["schemas"] for m, p in broker.calls if m == "request.open"] == [[]]
+    assert not any(m == "intent.capture_batch" for m, _ in broker.calls)

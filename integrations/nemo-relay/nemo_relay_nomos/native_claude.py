@@ -1319,6 +1319,12 @@ def claude_main(argv: Sequence[str] | None = None) -> int:
         ):
             raise _invalid()
         for name, content in config.files.items():
+            if name == manifest_path and "observed_tool_inventory" not in manifest["launch_spec"]["binding"]:
+                # Older prepared manifests were serialized before this optional
+                # field existed. Compare all bytes against that original shape.
+                expected_manifest = json.loads(content)
+                del expected_manifest["launch_spec"]["binding"]["observed_tool_inventory"]
+                content = _json(expected_manifest)
             if read_file(name, scratch=scratch) != content.encode():
                 raise _invalid()
 

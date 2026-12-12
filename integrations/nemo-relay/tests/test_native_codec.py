@@ -514,8 +514,13 @@ def test_messages_non_executing_stops_never_release_tools(reason):
     with pytest.raises(NativeError):
         codec(api).complete(body)
 
-    c = codec(api)
-    c.frame(ProviderFrame(api, "message_start", {"message": {"id": "message"}}))
-    c.frame(ProviderFrame(api, "message_delta", {"delta": {"stop_reason": reason}}))
-    with pytest.raises(NativeError):
-        c.frame(ProviderFrame(api, "content_block_start", {"index": 0, "content_block": body["content"][0]}))
+    tool = next(block for block in body["content"] if block["type"] == "tool_use")
+    start = ProviderFrame(api, "message_start", {"message": {"id": "message"}})
+    proposed = ProviderFrame(api, "content_block_start", {"index": 0, "content_block": tool})
+    stop = ProviderFrame(api, "message_delta", {"delta": {"stop_reason": reason}})
+    for first, second in ((stop, proposed), (proposed, stop)):
+        c = codec(api)
+        c.frame(start)
+        c.frame(first)
+        with pytest.raises(NativeError):
+            c.frame(second)

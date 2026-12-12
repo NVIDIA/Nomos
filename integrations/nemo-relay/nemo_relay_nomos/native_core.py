@@ -1028,12 +1028,20 @@ class NativeCore:
                 raise _error("invalid_native_observation", "unknown")
             by_id[call["tool_use_id"]] = call
         state = session["value"]
-        if session["state"] != "CLAIMED" or not state["busy"]:
+        if session["state"] not in ("CLAIMED", "OUTCOME_UNKNOWN") or not state["busy"]:
             return []
         row = self._get("call", state["busy"])
         value = row["value"]
+        if session["state"] == "OUTCOME_UNKNOWN":
+            # A late native batch may follow cancellation of the provider request.
+            # Previously observed interruption/background outcomes need independent reconciliation.
+            if source != "claude.PostToolBatch" or value["observation"] is not None:
+                return []
+            request_key = _hash(value["capture"]["key"]["request"])
+            if self._get("request", request_key)["state"] != "CANCELLED":
+                return []
         claim = value["claim"]
-        if row["state"] != "CLAIMED" or value["observation"] is not None or not claim:
+        if row["state"] != session["state"] or value["observation"] is not None or not claim:
             raise _error("observation_binding_mismatch", "unknown")
         match = by_id.get(claim["native"]["native_call_id"])
         if match is None:
@@ -1388,6 +1396,18 @@ class NativeCore:
                 "stage": stage,
                 "reason": original,
                 "code": diagnostic,
+                "request_id": held["key"],
+            }
+        elif stage == "proposal_withheld" and detail in (
+            "invalid_native_intent",
+            "intent_missing",
+            "intent_turn_mismatch",
+            "proposal_changed",
+        ):
+            value["cancellation"] = {
+                "stage": stage,
+                "reason": "invalid_native_intent",
+                "code": detail,
                 "request_id": held["key"],
             }
         scope = self._key(request.binding.session)

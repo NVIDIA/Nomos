@@ -10,6 +10,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -41,10 +42,20 @@ class FixtureWorker(WorkerPlugin):
         self.binding = RequestBinding(
             SessionBinding("fixture", "epoch", "subject", "session", "agent"), "req", "attempt", "route"
         )
-        policy = RelayPolicy(("Bash",), (), ("Bash",), True, ("anthropic_messages",))
+        policy = RelayPolicy(
+            ("Bash",), (), ("Bash",), True, ("anthropic_messages",), observed_tool_inventory=True
+        )
         register_native_relay(
             ctx,
-            NativeRelayAdapter(self, self, NativeLimits(), policy, time.monotonic, profile=CLAUDE_PROFILE),
+            NativeRelayAdapter(
+                self,
+                self,
+                NativeLimits(),
+                policy,
+                time.monotonic,
+                profile=CLAUDE_PROFILE,
+                claude_strict_recovery_model="fixture-strict",
+            ),
         )
 
     async def resolve(self, scope):
@@ -139,16 +150,17 @@ def run_installed(directory, cli, package):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
             attempt = len(requests)
-            turn = body["tools"][0]["input_schema"]["properties"]["nomos"]["properties"]["turn"]["const"]
+            turn = re.search(r"nt_[0-9a-f]{32}", json.dumps(body["system"])).group(0)
             corrected = "no persistent change" in json.dumps(body["system"])
             intent = {
                 "turn": turn,
                 "description": "Print current directory",
                 "justification": "Requested check",
                 "target_resource": "Working directory",
-                "blast_radius": "Read only" if corrected and attempt <= 4 else "",
+                "blast_radius": "Read only" if corrected and (attempt <= 4 or attempt >= 9) else "",
+                "evidence": [],
             }
-            args = {"command": "pwd", "nomos": intent}
+            args = {"command": "whoami" if corrected and attempt >= 13 else "pwd", "nomos": intent}
             call = {"type": "tool_use", "id": f"toolu_{attempt}", "name": "Bash", "input": args}
             message = {
                 "type": "message",
@@ -223,9 +235,11 @@ def run_installed(directory, cli, package):
                         break
                 except OSError:
                     time.sleep(0.1)
-            for stream in (False, True, False, True):
+            for response_index, stream in enumerate((False, True) * 4):
+                strict = response_index >= 4
+                withheld = response_index in (2, 3, 6, 7)
                 req = {
-                    "model": "fixture",
+                    "model": "fixture-strict" if strict else "fixture",
                     "max_tokens": 256,
                     "stream": stream,
                     "messages": [{"role": "user", "content": "Propose pwd without executing it."}],
@@ -259,24 +273,53 @@ def run_installed(directory, cli, package):
                 finally:
                     conn.close()
                 first, second = deepcopy(requests[-2:])
-                old = first["system"]
+                old = first.pop("system")
                 new = second.pop("system")
-                del first["system"]
-                assert first == second and "no persistent change" not in json.dumps(old)
-                assert "no persistent change" in json.dumps(new)
-                if len(requests) > 4:
+                assert "no persistent change" not in json.dumps(old) and "no persistent change" in json.dumps(
+                    new
+                )
+                if strict:
+                    (original_tool,) = first.pop("tools")
+                    (corrected_tool,) = second.pop("tools")
+                    assert original_tool.get("strict") is not True and corrected_tool["strict"] is True
+                    assert corrected_tool["name"] == original_tool["name"] == "Bash"
+                    shape = corrected_tool["input_schema"]
+                    assert shape["additionalProperties"] is False and set(shape["required"]) == {
+                        "command",
+                        "nomos",
+                    }
+                    assert set(shape["properties"]["nomos"]["required"]) == {
+                        "turn",
+                        "description",
+                        "justification",
+                        "target_resource",
+                        "blast_radius",
+                        "evidence",
+                    }
+                    assert "pwd" not in json.dumps(corrected_tool) and "pwd" not in json.dumps(new)
+                    assert second["messages"][:-1] == first["messages"] and "pwd" in json.dumps(
+                        second["messages"][-1]
+                    )
+                    del first["messages"], second["messages"]
+                assert first == second
+                if withheld:
                     assert b"Nomos withheld" in raw and b"tool_use" not in raw and b"pwd" not in raw
                     if stream:
                         assert b"message_stop" in raw
                     continue
-                eid = 4 if stream else 2
+                eid = len(requests)
                 assert f"toolu_{eid}".encode() in raw and f"toolu_{eid - 1}".encode() not in raw
                 assert b"nomos" not in raw and b"pwd" in raw
                 if stream:
                     assert b"message_stop" in raw
-            assert len(requests) == 8
+            assert len(requests) == 16
             captures = [json.loads(line) for line in journal.read_text().splitlines()]
-            assert [c["key"]["provider_call_id"] for c in captures] == ["toolu_2", "toolu_4"]
+            assert [c["key"]["provider_call_id"] for c in captures] == [
+                "toolu_2",
+                "toolu_4",
+                "toolu_10",
+                "toolu_12",
+            ]
             assert all(
                 c["business_arguments"] == {"command": "pwd"} and c["intent"]["blast_radius"] == "Read only"
                 for c in captures

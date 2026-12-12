@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -70,8 +71,29 @@ def ref(path):
     return {"file": str(path)}
 
 
+def durable_store(owner, path):
+    """Move the empty shared schema into an exclusively owned file before the broker can issue receipts."""
+    path.touch(mode=0o600, exist_ok=False)
+    store = EvidenceStore(owner, c.StoreLimits(certified_local_results=True))
+    try:
+        db = sqlite3.connect(path)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA synchronous=FULL")
+            store.db.backup(db)
+            store.close()
+            store.db = db
+        except BaseException:
+            db.close()
+            raise
+    except BaseException:
+        store.close()
+        raise
+    return store
+
+
 class Session:
-    def __init__(self, options, council, signer, identity, trace, acceptance, offer):
+    def __init__(self, options, council, signer, identity, trace, acceptance, offer, store):
         self.options = options
         self.identity = identity
         self.route = "route-" + uuid.uuid4().hex
@@ -158,7 +180,7 @@ class Session:
             policy_version=policy_version,
             acceptance_evidence_sha256=identity["registration_hash"],
         )
-        limits = c.StoreLimits(certified_local_results=True)
+        limits = store.limits
         native = c.NativeSettings(
             agent,
             council_id,
@@ -175,7 +197,7 @@ class Session:
             "local-cooperative",
             observed_tool_inventory=True,
         )
-        self.store = EvidenceStore((agent, council_id, "native-operator"), limits)
+        self.store = store
         self.core = NativeCore(native, self.store, council, signer, time.time, lambda: str(uuid.uuid4()), ())
         spec = c.ActivationSpec(PROFILE, agent, agent, council_id, self.route, self.config_hash, True)
         self.activation = self.core.open_activation(spec, claude_capabilities(runtime, config, isolation))
@@ -273,6 +295,11 @@ class Session:
                 "config_sha256": self.config_hash,
                 "tool_bindings": self.tools,
                 "relay_policy": policy,
+                **(
+                    {"claude_strict_recovery": True, "claude_strict_recovery_model": self.options["model"]}
+                    if self.options["claude_strict_recovery"]
+                    else {}
+                ),
                 "observed_tool_inventory": True,
                 "broker_client_file": ref(CTRL / "relay-client.json"),
                 "registration_file": ref(CTRL / "registration.json"),

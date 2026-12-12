@@ -287,7 +287,7 @@ def schema_inventory(
                 name, deepcopy({**tool, "name": name} if qualified else tool), name in policy.guarded_tools
             )
         )
-    if not any(schema.guarded for schema in result):
+    if not policy.observed_tool_inventory and not any(schema.guarded for schema in result):
         raise refuse("native_binding_unavailable")
     return tuple(result)
 
@@ -328,6 +328,7 @@ class ResponseCodec:
         self.response_tools = response_tools
         self.response_id = ""
         self.calls: dict[Any, _Call] = {}
+        self.business_proposals: list[tuple[str, bytes]] = []
         self.completed = False
         self.chat_choices: set[int] = set()
         self.chat_finished: set[int] = set()
@@ -677,9 +678,11 @@ class ResponseCodec:
             elif "nomos" in args:
                 raise refuse("unexpected_native_intent")
             try:
-                canonical_tool_arguments(args)
+                business = canonical_tool_arguments(args)
             except ValueError as exc:
                 raise refuse("invalid_tool_arguments") from exc
+            if self.policy.observed_tool_inventory:
+                self.business_proposals.append((call.name, business))
             cleaned = json_bytes(args).decode("utf-8")
             for i, (parent, key) in enumerate(call.fragments):
                 parent[key] = cleaned if i == 0 else ""

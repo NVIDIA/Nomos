@@ -12,6 +12,8 @@ CORRECTION_PREFIX = "Nomos withheld the entire previous proposal before any tool
 def request_metadata(raw):
     try:
         body = json.loads(raw)
+        if not isinstance(body, dict) or not isinstance(body.get("tools", []), list):
+            raise ValueError("unrecognized provider request")
         system = body.get("system", "")
         blocks = (
             [system]
@@ -20,6 +22,8 @@ def request_metadata(raw):
         )
         tools = []
         for tool in body.get("tools", []):
+            if not isinstance(tool, dict):
+                continue
             name = tool.get("name")
             if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,256}", name):
                 continue
@@ -29,8 +33,11 @@ def request_metadata(raw):
                 {
                     "name": name,
                     "deferred": tool.get("defer_loading") is True,
-                    "private_schema": "nomos" in schema.get("properties", {}),
-                    "private_required": "nomos" in schema.get("required", []),
+                    "strict": tool.get("strict") is True,
+                    "private_schema": isinstance(schema.get("properties"), dict)
+                    and "nomos" in schema["properties"],
+                    "private_required": isinstance(schema.get("required"), list)
+                    and "nomos" in schema["required"],
                 }
             )
         return {

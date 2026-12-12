@@ -999,12 +999,19 @@ def test_main_configuration_prepares_files_without_readiness(operator_case, caps
     assert capsys.readouterr().out == ""
 
 
-def test_main_launch_uses_actual_pinned_argv_with_explicit_environment(operator_case, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_main_launch_uses_actual_pinned_argv_with_explicit_environment(operator_case, monkeypatch, legacy):
     from types import SimpleNamespace
 
     import nemo_relay_nomos.native_claude as module
 
     case = operator_case
+    if legacy:
+        from pathlib import Path
+
+        manifest = json.loads(Path(case["manifest"]).read_text())
+        del manifest["launch_spec"]["binding"]["observed_tool_inventory"]
+        case["write"](case["manifest"], json.dumps(manifest, sort_keys=True, separators=(",", ":")))
     seen = []
     monkeypatch.setenv("NOMOS_SIGNING_KEY", "do-not-inherit")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "do-not-inherit")

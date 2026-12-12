@@ -44,6 +44,8 @@ Review the image, supervisor and isolation record at `$RUN_DIR/cases/inspect/aud
 
 Each case name identifies one fresh session. Its workspace is `$RUN_DIR/cases/session-01/work` on the host. To choose the workspace path inside the container, supply `--workdir '/your/project'`. Claude can change directories within an active session. For unattended testing, pass a natural-language request with `--print`. To use another enrolled account, pass its environment file with `--agent-env`.
 
+The supervisor also tests a synthetic tool with the provider’s strict schema option. It enables strict proposal recovery only when the provider receives that option and returns a complete, valid test proposal. The synthetic tool has no executor.
+
 The launcher validates the live Council key, installs native hooks before starting Claude and holds the first inference request until Relay registration and full/stream transport checks succeed. When the model proposes a supported call, the worker captures its arguments and correlation IDs and removes model-only oversight metadata. The pre-tool hook asks the broker for a Council writ. Claude then applies its own permission policy. The broker records terminal success or failure events and signs eligible observations. Inspect local decisions and the native journal in the case's owner-only `audit/` directory. These artifacts can contain prompts and tool results.
 
 Use `/exit` in Claude to shut down the session's containers. A session expires at the earlier of its acceptance deadline and one hour after launch. Start a fresh case to continue. A failed session keeps its audit files. Read `audit/supervisor.log` for the failing stage.

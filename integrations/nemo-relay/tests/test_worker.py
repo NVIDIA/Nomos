@@ -1824,6 +1824,8 @@ async def test_tool_free_claude_attempts_require_the_live_turn_and_exact_invento
 def test_observed_inventory_worker_requires_matching_trusted_claude_policy(operator_files, change):
     _, record, config, settings, _ = operator_files
     record["observed_tool_inventory"] = True
+    record["claude_strict_recovery"] = True
+    record["claude_strict_recovery_model"] = "test"
     policy = record["relay_policy"]
     policy.update(
         observed_tool_inventory=True,
@@ -1844,7 +1846,11 @@ def test_observed_inventory_worker_requires_matching_trusted_claude_policy(opera
         policy["control_tools"] = [policy["guarded_tools"].pop()]
     if change in (None, "old_nested"):
         adapter = worker._NativeWorkerFactory().create(settings())
-        assert adapter.policy.observed_tool_inventory and adapter.policy.control_tools == ()
+        assert (
+            adapter.claude_strict_recovery_model == "test"
+            and adapter.policy.observed_tool_inventory
+            and adapter.policy.control_tools == ()
+        )
     else:
         with pytest.raises(NativeError):
             worker._NativeWorkerFactory().create(settings())

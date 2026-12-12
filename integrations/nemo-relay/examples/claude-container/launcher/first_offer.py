@@ -7,6 +7,7 @@ import contextlib
 import http.client
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -28,10 +29,15 @@ class FirstOffer:
             self.port = port
             self.ready.set()
 
-    async def first(self):
-        while not self.offered.is_set():
+    async def first(self, stop, expires_at):
+        while True:
+            if stop.is_set():
+                return None
+            if time.time() >= expires_at:
+                raise RuntimeError("native commissioning expired while waiting for the first request")
+            if self.offered.is_set():
+                return self.tools
             await asyncio.sleep(0.05)
-        return self.tools
 
     @contextlib.contextmanager
     def listen(self):

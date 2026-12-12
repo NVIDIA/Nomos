@@ -51,7 +51,7 @@ def test_metadata_preserves_only_proposal_shape_across_fragment_boundaries():
     result = projection.result()
     assert request["repair_attempt"] is True
     assert request["offer"] == [
-        {"name": "Read", "deferred": False, "private_schema": True, "private_required": True}
+        {"name": "Read", "deferred": False, "strict": False, "private_schema": True, "private_required": True}
     ]
     assert result == {
         "metadata_complete": True,
@@ -82,3 +82,74 @@ def test_unoffered_names_and_arguments_stay_private_for_complete_messages():
         "call_count": 1,
         "calls": [{"name": None, "private_field": False}],
     }
+
+
+def test_strict_commissioning_requires_upstream_strict_receipt_and_exact_current_intent(monkeypatch):
+    import re
+    from threading import Event
+
+    root = Path(__file__).resolve().parents[1] / "examples/claude-container/launcher"
+    monkeypatch.syspath_prepend(str(root))
+    module = run_path(str(root / "provider.py"))
+    observed = Event()
+    settings = {"http_status": 200, "token_match": True}
+    seen = {}
+
+    class Transport:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, method, path, body, headers):
+            seen.update(json.loads(body))
+
+        def getresponse(self):
+            self.status = settings["http_status"]
+            return self
+
+        def read(self, limit):
+            turn = re.search(r"nt_[a-f0-9]{32}", seen["messages"][0]["content"])[0]
+            intent = {
+                key: "local check"
+                for key in ("description", "justification", "target_resource", "blast_radius")
+            }
+            intent.update(turn=turn if settings["token_match"] else "nt_" + "f" * 32, evidence=[])
+            return json.dumps(
+                {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "name": seen["tools"][0]["name"],
+                            "input": {"label": "ready", "nomos": intent},
+                        }
+                    ]
+                }
+            ).encode()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(module["http"].client, "HTTPConnection", Transport)
+    probe = module["strict_recovery_probe"]
+    assert probe(1, "local", observed)["compatible"] is False
+    observed.set()
+    assert probe(1, "local", observed) == {"http_status": 200, "strict_at_provider": True, "compatible": True}
+    assert seen["tools"][0]["strict"] is True
+    settings["token_match"] = False
+    assert probe(1, "local", observed)["compatible"] is False
+    settings["http_status"] = 400
+    assert probe(1, "local", observed)["compatible"] is False
+
+
+def test_malformed_stream_permanently_disables_diagnostics_and_discards_partial_data():
+    projection = MODULE["ResponseMetadata"]({"offer": [{"name": "Read"}], "stream": True}, True)
+    projection.feed(
+        b'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"Read"}}\n\n'
+    )
+    projection.feed(
+        b'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}\n\n'
+    )
+    assert projection.pending
+    projection.feed(b'data: {"type":"content_block_start"}\n\n')
+    assert not projection.enabled and not projection.pending and not projection.buffer
+    projection.feed(b'data: {"type":"message_stop"}\n\n')
+    assert projection.result() == {"metadata_complete": False}

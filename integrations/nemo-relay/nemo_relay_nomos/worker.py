@@ -863,7 +863,12 @@ class _NativeWorkerFactory:
                 "binding_evidence_file",
             ),
             "native-relay-activation",
-            optional=("excluded_offers_sha256", "observed_tool_inventory"),
+            optional=(
+                "excluded_offers_sha256",
+                "observed_tool_inventory",
+                "claude_strict_recovery",
+                "claude_strict_recovery_model",
+            ),
         )
         if record["binding_mode"] != "h1-token-v1":
             _join_fail("native_binding_unavailable")
@@ -871,6 +876,16 @@ class _NativeWorkerFactory:
         route = _join_text(record["route_id"])
         _worker_digest(record["config_sha256"])
         observed = record.get("observed_tool_inventory", False)
+        strict_recovery = record.get("claude_strict_recovery", False)
+        strict_model = record.get("claude_strict_recovery_model")
+        if (
+            type(strict_recovery) is not bool
+            or (strict_recovery and observed is not True)
+            or ("claude_strict_recovery_model" in record) != strict_recovery
+        ):
+            _join_fail("invalid_native_configuration")
+        if strict_recovery:
+            strict_model = _join_text(strict_model)
         policy_record = record["relay_policy"]
         if isinstance(policy_record, dict) and "observed_tool_inventory" in policy_record:
             policy_record = dict(policy_record)
@@ -1015,7 +1030,13 @@ class _NativeWorkerFactory:
             random_id=lambda: str(uuid4()),
         )
         adapter = NativeRelayAdapter(
-            broker, resolver, limits, policy, time.monotonic, profile=activation.profile
+            broker,
+            resolver,
+            limits,
+            policy,
+            time.monotonic,
+            profile=activation.profile,
+            claude_strict_recovery_model=strict_model,
         )
         # Deny-only durable restart fence: never reconstruct authority from a prior worker.
         fence = registration.parent / (

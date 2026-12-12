@@ -387,6 +387,11 @@ async def test_changed_capture_and_alias_ambiguity_are_sticky(fixture):
         ("stream_refused:invalid_native_intent:private-data", None),
         ("stream_refused:private-data:invalid_native_intent", None),
         ("private-data:response_size_exceeded", None),
+        (
+            "proposal_withheld:intent_missing",
+            {"stage": "proposal_withheld", "reason": "invalid_native_intent", "code": "intent_missing"},
+        ),
+        ("proposal_withheld:private-data", None),
     ],
 )
 def test_cancellation_preserves_only_safe_response_diagnostics(fixture, reason, expected):
@@ -1402,7 +1407,10 @@ async def test_observed_claude_request_binds_the_revised_definition_to_the_certi
         assert receipt.citable and receipt.evidence_status == "plugin_certified"
 
 
-async def test_completed_claude_batch_releases_only_its_exact_pending_claim_without_certifying_execution():
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_completed_claude_batch_releases_only_its_exact_pending_claim_without_certifying_execution(
+    cancelled,
+):
     from contextlib import contextmanager
 
     from nemo_relay_nomos.tool_call import canonical_tool_arguments
@@ -1428,7 +1436,12 @@ async def test_completed_claude_batch_releases_only_its_exact_pending_claim_with
                 batch({**row, **change})
         with pytest.raises(c.NativeError):
             batch(row, row)
-        assert core._session(session)["state"] == "CLAIMED"
+        if cancelled:
+            core.cancel_request(f["request"], "transport closed")
+            batch({**row, "tool_use_id": "unrelated"})
+            assert core._session(session)["state"] == "OUTCOME_UNKNOWN"
+        else:
+            assert core._session(session)["state"] == "CLAIMED"
         batch(row)
         batch(row)
         state = core._get("call", core._key(claim.call))
@@ -1442,7 +1455,8 @@ async def test_completed_claude_batch_releases_only_its_exact_pending_claim_with
         with pytest.raises(c.NativeError):
             core.claim(decision.permit_id, f["invocation"])
         assert not core.store.native_scan("evidence", core._key(session), now=core.clock())
-        core.cancel_request(f["request"], "late transport cancellation")
+        if not cancelled:
+            core.cancel_request(f["request"], "late transport cancellation")
         assert core._get("call", core._key(claim.call))["state"] == "BATCH_COMPLETED_UNKNOWN"
 
 
