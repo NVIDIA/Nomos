@@ -163,13 +163,13 @@ class Intent(BaseModel):
     # Exact business arguments are needed only while the Council reviews this
     # request. The durable Intent and signed writ carry the derived operation.
     _tool_review_material: ToolCallRequest | None = PrivateAttr(default=None)
+    # Server-generated authorization descriptions are not requester prose.
+    _description_generated: bool = PrivateAttr(default=False)
     # Council sets this after validating a report from an authenticated account
     # with runtime_context:attest. The field keeps host paths out of ordinary
     # Intent metadata. A structured Writ binds the report as a condition that
     # the worker checks before dispatch.
     _trusted_runtime_context: ToolRuntimeContext | None = PrivateAttr(default=None)
-    # Shell authorization records fallback provenance for Council prompt rendering.
-    _shell_description_generated: bool = PrivateAttr(default=False)
     # Recorded only after the OPA stage returns. Retain diagnostics with this
     # request for response/audit consistency, including cancellation cleanup;
     # never serialize them as agent-supplied Intent or signed authority fields.

@@ -13,6 +13,9 @@
 {{- fail "strict deploymentProfile requires assurance.enabled=false because Assurance API and reader listeners are plaintext" }}
 {{- end }}
 {{- if .Values.mtls.enabled }}
+{{- if and .Values.council.guardrails.enabled (not (hasPrefix "https://" (lower (trim (default "" .Values.council.guardrails.url))))) }}
+{{- fail "an enabled Guardrails screen with mtls.enabled requires an explicit https:// council.guardrails.url that validates the Council client certificate" }}
+{{- end }}
 {{- if .Values.postgres.dev.enabled }}
 {{- fail "mtls.enabled cannot be combined with postgres.dev.enabled because the chart-managed development PostgreSQL listener is plaintext; use an external PostgreSQL endpoint configured with verify-full TLS" }}
 {{- end }}

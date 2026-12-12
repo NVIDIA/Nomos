@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import secrets
 
 import pytest
 import yaml
@@ -15,6 +16,7 @@ from nomos.mcp_server.tools import register_server_handlers
 from nomos.service.management import authorize_management_call
 from nomos.service.registry import CouncilRegistry
 from nomos.service.schemas import ProposeIntentInput
+from scripts.generate_dev_mtls_pki import generate
 
 
 def _minimal_profile(council_id: str = "template-council") -> dict:
@@ -249,6 +251,71 @@ def test_management_mutations_disabled_in_postgres_mode(monkeypatch):
     monkeypatch.delenv("COUNCIL_MANAGEMENT_TOKEN", raising=False)
     monkeypatch.delenv("NOMOS_COUNCIL_MANAGEMENT_TOKEN", raising=False)
     assert "management token is not configured" in authorize_management_call("", mutating=True)
+
+
+@pytest.mark.asyncio
+async def test_guardrails_preflight_preserves_running_council_on_rejected_replacement(
+    tmp_path, monkeypatch
+):
+    store = _write_store(tmp_path, monkeypatch)
+    monkeypatch.setenv("COUNCIL_DYNAMIC_PROFILE_DIR", str(store.profile_dir))
+    token = secrets.token_hex(24)
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", token)
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
+    active = _minimal_profile("council-a")
+    active["server"] = {"host": "127.0.0.1"}
+    active["redis"].update(
+        password=secrets.token_hex(24), account_integrity_key=secrets.token_hex(24)
+    )
+    store.update_council_profile("council-a", active, enabled=True)
+    registry = CouncilRegistry(load_council_catalog(str(store.catalog_path)), store.catalog_path)
+    server = Server("test-catalog")
+    register_server_handlers(server, config_file=str(store.catalog_path))
+    pki = tmp_path / "pki"
+    generate(pki)
+    monkeypatch.setenv("COUNCIL_GUARDRAILS_TLS_ENABLED", "true")
+    monkeypatch.setenv("COUNCIL_GUARDRAILS_TLS_CA_FILE", str(pki / "ca.crt"))
+    monkeypatch.setenv("COUNCIL_GUARDRAILS_TLS_CERT_FILE", str(pki / "council.crt"))
+    monkeypatch.setenv("COUNCIL_GUARDRAILS_TLS_KEY_FILE", str(pki / "council.key"))
+
+    async def put(endpoint):
+        return await _call_registered_tool(
+            server,
+            "council_put_council_profile",
+            {
+                "council_id": "council-a",
+                "management_token": token,
+                "profile": {**active, "guardrails": {"enabled": True, "url": endpoint}},
+            },
+        )
+
+    try:
+        previous = await registry.get("council-a")
+        profile_path = store.profile_path("council-a")
+        prior_profile = profile_path.read_bytes()
+        prior_catalog = store.catalog_path.read_bytes()
+        refused = await put("http://screen.test")
+        assert not refused["success"]
+        assert "https" in refused["error"].lower()
+        assert profile_path.read_bytes() == prior_profile
+        assert store.catalog_path.read_bytes() == prior_catalog
+        assert await registry.get("council-a") is previous
+
+        # Readable files may still contain unusable TLS material.
+        invalid_ca = tmp_path / "invalid-ca.pem"
+        invalid_ca.write_text("empty test certificate bundle")
+        monkeypatch.setenv("COUNCIL_GUARDRAILS_TLS_CA_FILE", str(invalid_ca))
+        refused = await put("https://screen.test")
+        assert not refused["success"]
+        assert profile_path.read_bytes() == prior_profile
+        assert store.catalog_path.read_bytes() == prior_catalog
+        assert await registry.get("council-a") is previous
+
+        monkeypatch.setenv("COUNCIL_GUARDRAILS_TLS_CA_FILE", str(pki / "ca.crt"))
+        assert (await put("https://screen.test"))["success"]
+        assert await registry.get("council-a") is not previous
+    finally:
+        await registry.aclose()
 
 
 def test_catalog_store_rejects_dot_ids_and_preflight_blocks_disk_writes(tmp_path, monkeypatch):

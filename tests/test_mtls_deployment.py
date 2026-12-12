@@ -62,6 +62,9 @@ def test_compose_mtls_overlay_renders_protected_edges() -> None:
     assert "client_max_body_size 0;" in nginx_config
     assert "optional_no_ca" not in nginx_config
     assert services["council"]["entrypoint"][-1] == "127.0.0.1"
+    env = services["council"]["environment"]
+    for suffix in ("ENABLED", "CA_FILE", "CERT_FILE", "KEY_FILE"):
+        assert env[f"COUNCIL_GUARDRAILS_TLS_{suffix}"] == env[f"COUNCIL_OPA_TLS_{suffix}"]
     assert services["monitor"]["environment"]["MONITOR_UPSTREAM"].startswith("https://")
     assert services["monitor"]["environment"]["MONITOR_LISTENER_TLS_ENABLED"] == "true"
     assert services["agent-signup"]["environment"]["NOMOS_SIGNUP_COUNCIL_ENDPOINT"].startswith(
@@ -348,6 +351,9 @@ def test_helm_mtls_values_render_sidecar_and_projected_identities() -> None:
         item["name"]: item for item in council["spec"]["template"]["spec"]["containers"]
     }
     council_app = council_containers["council"]
+    env = {item["name"]: item.get("value") for item in council_app["env"]}
+    for suffix in ("ENABLED", "CA_FILE", "CERT_FILE", "KEY_FILE"):
+        assert env[f"COUNCIL_GUARDRAILS_TLS_{suffix}"] == env[f"COUNCIL_OPA_TLS_{suffix}"]
     assert council_app["livenessProbe"]["exec"]["command"] == [
         "curl",
         "-sf",
@@ -516,6 +522,39 @@ def test_helm_mtls_rejects_plaintext_development_backends(setting: str, message:
     )
     assert result.returncode != 0
     assert message in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("profile", "enabled", "url", "renders"),
+    [
+        ("alpha", True, "", False),
+        ("production", True, "http://screen.internal:8000", False),
+        ("prod", True, "https://screen.internal:8443", True),
+        ("alpha", False, "", True),
+        ("dev", True, "", True),
+    ],
+)
+def test_helm_guardrails_transport(profile, enabled, url, renders):
+    args = [_tool("helm"), "template", "nomos", "deploy/kubernetes/nomos"]
+    if profile != "dev":
+        args.extend(["-f", "deploy/kubernetes/mtls-values.example.yaml"])
+    args.extend(
+        [
+            "--set",
+            f"deploymentProfile={profile},councilGateway.enabled=false",
+            "--set",
+            f"council.guardrails.enabled={str(enabled).lower()}",
+            "--set-string",
+            f"council.guardrails.url={url}",
+        ]
+    )
+    result = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
+    if renders:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0
+        assert "council.guardrails.url" in result.stderr
+        assert "https://" in result.stderr
 
 
 def test_helm_mtls_service_ledger_and_custom_redis_port_render_securely() -> None:

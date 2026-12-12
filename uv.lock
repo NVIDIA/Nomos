@@ -2185,6 +2185,9 @@ grpc = [
     { name = "protobuf" },
     { name = "starlette" },
 ]
+guardrails = [
+    { name = "httpx" },
+]
 openai = [
     { name = "openai" },
 ]
@@ -2206,6 +2209,7 @@ requires-dist = [
     { name = "grpcio-tools", marker = "extra == 'grpc'", specifier = ">=1.62.0" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'assurance'", specifier = ">=0.28.1" },
+    { name = "httpx", marker = "extra == 'guardrails'", specifier = ">=0.27" },
     { name = "insight-agent", marker = "python_full_version >= '3.12' and python_full_version < '3.14' and extra == 'assurance-compass'", git = "https://github.com/NVIDIA-NeMo/nemo-compass.git?rev=518ad41d583e259205fb89623cb035ae3904f3f8" },
     { name = "jsonschema", marker = "extra == 'assurance'", specifier = ">=4.26.0" },
     { name = "litellm", marker = "python_full_version >= '3.12' and python_full_version < '3.14' and extra == 'assurance-compass'", specifier = "==1.105.1" },
@@ -2243,7 +2247,7 @@ requires-dist = [
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "virtualenv", marker = "extra == 'dev'", specifier = ">=21.7.13" },
 ]
-provides-extras = ["assurance", "assurance-compass", "openai", "anthropic", "grpc", "postgres", "all-backends", "dev", "all"]
+provides-extras = ["guardrails", "assurance", "assurance-compass", "openai", "anthropic", "grpc", "postgres", "all-backends", "dev", "all"]
 
 [[package]]
 name = "nooa"

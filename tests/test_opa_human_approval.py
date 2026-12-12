@@ -321,6 +321,7 @@ async def test_policy_only_allow_is_not_an_execution_authorization(tmp_path, mon
     async def unexpected(*args, **kwargs):
         pytest.fail("Model review must not run")
 
+    monkeypatch.setattr(service, "_evaluate_guardrails", unexpected)
     monkeypatch.setattr(service, "_run_code_review", unexpected)
     monkeypatch.setattr(service, "_run_pre_council_filter", unexpected)
     result = await service.authorize(_request(policy_only=True))

@@ -239,6 +239,7 @@ def test_unreached_stage_is_absent_from_audit_and_recorded_summary_is_frozen(tmp
         timing=None,
     )
     assert payload["opa"] is None
+    assert payload["guardrails"] is None
     summary = describe_opa_evaluation(None, policy_id="test-policy")
     with pytest.raises(ValidationError):
         summary.state = "evaluated"
