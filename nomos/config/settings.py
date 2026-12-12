@@ -12,6 +12,7 @@ import copy
 import logging
 import math
 import os
+import ssl
 import unicodedata
 from collections.abc import Mapping
 from enum import StrEnum
@@ -23,7 +24,15 @@ from urllib.parse import urlsplit
 import yaml  # type: ignore[import-untyped]
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
-from nomos_runtime import BindCheck, SecretCheck, validate_deployment_preflight
+from nomos_runtime import (
+    BindCheck,
+    ClientTLSConfig,
+    SecretCheck,
+    TLSConfigurationError,
+    require_secure_url,
+    strict_transport_profile,
+    validate_deployment_preflight,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1069,6 +1078,20 @@ class GuardrailsConfig(BaseModel):
             )
         return value
 
+    def client_tls_context(self, *, profile: str | None) -> ssl.SSLContext | bool:
+        """Validate the endpoint and load the trust and identity used to screen requests."""
+        tls = ClientTLSConfig.from_env("COUNCIL_GUARDRAILS")
+        require_secure_url(
+            self.url,
+            tls=tls,
+            label="COUNCIL_GUARDRAILS_URL",
+            strict=strict_transport_profile(profile),
+        )
+        try:
+            return tls.ssl_context()
+        except OSError as exc:
+            raise TLSConfigurationError("Could not load Guardrails TLS certificate or key") from exc
+
     @field_validator("config_id")
     @classmethod
     def validate_config_id(cls, value: str) -> str:
@@ -1900,6 +1923,8 @@ def validate_council_deployment_preflight(
         secrets=secrets,
         binds=[BindCheck("nat.host", settings.server.host, allow_public=allow_public_bind)],
     )
+    if settings.enabled and settings.guardrails.enabled:
+        settings.guardrails.client_tls_context(profile=selected_profile)
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

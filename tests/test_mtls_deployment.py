@@ -524,6 +524,39 @@ def test_helm_mtls_rejects_plaintext_development_backends(setting: str, message:
     assert message in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("profile", "enabled", "url", "renders"),
+    [
+        ("alpha", True, "", False),
+        ("production", True, "http://screen.internal:8000", False),
+        ("prod", True, "https://screen.internal:8443", True),
+        ("alpha", False, "", True),
+        ("dev", True, "", True),
+    ],
+)
+def test_helm_guardrails_transport(profile, enabled, url, renders):
+    args = [_tool("helm"), "template", "nomos", "deploy/kubernetes/nomos"]
+    if profile != "dev":
+        args.extend(["-f", "deploy/kubernetes/mtls-values.example.yaml"])
+    args.extend(
+        [
+            "--set",
+            f"deploymentProfile={profile},councilGateway.enabled=false",
+            "--set",
+            f"council.guardrails.enabled={str(enabled).lower()}",
+            "--set-string",
+            f"council.guardrails.url={url}",
+        ]
+    )
+    result = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
+    if renders:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0
+        assert "council.guardrails.url" in result.stderr
+        assert "https://" in result.stderr
+
+
 def test_helm_mtls_service_ledger_and_custom_redis_port_render_securely() -> None:
     result = subprocess.run(
         [

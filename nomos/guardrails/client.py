@@ -18,7 +18,6 @@ from typing import Any
 
 from nomos.config.settings import GuardrailsConfig
 from nomos.level_0.types import Intent
-from nomos_runtime import ClientTLSConfig, require_secure_url, strict_transport_profile
 
 _ERROR_MESSAGES = {
     "evaluation_error": "Guardrails evaluation could not be completed.",
@@ -206,14 +205,9 @@ class GuardrailsHttpClient:
 
     def __init__(self, config: GuardrailsConfig):
         self._config = config.model_copy(deep=True)
-        tls = ClientTLSConfig.from_env("COUNCIL_GUARDRAILS")
-        require_secure_url(
-            config.url,
-            tls=tls,
-            label="COUNCIL_GUARDRAILS_URL",
-            strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
+        self._verify = self._config.client_tls_context(
+            profile=os.environ.get("NOMOS_DEPLOY_PROFILE")
         )
-        self._verify = tls.ssl_context()
         self._semaphore = asyncio.Semaphore(config.max_in_flight)
 
     async def evaluate(self, text: str) -> GuardrailsScreenDecision:

@@ -27,7 +27,7 @@ from nomos.config.settings import (
     resolve_catalog_council_settings,
     validate_council_deployment_preflight,
 )
-from nomos_runtime import DeploymentPreflightError
+from nomos_runtime import DeploymentPreflightError, TLSConfigurationError
 
 COUNCIL_ID_RE = re.compile(r"^[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.(?=[A-Za-z0-9_-]))*$")
 DEFAULT_CATALOG_PATH = "configs/local_council_catalog.yaml"
@@ -208,7 +208,7 @@ class CouncilCatalogStore:
             if run_preflight:
                 validate_council_deployment_preflight(settings)
             return settings
-        except DeploymentPreflightError as exc:
+        except (DeploymentPreflightError, TLSConfigurationError) as exc:
             raise CouncilCatalogStoreError(str(exc)) from exc
 
     def create_council(

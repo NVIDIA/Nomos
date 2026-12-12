@@ -178,7 +178,10 @@ The shipped NeMo listener serves HTTP for local development. In the Alpha
 profile, an enabled screen (including shadow mode) requires an HTTPS URL,
 an explicit CA, a Council client certificate and key, and verification of the
 hostname in that URL. The Council refuses an incompatible configuration before
-sending any prose. Keep screening disabled until the endpoint is ready.
+sending any prose. Catalog updates validate the endpoint and load the local TLS
+material before publishing an active profile. The mTLS Helm chart requires an
+explicit HTTPS URL when Council screening is enabled. Keep screening disabled
+until the endpoint is ready.
 
 For Compose with the mTLS overlay, set `COUNCIL_GUARDRAILS_URL` to the URL of a
 Guardrails endpoint that requires and validates the Council client certificate.
