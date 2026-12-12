@@ -8,12 +8,14 @@ Tests minting, signing, serialization, and risk-level TTL mapping.
 """
 
 import base64
+from unittest.mock import AsyncMock
 
 import pytest
 
 from nomos.auth.writ_factory import WritFactory, _compute_intent_hash
 from nomos.level_0.crypto.signing import KeyPair
 from nomos.level_0.types import Intent, PackagedFile
+from nomos.level_0.types.intent import CommandType
 from nomos.level_0.types.writ import VoteSummary
 
 
@@ -77,6 +79,32 @@ class TestMintWrit:
         )
 
         assert writ.command == "ls -la /tmp"
+
+    @pytest.mark.parametrize(
+        ("command_type", "command", "error"),
+        [
+            (CommandType.SQL, "SELECT `name` FROM users", "backticks"),
+            (CommandType.PYTHON, "def value():\n    return 1", "single line"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_refuses_unsupported_shell_writ_before_signing(
+        self, command_type, command, error
+    ):
+        intent = Intent.create(
+            agent_id="agent-dev",
+            description="Review a typed command",
+            target_resource="workspace",
+            command_type=command_type,
+            command=command,
+        )
+        sign = AsyncMock(side_effect=AssertionError("Unsupported shell Writ reached signing"))
+        factory = WritFactory(council_key_pair=KeyPair.generate(), sign_async=sign)
+
+        with pytest.raises(ValueError, match=error):
+            await factory.mint_writ(intent, "agent-dev", "quorum", [], "low")
+
+        sign.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_writ_id_unique(self):

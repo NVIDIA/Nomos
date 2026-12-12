@@ -4,9 +4,10 @@
 """Shell command policy helpers."""
 
 import re
-import shlex
 
-_COMMAND_SEPARATORS = {"|", "||", "&", "&&", ";"}
+from nomos_runtime.shell_line import control_tokens
+
+_COMMAND_SEPARATORS = {"|", "||", "&", "&&", ";", "\n"}
 _COMMAND_GROUP_TOKENS = {"(", ")"}
 _REDIRECT_TOKENS = {">", ">>", "<", "<<", "<<<", ">|", "<>", "&>", "&>>", "2>", "2>>"}
 _SHELL_BUILTINS = {"cd"}
@@ -21,22 +22,12 @@ def _is_env_assignment(word: str) -> bool:
 
 def _shell_tokens(command: str) -> list[str]:
     """Tokenize a shell command while preserving command separators."""
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;()<>")
-        lexer.whitespace_split = True
-        return list(lexer)
-    except ValueError:
-        return command.strip().split()
+    return control_tokens(command, "|&;()<>")
 
 
 def _shell_tokens_preserving_redirection_words(command: str) -> list[str]:
     """Tokenize shell words while preserving compact redirections like ``2>/dev/null``."""
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;()")
-        lexer.whitespace_split = True
-        return list(lexer)
-    except ValueError:
-        return command.strip().split()
+    return control_tokens(command, "|&;()")
 
 
 def _is_non_persistent_redirect_target(target: str) -> bool:

@@ -28,6 +28,8 @@ import shlex
 import subprocess
 import time
 
+from nomos_runtime.shell_line import control_tokens, shell_line_problem
+
 from .config import ExecutorConfig
 from .models import ExecutionContext, ExecutionResult, WritOfExecution
 from .nonce_store import NonceStore
@@ -199,6 +201,12 @@ class WritEnforcer:
             )
 
         # 6. Blocked pattern check
+        problem = shell_line_problem(writ.command)
+        if problem:
+            return ExecutionResult(
+                writ_id=writ.writ_id, error=problem, verification_stage="blocked_pattern"
+            )
+
         blocked = self._check_blocked_patterns(writ.command)
         if blocked:
             return ExecutionResult(
@@ -302,12 +310,7 @@ class WritEnforcer:
     @staticmethod
     def _shell_tokens(command: str) -> list[str]:
         """Tokenize a shell command while preserving command separators."""
-        try:
-            lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;()<>")
-            lexer.whitespace_split = True
-            return list(lexer)
-        except ValueError:
-            return command.strip().split()
+        return control_tokens(command, "|&;()<>")
 
     def _extract_tool_names(self, command: str) -> list[str]:
         """

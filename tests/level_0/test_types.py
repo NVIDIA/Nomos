@@ -565,3 +565,34 @@ class TestRollbackPlanValidation:
         assert restored.strategy == RollbackStrategy.SNAPSHOT
         assert restored.estimated_duration_seconds == 120
         assert restored.artifacts["snapshot_id"] == "snap-123"
+
+
+@pytest.mark.parametrize("delimiter", ["\n", "\r", "\x00", "`"])
+def test_new_shell_intents_reject_unsupported_line_syntax(delimiter):
+    with pytest.raises(ValueError, match="Shell command"):
+        Intent.create(
+            agent_id="agent-1",
+            description="Print a label",
+            target_resource="/workspace",
+            command=f"/bin/echo left{delimiter}right",
+        )
+
+
+@pytest.mark.parametrize(
+    ("command_type", "command"),
+    [
+        (CommandType.SQL, "SELECT `name`\nFROM users"),
+        (CommandType.PYTHON, "def value():\n    return 1"),
+    ],
+)
+def test_non_shell_intents_accept_their_language_syntax(command_type, command):
+    intent = Intent.create(
+        agent_id="agent-1",
+        description="Read a value from a program",
+        target_resource="/workspace",
+        command=command,
+        command_type=command_type,
+    )
+
+    assert intent.command == command
+    assert intent.command_type == command_type

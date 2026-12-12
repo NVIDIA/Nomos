@@ -154,6 +154,50 @@ async def test_no_vote_on_an_elapsed_review_outside_the_cleanup_batch():
     await service.aclose_workflows()
 
 
+@pytest.mark.parametrize(
+    ("operation", "args", "approved"),
+    [
+        ("approve_intent", ("manual",), False),
+        ("deny_intent", ("manual",), False),
+        ("cast_member_vote", ("manual", VoteType.APPROVE), False),
+        ("revise_vote", ("manual", "approve"), False),
+        ("finalize_intent_review", (), False),
+        ("mint_token", (), True),
+        ("execute_intent", (), True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_refused_command_does_not_expire_the_workflow(operation, args, approved):
+    service = _service()
+    clock = _one_entry_sweeps(service)
+    council = service.council
+    try:
+        (intent_id,) = await (_approved(service, 1) if approved else _awaiting(service, 1))
+        saved = council._workflows[intent_id].to_durable_dict()
+        saved["intent"]["command"] = "/bin/echo first\n/bin/echo second"
+        workflow = IntentWorkflow.from_durable_dict(saved)
+        council._workflows[intent_id] = workflow
+        pending_votes = council._quorum_manager.get_pending_votes()
+        snapshots = []
+        council._snapshot_sink = snapshots.append
+        clock.advance(seconds=_PAST_FALLBACK_DEADLINE)
+
+        result = getattr(council, operation)(intent_id, *args)
+
+        assert workflow.to_durable_dict() == saved
+        assert council._quorum_manager.get_pending_votes() == pending_votes
+        assert snapshots == []
+        if operation == "mint_token":
+            assert result is None
+        else:
+            assert not result.success
+            assert "single line" in result.error
+        assert council.get_workflow(intent_id).state == WorkflowState.EXPIRED
+        assert len(snapshots) == 1
+    finally:
+        await service.aclose_workflows()
+
+
 @pytest.mark.asyncio
 async def test_listings_hold_no_elapsed_entry_whatever_the_cleanup_batch():
     service = _service()
