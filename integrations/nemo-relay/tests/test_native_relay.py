@@ -2749,3 +2749,122 @@ async def test_partial_strict_stream_is_never_replayed_on_late_schema_error():
     with pytest.raises(NativeError):
         await invoke(context, execution, request, model)
     assert len(model.requests) == 2 and all(m != "intent.capture_batch" for m, _ in broker.calls)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_concurrent_optional_corrections_wait_for_exact_broker_cancellation(stream, acknowledged):
+    from nemo_relay_plugin import WorkerSdkError
+
+    class FailedCorrection(Proposals):
+        def __init__(self):
+            super().__init__(stream, [{"command": "pwd"}])
+            self.at_correction = asyncio.Event()
+            self.release = asyncio.Event()
+            self.failed = asyncio.Event()
+
+        def call(self, request):
+            if not self.requests:
+                return super().call(request)
+            self.requests.append(deepcopy(request))
+
+            async def fail():
+                self.at_correction.set()
+                await self.release.wait()
+                self.failed.set()
+                raise WorkerSdkError("unconfirmed upstream correction")
+
+            if stream:
+
+                async def empty():
+                    await fail()
+                    yield  # The failure occurs before any provider frame.
+
+                return empty()
+            return fail()
+
+    context, broker, execution, request = await registered(
+        CLAUDE_PROFILE, observed=True, strict_recovery=True
+    )
+    original = broker.call
+    cancel_started = asyncio.Event()
+    ack = asyncio.Event()
+    cancellations = []
+
+    async def pause_ack(method, payload):
+        if method != "request.cancel":
+            return await original(method, payload)
+        cancellations.append(payload)
+        cancel_started.set()
+        await ack.wait()
+        return {"cancelled": acknowledged}
+
+    broker.call = pause_ack
+    first, second = FailedCorrection(), FailedCorrection()
+    jobs = [asyncio.create_task(invoke(context, execution, request, model)) for model in (first, second)]
+    try:
+        await asyncio.wait_for(asyncio.gather(first.at_correction.wait(), second.at_correction.wait()), 2)
+        first.release.set()
+        await asyncio.wait_for(cancel_started.wait(), 2)
+        second.release.set()
+        await asyncio.wait_for(second.failed.wait(), 2)
+        assert not any(job.done() for job in jobs) and len(cancellations) == 1
+    finally:
+        first.release.set()
+        second.release.set()
+        ack.set()
+        outcomes = await asyncio.gather(*jobs, return_exceptions=True)
+    assert len(cancellations) == 1
+    assert all(method != "intent.capture_batch" for method, _ in broker.calls)
+    if acknowledged:
+        assert all("could not verify the model correction" in json.dumps(outcome) for outcome in outcomes)
+    else:
+        assert all(isinstance(outcome, NativeError) for outcome in outcomes)
+
+
+@pytest.mark.parametrize("interrupt_owner", [False, True])
+async def test_waiter_cancellation_does_not_erase_or_repeat_the_owner_ack(interrupt_owner):
+    import gc
+    import weakref
+
+    broker = PausingBroker("request.cancel")
+    relay = adapter(broker)
+    exact = (await relay.augment(admission("same"))).request
+    marker = weakref.ref(exact)
+    owner = asyncio.create_task(relay._cancel(exact, "first"))
+    await asyncio.wait_for(broker.started.wait(), 2)
+    with pytest.raises(NativeError, match="request_conflict"):
+        await relay.augment(admission("same"))
+
+    waiter_started = asyncio.Event()
+
+    async def join_cancellation(request):
+        waiter_started.set()
+        return await relay._cancel(request, "late")
+
+    interrupted_waiter = asyncio.create_task(join_cancellation(exact))
+    await waiter_started.wait()
+    interrupted_waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await interrupted_waiter
+    waiter = asyncio.create_task(relay._cancel(exact, "last"))
+    await asyncio.sleep(0)
+    assert not waiter.done() and not owner.done()
+    if interrupt_owner:
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+    else:
+        broker.resume.set()
+        assert await owner
+    assert await waiter is not interrupt_owner
+    assert (await relay._cancel(exact, "duplicate")) is not interrupt_owner
+    assert relay._closed is interrupt_owner and not relay._pending_cancellations
+    assert [m for m, _ in broker.calls].count("request.cancel") == 1
+
+    # The completed receipt cannot keep the handle or future alive after all
+    # callbacks finish; a distinct handle never inherits another identity's result.
+    del exact, interrupted_waiter, owner, waiter
+    await asyncio.sleep(0)
+    gc.collect()
+    assert marker() is None and not relay._cancelled

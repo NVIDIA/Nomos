@@ -6,6 +6,7 @@ Only the broker and resolver are fixtures. The installed worker uses production 
 validation and continuation code. No native tool or Council dispatch is registered.
 """
 
+import asyncio
 import hashlib
 import http.client
 import json
@@ -17,6 +18,7 @@ import subprocess
 import threading
 import time
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,6 +41,7 @@ class FixtureWorker(WorkerPlugin):
 
     def register(self, ctx, config):
         self.journal = Path(config["journal"])
+        self.request_number = 0
         self.binding = RequestBinding(
             SessionBinding("fixture", "epoch", "subject", "session", "agent"), "req", "attempt", "route"
         )
@@ -58,15 +61,29 @@ class FixtureWorker(WorkerPlugin):
             ),
         )
 
+    async def acknowledge(self, phase, request, *, accepted=True):
+        directory = self.journal.parent
+        with (directory / "acknowledgements.jsonl").open("a") as journal:
+            print(json.dumps({"phase": phase, "request": request, "ack": None}), file=journal)
+        # The test releases each obligation independently of the gateway HTTP connection.
+        async with asyncio.timeout(15):
+            while (directory / ("hold-" + phase)).exists():
+                await asyncio.sleep(0.01)
+        with (directory / "acknowledgements.jsonl").open("a") as journal:
+            print(json.dumps({"phase": phase, "request": request, "ack": accepted}), file=journal)
+
     async def resolve(self, scope):
+        if scope["phase"] == "cancelled":
+            await self.acknowledge("retirement", scope["request"])
         return self.binding
 
     async def call(self, method, payload):
         if method == "request.open":
+            self.request_number += 1
             return {
                 "request": {
                     "binding": asdict(self.binding),
-                    "turn_token": "nt_" + "c" * 32,
+                    "turn_token": f"nt_{self.request_number:032x}",
                     "schemas_sha256": "1" * 64,
                     "policy_sha256": "2" * 64,
                     "context_sha256": "3" * 64,
@@ -75,7 +92,9 @@ class FixtureWorker(WorkerPlugin):
         if method == "evidence.catalog":
             return {"entries": []}
         if method == "request.cancel":
-            return {"cancelled": True}
+            accepted = not (self.journal.parent / "reject-cancellation").exists()
+            await self.acknowledge("cancellation", payload["request"], accepted=accepted)
+            return {"cancelled": accepted}
         if method == "intent.capture_batch":
             (capture,) = payload["captures"]
             with self.journal.open("a") as journal:
@@ -252,7 +271,32 @@ def run_installed(directory, cli, package):
                         break
                 except OSError:
                     time.sleep(0.1)
-            for response_index, stream in enumerate((False, True) * 5):
+
+            def acknowledgements():
+                path = directory / "acknowledgements.jsonl"
+                return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+            def post(request, chunks):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=35)
+                try:
+                    conn.request(
+                        "POST",
+                        "/v1/messages",
+                        json.dumps(request),
+                        {
+                            "content-type": "application/json",
+                            "anthropic-version": "2023-06-01",
+                            "x-api-key": "fixture-local",
+                        },
+                    )
+                    reply = conn.getresponse()
+                    while chunk := reply.read1():
+                        chunks.append(chunk)
+                    return reply.status
+                finally:
+                    conn.close()
+
+            for response_index, stream in enumerate((*((False, True) * 5), False)):
                 strict = response_index >= 4
                 withheld = response_index in (2, 3, 6, 7)
                 req = {
@@ -303,23 +347,53 @@ def run_installed(directory, cli, package):
                             },
                         ]
                     )
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=35)
-                try:
-                    conn.request(
-                        "POST",
-                        "/v1/messages",
-                        json.dumps(req),
-                        {
-                            "content-type": "application/json",
-                            "anthropic-version": "2023-06-01",
-                            "x-api-key": "fixture-local",
-                        },
-                    )
-                    res = conn.getresponse()
-                    raw = res.read()
-                    assert res.status == 200, (response_index, res.status, raw)
-                finally:
-                    conn.close()
+                gate = response_index in (8, 9)
+                missing_ack = response_index == 10
+                if missing_ack:
+                    (directory / "reject-cancellation").touch()
+                ack_before = len(acknowledgements())
+                if gate:
+                    (directory / "hold-cancellation").touch()
+                    (directory / "hold-retirement").touch()
+                with ThreadPoolExecutor(max_workers=1) as client:
+                    chunks = []
+                    result = client.submit(post, req, chunks)
+                    if gate:
+                        for phase in ("cancellation", "retirement"):
+                            deadline = time.monotonic() + 12
+                            while not any(
+                                e["phase"] == phase and e["ack"] is None
+                                for e in acknowledgements()[ack_before:]
+                            ):
+                                assert not result.done() and time.monotonic() < deadline
+                                time.sleep(0.01)
+                            assert not result.done()
+                            assert b"msg_nomos_" not in b"".join(chunks)
+                            (directory / ("hold-" + phase)).unlink()
+                    status = result.result(timeout=35)
+                    raw = b"".join(chunks)
+                events = acknowledgements()[ack_before:]
+                if missing_ack:
+                    assert status >= 400 or b'"type":"error"' in raw, (status, raw)
+                    assert b"msg_nomos_" not in raw and b"tool_use" not in raw
+                    assert [(e["phase"], e["ack"]) for e in events[:2]] == [
+                        ("cancellation", None),
+                        ("cancellation", False),
+                    ]
+                    continue
+                assert status == 200, (response_index, status, raw)
+                if withheld or response_index >= 8:
+                    assert [(e["phase"], e["ack"]) for e in events] == [
+                        ("cancellation", None),
+                        ("cancellation", True),
+                        ("retirement", None),
+                        ("retirement", True),
+                    ]
+                    assert all(e["request"] == events[0]["request"] for e in events)
+                    assert events[0]["request"]["binding"]["request_id"] == "req"
+                    assert events[0]["request"]["turn_token"] == f"nt_{response_index + 1:032x}"
+                else:
+                    assert not events
                 first, second = deepcopy(requests[-2:])
                 old = first.pop("system")
                 new = second.pop("system")
@@ -351,8 +425,11 @@ def run_installed(directory, cli, package):
                     blocks = [{"type": "text", "text": before}] if isinstance(before, str) else before
                     assert second["messages"][user_index]["content"][:-1] == blocks
                     assert "pwd" in json.dumps(second["messages"][user_index]["content"][-1])
-                    if user_index == -2:
-                        assert first["messages"][-1] == second["messages"][-1] == req["messages"][-1]
+                    # Removing only the appended correction must restore the complete native history,
+                    # including the original assistant call, arguments, tool result and trailing metadata.
+                    restored = deepcopy(second["messages"])
+                    restored[user_index]["content"] = before
+                    assert restored == first["messages"] == req["messages"]
                     del first["messages"], second["messages"]
                 assert first == second
                 if response_index >= 8:
@@ -368,7 +445,7 @@ def run_installed(directory, cli, package):
                 assert b"nomos" not in raw and b"pwd" in raw
                 if stream:
                     assert b"message_stop" in raw
-            assert len(requests) == 20
+            assert len(requests) == 22
             captures = [json.loads(line) for line in journal.read_text().splitlines()]
             assert [c["key"]["provider_call_id"] for c in captures] == [
                 "toolu_2",

@@ -420,6 +420,7 @@ class NativeRelayAdapter:
         self._response_tools: dict[RequestBinding, dict[str, tuple[str | None, str]]] = {}
         self._opening: set[RequestBinding] = set()
         self._cancelled: WeakValueDictionary[int, RequestHandle] = WeakValueDictionary()
+        self._pending_cancellations: dict[int, asyncio.Future[bool]] = {}
         self._closed = False
         self._registered = False
         groups = (policy.guarded_tools, policy.control_tools, policy.supported_tools, policy.allowed_apis)
@@ -448,6 +449,7 @@ class NativeRelayAdapter:
         for binding, handle in tuple(self._requests.items()):
             if (
                 self._requests.get(binding) is handle
+                and id(handle) not in self._cancelled
                 and now - self._created[binding] >= self.limits.response_seconds
             ):
                 await self._cancel(handle, "request_expired")
@@ -574,22 +576,38 @@ class NativeRelayAdapter:
             await self._cancel(handle, "request_augmentation_failed")
             raise
 
-    async def _cancel(self, request: RequestHandle, reason: str) -> None:
-        # In-flight callbacks retain the handle, and therefore its cancellation receipt.
-        if id(request) in self._cancelled:
-            return
-        self._cancelled[id(request)] = request
-        self._drop(request)
+    async def _cancel(self, request: RequestHandle, reason: str) -> bool:
+        identity = id(request)
+        pending = self._pending_cancellations.get(identity)
+        if pending is not None:
+            # A cancelled waiter must not cancel the shared acknowledgment.
+            return await asyncio.shield(pending)
+        if identity in self._cancelled:
+            # The weak marker lasts as long as any callback can retry this handle.
+            # A lost acknowledgment permanently closes this activation.
+            return not self._closed
+        completion = asyncio.get_running_loop().create_future()
+        self._pending_cancellations[identity] = completion
+        self._cancelled[identity] = request
+        confirmed = False
         try:
-            reply = _exact(
-                await self.broker.call("request.cancel", {"request": _record(request), "reason": reason}),
-                {"cancelled"},
-            )
-            if reply["cancelled"] is not True:
-                raise refuse("broker_protocol_error")
-        except BaseException:
-            self._closed = True
-            # Route remains unavailable even if cancellation could not be confirmed.
+            async with asyncio.timeout(self.limits.response_seconds):
+                reply = _exact(
+                    await self.broker.call("request.cancel", {"request": _record(request), "reason": reason}),
+                    {"cancelled"},
+                )
+                confirmed = reply["cancelled"] is True
+        except Exception:
+            # Missing or malformed broker acknowledgment quarantines the route.
+            pass
+        finally:
+            if not confirmed:
+                self._closed = True
+            # Keep the admission reserved until the exact broker operation settles.
+            self._drop(request)
+            completion.set_result(confirmed)
+            del self._pending_cancellations[identity]
+        return confirmed
 
     async def _refuse_response(self, request: RequestHandle, stage: str, exc: BaseException) -> NativeError:
         # Never put model content or transport exception messages into client errors or the journal.
@@ -1124,13 +1142,15 @@ def register_native_relay(
             except _UnverifiedProviderAttempt:
                 # A failed SDK continuation does not establish a provider outcome.
                 # Never retry it or release a local call.
-                await adapter._cancel(handle, "proposal_withheld:unverified_provider_attempt")
+                if not await adapter._cancel(handle, "proposal_withheld:unverified_provider_attempt"):
+                    raise refuse("native_route_closed") from None
                 adapter._check_route()
                 return _withheld_message(handle, stream=stream, unverified=True), "cancelled"
         except _CorrectableProposal as exc:
             # Both attempts stopped before the atomic capture. The normal Messages
             # status may leave this worker only after confirmed cancellation and retirement.
-            await adapter._cancel(handle, "proposal_withheld:" + str(exc.args[0]))
+            if not await adapter._cancel(handle, "proposal_withheld:" + str(exc.args[0])):
+                raise refuse("native_route_closed") from None
             adapter._check_route()
             return _withheld_message(handle, stream=stream), "cancelled"
 

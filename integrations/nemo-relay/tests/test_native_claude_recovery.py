@@ -79,3 +79,10 @@ def test_large_arrays_and_nested_breadth_exhaust_single_compiler_budget():
     tool = {"name": "custom", "input_schema": {"properties": {"items": {"items": {}}}}}
     assert strict_recovery_tool(tool, {"items": [1] * 254}, evidence=False) is not None
     assert strict_recovery_tool(tool, {"items": [1] * 255}, evidence=False) is None
+
+
+def test_sibling_arrays_share_one_compiler_budget():
+    tool = {"name": "custom", "input_schema": {"properties": {"left": {"items": {}}, "right": {"items": {}}}}}
+    # The object and both arrays consume three of the 256 available nodes.
+    assert strict_recovery_tool(tool, {"left": [1] * 126, "right": [1] * 127}, evidence=False) is not None
+    assert strict_recovery_tool(tool, {"left": [1] * 126, "right": [1] * 128}, evidence=False) is None
