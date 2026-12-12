@@ -3,10 +3,11 @@
 """Check the isolated native container's lifecycle without the daemon or a credentialed endpoint."""
 
 import asyncio
+import contextlib
 import hashlib
 import http.client
-import json
 import os
+import select
 import sqlite3
 import subprocess
 import sys
@@ -92,7 +93,7 @@ def test_durable_journal_is_committed_before_process_exit(tmp_path):
 async def test_first_offer_observes_stop_and_expiry():
     from first_offer import FirstOffer
 
-    gate = FirstOffer("http://127.0.0.1:12345")
+    gate = FirstOffer("http://127.0.0.1:12345", lambda: True)
     stop = asyncio.Event()
     with pytest.raises(RuntimeError, match="expired"):
         await gate.first(stop, time.time() - 1)
@@ -108,10 +109,10 @@ def test_admission_must_still_match_before_model_release(tmp_path):
     evidence = {path: file_digest(path)}
     stop = asyncio.Event()
     proc, broker = SimpleNamespace(returncode=None), SimpleNamespace(done=lambda: False)
-    require_admission(evidence, time.time() + 10, stop, proc, broker)
+    require_admission(evidence, time.time() + 10, stop, proc, broker, lambda: True)
     path.write_text("changed")
     with pytest.raises(RuntimeError, match="admission"):
-        require_admission(evidence, time.time() + 10, stop, proc, broker)
+        require_admission(evidence, time.time() + 10, stop, proc, broker, lambda: True)
 
 
 @pytest.mark.parametrize(
@@ -154,6 +155,7 @@ def test_admission_baseline_matches_the_bytes_that_were_parsed(tmp_path):
             asyncio.Event(),
             SimpleNamespace(returncode=None),
             SimpleNamespace(done=lambda: False),
+            lambda: True,
         )
 
 
@@ -173,9 +175,87 @@ def test_host_withdrawal_by_atomic_replacement_stops_the_session(tmp_path):
         check_admission_sources(sources)
 
 
-def test_count_requests_reach_provider_only_after_release():
-    from first_offer import FirstOffer
+def test_abrupt_host_exit_with_surviving_source_inode_withdraws_watch(tmp_path):
+    from host_watch import observe_host_watch
 
+    original = tmp_path / "acceptance.json"
+    original.write_text("approved")
+    script = (
+        "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
+        "from host_watch import hold_host_watch; "
+        "owner = hold_host_watch(Path(sys.argv[2])); owner.__enter__(); "
+        "print('watching', flush=True); sys.stdin.read()"
+    )
+    with (
+        original.open() as pinned,
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(RUNTIME), str(tmp_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as owner,
+    ):
+        try:
+            assert select.select([owner.stdout], [], [], 5)[0] and owner.stdout.readline() == "watching\n"
+            with observe_host_watch(tmp_path) as alive:
+                assert alive()
+                owner.kill()
+                owner.wait(timeout=5)
+                assert not alive()
+                replacement = tmp_path / "replacement"
+                replacement.write_text("withdrawn")
+                replacement.replace(original)
+                assert pinned.read() == "approved"
+                assert original.read_text() == "withdrawn" and not alive()
+        finally:
+            if owner.poll() is None:
+                owner.kill()
+
+
+def test_exec_children_do_not_inherit_the_host_watch(tmp_path):
+    from host_watch import hold_host_watch, observe_host_watch
+
+    with contextlib.ExitStack() as owner:
+        owner.enter_context(hold_host_watch(tmp_path))
+        with (
+            observe_host_watch(tmp_path) as alive,
+            subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE, close_fds=False
+            ) as child,
+        ):
+            try:
+                assert alive()
+                owner.close()
+                assert child.poll() is None and not alive()
+            finally:
+                child.communicate(timeout=5)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_missing_or_replaced_host_watch_fails_closed(tmp_path, replace):
+    from host_watch import hold_host_watch, observe_host_watch
+
+    other = tmp_path / "other"
+    other.mkdir()
+    watch = tmp_path / "host-watch.lock"
+    with hold_host_watch(tmp_path), hold_host_watch(other), observe_host_watch(tmp_path) as alive:
+        assert alive()
+        watch.rename(tmp_path / "original")
+        if replace:
+            (other / watch.name).rename(watch)
+        assert not alive()
+        (tmp_path / "original").replace(watch)
+        assert not alive()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["stop", "watcher", "record"])
+async def test_count_admission_withdraws_before_gateway_and_broker_drain(tmp_path, monkeypatch, reason):
+    import supervisor
+    from first_offer import FirstOffer
+    from host_watch import hold_host_watch, observe_host_watch
+
+    monkeypatch.setattr(supervisor, "CASE", tmp_path)
     seen = []
 
     class Counter(BaseHTTPRequestHandler):
@@ -185,30 +265,80 @@ def test_count_requests_reach_provider_only_after_release():
             self.end_headers()
             self.wfile.write(b'{"input_tokens": 1}')
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Counter) as upstream:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Counter) as upstream, contextlib.ExitStack() as owner:
         thread = threading.Thread(target=upstream.serve_forever, daemon=True)
         thread.start()
-        gate = FirstOffer(f"http://127.0.0.1:{upstream.server_port}")
-        body = json.dumps({"messages": [{"role": "user", "content": "hello"}]}).encode()
+        owner.enter_context(hold_host_watch(tmp_path))
         try:
-            with gate.listen() as ingress:
+            with observe_host_watch(tmp_path) as alive:
+                gate = FirstOffer(f"http://127.0.0.1:{upstream.server_port}", alive)
+                stop, admitted, draining, finish = (asyncio.Event() for _ in range(4))
+                record = tmp_path / "acceptance.json"
+                record.write_text("approved")
+                previous = {record: supervisor.file_digest(record)}
+                readiness = tmp_path / "native-readiness.json"
 
-                def count():
-                    conn = http.client.HTTPConnection("127.0.0.1", ingress, timeout=3)
+                def renew():
+                    supervisor.require_admission(
+                        previous,
+                        time.time() + 30,
+                        stop,
+                        SimpleNamespace(returncode=None),
+                        SimpleNamespace(done=lambda: False),
+                        alive,
+                    )
+                    readiness.write_text("ready")
+                    admitted.set()
+
+                async def session():
                     try:
-                        conn.request("POST", "/v1/messages/count_tokens", body)
-                        response = conn.getresponse()
-                        response.read()
-                        return response.status
+                        await supervisor.keep_admitted(gate, upstream.server_port, renew, stop)
                     finally:
-                        conn.close()
+                        draining.set()
+                        await finish.wait()
 
-                assert count() == 503
-                assert seen == [] and not gate.offered.is_set()
-                gate.tools = []
-                gate.release(upstream.server_port)
-                assert count() == 200
-                assert seen == [("/v1/messages/count_tokens", body)]
+                with gate.listen() as ingress:
+                    body = b'{"messages":[{"role":"user","content":"hello"}]}'
+
+                    def post(path="/v1/messages/count_tokens"):
+                        with contextlib.closing(
+                            http.client.HTTPConnection("127.0.0.1", ingress, timeout=3)
+                        ) as conn:
+                            conn.request("POST", path, body)
+                            response = conn.getresponse()
+                            response.read()
+                            return response.status
+
+                    assert await asyncio.to_thread(post) == 503
+                    assert seen == [] and not gate.offered.is_set()
+                    gate.tools = []
+                    task = asyncio.create_task(session())
+                    try:
+                        await asyncio.wait_for(admitted.wait(), 3)
+                        assert await asyncio.to_thread(post) == 200 and readiness.is_file()
+                        if reason == "watcher":
+                            owner.close()
+                            # Withdrawal also covers the interval before the next readiness check.
+                            assert await asyncio.to_thread(post) == 503
+                        elif reason == "record":
+                            record.write_text("changed")
+                        else:
+                            stop.set()
+                        await asyncio.wait_for(draining.wait(), 4)
+                        assert not task.done() and not readiness.exists()
+                        assert await asyncio.to_thread(post) == 503
+                        assert await asyncio.to_thread(post, "/v1/messages") == 503
+                        assert seen == [("/v1/messages/count_tokens", body)]
+                        with pytest.raises(RuntimeError):
+                            gate.release(upstream.server_port)
+                    finally:
+                        stop.set()
+                        finish.set()
+                        if reason != "stop":
+                            with pytest.raises(RuntimeError, match="admission"):
+                                await asyncio.wait_for(task, 4)
+                        else:
+                            await asyncio.wait_for(task, 4)
         finally:
             upstream.shutdown()
             thread.join(3)

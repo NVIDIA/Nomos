@@ -19,6 +19,8 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from host_watch import hold_host_watch
+
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
@@ -426,7 +428,7 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
         for key, src in files.items():
             (inputs / key).touch(mode=0o600, exist_ok=False)
             supervisor += mount(src, "/inputs/" + key)
-        with (audit / "supervisor.log").open("wb") as log:
+        with (audit / "supervisor.log").open("wb") as log, hold_host_watch(inputs):
             active.add(sname)
             close.callback(cleanup, sname)
             sv = subprocess.Popen([*supervisor, image, "/kit/runtime/supervisor.py"], stdout=log, stderr=log)
@@ -449,16 +451,8 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
             terminal = ["-it"] if args.print_prompt is None else []
             cmd = ["docker", "exec", *terminal, cname, "/opt/venv/bin/python", "/kit/runtime/stock_client.py"]
             child = subprocess.Popen(cmd)
-            try:
-                while child.poll() is None:
-                    check_admission_sources(admission_sources)
-                    if sv.poll() is not None:
-                        raise RuntimeError(
-                            f"supervisor exited during session; see {audit / 'supervisor.log'}"
-                        )
-                    time.sleep(0.2)
-                return child.returncode
-            finally:
+
+            def stop_client():
                 if child.poll() is None:
                     child.terminate()
                     try:
@@ -466,6 +460,15 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
                     except subprocess.TimeoutExpired:
                         child.kill()
                         child.wait()
+
+            # Drop the watcher lock before waiting for the client or Docker cleanup.
+            close.callback(stop_client)
+            while child.poll() is None:
+                check_admission_sources(admission_sources)
+                if sv.poll() is not None:
+                    raise RuntimeError(f"supervisor exited during session; see {audit / 'supervisor.log'}")
+                time.sleep(0.2)
+            return child.returncode
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ plugin="$NOMOS_REPO/integrations/nemo-relay"
 mkdir "$b/plugin" "$b/runtime"
 cp -a "$plugin"/{pyproject.toml,relay-plugin.toml,MANIFEST.in,LICENSE,NOTICE,README.md,nemo_relay_nomos} "$b/plugin/"
 cp "$h/Dockerfile" "$h/runtime-requirements.txt" "$h/claude.sha256" "$b/"
-cp "$h"/{native_session,stock_client,bridge,supervisor,provider,provider_metadata,first_offer,check_adapter}.py "$b/runtime/"
+cp "$h"/{native_session,stock_client,bridge,supervisor,provider,provider_metadata,first_offer,host_watch,check_adapter}.py "$b/runtime/"
 # Keep context private on host while allowing the unprivileged runtime to read image files.
 chmod -R a+rX "$b/plugin" "$b/runtime"
 docker build --build-arg "RUNTIME_ARTIFACTS=${RUNTIME_ARTIFACTS:-downloads}" --platform linux/amd64 --iidfile "$b/image.id" "$b"

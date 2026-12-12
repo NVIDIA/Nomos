@@ -16,6 +16,7 @@ from pathlib import Path
 
 from bridge import tcp_to_unix, unix_to_tcp
 from first_offer import FirstOffer
+from host_watch import observe_host_watch
 from native_session import (
     AUDIT,
     CASE,
@@ -152,9 +153,10 @@ async def probes(port, model, governed=False):
     return result
 
 
-def require_admission(previous, expires_at, stop, proc, broker):
+def require_admission(previous, expires_at, stop, proc, broker, host_alive):
     if (
         stop.is_set()
+        or not host_alive()
         or time.time() >= expires_at
         or proc.returncode is not None
         or broker.done()
@@ -163,8 +165,28 @@ def require_admission(previous, expires_at, stop, proc, broker):
         raise RuntimeError("admission evidence or service changed")
 
 
+async def keep_admitted(gate, port, renew, stop):
+    try:
+        renew()
+        gate.release(port)
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), 2)
+            except TimeoutError:
+                renew()
+    finally:
+        # The guarded gateway and broker can take seconds to drain.
+        gate.withdraw()
+        (CASE / "native-readiness.json").unlink(missing_ok=True)
+
+
 async def main():
     os.umask(0o077)
+    with observe_host_watch(Path("/inputs")) as host_alive:
+        await supervise(host_alive)
+
+
+async def supervise(host_alive):
     options = load("/inputs/options.json")
     previous = {}
     trace, previous["/inputs/isolation.json"] = load_admission_record("/inputs/isolation.json")
@@ -218,7 +240,7 @@ async def main():
                 write(AUDIT / "strict-recovery.json", support)
                 options["claude_strict_recovery"] = support["compatible"]
         with provider(options, governed=True) as upstream, contextlib.ExitStack() as resources:
-            gate = FirstOffer(upstream)
+            gate = FirstOffer(upstream, host_alive)
             with gate.listen() as ingress:
                 async with await unix_to_tcp(str(CASE / "relay.sock"), "127.0.0.1", ingress):
                     # Native hooks are installed before the client starts. Its first real
@@ -305,20 +327,20 @@ async def main():
                                         )
                                     check["capture_id"] = match["capture_id"]
                                 write(AUDIT / "gateway-canaries.json", checks)
-                                require_admission(previous, options["expires_at"], stop, proc, broker)
-                                session.ready(digest(checks))
-                                gate.release(port)
-                                while not stop.is_set():
-                                    require_admission(previous, options["expires_at"], stop, proc, broker)
-                                    session.ready(digest(checks))
-                                    with contextlib.suppress(TimeoutError):
-                                        await asyncio.wait_for(stop.wait(), 2)
+                                canary_hash = digest(checks)
+
+                                def renew():
+                                    require_admission(
+                                        previous, options["expires_at"], stop, proc, broker, host_alive
+                                    )
+                                    session.ready(canary_hash)
+
+                                await keep_admitted(gate, port, renew, stop)
                         finally:
-                            (CASE / "native-readiness.json").unlink(missing_ok=True)
                             ended.set()
                             await broker
                     finally:
-                        gate.ready.set()
+                        gate.withdraw()
 
 
 if __name__ == "__main__":

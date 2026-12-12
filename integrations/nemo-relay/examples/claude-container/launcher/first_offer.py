@@ -13,21 +13,27 @@ from urllib.parse import urlsplit
 
 
 class FirstOffer:
-    def __init__(self, counter_url):
+    def __init__(self, counter_url, host_alive):
         # After admission, counts use the provider's counting endpoint directly.
         self.count_port = urlsplit(counter_url).port
         self.offered = threading.Event()
         self.ready = threading.Event()
         self.lock = threading.Lock()
+        self.host_alive = host_alive
         self.tools = None
         self.port = None
 
     def release(self, port):
         with self.lock:
-            if self.port is not None or self.tools is None:
+            if self.ready.is_set() or self.tools is None or not self.host_alive():
                 raise RuntimeError("Unobserved or previously released Claude activation")
             self.port = port
             self.ready.set()
+
+    def withdraw(self):
+        with self.lock:
+            self.port = None
+            self.ready.set()  # Wake the first request even when startup failed.
 
     async def first(self, stop, expires_at):
         while True:
@@ -35,6 +41,8 @@ class FirstOffer:
                 return None
             if time.time() >= expires_at:
                 raise RuntimeError("native commissioning expired while waiting for the first request")
+            if not self.host_alive():
+                raise RuntimeError("host admission watcher is unavailable")
             if self.offered.is_set():
                 return self.tools
             await asyncio.sleep(0.05)
@@ -68,19 +76,19 @@ class FirstOffer:
                                     owner.tools = body.get("tools", [])
                                     owner.offered.set()
                         # Startup has to finish before even a byte of inference is forwarded.
-                        if not owner.ready.wait(480) or owner.port is None:
+                        if not owner.ready.wait(480):
                             return self.send_error(503, "Native activation has not completed")
-                        port = owner.port
-                    else:
-                        # A count can precede the first Messages request. Waiting for that request
-                        # here could deadlock a sequential client; let it retry after commissioning.
-                        if owner.port is None:
-                            self.send_response(503)
-                            self.send_header("Retry-After", "1")
-                            self.send_header("Content-Length", "0")
-                            self.end_headers()
-                            return
-                        port = owner.count_port
+                    # A count can precede the first Messages request. Taking the same admission
+                    # snapshot for both paths also closes new forwards before teardown drains.
+                    with owner.lock:
+                        admitted = owner.port if owner.port is not None and owner.host_alive() else None
+                    if admitted is None:
+                        self.send_response(503)
+                        self.send_header("Retry-After", "1")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    port = owner.count_port if path == "/v1/messages/count_tokens" else admitted
                     with contextlib.closing(
                         http.client.HTTPConnection("127.0.0.1", port, timeout=180)
                     ) as conn:
@@ -121,7 +129,7 @@ class FirstOffer:
         try:
             yield server.server_port
         finally:
-            self.ready.set()
+            self.withdraw()
             server.shutdown()
             server.server_close()
             thread.join()
