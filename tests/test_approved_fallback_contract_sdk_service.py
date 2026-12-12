@@ -17,7 +17,8 @@ from nomos.llm import limiter as limiter_module
 from nomos.llm.base import LLMRateLimitError, LLMTimeoutError
 from nomos.llm.council_agent import ReviewFailure, create_backend
 from nomos.llm.limiter import LimitedBackend, LimiterPool
-from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 from tests.test_approved_fallback_contract import (
     APPROVE,
     CHAIR,

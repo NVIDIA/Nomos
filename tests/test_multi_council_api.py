@@ -8,8 +8,8 @@ from nomos.auth.authenticator import AgentIdentity
 from nomos.config import council_catalog_store as catalog_store
 from nomos.config.council_catalog_store import CouncilCatalogStore, CouncilCatalogStoreError
 from nomos.config.settings import load_council_catalog
-from nomos.nat.functions import AuthorizeInput, ProposeIntentInput
-from nomos.nat.registry import CouncilRegistry
+from nomos.service.registry import CouncilRegistry
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
 
 class StubAuthenticator:

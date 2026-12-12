@@ -58,7 +58,7 @@ sequenceDiagram
 |---|---|
 | fixed text | no per-call data in the schema, so the tools block is byte-identical every turn and prompt caches keep working |
 | idempotent | a second pass changes nothing |
-| guarded tools only | `{"include": ["run_shell"]}` (default) · `["*"]` · `["*"]` with `"exclude": ["read_*"]`; `nomos_*` is never guarded |
+| guarded tools only | `["run_shell"]` (generic direct default) · `["*"]` (starter and CLI profile default) · `["*"]` with `"exclude": ["read_*"]`; `nomos_*` is never guarded |
 | two paths | **codec**: edits Relay's `annotated` request, raw body untouched · **raw**: edits the OpenAI-chat body |
 | R13 | fixed in Relay 0.11, which the plugin requires: the codec path now patches back every edited tool (0.10 patched back one; [patch](../upstream/README.md); pinned by `test_relay_codec_carries_two_edited_tools_in_one_request`) |
 

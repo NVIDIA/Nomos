@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Complete hashed requirements set for Dockerfile.executor on Python 3.13 Linux
-# amd64/arm64. This resolution is separate from uv.lock because the executor does
-# not install NVIDIA NAT. Binary-only installation keeps every artifact hash-covered.
+# amd64/arm64. This resolution is separate from uv.lock so the executor installs
+# only its minimal runtime dependencies. Binary-only installation keeps every artifact hash-covered.
 annotated-types==0.8.0 \
     --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
 cffi==2.1.1 \

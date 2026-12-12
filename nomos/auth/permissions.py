@@ -18,7 +18,7 @@ from nomos.level_1.policy.shell import shell_redirection_writes_to_disk
 
 
 class PermissionScope(StrEnum):
-    """Permission scopes for agent actions."""
+    """Permission scopes for agent actions and host assertions."""
 
     SHELL_READ = "shell:read"  # Non-mutating shell commands (ls, cat, ps, etc.)
     SHELL_WRITE = "shell:write"  # Mutating shell commands (mkdir, cp, mv, etc.)
@@ -28,6 +28,8 @@ class PermissionScope(StrEnum):
     INFRA_DEPLOY = "infra:deploy"  # Deploy infrastructure
     INFRA_DESTROY = "infra:destroy"  # Destroy infrastructure
     TOOL_WRITE = "tool:write"  # Invoke an external application tool
+    # Permit host runtime reporting, not execution or human-approval attestation.
+    RUNTIME_CONTEXT_ATTEST = "runtime_context:attest"
 
 
 ALL_PERMISSIONS: tuple[str, ...] = tuple(scope.value for scope in PermissionScope)
@@ -38,12 +40,6 @@ ALL_PERMISSIONS: tuple[str, ...] = tuple(scope.value for scope in PermissionScop
 # than in a script) so every account-provisioning entry point can import it:
 # the accounts CLI, the signup console, and the deploy registration wrappers
 # previously each carried their own copy, which drifted.
-#
-# infra:destroy is granted by exactly one preset role: admin, via
-# ALL_PERMISSIONS. readonly, developer, operator and demo all exclude it.
-# (An earlier version of this note said no preset role granted it, which was
-# false, and is exactly the sort of claim someone would rely on when picking
-# a role for an agent.)
 
 ROLE_PERMISSIONS: dict[str, tuple[str, ...]] = {
     "readonly": (
@@ -63,8 +59,10 @@ ROLE_PERMISSIONS: dict[str, tuple[str, ...]] = {
         PermissionScope.FILE_WRITE.value,
         PermissionScope.INFRA_DEPLOY.value,
     ),
-    # admin is the only role granting infra:destroy.
-    "admin": ALL_PERMISSIONS,
+    # Runtime reporting is granted explicitly, including for admin accounts.
+    "admin": tuple(
+        scope for scope in ALL_PERMISSIONS if scope != PermissionScope.RUNTIME_CONTEXT_ATTEST
+    ),
     # demo mirrors developer; kept distinct so the demo persona can be
     # re-scoped without affecting real developer accounts.
     "demo": (

@@ -8,9 +8,9 @@ import asyncio
 import pytest
 
 from nomos.config.settings import OPAConfig, load_council_catalog
-from nomos.nat.functions import CouncilService
-from nomos.nat.registry import CouncilRegistry
 from nomos.opa.client import OPAEvaluationError, OPAHttpClient
+from nomos.service.council_service import CouncilService
+from nomos.service.registry import CouncilRegistry
 from tests.test_council_registry import _write_catalog
 from tests.test_service_resource_lifecycle import _settings
 
@@ -93,7 +93,7 @@ async def test_registry_retries_actual_service_opa_transport_close(tmp_path, mon
     transport = FailOnceTransport(RuntimeError("close failed"))
     opa._client = transport
     service._opa_client = opa
-    monkeypatch.setattr("nomos.nat.registry.CouncilService", lambda *_args, **_kwargs: service)
+    monkeypatch.setattr("nomos.service.registry.CouncilService", lambda *_args, **_kwargs: service)
     path = _write_catalog(tmp_path)
     registry = CouncilRegistry(load_council_catalog(str(path)), path)
     assert await registry.get("council-a") is service
