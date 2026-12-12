@@ -2570,24 +2570,28 @@ class CouncilService:
             entry["status"] = status
         return entry
 
-    def _overload_rejection(self) -> tuple[str, list[str]] | None:
+    def _overload_rejection(
+        self, *, current_queue_only: bool = False
+    ) -> tuple[str, list[str]] | None:
         """Shed new council work when projected INTENT response time is past the threshold.
 
-        Queue depth never gates by itself. An intent runs several sequential
-        LLM stages, each of which is stretched by the endpoint queue factor
-        (1 + waiting/max_concurrent), so a new arrival's response time is
-        projected as measured intent-e2e EWMA x queue factor. Until the first
-        intent completes (cold start) the per-call projection is used instead.
-        The measured EWMA already includes whatever queueing existed when its
-        samples ran, which makes the projection conservative under sustained
-        load and self-correcting as conditions change.
+        Ordinary requests use the measured intent latency average, which
+        already includes queueing. Before a sample is available or for
+        fallback routes, the estimate uses per-call latency and queue depth.
+
+        Policy replay checks only current queue pressure. Its independent
+        screening must recover once queues drain, even if the ordinary intent
+        average has no fresh samples yet.
         """
         routes = getattr(self, "_limiter_routes", ())
         checks = []
         if routes:
             for route in routes:
                 if len(route) > 1:
-                    if all(limiter.overloaded for limiter in route):
+                    if all(
+                        limiter.overloaded and (not current_queue_only or limiter.waiting > 0)
+                        for limiter in route
+                    ):
                         checks.append((route[0], True))
                 else:
                     checks.append((route[0], False))
@@ -2595,9 +2599,9 @@ class CouncilService:
             checks = [(limiter, False) for limiter in self._limiters]
         for limiter, fallback_route in checks:
             threshold = limiter.overload_latency_threshold
-            if threshold <= 0:
+            if threshold <= 0 or (current_queue_only and limiter.waiting == 0):
                 continue
-            intent_ewma = self._intent_latency_ewma_s
+            intent_ewma = None if current_queue_only else self._intent_latency_ewma_s
             if intent_ewma is not None and not fallback_route:
                 # The measured average already reflects whatever queueing its
                 # samples experienced (and most queued calls are PARALLEL
@@ -2611,7 +2615,7 @@ class CouncilService:
                 # single-call projection, which only trips on a pathological
                 # queue (one call alone projecting past the threshold).
                 projected = limiter.projected_response_seconds()
-                basis = "per-call cold start"
+                basis = "current endpoint queue" if current_queue_only else "per-call cold start"
             if projected < threshold:
                 continue
             logger.warning(
@@ -2885,6 +2889,7 @@ class CouncilService:
             and opa_decision.decision == "requires_human_approval"
             and opa_decision.evaluation_state == "evaluated"
         )
+        shadow_opa_ask = opa_asks and screening_config.enabled and screening_config.mode == "shadow"
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
             intent, _, screening = await self._run_system_one_screening(intent)
             if screening.enforced_decision != "continue":
@@ -2930,6 +2935,7 @@ class CouncilService:
                 outcome="denied",
                 stages=stages,
                 actors=actors,
+                include_in_model_latency=not shadow_opa_ask,
             )
             return ProposeIntentOutput(
                 opa_evaluation=intent._opa_evaluation,
@@ -4006,9 +4012,10 @@ class CouncilService:
             and opa_decision.decision == "requires_human_approval"
             and opa_decision.evaluation_state == "evaluated"
         )
+        shadow_opa_ask = opa_asks and screening_config.enabled and screening_config.mode == "shadow"
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
             replay_overload = (
-                self._overload_rejection()
+                self._overload_rejection(current_queue_only=True)
                 if input_data.policy_only
                 and selected_screening_rules(screening_config, policy_only=True)
                 else None
@@ -4117,7 +4124,7 @@ class CouncilService:
                 outcome=outcome,
                 stages=stages,
                 actors=actors,
-                include_in_model_latency=not input_data.policy_only,
+                include_in_model_latency=not (input_data.policy_only or shadow_opa_ask),
             )
             return AuthorizeOutput(
                 opa_evaluation=intent._opa_evaluation,

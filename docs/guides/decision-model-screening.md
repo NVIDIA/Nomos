@@ -240,8 +240,11 @@ questions under overload and returns the OPA result. The ledger records
 returns a retryable overload error in that same case, because it needs the
 model's answers before replay can proceed.
 
-Inspection publishes timing telemetry, including any model call. Its timings
-are excluded from the latency average used to admit ordinary Council reviews.
+Replay uses current endpoint queue pressure for this check. It can resume once
+the queue drains, even if the ordinary Council latency average is still high.
+Inspection publishes timing telemetry, including any model call, separately
+from that average. A shadow model call after OPA asks for a person also stays
+out of the ordinary average.
 
 ## Decide what the provider may receive
 

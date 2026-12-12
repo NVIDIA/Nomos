@@ -351,6 +351,68 @@ async def test_replay_model_overload_applies_only_with_denial_questions(
 
 
 @pytest.mark.asyncio
+async def test_enforced_replay_recovers_when_queue_drains_with_stale_council_latency(
+    tmp_path, monkeypatch
+):
+    service, client = _service(tmp_path, scores={DENY: 0.1})
+    _no_council(monkeypatch, service)
+    limiter = EndpointLimiter(max_concurrent=1, overload_latency_threshold=5)
+    service._limiters.append(limiter)
+    service._intent_latency_ewma_s = 10.0
+    limiter.waiting = 1
+    try:
+        busy = await service.authorize(_request(policy_only=True))
+        assert busy.status == "error"
+        assert busy.retryable is True
+        assert client.calls == []
+
+        limiter.waiting = 0
+        assert service._overload_rejection() is not None
+        replay = await service.authorize(_request(policy_only=True))
+        assert replay.status == "policy_allowed"
+        assert replay.writ is None
+        assert client.calls == [{DENY}]
+        assert service._intent_latency_ewma_s == 10.0
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["authorize", "propose"])
+async def test_shadow_screening_after_opa_ask_does_not_sample_council_latency(
+    tmp_path, monkeypatch, api
+):
+    service, client = _service(
+        tmp_path,
+        mode="shadow",
+        scores={DENY: 0.95},
+        opa=OPAPolicyDecision(allow=False, decision="requires_human_approval"),
+    )
+    _no_council(monkeypatch, service)
+    telemetry = []
+    monkeypatch.setattr(service._telemetry, "publish_later", telemetry.append)
+    service._intent_latency_ewma_s = 0.1
+    try:
+        request = _request()
+        if api == "authorize":
+            result = await service.authorize(request)
+            assert result.status == "requires_human_approval"
+            assert result.writ is None
+        else:
+            result = await service.propose_intent(
+                ProposeIntentInput(**request.model_dump(exclude={"policy_only"}, exclude_none=True))
+            )
+            assert result.state == "denied"
+        assert result.opa_evaluation.decision == "requires_human_approval"
+        assert client.calls == [None]
+        (event,) = telemetry
+        assert "total" in event["stages"]
+        assert service._intent_latency_ewma_s == 0.1
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["shadow", "enforce"])
 @pytest.mark.parametrize("deny_rules", [False, True])
 @pytest.mark.parametrize("opa_verdict", ["allow", "deny", "requires_human_approval"])

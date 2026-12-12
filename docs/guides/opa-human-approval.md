@@ -182,7 +182,7 @@ inspections use `request_type: policy_only`. These records contain the
 privacy-minimized operation, policy outcome and reason, not fabricated Council
 votes or execution authorization. Policy inspections are excluded from the
 ordinary Council latency average. An inspection that needs a denial-screening
-answer still checks model capacity after OPA permits further review.
+answer checks current model queue pressure after OPA permits further review.
 
 Update consumers to recognize `requires_human_approval` before enabling this
 flow. Ordinary authorization clients must execute only explicit `approved`
