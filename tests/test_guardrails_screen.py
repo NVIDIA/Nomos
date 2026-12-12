@@ -8,16 +8,21 @@ import asyncio
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
 
+from nomos.auth.authenticator import AgentIdentity
+from nomos.auth.permissions import PermissionScope
 from nomos.config.settings import CouncilSettings, GuardrailsConfig, OPAConfig
 from nomos.guardrails import GuardrailsEvaluationError, GuardrailsScreenDecision
 from nomos.level_0.clock import MockClock
 from nomos.level_0.types import Intent
 from nomos.level_1.ledger import LedgerEntryType
 from nomos.level_4.council.workflow import WorkflowState
+from nomos.llm.council_agent import ChairmanPreAuthDecision
 from nomos.opa.client import OPAPolicyDecision
 from nomos.service.audit import build_intent_review_ledger_payload
 from nomos.service.council_service import CouncilService
@@ -107,6 +112,91 @@ async def test_enforce_denies_before_downstream_review(tmp_path, route, outcome)
     assert len(screen.texts) == 1
     assert "/bin/echo status" not in screen.texts[0]
     assert "REMOTE_PRIVATE_MARKER" not in (result.error or "")
+
+
+def refusing_chairman_service(tmp_path, monkeypatch, parallel, mode, outcome):
+    svc = service(tmp_path, mode=mode)
+    svc._settings.chairman.parallel_member_evaluation = parallel
+    svc._guardrails_client = Screen(outcome)
+    identity = AgentIdentity(
+        agent_id="runtime-test-agent",
+        display_name="Agent",
+        permissions={permission.value for permission in PermissionScope},
+        councils={svc.council_id},
+    )
+    monkeypatch.setattr(svc, "_authenticate", AsyncMock(return_value=identity))
+    refusal = ChairmanPreAuthDecision(
+        authorized=False, reasoning="Chairman refused", missing_permissions=["shell.execute"]
+    )
+    svc._chairman = SimpleNamespace(
+        provider_name="test", pre_authorize=AsyncMock(return_value=refusal)
+    )
+    return svc
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize(("mode", "outcome"), [("enforce", "clean"), ("shadow", "blocked")])
+async def test_chairman_refusal_records_completed_screen(
+    tmp_path, monkeypatch, parallel, mode, outcome
+):
+    svc = refusing_chairman_service(tmp_path, monkeypatch, parallel, mode, outcome)
+    try:
+        result = await invoke(svc, "authorize", tmp_path)
+        assert result.status == "denied" and result.writ is None
+        assert result.missing_permissions == ["shell.execute"]
+        assert svc.council.get_workflow(result.decision_id) is None
+        assert not svc.council._submission_preflights
+        audit = svc.council.ledger.get_review_by_intent(result.decision_id)
+        assert audit is not None
+        assert audit.payload["guardrails"]["status"] == outcome
+        assert audit.payload["guardrails"]["allow"] is True
+        assert audit.payload["guardrails"]["blocked"] is (outcome == "blocked")
+        assert audit.payload["chairman"]["reasoning"] == result.chairman.reasoning
+        assert audit.payload["final"]["decision"] == "deny"
+    finally:
+        await svc.aclose_workflows()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_chairman_refusal_surfaces_audit_storage_failure(tmp_path, monkeypatch, parallel):
+    svc = refusing_chairman_service(tmp_path, monkeypatch, parallel, "shadow", "blocked")
+    try:
+
+        def fail_append(entry):
+            if entry.entry_type == LedgerEntryType.INTENT_REVIEW_RECORDED:
+                raise OSError("ledger unavailable")
+            pytest.fail(f"unexpected ledger entry: {entry.entry_type}")
+
+        monkeypatch.setattr(svc.council.ledger._storage, "append", fail_append)
+        with pytest.raises(OSError, match="ledger unavailable"):
+            await invoke(svc, "authorize", tmp_path)
+        assert not svc.council._submission_preflights
+        assert not svc._undecided_reviews
+        assert not any(
+            entry.entry_type == LedgerEntryType.INTENT_REVIEW_RECORDED
+            for entry in svc.council.ledger._storage.iterate()
+        )
+    finally:
+        await svc.aclose_workflows()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("screen_enabled", "consolidated"), [(False, True), (True, False)])
+async def test_chairman_refusal_preserves_optional_audit_modes(
+    tmp_path, monkeypatch, screen_enabled, consolidated
+):
+    svc = refusing_chairman_service(tmp_path, monkeypatch, True, "shadow", "blocked")
+    if not screen_enabled:
+        svc._guardrails_client = None
+    svc.council.config.consolidated_review_audit = consolidated
+    try:
+        result = await invoke(svc, "authorize", tmp_path)
+        assert result.status == "denied"
+        assert svc.council.ledger.get_review_by_intent(result.decision_id) is None
+    finally:
+        await svc.aclose_workflows()
 
 
 @pytest.mark.asyncio

@@ -4251,6 +4251,45 @@ class CouncilService:
         initial_review_succeeded = True
         deferred_cancellation = False
 
+        async def chairman_refusal(refusal: ChairmanPreAuthDecision) -> AuthorizeOutput:
+            chairman = ChairmanInfo(
+                threshold="", reasoning=refusal.reasoning, risk_level=refusal.risk_level
+            )
+            if guardrails_decision is not None:
+                await self._record_consolidated_review(
+                    intent,
+                    stages=stages,
+                    request_type="authorize",
+                    final_state=WorkflowState.DENIED.value,
+                    decision="deny",
+                    opa_decision=opa_decision,
+                    guardrails_decision=guardrails_decision,
+                    chairman=chairman,
+                    code_review=code_review_vote,
+                    denial_reason="Insufficient permissions",
+                )
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome="denied",
+                stages=stages,
+                actors=actors,
+                stage_intervals=stage_intervals if parallel_enabled else None,
+                timing_model=timing_model,
+            )
+            return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="denied",
+                decision_id=intent.intent_id,
+                error="Insufficient permissions",
+                missing_permissions=refusal.missing_permissions,
+                code_review=code_review_vote,
+                chairman=chairman,
+            )
+
         # 4. Chairman pre-auth (if configured and agent is authenticated)
         chairman_info = None
         pre_auth: ChairmanPreAuthDecision | None = None
@@ -4389,31 +4428,7 @@ class CouncilService:
                 assert pre_auth is not None
                 if not pre_auth.authorized:
                     await self._release_preflight_safely(preflight)
-                    _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
-                    self._publish_latency(
-                        tool=tool,
-                        intent_id=intent.intent_id,
-                        outcome="denied",
-                        stages=stages,
-                        actors=actors,
-                        stage_intervals=stage_intervals,
-                        timing_model=timing_model,
-                    )
-                    return AuthorizeOutput(
-                        opa_evaluation=intent._opa_evaluation,
-                        api_version=input_data.api_version,
-                        council_id=effective_council_id,
-                        status="denied",
-                        decision_id=intent.intent_id,
-                        error="Insufficient permissions",
-                        missing_permissions=pre_auth.missing_permissions,
-                        code_review=code_review_vote,
-                        chairman=ChairmanInfo(
-                            threshold="",
-                            reasoning=pre_auth.reasoning,
-                            risk_level=pre_auth.risk_level,
-                        ),
-                    )
+                    return await chairman_refusal(pre_auth)
 
                 if evaluations is None:
                     await self._release_preflight_safely(preflight)
@@ -4510,29 +4525,7 @@ class CouncilService:
                 )
             )
             if not pre_auth.authorized:
-                _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
-                self._publish_latency(
-                    tool=tool,
-                    intent_id=intent.intent_id,
-                    outcome="denied",
-                    stages=stages,
-                    actors=actors,
-                )
-                return AuthorizeOutput(
-                    opa_evaluation=intent._opa_evaluation,
-                    api_version=input_data.api_version,
-                    council_id=effective_council_id,
-                    status="denied",
-                    decision_id=intent.intent_id,
-                    error="Insufficient permissions",
-                    missing_permissions=pre_auth.missing_permissions,
-                    code_review=code_review_vote,
-                    chairman=ChairmanInfo(
-                        threshold="",
-                        reasoning=pre_auth.reasoning,
-                        risk_level=pre_auth.risk_level,
-                    ),
-                )
+                return await chairman_refusal(pre_auth)
             chairman_info = ChairmanInfo(
                 threshold=pre_auth.threshold or "unanimous",
                 reasoning=pre_auth.reasoning,
