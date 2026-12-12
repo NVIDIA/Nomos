@@ -240,7 +240,7 @@ image.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `NOMOS_COUNCIL_URL` | `http://localhost:9901/mcp` | Production Council MCP endpoint |
+| `NOMOS_COUNCIL_URL` | `http://localhost:9900/mcp` | Production Council MCP endpoint |
 | `NOMOS_EXECUTOR_URL` | `http://localhost:9907` | Production executor HTTP endpoint; defaults to the OpenShell trusted executor |
 | `NOMOS_WORKSPACE` | `/workspace` | `working_directory` attached to demo intents |
 | `DEMO_AUTH_USER` | `demo` | HTTP Basic auth username for the demo UI/API |

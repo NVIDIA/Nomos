@@ -27,6 +27,48 @@ from scripts.generate_dev_mtls_pki import generate
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_standalone_kind_preserves_its_monitor_redis_password(tmp_path: Path) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the Kind Secret")
+
+    kind_script = (ROOT / "deploy/kubernetes/scripts/kind-up.sh").read_text()
+    secrets_step = kind_script.split("# ── 3. dev secrets", 1)[1].split("# ── 4. cluster", 1)[0]
+    commands = secrets_step.split("\n", 1)[1]
+    env_file = tmp_path / "deploy.env"
+    env = {**os.environ, "ENV_FILE": str(env_file), "REGENERATE_SECRETS": "0"}
+
+    def render_secrets() -> dict[str, str]:
+        result = subprocess.run(
+            [
+                "bash",
+                "-ec",
+                'source "$1"\n' + commands + '\n"$2" template nomos "$3" -f "$4" -f "$OVERRIDE" '
+                "--show-only templates/secret.yaml",
+                "kind-secrets",
+                str(ROOT / "deploy/scripts/dev-lib.sh"),
+                helm,
+                str(ROOT / "deploy/kubernetes/nomos"),
+                str(ROOT / "deploy/kubernetes/kind-values.yaml"),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        manifest = result.stdout[result.stdout.index("---\n") :]
+        return yaml.safe_load(manifest)["stringData"]
+
+    fresh = render_secrets()
+    persisted = dict(
+        line.split("=", 1) for line in env_file.read_text().splitlines() if "=" in line
+    )
+    assert fresh["MONITOR_REDIS_PASSWORD"] == persisted["MONITOR_REDIS_PASSWORD"]
+    assert len(fresh["MONITOR_REDIS_PASSWORD"]) == 48
+    assert fresh["MONITOR_REDIS_PASSWORD"] != fresh["REDIS_PASSWORD"]
+    assert render_secrets()["MONITOR_REDIS_PASSWORD"] == fresh["MONITOR_REDIS_PASSWORD"]
+
+
 def _compose_account_provision_source() -> str:
     shell = (ROOT / "scripts/deploy_stack.sh").read_text()
     match = re.search(r"--entrypoint python council - <<'PY'\n(.*?)\nPY", shell, re.DOTALL)
@@ -182,6 +224,7 @@ _KIND_SECRET_ENV_KEYS = (
     "MONITOR_DASHBOARD_PASSWORD",
     "MONITOR_DASHBOARD_USER",
     "MONITOR_INTERNAL_TOKEN",
+    "MONITOR_REDIS_PASSWORD",
     "MONITOR_MCP_PROXY_TOKEN",
     "NOMOS_AGENT_ID",
     "NOMOS_AUTH_TOKEN",
@@ -833,6 +876,7 @@ def test_kind_port_forward_specs_use_default_services_and_env_ports(tmp_path: Pa
     env_file.write_text(
         "\n".join(
             [
+                "COUNCIL_GATEWAY_PORT=19900",
                 "MONITOR_PORT=19901",
                 "COUNCIL_GRPC_PORT=19904",
                 "AGENT_SIGNUP_PORT=19905",
@@ -846,11 +890,14 @@ def test_kind_port_forward_specs_use_default_services_and_env_ports(tmp_path: Pa
     command = f"""
       set -euo pipefail
       source {ROOT / "scripts/deploy_stack.sh"}
+      kubectl_kind() {{ printf 'service/nomos-council-gateway'; }}
+      load_kind_council_forward
       kind_port_forward_specs
     """
     env = {
         **os.environ,
         "ENV_FILE": str(env_file),
+        "COUNCIL_GATEWAY_PORT": "",
         "MONITOR_PORT": "",
         "COUNCIL_GRPC_PORT": "",
         "AGENT_SIGNUP_PORT": "",
@@ -873,6 +920,14 @@ def test_kind_port_forward_specs_use_default_services_and_env_ports(tmp_path: Pa
 
     lines = [line.split("\t") for line in result.stdout.strip().splitlines()]
     assert lines == [
+        [
+            "council-gateway",
+            "nomos-council-gateway",
+            "19900",
+            "http",
+            "http://127.0.0.1:19900/mcp",
+            "http://127.0.0.1:19900/healthz",
+        ],
         [
             "monitor",
             "nomos-monitor",
@@ -929,6 +984,7 @@ def test_kind_mtls_port_forward_verification_uses_cluster_certificates(
       python3() {{ return 127; }}
       kubectl_kind() {{
         case "$*" in
+          *"get service nomos-council-gateway"*) printf 'service/nomos-council-gateway' ;;
           *"get deployment nomos-monitor"*) printf 'ca-secret monitor-secret' ;;
           *"get deployment nomos-executor-openshell"*) printf 'ca-secret executor-secret' ;;
           *"get deployment nomos-agent-signup"*) printf 'ca-secret signup-secret' ;;
@@ -985,14 +1041,86 @@ def test_kind_mtls_port_forward_verification_uses_cluster_certificates(
         services.append(("nomos-agent-signup", "9905", "/healthz"))
     if forward_executor == "1":
         services.append(("nomos-executor-openshell", "9907", "/v1/health"))
-    assert len(calls) == len(services) + 1
-    for (service, port, path), call in zip(services, calls[1:], strict=True):
+    assert "Council MCP:     http://127.0.0.1:9900/mcp" in result.stdout
+    assert len(calls) == len(services) + 2
+    assert "http://127.0.0.1:9900/healthz" in calls[1]
+    assert "--cacert" not in calls[1]
+    for (service, port, path), call in zip(services, calls[2:], strict=True):
         assert f"--resolve\n{service}:{port}:127.0.0.1\n" in call
         assert f"https://{service}:{port}{path}" in call
         assert "--cacert\n" in call
         assert "--cert\n" in call
         assert "--key\n" in call
         assert "-kfsS" not in call
+
+
+@pytest.mark.parametrize(
+    ("target", "monitor", "scheme"),
+    [("mcp", "0", "http"), ("mtls", "0", "https"), ("mtls", "1", "https")],
+)
+def test_kind_forwards_direct_council_when_gateway_is_disabled(target, monitor, scheme):
+    command = f"""
+      set -euo pipefail
+      source {shlex.quote(str(ROOT / "scripts/deploy_stack.sh"))}
+      kubectl_kind() {{
+        case "$*" in
+          *"get service nomos-council-gateway"*--ignore-not-found*) return 0 ;;
+          *"get service nomos-council"*targetPort*) printf '%s' "$TEST_TARGET" ;;
+          *"get deployment nomos-monitor"*) printf 'ca-secret monitor-secret' ;;
+          *"get secret ca-secret"*base64decode*) printf 'trusted-ca' ;;
+          *"get secret monitor-secret"*base64decode*) printf 'fixture-client-material' ;;
+          *) return 1 ;;
+        esac
+      }}
+      start_kind_port_forward() {{ printf 'forward %s\\n' "$*"; }}
+      stop_kind_port_forward() {{ printf 'stop %s\\n' "$*"; }}
+      kind_port_is_open() {{ printf 'tcp %s\\n' "$*"; }}
+      curl() {{ printf 'curl %s\\n' "$*"; }}
+      load_kind_mtls_settings
+      start_kind_port_forwards
+      print_kind_urls
+    """
+    output = subprocess.run(
+        ["bash", "-c", command],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "TEST_TARGET": target,
+            "COUNCIL_GATEWAY_PORT": "19900",
+            "KIND_PORT_FORWARD": "1",
+            "KIND_PORT_FORWARD_GATEWAY": "1",
+            "KIND_PORT_FORWARD_MONITOR": monitor,
+            "KIND_PORT_FORWARD_GRPC": "0",
+            "KIND_PORT_FORWARD_AGENT_SIGNUP": "0",
+            "KIND_PORT_FORWARD_EXECUTOR": "0",
+            "KIND_PORT_FORWARD_DEMO": "0",
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    host = "nomos-council" if scheme == "https" else "127.0.0.1"
+    endpoint = f"{scheme}://{host}:19900/mcp"
+    assert f"forward council nomos-council 19900 mcp {endpoint}" in output
+    assert f"Council MCP:     {endpoint}" in output
+    assert "stop council-gateway" in output
+    assert "forward council-gateway" not in output
+    if target == "mtls":
+        assert "Direct Council MCP requires the deployment CA and a client certificate." in output
+        assert "-kfsS" not in output
+        if monitor == "0":
+            assert "tcp 19900" in output
+        else:
+            check = next(
+                line
+                for line in output.splitlines()
+                if line.startswith("curl -fsS")
+                and "https://nomos-council:19900/debug/tools/list" in line
+            )
+            for flag in ("--resolve nomos-council:19900:127.0.0.1", "--cacert", "--cert", "--key"):
+                assert flag in check
+    else:
+        assert "http://127.0.0.1:19900/debug/tools/list" in output
 
 
 def _run_compose_summary(
@@ -1057,6 +1185,33 @@ def _run_compose_summary(
     return result.stdout
 
 
+def test_runtime_permissions_cover_gateway_templates_and_preserve_env_privacy(
+    tmp_path: Path,
+) -> None:
+    template = tmp_path / "deploy/nginx/council-gateway.conf.template"
+    template.parent.mkdir(parents=True)
+    template.write_text("# gateway fixture")
+    template.chmod(0o640)
+    env_file = tmp_path / "deploy/.env"
+    env_file.touch()
+
+    subprocess.run(
+        [
+            "bash",
+            "-ec",
+            'source "$1"; ROOT_DIR="$2"; ENV_FILE="$3"; '
+            'DYNAMIC_CONFIG_DIR="$2/absent"; ensure_runtime_read_permissions',
+            "nomos-test",
+            str(ROOT / "scripts/deploy_stack.sh"),
+            str(tmp_path),
+            str(env_file),
+        ],
+        check=True,
+    )
+    assert template.stat().st_mode & 0o777 == 0o644
+    assert env_file.stat().st_mode & 0o777 == 0o600
+
+
 def test_compose_summary_uses_https_for_browser_services(tmp_path: Path) -> None:
     output = _run_compose_summary(
         tmp_path,
@@ -1086,7 +1241,7 @@ def test_compose_mtls_summary_uses_generated_certificate_loopback_san(tmp_path: 
         public_host="",
         executor_profile="executor-openshell",
     )
-    assert "Council MCP:     https://127.0.0.1:9901/mcp" in output
+    assert "Council MCP:     https://127.0.0.1:9900/mcp" in output
     assert "Monitor UI:      https://127.0.0.1:9901/" in output
     assert "Executor:        https://127.0.0.1:9907" in output
     assert "Agent signup:    https://127.0.0.1:19905/" in output
@@ -1109,7 +1264,13 @@ def test_compose_mtls_summary_uses_generated_certificate_loopback_san(tmp_path: 
             "json",
         ],
         cwd=ROOT,
-        env={**os.environ, "NOMOS_PUBLIC_HOST": "192.0.2.10", "NOMOS_SIGNUP_COUNCIL_ENDPOINT": ""},
+        env={
+            **os.environ,
+            "NOMOS_PUBLIC_HOST": "192.0.2.10",
+            "NOMOS_SIGNUP_COUNCIL_ENDPOINT": "",
+            "MONITOR_MCP_PROXY_TOKEN": "fixture-gateway-value",
+            "MONITOR_REDIS_PASSWORD": "fixture-reader-password",  # pragma: allowlist secret
+        },
         check=True,
         capture_output=True,
         text=True,
@@ -1117,7 +1278,7 @@ def test_compose_mtls_summary_uses_generated_certificate_loopback_san(tmp_path: 
     signup_endpoint = json.loads(rendered.stdout)["services"]["agent-signup"]["environment"][
         "NOMOS_SIGNUP_COUNCIL_ENDPOINT"
     ]
-    assert signup_endpoint == "https://127.0.0.1:9901/mcp"
+    assert signup_endpoint == "https://127.0.0.1:9900/mcp"
     assert ipaddress.ip_address(urlsplit(signup_endpoint).hostname) in ips
 
 

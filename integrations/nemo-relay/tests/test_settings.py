@@ -40,6 +40,12 @@ def native_config(tmp_path):
     return cfg
 
 
+def test_default_mcp_url_points_to_the_compose_gateway():
+    from nemo_relay_nomos.settings import Connection
+
+    assert Connection(agent_id="agent", council_id="council-prod").mcp_url == "http://127.0.0.1:9900/mcp"
+
+
 def test_native_absent_or_disabled_preserves_direct_settings():
     settings = Settings.from_config(base_config())
     assert settings.native.enabled is False

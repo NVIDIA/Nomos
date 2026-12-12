@@ -147,6 +147,7 @@ secrets:
     councilRedisAccountIntegrityKey: kind-account-integrity-change-me  # pragma: allowlist secret
     councilManagementToken: kind-council-management-change-me  # pragma: allowlist secret
     monitorInternalToken: kind-monitor-internal-change-me  # pragma: allowlist secret
+    monitorRedisPassword: kind-monitor-redis-change-me  # pragma: allowlist secret
     monitorMcpProxyToken: kind-monitor-mcp-proxy-change-me  # pragma: allowlist secret
     monitorDashboardUser: admin
     monitorDashboardPassword: admin  # pragma: allowlist secret
@@ -174,6 +175,7 @@ secrets:
     councilRedisAccountIntegrityKey: COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY  # pragma: allowlist secret
     councilManagementToken: COUNCIL_MANAGEMENT_TOKEN  # pragma: allowlist secret
     monitorInternalToken: MONITOR_INTERNAL_TOKEN  # pragma: allowlist secret
+    monitorRedisPassword: MONITOR_REDIS_PASSWORD  # pragma: allowlist secret
     monitorMcpProxyToken: MONITOR_MCP_PROXY_TOKEN  # pragma: allowlist secret
     monitorDashboardUser: MONITOR_DASHBOARD_USER
     monitorDashboardPassword: MONITOR_DASHBOARD_PASSWORD  # pragma: allowlist secret
@@ -231,6 +233,7 @@ externalSecrets:
     councilRedisAccountIntegrityKey: COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY  # pragma: allowlist secret
     councilManagementToken: COUNCIL_MANAGEMENT_TOKEN  # pragma: allowlist secret
     monitorInternalToken: MONITOR_INTERNAL_TOKEN  # pragma: allowlist secret
+    monitorRedisPassword: MONITOR_REDIS_PASSWORD  # pragma: allowlist secret
     monitorMcpProxyToken: MONITOR_MCP_PROXY_TOKEN  # pragma: allowlist secret
     monitorDashboardUser: MONITOR_DASHBOARD_USER
     monitorDashboardPassword: MONITOR_DASHBOARD_PASSWORD  # pragma: allowlist secret
@@ -490,6 +493,9 @@ councilGateway:
   enabled: false
   replicas: 2
   upstreamTimeoutSeconds: 3600
+  # Preserve the Council's existing request contract. Set a size such as 8m
+  # to apply an operator-defined limit to MCP request bodies.
+  maxRequestBodySize: "0"
   service:
     port: 8080
   topologySpreadConstraints:
@@ -648,11 +654,9 @@ monitor:
   enabled: true
   # HA target in service mode: 2+.
   replicas: 1
-  # Stats source: "inline" = in-memory registry fed by the monitor's own /mcp
-  # proxy (blind to traffic that enters through the gateway); "redis" = read the
-  # council telemetry stream (sees every request; multi-replica-consistent).
-  # "" picks for you: redis when councilGateway.enabled, inline otherwise.
-  statsSource: ""
+  # Redis provides Council outcomes, throughput and latency. Set "inline" for
+  # the legacy in-process timing sink in deployments without a Redis reader.
+  statsSource: redis
   statsStream: council:telemetry
   # file (default) — read /app/ledger/*.jsonl from the ledger PVC (pvc mode).
   # api            — read via the council ledger API (REQUIRED in service mode;

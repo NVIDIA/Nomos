@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import ssl
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -26,6 +27,9 @@ if TYPE_CHECKING:
     import redis.asyncio as aioredis
 
 logger = logging.getLogger(__name__)
+
+# The client category is dashboard metadata and carries no account authority.
+request_source: ContextVar[str] = ContextVar("council_request_source", default="direct")
 
 
 class RedisTelemetrySink:

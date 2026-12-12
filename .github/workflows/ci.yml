@@ -435,6 +435,9 @@ jobs:
           persist-credentials: false
 
       - name: Render Compose configuration
+        env:
+          MONITOR_MCP_PROXY_TOKEN: fixture-gateway-value
+          MONITOR_REDIS_PASSWORD: fixture-monitor-reader-value # pragma: allowlist secret
         run: docker compose -f deploy/docker-compose.yml config > compose.rendered.yml
 
       - name: Upload rendered Compose configuration

@@ -26,6 +26,8 @@ x-redis-node-command: &redis-node-command
     replica-announce-ip $$REDIS_ANNOUNCE_HOST
     replica-announce-port 6379
     EOF
+    . /run/nomos/monitor-reader.sh
+    monitor_reader_rule stream >> /tmp/redis.conf
     redis_port=6379
     self_host="$$REDIS_ANNOUNCE_HOST"
     master_host=""
@@ -92,6 +94,8 @@ x-redis-node-command: &redis-node-command
 
 x-redis-node-env: &redis-node-env
   REDIS_PASSWORD: ${REDIS_PASSWORD:-nomos-dev}
+  MONITOR_REDIS_PASSWORD: ${MONITOR_REDIS_PASSWORD:?Set MONITOR_REDIS_PASSWORD for the Monitor telemetry reader}
+  MONITOR_STATS_STREAM: ${MONITOR_STATS_STREAM:-nomos:council:telemetry}
   REDIS_SENTINEL_SERVICE_NAME: ${REDIS_SENTINEL_SERVICE_NAME:-nomos-master}
   REDIS_INITIAL_MASTER: redis
 
@@ -157,6 +161,8 @@ x-redis-sentinel-command: &redis-sentinel-command
       ' /data/sentinel/sentinel.conf > "$$next_config"
       mv "$$next_config" /data/sentinel/sentinel.conf
     fi
+    . /run/nomos/monitor-reader.sh
+    refresh_monitor_sentinel_rule /data/sentinel/sentinel.conf
     exec redis-sentinel /data/sentinel/sentinel.conf
 
 x-redis-sentinel-healthcheck: &redis-sentinel-healthcheck
@@ -168,6 +174,7 @@ x-redis-sentinel-healthcheck: &redis-sentinel-healthcheck
 
 x-redis-sentinel-env: &redis-sentinel-env
   REDIS_PASSWORD: ${REDIS_PASSWORD:-nomos-dev}
+  MONITOR_REDIS_PASSWORD: ${MONITOR_REDIS_PASSWORD:?Set MONITOR_REDIS_PASSWORD for the Monitor telemetry reader}
   REDIS_SENTINEL_SERVICE_NAME: ${REDIS_SENTINEL_SERVICE_NAME:-nomos-master}
   REDIS_SENTINEL_DOWN_AFTER_MS: ${REDIS_SENTINEL_DOWN_AFTER_MS:-5000}
   REDIS_SENTINEL_FAILOVER_TIMEOUT_MS: ${REDIS_SENTINEL_FAILOVER_TIMEOUT_MS:-30000}
@@ -231,6 +238,7 @@ services:
       REDIS_ANNOUNCE_HOST: redis-1
     volumes:
       - redis-data-1:/data
+      - ./kubernetes/nomos/files/redis/monitor-reader.sh:/run/nomos/monitor-reader.sh:ro
       - redis-sentinel-1-data:/run/nomos/sentinel-state-1:ro
       - redis-sentinel-2-data:/run/nomos/sentinel-state-2:ro
       - redis-sentinel-3-data:/run/nomos/sentinel-state-3:ro
@@ -248,6 +256,7 @@ services:
       REDIS_ANNOUNCE_HOST: redis-2
     volumes:
       - redis-data-2:/data
+      - ./kubernetes/nomos/files/redis/monitor-reader.sh:/run/nomos/monitor-reader.sh:ro
       - redis-sentinel-1-data:/run/nomos/sentinel-state-1:ro
       - redis-sentinel-2-data:/run/nomos/sentinel-state-2:ro
       - redis-sentinel-3-data:/run/nomos/sentinel-state-3:ro
@@ -272,6 +281,7 @@ services:
       - nomos-net
     volumes:
       - redis-sentinel-1-data:/data/sentinel
+      - ./kubernetes/nomos/files/redis/monitor-reader.sh:/run/nomos/monitor-reader.sh:ro
     healthcheck: *redis-sentinel-healthcheck
 
   redis-sentinel-2:
@@ -291,6 +301,7 @@ services:
       - nomos-net
     volumes:
       - redis-sentinel-2-data:/data/sentinel
+      - ./kubernetes/nomos/files/redis/monitor-reader.sh:/run/nomos/monitor-reader.sh:ro
     healthcheck: *redis-sentinel-healthcheck
 
   redis-sentinel-3:
@@ -310,6 +321,7 @@ services:
       - nomos-net
     volumes:
       - redis-sentinel-3-data:/data/sentinel
+      - ./kubernetes/nomos/files/redis/monitor-reader.sh:/run/nomos/monitor-reader.sh:ro
     healthcheck: *redis-sentinel-healthcheck
 
   council:
@@ -318,10 +330,16 @@ services:
     environment:
       <<: *redis-client-env
 
+  monitor:
+    environment:
+      MONITOR_REDIS_MODE: sentinel
+      MONITOR_REDIS_SENTINEL_SERVICE_NAME: ${REDIS_SENTINEL_SERVICE_NAME:-nomos-master}
+      MONITOR_REDIS_SENTINEL_NODES: redis-sentinel-1:26379,redis-sentinel-2:26379,redis-sentinel-3:26379
+
   agent-signup:
     depends_on:
       <<: *redis-sentinel-depends
-      monitor:
+      council-gateway:
         condition: service_healthy
     environment:
       <<: *signup-redis-client-env

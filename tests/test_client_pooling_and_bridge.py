@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for MCP client pooling, proxy structuredContent unwrapping, and ledger /mcp bridge."""
+"""Tests for pooled MCP clients and the ledger bridge."""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from monitor.server.ledger_api import (
     get_ledger_entry_from_api,
     load_ledger_page_from_api,
 )
-from monitor.server.proxy import _extract_tool_payload_from_json, extract_decision_summary
 from nomos.grpc.mcp_client import MCPResponseError, StreamableHttpMCPClient
 from nomos_runtime import ClientTLSConfig
 
@@ -151,180 +150,6 @@ def loopback_mcp(clear_proxies: None):
         yield srv
     finally:
         srv.close()
-
-
-def _mcp_rpc_result(result: dict[str, Any]) -> bytes:
-    return json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode("utf-8")
-
-
-# ── proxy.py structuredContent / payload unwrapping tests ────────────────────
-
-
-def test_proxy_extracts_wrapped_structured_content_json_string():
-    inner = {
-        "status": "approved",
-        "writ": "opaque-writ",
-        "writ_id": "writ-wrapped",
-        "decision_id": "dec-wrapped",
-        "chairman": {"threshold": "quorum", "risk_level": "medium"},
-        "council_members": [
-            {"member_id": "m1", "decision": "approve", "changed_vote": True},
-            {"member_id": "m2", "decision": "deny"},
-        ],
-    }
-    response = _mcp_rpc_result(
-        {
-            "content": [{"type": "text", "text": json.dumps(inner)}],
-            "structuredContent": {"result": json.dumps(inner)},
-            "isError": False,
-        }
-    )
-
-    summary = extract_decision_summary(
-        tool="council_authorize",
-        request_summary=None,
-        response_body=response,
-    )
-    assert summary is not None
-    assert summary.outcome == "approved"
-    assert summary.risk_level == "medium"
-    assert summary.threshold == "quorum"
-    assert summary.approval_votes == 1
-    assert summary.denial_votes == 1
-    assert summary.changed_votes == 1
-    assert summary.writ_issued is True
-    assert summary.writ_id == "writ-wrapped"
-    assert summary.decision_id == "dec-wrapped"
-
-
-def test_proxy_extracts_wrapped_structured_content_dict_and_sse():
-    inner = {"status": "denied", "error": "policy denied", "chairman": {"risk_level": "high"}}
-    rpc_msg = json.dumps(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": {"structuredContent": {"result": inner}, "isError": False},
-        }
-    )
-    sse_payload = f"event: message\ndata: {rpc_msg}\n\n".encode()
-
-    summary = extract_decision_summary(
-        tool="council_authorize",
-        request_summary=None,
-        response_body=sse_payload,
-    )
-    assert summary is not None
-    assert summary.outcome == "denied"
-    assert summary.risk_level == "high"
-    assert summary.error_class == "opa"
-
-
-def test_proxy_extracts_direct_structured_content_dict():
-    response = _mcp_rpc_result(
-        {
-            "structuredContent": {
-                "status": "approved",
-                "council_members": [{"member_id": "m1", "decision": "approve"}],
-            },
-            "isError": False,
-        }
-    )
-
-    summary = extract_decision_summary(
-        tool="council_authorize",
-        request_summary=None,
-        response_body=response,
-    )
-    assert summary is not None
-    assert summary.outcome == "approved"
-    assert summary.approval_votes == 1
-
-
-def test_proxy_falls_back_to_content_text_when_wrapped_result_not_json():
-    response = _mcp_rpc_result(
-        {
-            "structuredContent": {"result": "not-json"},
-            "content": [{"type": "text", "text": json.dumps({"status": "approved"})}],
-            "isError": False,
-        }
-    )
-
-    summary = extract_decision_summary(
-        tool="council_authorize",
-        request_summary=None,
-        response_body=response,
-    )
-    assert summary is not None
-    assert summary.outcome == "approved"
-
-
-def test_proxy_extracts_raw_direct_payload_fallback():
-    response = json.dumps({"state": "accepted", "success": True}).encode("utf-8")
-    summary = extract_decision_summary(
-        tool="council_propose_intent",
-        request_summary=None,
-        response_body=response,
-    )
-    assert summary is not None
-    assert summary.outcome == "accepted"
-
-
-@pytest.mark.parametrize(
-    "response_body",
-    [
-        b"",
-        b"not json",
-        b"[1, 2, 3]",
-        json.dumps(
-            {"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "bad"}}
-        ).encode(),
-        _mcp_rpc_result(
-            {
-                "isError": True,
-                "content": [
-                    {"type": "text", "text": "Error executing tool council_authorize: boom"}
-                ],
-            }
-        ),
-        _mcp_rpc_result(
-            {
-                "isError": True,
-                "structuredContent": {"result": "Error executing tool council_authorize: boom"},
-                "content": [
-                    {"type": "text", "text": "Error executing tool council_authorize: boom"}
-                ],
-            }
-        ),
-        _mcp_rpc_result(
-            {
-                "structuredContent": {"result": '["not", "a", "dict"]'},
-                "content": [{"type": "text", "text": "plain text"}],
-                "isError": False,
-            }
-        ),
-    ],
-)
-def test_proxy_returns_none_for_malformed_and_is_error_strings(response_body: bytes):
-    assert (
-        extract_decision_summary(
-            tool="council_authorize",
-            request_summary=None,
-            response_body=response_body,
-        )
-        is None
-    )
-
-
-def test_extract_tool_payload_from_json_ignores_empty_structured_content():
-    parsed = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "result": {
-            "structuredContent": {},
-            "content": [{"type": "text", "text": '{"status": "approved"}'}],
-        },
-    }
-    assert _extract_tool_payload_from_json(parsed) == {"status": "approved"}
 
 
 # ── ledger_api.py /mcp & fallback bridge tests ───────────────────────────────

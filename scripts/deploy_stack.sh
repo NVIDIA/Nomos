@@ -74,6 +74,9 @@ KIND_PORT_FORWARD="${KIND_PORT_FORWARD:-1}"
 KIND_PORT_FORWARD_ADDRESS="${KIND_PORT_FORWARD_ADDRESS:-127.0.0.1}"
 KIND_PORT_FORWARD_DIR="${KIND_PORT_FORWARD_DIR:-${TMPDIR:-/tmp}/nomos-kind-$KIND_CLUSTER_NAME-port-forwards}"
 KIND_PORT_FORWARD_TIMEOUT_SECONDS="${KIND_PORT_FORWARD_TIMEOUT_SECONDS:-20}"
+KIND_PORT_FORWARD_GATEWAY="${KIND_PORT_FORWARD_GATEWAY:-1}"
+KIND_COUNCIL_FORWARD=""
+KIND_COUNCIL_MTLS=0
 KIND_PORT_FORWARD_MONITOR="${KIND_PORT_FORWARD_MONITOR:-1}"
 KIND_PORT_FORWARD_GRPC="${KIND_PORT_FORWARD_GRPC:-1}"
 KIND_PORT_FORWARD_AGENT_SIGNUP="${KIND_PORT_FORWARD_AGENT_SIGNUP:-1}"
@@ -171,6 +174,7 @@ Common environment knobs:
   KIND_CREATE_CLUSTER=1               Create Kind cluster when missing.
   KIND_USE_EXISTING_SECRET_ONLY=1     Use pre-created Kind Secret; do not write deploy/.env.
   KIND_PORT_FORWARD=1                 Start Kind port-forwards.
+  KIND_PORT_FORWARD_GATEWAY=1         Forward Council MCP on COUNCIL_GATEWAY_PORT (9900).
   VALIDATION_IDENTITY=1               Provision or reuse a dedicated readonly validation identity.
   AGENT_FORCE_ROTATE=1                Deliberately rotate the selected identity's token.
   EXECUTOR_PROFILE=executor-openshell Executor profile to deploy.
@@ -288,7 +292,8 @@ ensure_host_port_available() {
 }
 
 preflight_ports() {
-  ensure_host_port_available "$(current_or_default MONITOR_PORT 9901)" "Monitor/MCP"
+  ensure_host_port_available "$(current_or_default MONITOR_PORT 9901)" "Monitor"
+  ensure_host_port_available "$(current_or_default COUNCIL_GATEWAY_PORT 9900)" "Council Gateway"
   ensure_host_port_available "$(current_or_default COUNCIL_GRPC_PORT 9904)" "Council gRPC"
   ensure_host_port_available "$(current_or_default REDIS_PORT 6379)" "Redis"
   if is_true "$WITH_OPA"; then
@@ -379,6 +384,7 @@ write_kind_secret_values() {
     write_kind_secret_value councilRedisAccountIntegrityKey COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY
     write_kind_secret_value councilManagementToken COUNCIL_MANAGEMENT_TOKEN
     write_kind_secret_value monitorInternalToken MONITOR_INTERNAL_TOKEN
+    write_kind_secret_value monitorRedisPassword MONITOR_REDIS_PASSWORD
     write_kind_secret_value monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN
     write_kind_secret_value monitorDashboardUser MONITOR_DASHBOARD_USER admin
     write_kind_secret_value monitorDashboardPassword MONITOR_DASHBOARD_PASSWORD
@@ -432,6 +438,7 @@ write_kind_secret_patch() {
     write_kind_secret_patch_value COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY
     write_kind_secret_patch_value COUNCIL_MANAGEMENT_TOKEN COUNCIL_MANAGEMENT_TOKEN
     write_kind_secret_patch_value MONITOR_INTERNAL_TOKEN MONITOR_INTERNAL_TOKEN
+    write_kind_secret_patch_value MONITOR_REDIS_PASSWORD MONITOR_REDIS_PASSWORD
     write_kind_secret_patch_value MONITOR_MCP_PROXY_TOKEN MONITOR_MCP_PROXY_TOKEN
     write_kind_secret_patch_value MONITOR_DASHBOARD_USER MONITOR_DASHBOARD_USER admin
     write_kind_secret_patch_value MONITOR_DASHBOARD_PASSWORD MONITOR_DASHBOARD_PASSWORD
@@ -761,6 +768,7 @@ ensure_kind_existing_secret_only() {
     COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY
     COUNCIL_MANAGEMENT_TOKEN
     MONITOR_INTERNAL_TOKEN
+    MONITOR_REDIS_PASSWORD
     MONITOR_MCP_PROXY_TOKEN
     MONITOR_DASHBOARD_USER
     MONITOR_DASHBOARD_PASSWORD
@@ -809,6 +817,7 @@ write_kind_secret_values_from_existing_secret() {
     write_kind_secret_value_from_secret councilRedisAccountIntegrityKey COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY
     write_kind_secret_value_from_secret councilManagementToken COUNCIL_MANAGEMENT_TOKEN
     write_kind_secret_value_from_secret monitorInternalToken MONITOR_INTERNAL_TOKEN
+    write_kind_secret_value_from_secret monitorRedisPassword MONITOR_REDIS_PASSWORD
     write_kind_secret_value_from_secret monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN
     write_kind_secret_value_from_secret monitorDashboardUser MONITOR_DASHBOARD_USER
     write_kind_secret_value_from_secret monitorDashboardPassword MONITOR_DASHBOARD_PASSWORD
@@ -841,7 +850,29 @@ kind_listener_url() {
   fi
 }
 
+load_kind_council_forward() {
+  KIND_COUNCIL_FORWARD=""
+  KIND_COUNCIL_MTLS=0
+  is_true "$KIND_PORT_FORWARD_GATEWAY" || return 0
+
+  local gateway target
+  gateway="$(kubectl_kind -n "$KIND_NAMESPACE" get service "$HELM_RELEASE-council-gateway" --ignore-not-found -o name)" || die "Could not check for the deployed Council Gateway Service"
+  if [[ -n "$gateway" ]]; then
+    KIND_COUNCIL_FORWARD=council-gateway
+    return
+  fi
+
+  target="$(kubectl_kind -n "$KIND_NAMESPACE" get service "$HELM_RELEASE-council" -o 'jsonpath={.spec.ports[?(@.name=="mcp")].targetPort}')" || die "Could not read the deployed Council MCP Service"
+  case "$target" in
+    mtls) KIND_COUNCIL_MTLS=1 ;;
+    mcp) ;;
+    *) die "The deployed Council Service has an unexpected MCP target port: $target" ;;
+  esac
+  KIND_COUNCIL_FORWARD=council
+}
+
 load_kind_mtls_settings() {
+  load_kind_council_forward
   local service settings
   if is_true "$KIND_PORT_FORWARD_MONITOR"; then
     service="$HELM_RELEASE-monitor"
@@ -850,7 +881,7 @@ load_kind_mtls_settings() {
   elif is_true "$KIND_PORT_FORWARD_AGENT_SIGNUP"; then
     service="$HELM_RELEASE-agent-signup"
   else
-    return
+    return 0
   fi
   settings="$(kubectl_kind -n "$KIND_NAMESPACE" get deployment "$service" -o 'jsonpath={.spec.template.spec.volumes[?(@.name=="nomos-mtls")].projected.sources[*].secret.name}')" || die "Could not read deployed Kind TLS settings for $service"
   if [[ -n "$settings" ]]; then
@@ -876,12 +907,36 @@ write_kind_secret_fields() {
 }
 
 kind_port_forward_specs() {
-  local monitor_port grpc_port agent_signup_port demo_port executor_port signup_url signup_health
+  local gateway_port monitor_port grpc_port agent_signup_port demo_port executor_port
+  local signup_url signup_health council_service council_url council_health
+  gateway_port="$(current_or_default COUNCIL_GATEWAY_PORT 9900)"
   monitor_port="${KIND_FORWARD_MONITOR_PORT:-$(current_or_default MONITOR_PORT 9901)}"
   grpc_port="${KIND_FORWARD_GRPC_PORT:-$(current_or_default COUNCIL_GRPC_PORT 9904)}"
   agent_signup_port="${KIND_FORWARD_AGENT_SIGNUP_PORT:-$(current_or_default AGENT_SIGNUP_PORT 9905)}"
   demo_port="${KIND_FORWARD_DEMO_PORT:-$(current_or_default DEMO_PORT 8000)}"
   executor_port="${KIND_FORWARD_EXECUTOR_PORT:-$(current_or_default EXECUTOR_OPENSHELL_PORT 9907)}"
+  if [[ "$KIND_COUNCIL_FORWARD" == council-gateway ]]; then
+    printf 'council-gateway\t%s-council-gateway\t%s\thttp\t%s\t%s\n' \
+      "$HELM_RELEASE" "$gateway_port" \
+      "$(kind_localhost_url http "$gateway_port" /mcp)" \
+      "$(kind_localhost_url http "$gateway_port" /healthz)"
+  elif [[ "$KIND_COUNCIL_FORWARD" == council ]]; then
+    council_service="$HELM_RELEASE-council"
+    if is_true "$KIND_COUNCIL_MTLS"; then
+      council_url="https://$council_service:$gateway_port/mcp"
+      if [[ -n "$KIND_MTLS_CLIENT_SECRET" ]]; then
+        council_health="https://$council_service:$gateway_port/debug/tools/list"
+      else
+        # Verify the forward without borrowing the Council server's certificate.
+        council_health="tcp://127.0.0.1:$gateway_port"
+      fi
+    else
+      council_url="$(kind_localhost_url http "$gateway_port" /mcp)"
+      council_health="$(kind_localhost_url http "$gateway_port" /debug/tools/list)"
+    fi
+    printf 'council\t%s\t%s\tmcp\t%s\t%s\n' \
+      "$council_service" "$gateway_port" "$council_url" "$council_health"
+  fi
   if is_true "$KIND_PORT_FORWARD_MONITOR"; then
     printf 'monitor\t%s-monitor\t%s\t9901\t%s\t%s\n' \
       "$HELM_RELEASE" "$monitor_port" \
@@ -1004,7 +1059,7 @@ verify_kind_port_forwards() (
   fi
 
   local tls_dir=""
-  if is_true "$KIND_MTLS_ENABLED" && { is_true "$KIND_PORT_FORWARD_MONITOR" || is_true "$KIND_PORT_FORWARD_EXECUTOR" || is_true "$KIND_PORT_FORWARD_AGENT_SIGNUP"; }; then
+  if [[ -n "$KIND_MTLS_CLIENT_SECRET" ]]; then
     tls_dir="$(mktemp -d)"
     chmod 700 "$tls_dir"
     umask 077
@@ -1028,7 +1083,7 @@ verify_kind_port_forwards() (
         if [[ "$health_url" == https://* ]]; then
           curl_args=(-kfsS --max-time 10 -o /dev/null)
         fi
-        if [[ -n "$tls_dir" && ( "$name" == monitor || "$name" == executor || "$name" == agent-signup ) ]]; then
+        if [[ -n "$tls_dir" && "$health_url" == https://* && ( "$name" == council || "$name" == monitor || "$name" == executor || "$name" == agent-signup ) ]]; then
           curl_args=(-fsS --max-time 10 -o /dev/null
             --cacert "$tls_dir/ca.crt" --cert "$tls_dir/tls.crt" --key "$tls_dir/tls.key"
             --resolve "$service:$local_port:127.0.0.1")
@@ -1048,6 +1103,12 @@ start_kind_port_forwards() {
     return
   fi
 
+  # The direct Council and Gateway forwards use the same local port.
+  case "$KIND_COUNCIL_FORWARD" in
+    council) stop_kind_port_forward council-gateway ;;
+    council-gateway) stop_kind_port_forward council ;;
+  esac
+
   local name service local_port remote_port url health_url
   while IFS=$'\t' read -r name service local_port remote_port url health_url; do
     [[ -n "$name" ]] || continue
@@ -1061,6 +1122,7 @@ print_kind_urls() {
   while IFS=$'\t' read -r name service local_port remote_port url health_url; do
     [[ -n "$name" ]] || continue
     case "$name" in
+      council | council-gateway) printf 'Council MCP:     %s\n' "$url" ;;
       monitor) printf 'Monitor UI:      %s\n' "$url" ;;
       council-grpc) printf 'Council gRPC:    %s\n' "$url" ;;
       agent-signup) printf 'Agent signup:    %s\n' "$url" ;;
@@ -1068,7 +1130,11 @@ print_kind_urls() {
       executor) printf 'Executor:        %s\n' "$url" ;;
       *) printf '%s: %s\n' "$name" "$url" ;;
     esac
-    if is_true "$KIND_MTLS_ENABLED" && [[ "$name" == monitor || "$name" == executor || "$name" == agent-signup ]]; then
+    if [[ "$name" == council && "$url" == https://* ]]; then
+      printf '  Direct Council MCP requires the deployment CA and a client certificate.\n'
+      printf '  curl --resolve %s:%s:127.0.0.1 --cacert "$CA_FILE" --cert "$CLIENT_CERT" --key "$CLIENT_KEY" %s\n' \
+        "$service" "$local_port" "https://$service:$local_port/debug/tools/list"
+    elif is_true "$KIND_MTLS_ENABLED" && [[ "$name" == monitor || "$name" == executor || "$name" == agent-signup ]]; then
       printf '  curl --resolve %s:%s:127.0.0.1 --cacert "$CA_FILE" --cert "$CLIENT_CERT" --key "$CLIENT_KEY" %s\n' \
         "$service" "$local_port" "$url"
     fi
@@ -1081,7 +1147,7 @@ ensure_env() {
   fi
 
   local key value
-  for key in REDIS_PASSWORD COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_MANAGEMENT_TOKEN; do
+  for key in REDIS_PASSWORD MONITOR_REDIS_PASSWORD COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_MANAGEMENT_TOKEN; do
     value="${!key:-}"
     if [[ -n "$value" ]]; then
       validate_env_value "$key" "$value"
@@ -1100,6 +1166,7 @@ REDIS_PASSWORD=
 COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY=
 COUNCIL_MANAGEMENT_TOKEN=
 MONITOR_INTERNAL_TOKEN=
+MONITOR_REDIS_PASSWORD=
 MONITOR_MCP_PROXY_TOKEN=
 MONITOR_DASHBOARD_USER=admin
 MONITOR_DASHBOARD_PASSWORD=
@@ -1116,7 +1183,7 @@ EOF
     chmod 600 "$ENV_FILE"
   fi
 
-  for key in REDIS_PASSWORD COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_MANAGEMENT_TOKEN; do
+  for key in REDIS_PASSWORD MONITOR_REDIS_PASSWORD COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_MANAGEMENT_TOKEN; do
     value="${!key:-}"
     if [[ -n "$value" ]]; then
       set_env_var "$key" "$value"
@@ -1131,6 +1198,14 @@ EOF
     redis_password="$(random_secret)"
     set_env_var REDIS_PASSWORD "$redis_password"
     log "Generated REDIS_PASSWORD in deploy/.env"
+  fi
+  local monitor_redis_password
+  monitor_redis_password="$(current_value MONITOR_REDIS_PASSWORD)"
+  if [[ -z "$monitor_redis_password" ]]; then
+    set_env_var MONITOR_REDIS_PASSWORD "$(random_secret)"
+    log "Generated MONITOR_REDIS_PASSWORD in deploy/.env"
+  elif [[ "$monitor_redis_password" == "$redis_password" ]]; then
+    die "MONITOR_REDIS_PASSWORD must differ from REDIS_PASSWORD"
   fi
 
   local council_management_token
@@ -1189,7 +1264,7 @@ EOF
 
   # Without this the chart's committed placeholder (values.yaml
   # secrets.stringData.monitorMcpProxyToken) becomes the live credential for the
-  # monitor's /mcp proxy -- a token anyone with the repository already knows.
+  # Council Gateway -- a token anyone with the repository already knows.
   # Generating it here also puts it in deploy/.env, which is where README's
   # end-to-end example tells the reader their credentials live.
   local monitor_mcp_proxy_token
@@ -1339,6 +1414,9 @@ ensure_runtime_read_permissions() {
     "$ROOT_DIR/deploy/executor.yaml"
     "$ROOT_DIR/deploy/executor-dev.yaml"
     "$ROOT_DIR/deploy/executor-openshell.yaml"
+    "$ROOT_DIR/deploy/nginx/council-gateway.conf.template"
+    "$ROOT_DIR/deploy/nginx/council-gateway-listener-mtls.conf"
+    "$ROOT_DIR/deploy/nginx/council-gateway-upstream-mtls.conf"
   )
 
   local path
@@ -1884,9 +1962,9 @@ main_compose() {
     # OPA loads policy files at startup. Recreate the bundled sidecar so
     # deploys pick up policy changes instead of serving stale/empty data.
     compose up -d --force-recreate opa
-    compose_up_with_optional_build council monitor council-grpc
+    compose_up_with_optional_build council council-gateway monitor council-grpc
   else
-    compose_up_with_optional_build council monitor council-grpc
+    compose_up_with_optional_build council council-gateway monitor council-grpc
   fi
 
   local redis_service
@@ -1894,6 +1972,7 @@ main_compose() {
     wait_for_health "$redis_service"
   done
   wait_for_health council
+  wait_for_health council-gateway
   wait_for_health monitor
   wait_for_health council-grpc
 
@@ -1934,7 +2013,7 @@ main_compose() {
     # public host. Keep the printed endpoints usable with hostname verification.
     public_host=127.0.0.1
   fi
-  printf 'Council MCP:     %s://%s:%s/mcp\n' "$transport_scheme" "$public_host" "$monitor_port"
+  printf 'Council MCP:     %s://%s:%s/mcp\n' "$transport_scheme" "$public_host" "$(current_or_default COUNCIL_GATEWAY_PORT 9900)"
   printf 'Monitor UI:      %s://%s:%s/\n' "$transport_scheme" "$public_host" "$monitor_port"
   printf 'Monitor auth:    user %s, password in %s\n' "$(current_value MONITOR_DASHBOARD_USER)" "$ENV_FILE"
   printf 'Redis:           %s:%s\n' "$public_host" "$redis_port"

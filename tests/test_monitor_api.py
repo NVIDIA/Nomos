@@ -157,76 +157,31 @@ def test_monitor_redis_strict_profile_requires_hostname_verification(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_proxy_endpoint_forwards_to_upstream(monitor_app):
+async def test_monitor_does_not_serve_mcp(monitor_app):
     transport = httpx.ASGITransport(app=monitor_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
-        body = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "council_authorize", "arguments": {}},
-        }
-        resp = await client.post("/mcp", json=body)
-    assert resp.status_code == 200
-    payload = resp.json()
-    assert payload["echo"]["params"]["name"] == "council_authorize"
+        response = await client.post("/mcp", json={"jsonrpc": "2.0", "method": "initialize"})
+    assert response.status_code == 404
 
 
 @pytest.mark.asyncio
-async def test_metrics_endpoint_reflects_proxied_calls(monitor_app):
+async def test_metrics_and_recent_report_council_telemetry(monitor_app):
+    import time
+
+    registry = monitor_app.state.metrics
+    await registry.ingest_council_record(
+        {"tool": "council_authorize", "outcome": "approved", "stages": {"total": 120}},
+        entry_ts=time.time(),
+    )
     transport = httpx.ASGITransport(app=monitor_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
-        for source in ("direct", "grpc", "demo", "demo"):
-            await client.post(
-                "/mcp",
-                content=json.dumps(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "council_authorize",
-                            "arguments": {"agent_id": f"agent-{source}"},
-                        },
-                    }
-                ).encode(),
-                headers={
-                    "content-type": "application/json",
-                    "x-council-source": source,
-                },
-            )
-        resp = await client.get("/api/metrics")
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["completed_in_window"] == 4
-    assert data["by_source"] == {"direct": 1, "grpc": 1, "demo": 2}
-    assert data["by_tool"] == {"council_authorize": 4}
-    assert data["by_agent_total"] == {"agent-direct": 1, "agent-grpc": 1, "agent-demo": 2}
-    assert data["agent_activity"]["agent-demo"]["by_tool_total"] == {"council_authorize": 2}
-    assert "p50" in data["latency_ms"]
+        metrics = (await client.get("/api/metrics")).json()
+        recent = (await client.get("/api/recent")).json()["rows"]
 
-
-@pytest.mark.asyncio
-async def test_recent_endpoint_returns_completed_rows(monitor_app):
-    transport = httpx.ASGITransport(app=monitor_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
-        await client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "council_propose_intent", "arguments": {}},
-            },
-            headers={"x-council-source": "demo"},
-        )
-        resp = await client.get("/api/recent?limit=10")
-    assert resp.status_code == 200
-    rows = resp.json()["rows"]
-    assert len(rows) == 1
-    assert rows[0]["state"] == "completed"
-    assert rows[0]["source"] == "demo"
-    assert rows[0]["tool"] == "council_propose_intent"
+    assert metrics["completed_in_window"] == 1
+    assert metrics["by_tool"] == {"council_authorize": 1}
+    assert recent[0]["tool"] == "council_authorize"
+    assert recent[0]["source"] == "council"
 
 
 @pytest.mark.asyncio
@@ -290,7 +245,7 @@ async def test_dashboard_auth_protects_board_api_and_static(upstream_app, monkey
 
 
 @pytest.mark.asyncio
-async def test_dashboard_auth_does_not_block_mcp_health_or_internal(upstream_app, monkeypatch):
+async def test_dashboard_auth_preserves_health_and_internal_telemetry(upstream_app, monkeypatch):
     from monitor.server.main import build_app
 
     monkeypatch.setenv("MONITOR_INTERNAL_TOKEN", "test-monitor-token")
@@ -304,15 +259,6 @@ async def test_dashboard_auth_does_not_block_mcp_health_or_internal(upstream_app
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
-        mcp = await client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "council_authorize", "arguments": {}},
-            },
-        )
         health = await client.get("/healthz")
         debug = await client.get("/debug/tools/list")
         internal = await client.post(
@@ -321,61 +267,9 @@ async def test_dashboard_auth_does_not_block_mcp_health_or_internal(upstream_app
             headers={"X-Council-Internal-Token": "test-monitor-token"},
         )
 
-    assert mcp.status_code == 200
     assert health.status_code == 200
     assert debug.status_code == 200
     assert internal.status_code == 200
-
-
-def test_monitor_alpha_profile_rejects_blank_mcp_proxy_token(upstream_app, monkeypatch):
-    from monitor.server.main import build_app
-
-    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
-    monkeypatch.setenv("MONITOR_INTERNAL_TOKEN", "generated-monitor-token")
-    monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", "generated-dashboard-password")
-    monkeypatch.delenv("MONITOR_MCP_PROXY_TOKEN", raising=False)
-
-    with pytest.raises(DeploymentPreflightError) as exc:
-        build_app(
-            upstream_url="http://upstream/mcp",
-            upstream_health_url="http://upstream/healthz",
-            upstream_transport=httpx.ASGITransport(app=upstream_app),
-        )
-
-    assert exc.value.issues == ("MONITOR_MCP_PROXY_TOKEN is required",)
-
-
-@pytest.mark.asyncio
-async def test_mcp_proxy_rejects_anonymous_when_token_configured(upstream_app, monkeypatch):
-    from monitor.server.main import build_app
-
-    monkeypatch.setenv("MONITOR_INTERNAL_TOKEN", "test-monitor-token")
-    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "proxy-secret")  # pragma: allowlist secret
-    monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
-    app = build_app(
-        upstream_url="http://upstream/mcp",
-        upstream_health_url="http://upstream/healthz",
-        upstream_transport=httpx.ASGITransport(app=upstream_app),
-    )
-
-    transport = httpx.ASGITransport(app=app)
-    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "x"}}
-    async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
-        anonymous = await client.post("/mcp", json=body)
-        wrong = await client.post("/mcp", json=body, headers={"Authorization": "Bearer wrong"})
-        wrong_scheme = await client.post(
-            "/mcp", json=body, headers={"Authorization": "Basic proxy-secret"}
-        )
-        good = await client.post(
-            "/mcp", json=body, headers={"Authorization": "Bearer proxy-secret"}
-        )
-
-    assert anonymous.status_code == 401
-    assert anonymous.headers["www-authenticate"].startswith("Bearer ")
-    assert wrong.status_code == 401
-    assert wrong_scheme.status_code == 401
-    assert good.status_code == 200
-    assert good.json()["echo"]["params"]["name"] == "x"
 
 
 @pytest.mark.asyncio
@@ -445,18 +339,11 @@ async def test_export_csv_includes_long_term_totals_and_latency(monitor_app):
         ],
     }
     async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
-        await client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "council_authorize",
-                    "arguments": {"agent_id": "agent-demo"},
-                },
-            },
-            headers={"x-council-source": "demo"},
+        import time
+
+        await monitor_app.state.metrics.ingest_council_record(
+            {"tool": "council_authorize", "outcome": "approved"},
+            entry_ts=time.time(),
         )
         await client.post(
             "/internal/council-latency",
@@ -477,20 +364,8 @@ async def test_export_csv_includes_long_term_totals_and_latency(monitor_app):
     } in rows
     assert {
         "section": "source_total",
-        "name": "demo",
+        "name": "council",
         "metric": "count",
-        "value": "1",
-    } in rows
-    assert {
-        "section": "agent_total",
-        "name": "agent-demo",
-        "metric": "count",
-        "value": "1",
-    } in rows
-    assert {
-        "section": "agent_tool_total",
-        "name": "agent-demo",
-        "metric": "council_authorize",
         "value": "1",
     } in rows
     assert {
@@ -541,67 +416,33 @@ async def test_ledger_api_lists_chains_and_entries(upstream_app, monkeypatch, tm
 
 
 @pytest.mark.asyncio
-async def test_proxy_records_decision_metrics_from_wrapped_structured_content(monkeypatch):
-    from monitor.server.main import build_app
+async def test_dashboard_reports_decision_metrics_from_council_telemetry(monitor_app):
+    import time
 
-    monkeypatch.setenv("MONITOR_INTERNAL_TOKEN", "test-monitor-token")
-    monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
-
-    inner = json.dumps(
+    await monitor_app.state.metrics.ingest_council_record(
         {
-            "status": "approved",
-            "writ": "opaque-writ",
-            "writ_id": "writ-1",
-            "decision_id": "dec-1",
-            "chairman": {"threshold": "unanimous", "risk_level": "low"},
-            "council_members": [
-                {"member_id": "m1", "decision": "approve"},
-                {"member_id": "m2", "decision": "approve"},
-            ],
-        }
-    )
-
-    upstream = FastAPI()
-
-    @upstream.post("/mcp")
-    async def mcp_wrapped():
-        return JSONResponse(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {
-                    "content": [{"type": "text", "text": inner}],
-                    "structuredContent": {"result": inner},
-                    "isError": False,
-                },
-            }
-        )
-
-    @upstream.get("/healthz")
-    async def healthz():
-        return {"ok": True}
-
-    app = build_app(
-        upstream_url="http://upstream/mcp",
-        upstream_health_url="http://upstream/healthz",
-        upstream_transport=httpx.ASGITransport(app=upstream),
-    )
-
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://m") as c:
-        resp = await c.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "council_authorize", "arguments": {"agent_id": "agent-demo"}},
+            "tool": "council_authorize",
+            "outcome": "approved",
+            "stages": {"total": 120},
+            "dashboard": {
+                "agent_id": "agent-demo",
+                "source": "demo",
+                "risk_level": "low",
+                "threshold": "unanimous",
+                "approval_votes": 2,
             },
-            headers={"x-council-source": "demo"},
-        )
-        metrics = await c.get("/api/metrics")
+        },
+        entry_ts=time.time(),
+    )
 
-    assert resp.status_code == 200
-    data = metrics.json()
-    assert data["decisions_total"] == 1
-    assert data["by_decision_outcome"] == {"approved": 1}
-    assert data["by_risk"] == {"low": 1}
+    transport = httpx.ASGITransport(app=monitor_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
+        metrics = (await client.get("/api/metrics")).json()
+        recent = (await client.get("/api/recent")).json()["rows"]
+
+    assert metrics["decisions_total"] == 1
+    assert metrics["by_decision_outcome"] == {"approved": 1}
+    assert metrics["by_risk"] == {"low": 1}
+    assert recent[0]["source"] == "demo"
+    assert recent[0]["request"]["agent_id"] == "agent-demo"
+    assert recent[0]["decision"]["approval_votes"] == 2

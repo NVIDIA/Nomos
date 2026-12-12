@@ -98,7 +98,7 @@ spec:
             - name: NOMOS_SIGNUP_ALLOWED_ROLES
               value: {{ .Values.agentSignup.allowedRoles | quote }}
             - name: NOMOS_SIGNUP_COUNCIL_ENDPOINT
-              value: {{ default (printf "%s://%s-monitor:%v/mcp" (ternary "https" "http" .Values.mtls.enabled) (include "nomos.fullname" .) .Values.monitor.service.port) .Values.agentSignup.councilEndpoint | quote }}
+              value: {{ default (printf "%s://%s-%s:%v/mcp" (ternary "http" (ternary "https" "http" .Values.mtls.enabled) .Values.councilGateway.enabled) (include "nomos.fullname" .) (ternary "council-gateway" "council" .Values.councilGateway.enabled) (ternary .Values.councilGateway.service.port .Values.council.service.port .Values.councilGateway.enabled)) .Values.agentSignup.councilEndpoint | quote }}
             - name: NOMOS_SIGNUP_ADMIN_USER
               valueFrom:
                 {{- include "nomos.secretKeyRef" (dict "root" . "component" "signup" "key" .Values.secrets.keys.signupAdminUser) | nindent 16 }}

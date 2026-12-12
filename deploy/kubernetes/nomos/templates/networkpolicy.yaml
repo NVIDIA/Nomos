@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 {{- if .Values.networkPolicy.enabled }}
 {{- $redisMode := include "nomos.redisMode" . }}
+{{- $grpcViaGateway := and .Values.councilGrpc.enabled .Values.councilGateway.enabled (not .Values.mtls.enabled) }}
+{{- $grpcDirect := and .Values.councilGrpc.enabled (not $grpcViaGateway) }}
 {{- $serviceMode := eq (include "nomos.storageMode" .) "service" }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -17,7 +19,7 @@ spec:
   {{- /* Adding Egress default-denies everything else, so it is enabled only
   in service mode, where council's full egress set is enumerated below. */}}
   policyTypes: {{ ternary "[\"Ingress\", \"Egress\"]" "[\"Ingress\"]" $serviceMode }}
-  {{- if or .Values.monitor.enabled .Values.demo.enabled .Values.councilGateway.enabled .Values.executorOpenshell.enabled .Values.assurance.enabled }}
+  {{- if or .Values.monitor.enabled .Values.demo.enabled .Values.councilGateway.enabled .Values.executorOpenshell.enabled .Values.assurance.enabled $grpcDirect }}
   ingress:
     - from:
         {{- if .Values.assurance.enabled }}
@@ -49,6 +51,12 @@ spec:
             matchLabels:
               {{- include "nomos.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: council-gateway
+        {{- end }}
+        {{- if $grpcDirect }}
+        - podSelector:
+            matchLabels:
+              {{- include "nomos.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: council-grpc
         {{- end }}
       ports:
         - protocol: TCP
@@ -149,6 +157,12 @@ spec:
   ingress:
     - from:
         {{- include "nomos.networkPolicyRouteIngressPeers" . | nindent 8 }}
+        {{- if $grpcViaGateway }}
+        - podSelector:
+            matchLabels:
+              {{- include "nomos.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: council-grpc
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.councilGateway.service.port }}
@@ -184,10 +198,10 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "nomos.selectorLabels" . | nindent 14 }}
-              app.kubernetes.io/component: monitor
+              app.kubernetes.io/component: {{ ternary "council-gateway" "council" $grpcViaGateway }}
       ports:
         - protocol: TCP
-          port: {{ .Values.monitor.service.port }}
+          port: {{ ternary .Values.councilGateway.service.port (ternary 9443 .Values.council.service.port .Values.mtls.enabled) $grpcViaGateway }}
 {{- end }}
 {{- if .Values.agentSignup.enabled }}
 ---
@@ -457,6 +471,12 @@ spec:
             matchLabels:
               {{- include "nomos.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: agent-signup
+        {{- if eq (include "nomos.monitorStatsSource" .) "redis" }}
+        - podSelector:
+            matchLabels:
+              {{- include "nomos.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: monitor
+        {{- end }}
         - podSelector:
             matchLabels:
               {{- include "nomos.selectorLabels" . | nindent 14 }}

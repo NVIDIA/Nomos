@@ -73,7 +73,7 @@ ok "LLM key present (stored in $ENV_FILE)"
 
 # ── 3. dev secrets (generate + persist) ─────────────────────────────────
 log "[3/9] Dev secrets (auto-generated, persisted to deploy/.env)"
-for k in REDIS_PASSWORD COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_MANAGEMENT_TOKEN \
+for k in REDIS_PASSWORD MONITOR_REDIS_PASSWORD COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY COUNCIL_MANAGEMENT_TOKEN \
          MONITOR_INTERNAL_TOKEN MONITOR_MCP_PROXY_TOKEN MONITOR_DASHBOARD_PASSWORD \
          NOMOS_SIGNUP_ADMIN_PASSWORD NOMOS_SIGNUP_COUNCIL_ADMIN_PASSWORD \
          POSTGRES_PASSWORD VAULT_DEV_ROOT_TOKEN; do
@@ -91,6 +91,7 @@ emit() { printf '    %s: "%s"\n' "$1" "$(env_get "$2")"; }
   echo "secrets:"
   echo "  stringData:"
   emit redisPassword REDIS_PASSWORD
+  emit monitorRedisPassword MONITOR_REDIS_PASSWORD
   emit councilRedisAccountIntegrityKey COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY
   emit councilManagementToken COUNCIL_MANAGEMENT_TOKEN
   emit monitorInternalToken MONITOR_INTERNAL_TOKEN

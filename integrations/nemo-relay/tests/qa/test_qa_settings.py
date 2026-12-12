@@ -64,7 +64,7 @@ def _wrap_leaves(node):
 def _full_config() -> dict:
     return qa.raw_config(
         connection={
-            "mcp_url": "http://127.0.0.1:9901/mcp",
+            "mcp_url": "http://127.0.0.1:9900/mcp",
             "executor_url": "http://127.0.0.1:9907",
             "agent_id": qa.AGENT_ID,
             "council_id": qa.COUNCIL_ID,
@@ -224,7 +224,7 @@ def test_settings_defaults(qa_config):
     s = st.Settings.from_config(qa_config, environ={})
     c = s.connection
     got = (c.mcp_url, c.executor_url, c.auth_token, c.proxy_token, c.working_directory, c.timeout_s)
-    want = ("http://127.0.0.1:9901/mcp", "http://127.0.0.1:9907", "", "", "/workspace", 180.0)
+    want = ("http://127.0.0.1:9900/mcp", "http://127.0.0.1:9907", "", "", "/workspace", 180.0)
     assert got == want, f"connection defaults {got!r}, want {want!r}"
     assert tuple(s.guard.include) == ("run_shell",) and tuple(s.guard.exclude) == (), f"guard {s.guard!r}"
     assert s.tools == {"run_shell": st.ToolPolicy("nomos_http", "command")}, f"tools default {s.tools!r}"

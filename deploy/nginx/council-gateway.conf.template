@@ -1,27 +1,37 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Council MCP gateway for docker-compose (mirrors the Kind chart's gateway).
-# The nginx image's envsubst entrypoint fills ${MCP_PROXY_TOKEN}; NGINX_ENVSUBST_FILTER
-# is set to MCP_PROXY_TOKEN so nginx's own $variables are left untouched.
+# The nginx image renders the token and upstream/listener settings. The
+# envsubst filter leaves nginx variables intact.
 map_hash_bucket_size 256;
 map $http_authorization $mcp_authorized {
     default 0;
     "Bearer ${MCP_PROXY_TOKEN}" 1;
 }
 server {
-    listen 8080;
+    listen 127.0.0.1:8081;
     server_name _;
 
     location = /healthz {
         access_log off;
         return 200 "ok\n";
     }
+}
+
+server {
+    listen 8080 ${MCP_LISTEN_OPTIONS};
+    server_name _;
+    client_max_body_size ${MCP_CLIENT_MAX_BODY_SIZE};
+    include /etc/nginx/gateway-listener/*.conf;
+
+    location = /healthz { return 200 "ok\n"; }
 
     location /mcp {
         if ($mcp_authorized = 0) {
             return 401;
         }
-        proxy_pass http://council:9901;
+        proxy_pass ${MCP_UPSTREAM};
+        include /etc/nginx/gateway-upstream/*.conf;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;

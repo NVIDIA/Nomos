@@ -16,6 +16,7 @@ from typing import Any
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
+from starlette.datastructures import Headers
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -37,6 +38,7 @@ from nomos.mcp_server.security import (
 )
 from nomos.mcp_server.tools import register_server_handlers
 from nomos.service.registry import get_registry
+from nomos.service.telemetry import request_source
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +51,24 @@ def resolve_config_file(config_file: str | None = None) -> str:
         env_path = os.environ.get("COUNCIL_CATALOG_PATH", "").strip()
         return env_path or DEFAULT_CONFIG_FILE
     return str(_resolve_env_reference(config_file, default=config_file))
+
+
+class _RequestSourceMiddleware:
+    """Keep the dashboard source label local to each HTTP request and its tasks."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        source = Headers(scope=scope).get("x-council-source", "").lower()
+        marker = request_source.set(source if source in {"demo", "grpc"} else "direct")
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            request_source.reset(marker)
 
 
 class StreamableHTTPASGIApp:
@@ -211,6 +231,7 @@ def create_asgi_app(
             max_request_bytes=max_request_bytes,
             body_read_timeout_seconds=body_read_timeout_seconds,
         )
+        app = _RequestSourceMiddleware(app)
         if active_sink is not None:
             app = DeliveryASGI(app, active_sink)
         return app

@@ -33,6 +33,11 @@ def _run_service_compose_config(
     *,
     password: str | None,
     encoded_password: str | None,
+    gateway_token: str = "fixture-gateway-value",  # noqa: S107
+    reader_password: str = "fixture-reader-password",  # noqa: S107
+    redis_prefix: str = "nomos:",
+    monitor_stream: str = "",
+    gateway_body_size: str = "",
 ) -> subprocess.CompletedProcess[str]:
     docker = shutil.which("docker")
     if docker is None:
@@ -49,7 +54,14 @@ def _run_service_compose_config(
 
     env_file = tmp_path / "compose.env"
     env_file.write_text("")
-    env = os.environ.copy()
+    env = {
+        **os.environ,
+        "MONITOR_MCP_PROXY_TOKEN": gateway_token,
+        "MONITOR_REDIS_PASSWORD": reader_password,
+        "COUNCIL_GATEWAY_MAX_BODY_SIZE": gateway_body_size,
+        "NOMOS_REDIS_PREFIX": redis_prefix,
+        "MONITOR_STATS_STREAM": monitor_stream,
+    }
     env.pop("POSTGRES_PASSWORD", None)  # pragma: allowlist secret
     env.pop("POSTGRES_PASSWORD_URLENCODED", None)  # pragma: allowlist secret
     if password is not None:
@@ -74,6 +86,97 @@ def _run_service_compose_config(
         check=False,
         text=True,
         capture_output=True,
+    )
+
+
+def test_compose_requires_the_shared_gateway_token(tmp_path: Path) -> None:
+    db_fixture = "fixture-db-value"
+    result = _run_service_compose_config(
+        tmp_path, password=db_fixture, encoded_password=db_fixture, gateway_token=""
+    )
+    assert result.returncode != 0
+    assert "MONITOR_MCP_PROXY_TOKEN" in result.stderr
+
+
+def test_compose_requires_a_telemetry_reader_password(tmp_path: Path) -> None:
+    fixture_db = "fixture-db"
+    result = _run_service_compose_config(
+        tmp_path, password=fixture_db, encoded_password=fixture_db, reader_password=""
+    )
+    assert result.returncode != 0
+    assert "MONITOR_REDIS_PASSWORD" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("key", "password", "error"),
+    [
+        ("test:*", "fixture-reader", "requires a literal telemetry stream key"),
+        ("test:telemetry", "fixture-admin", "must differ from the Redis default-user password"),
+    ],
+)
+def test_monitor_acl_refuses_unsafe_configuration(key: str, password: str, error: str) -> None:
+    path = ROOT / "deploy" / "kubernetes" / "nomos" / "files" / "redis" / "monitor-reader.sh"
+    result = subprocess.run(
+        ["sh", "-c", '. "$1"; monitor_reader_rule stream', "sh", str(path)],
+        env={
+            **os.environ,
+            "REDIS_PASSWORD": "fixture-admin",  # pragma: allowlist secret
+            "MONITOR_REDIS_PASSWORD": password,
+            "MONITOR_STATS_STREAM": key,
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert error in result.stderr
+
+
+@pytest.mark.parametrize(("configured", "expected"), [("", "0"), ("8m", "8m")])
+def test_compose_configures_the_mcp_request_budget(
+    tmp_path: Path, configured: str, expected: str
+) -> None:
+    fixture_db = "fixture-db"
+    result = _run_service_compose_config(
+        tmp_path, password=fixture_db, encoded_password=fixture_db, gateway_body_size=configured
+    )
+    assert result.returncode == 0, result.stderr
+    gateway = yaml.safe_load(result.stdout)["services"]["council-gateway"]["environment"]
+    assert gateway["MCP_CLIENT_MAX_BODY_SIZE"] == expected
+    assert "MCP_CLIENT_MAX_BODY_SIZE" in gateway["NGINX_ENVSUBST_FILTER"].split("|")
+    template = (ROOT / "deploy" / "nginx" / "council-gateway.conf.template").read_text()
+    assert template.index("client_max_body_size ${MCP_CLIENT_MAX_BODY_SIZE};") < template.index(
+        "location /mcp"
+    )
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [("", "nomos:council:telemetry"), ("custom:reviews", "custom:reviews")],
+)
+def test_compose_monitor_stream_uses_the_council_default_or_override(
+    tmp_path: Path, override: str, expected: str
+) -> None:
+    db_fixture = "fixture-db-value"
+    result = _run_service_compose_config(
+        tmp_path,
+        password=db_fixture,
+        encoded_password=db_fixture,
+        redis_prefix="unrelated-sandbox:",
+        monitor_stream=override,
+    )
+    assert result.returncode == 0, result.stderr
+    services = yaml.safe_load(result.stdout)["services"]
+    monitor_env = services["monitor"]["environment"]
+    assert (
+        monitor_env["MONITOR_STATS_STREAM"]
+        == services["redis"]["environment"]["MONITOR_STATS_STREAM"]
+        == expected
+    )
+    assert monitor_env["MONITOR_REDIS_USERNAME"] == "nomos-monitor"
+    assert (
+        monitor_env["MONITOR_REDIS_PASSWORD"] != services["redis"]["environment"]["REDIS_PASSWORD"]
     )
 
 
@@ -313,8 +416,11 @@ def test_compose_sentinel_override_defines_redis_quorum() -> None:
         f"redis-sentinel-{index}-data:/run/nomos/sentinel-state-{index}:ro" for index in (1, 2, 3)
     ]
     assert services["redis"]["volumes"] == ["redis-data:/data", *sentinel_states]
-    assert services["redis-1"]["volumes"] == ["redis-data-1:/data", *sentinel_states]
-    assert services["redis-2"]["volumes"] == ["redis-data-2:/data", *sentinel_states]
+    reader_script = (
+        "./kubernetes/nomos/files/redis/monitor-reader.sh:/run/nomos/monitor-reader.sh:ro"
+    )
+    assert services["redis-1"]["volumes"] == ["redis-data-1:/data", reader_script, *sentinel_states]
+    assert services["redis-2"]["volumes"] == ["redis-data-2:/data", reader_script, *sentinel_states]
     assert "redis-data-1" in compose["volumes"]
     assert "redis-data-2" in compose["volumes"]
 
@@ -871,21 +977,11 @@ def test_register_manifest_is_built_without_running_stray_commands() -> None:
     )
 
 
-def test_grpc_and_monitor_read_the_proxy_token_from_one_secret() -> None:
-    """Both pods must resolve the MCP proxy token to the same Secret object.
-
-    `nomos.componentSecretName` returns a per-component Secret when
-    `secrets.componentSecrets.enabled` is set and that component has an entry.
-    Reading this key under the `council-grpc` component therefore let a
-    monitor-only override point the two pods at different Secrets, giving them
-    different tokens and reintroducing the 401-on-every-gRPC-call failure that
-    wiring the token was meant to fix. The token belongs to the monitor, so both
-    consumers resolve it under the monitor component.
-    """
+def test_grpc_and_gateway_read_the_proxy_token_from_one_secret() -> None:
+    """When the bridge uses the gateway, both resolve the same Secret."""
     templates = ROOT / "deploy/kubernetes/nomos/templates"
-    grpc = (templates / "council-grpc.yaml").read_text(encoding="utf-8")
-    monitor = (templates / "monitor.yaml").read_text(encoding="utf-8")
-    gateway = (templates / "council-gateway.yaml").read_text(encoding="utf-8")
+    grpc = (templates / "council-grpc.yaml").read_text()
+    gateway = (templates / "council-gateway.yaml").read_text()
 
     def proxy_token_component(template: str) -> str | None:
         for line in template.splitlines():
@@ -897,11 +993,6 @@ def test_grpc_and_monitor_read_the_proxy_token_from_one_secret() -> None:
 
     grpc_component = proxy_token_component(grpc)
     assert grpc_component is not None, "council-grpc no longer wires the proxy token"
-    assert grpc_component == proxy_token_component(monitor), (
-        "council-grpc resolves the MCP proxy token under a different component than "
-        f"the monitor ({grpc_component!r}); a componentSecrets override would give "
-        "them different tokens and every gRPC call would 401"
-    )
     assert grpc_component == proxy_token_component(gateway), (
         "council-gateway and council-grpc disagree on the proxy token's component"
     )

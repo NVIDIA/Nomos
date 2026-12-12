@@ -131,6 +131,7 @@ mode for local development.
 | Connection | Client prefix | Listener prefix / server control |
 | --- | --- | --- |
 | Assurance reader to Council MCP sidecar | `COUNCIL_SOURCE` | nginx Council sidecar |
+| Council Gateway to Council Service sidecar (Compose) | [Gateway NGINX upstream TLS configuration](../deploy/nginx/council-gateway-upstream-mtls.conf). `MCP_UPSTREAM` selects the upstream URL. | NGINX Council sidecar |
 | Monitor to Council MCP sidecar | `MONITOR_UPSTREAM` | nginx Council sidecar |
 | gRPC proxy to Monitor MCP | `COUNCIL_MCP` | `MONITOR_LISTENER` |
 | Demo to Monitor MCP | `NOMOS_COUNCIL` | `MONITOR_LISTENER` |
@@ -170,7 +171,14 @@ authorization mechanism.
 
 ## Development Compose deployment
 
-Generate throwaway development material and apply the overlay:
+Generate throwaway development material and apply the overlay. When running
+Compose directly, first set the gateway and Monitor Redis reader credentials
+in your private environment. Reuse the saved values when restarting a stack.
+
+```bash
+export MONITOR_MCP_PROXY_TOKEN="$(openssl rand -hex 32)"
+export MONITOR_REDIS_PASSWORD="$(openssl rand -hex 32)"
+```
 
 ```bash
 .venv/bin/python scripts/generate_dev_mtls_pki.py deploy/mtls
@@ -218,7 +226,7 @@ For a Compose mTLS deployment, `deploy_stack.sh` prints loopback endpoints becau
 the generated certificates cover `127.0.0.1` but not a detected public host.
 For remote clients, provide certificates with the remote hostname or IP in
 their SANs and use URLs with that same host. Set
-`NOMOS_SIGNUP_COUNCIL_ENDPOINT` to the verified remote Monitor URL when
+`NOMOS_SIGNUP_COUNCIL_ENDPOINT` to the verified remote Council Gateway MCP URL when
 advertising that endpoint through the signup UI.
 
 The overlay is an executable example, not production PKI. It turns Redis and

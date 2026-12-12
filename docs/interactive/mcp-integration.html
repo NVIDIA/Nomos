@@ -24,7 +24,7 @@ SPDX-License-Identifier: Apache-2.0
       </div>
       <aside class="hero-card">
         <h2>Endpoint</h2>
-        <p>External clients use the monitor-owned Streamable HTTP endpoint: <code>http://localhost:9901/mcp</code>. The internal council service stays behind the monitor.</p>
+        <p>External clients use the Council Gateway at <code>http://localhost:9900/mcp</code>. The gateway forwards requests to the Council Service.</p>
       </aside>
     </header>
 
@@ -140,7 +140,7 @@ uv run ./scripts/run_test_suite.py \
 . deploy/.env
 set +a
 
-NOMOS_MCP_LIVE_URL=http://127.0.0.1:9901/mcp \
+NOMOS_MCP_LIVE_URL=http://127.0.0.1:9900/mcp \
 NOMOS_AGENT_ID="$NOMOS_AGENT_ID" \
 NOMOS_AUTH_TOKEN="$NOMOS_AUTH_TOKEN" \
 uv run pytest \
@@ -234,7 +234,7 @@ uv run pytest \
       const name = toolName();
       const payload = { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args() } };
       els.payload.textContent = JSON.stringify(payload, null, 2);
-      els.init.textContent = `curl -X POST http://localhost:9901/mcp \\
+      els.init.textContent = `curl -X POST http://localhost:9900/mcp \\
   -H "Content-Type: application/json" \\
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"my-agent","version":"1.0"}}}'`;
       els.result.textContent = JSON.stringify(expectedResult(), null, 2);
