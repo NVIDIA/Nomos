@@ -79,6 +79,24 @@ def test_default_profile_preserves_metadata_input_despite_private_review_materia
     assert result == _input(metadata_only, OPAConfig())
 
 
+@pytest.mark.parametrize("forward", [False, True])
+def test_path_projections_use_only_the_working_directory_admitted_for_opa(forward):
+    intent = _intent()
+    intent.working_directory = "/public/workspace"
+    intent.command = "cat ./report.txt ./logs/*.txt"
+    projected = _input(
+        intent, OPAConfig(url="https://opa.example", forward_tool_arguments=forward)
+    )["intent"]
+
+    root = "/host/project" if forward else "/public/workspace"
+    assert projected["working_directory"] == root
+    assert f"{root}/report.txt" in projected["normalized_path_refs"]
+    assert f"{root}/report.txt" in projected["normalized_literal_path_refs"]
+    assert f"{root}/logs/*.txt" in projected["normalized_glob_refs"]
+    if not forward:
+        assert "/host/project" not in str(projected)
+
+
 @pytest.mark.parametrize("profile", ["strict-shell", "custom-policy", "git-workflow-local"])
 @pytest.mark.parametrize("forward_arguments", [False, True])
 def test_non_local_profiles_preserve_exact_legacy_council_fields(profile, forward_arguments):

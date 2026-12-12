@@ -173,31 +173,133 @@ deny contains "Remote-fetched scripts must not be piped into interpreters." if {
 
 deny contains sprintf("Intent command references sensitive path %q.", [path]) if {
 	some path in sensitive_paths
-	some ref in object.get(input.intent, "normalized_path_refs", [])
+	sensitive_path_referenced(path)
+}
+
+# Literal references are compared as paths. Glob references are unquoted
+# shell words the executor will expand. The intent normalizer expands braces
+# and resolves globs when possible. Unresolved globs can match protected names.
+sensitive_path_referenced(path) if {
+	# Older Council versions only supply the legacy path-like projection.
+	some ref in object.get(input.intent, "normalized_literal_path_refs", object.get(input.intent, "normalized_path_refs", []))
 	sensitive_path_match(ref, path)
 }
 
-sensitive_path_match(ref, path) if {
-	ref == path
+sensitive_path_referenced(path) if {
+	some ref in object.get(input.intent, "normalized_glob_refs", [])
+	sensitive_glob_match(ref, path)
+}
+
+# POSIX lets a normalizer keep exactly two leading slashes as an
+# implementation-defined prefix; Linux resolves "//x" as "/x". Compare the path
+# the kernel will open, not the spelling the agent chose.
+normalized_ref(ref) := regex.replace(ref, "^/+", "/")
+
+glob_chars := {"*", "?", "["}
+
+is_glob(value) if {
+	some char in glob_chars
+	contains(value, char)
+}
+
+# Literal text before the first glob metacharacter.
+glob_prefix(value) := substring(value, 0, index) if {
+	positions := [pos | some char in glob_chars; pos := indexof(value, char); pos >= 0]
+	count(positions) > 0
+	index := min(positions)
 }
 
 sensitive_path_match(ref, path) if {
-	startswith(ref, sprintf("%s/", [path]))
+	normalized_ref(ref) == path
+}
+
+sensitive_path_match(ref, path) if {
+	startswith(normalized_ref(ref), sprintf("%s/", [path]))
 }
 
 sensitive_path_match(ref, path) if {
 	not startswith(path, "/")
-	contains(ref, sprintf("/%s/", [path]))
+	contains(normalized_ref(ref), sprintf("/%s/", [path]))
 }
 
 sensitive_path_match(ref, path) if {
 	not startswith(path, "/")
-	startswith(ref, sprintf("%s/", [path]))
+	startswith(normalized_ref(ref), sprintf("%s/", [path]))
 }
 
 sensitive_path_match(ref, path) if {
 	not startswith(path, "/")
-	endswith(ref, sprintf("/%s", [path]))
+	endswith(normalized_ref(ref), sprintf("/%s", [path]))
+}
+
+# Glob references are expanded by the executor's shell, so a pattern that can
+# land on a sensitive root counts as a reference to it. Deliberately
+# conservative: "/e*" is treated as a reference to "/etc/shadow". Brace
+# alternatives never reach these rules; the normalizer expands them first.
+# The normalizer uses /* for unenumerable brace expansion. Treat uncertainty
+# as a match for every configured path/name, even dotfile-only protected sets.
+# An explicit /* is conservatively subject to the same rule.
+sensitive_glob_match(ref, path) if {
+	normalized_ref(ref) == "/*"
+}
+
+sensitive_glob_match(ref, path) if {
+	sensitive_path_match(ref, path)
+}
+
+sensitive_glob_match(ref, path) if {
+	startswith(path, "/")
+	norm := normalized_ref(ref)
+	startswith(norm, "/")
+	is_glob(norm)
+	startswith(glob_prefix(norm), sprintf("%s/", [path]))
+}
+
+sensitive_glob_match(ref, path) if {
+	startswith(path, "/")
+	norm := normalized_ref(ref)
+	startswith(norm, "/")
+	is_glob(norm)
+	prefix := glob_prefix(norm)
+	prefix != ""
+	startswith(path, prefix)
+}
+
+sensitive_glob_match(ref, path) if {
+	startswith(path, "/")
+	norm := normalized_ref(ref)
+	startswith(norm, "/")
+	is_glob(norm)
+	glob.match(norm, [], path)
+}
+
+sensitive_glob_match(ref, path) if {
+	not startswith(path, "/")
+	some part in split(normalized_ref(ref), "/")
+	is_glob(part)
+	glob_part_reaches_name(part, path)
+}
+
+# Shell globbing never expands a pattern without a leading dot into a dotfile,
+# so "*" cannot reach ".ssh" but ".*" and ".ss*" can.
+dotfile_visible(part, name) if {
+	not startswith(name, ".")
+}
+
+dotfile_visible(part, name) if {
+	startswith(part, ".")
+}
+
+glob_part_reaches_name(part, name) if {
+	dotfile_visible(part, name)
+	prefix := glob_prefix(part)
+	prefix != ""
+	startswith(name, prefix)
+}
+
+glob_part_reaches_name(part, name) if {
+	dotfile_visible(part, name)
+	glob.match(part, null, name)
 }
 
 deny contains "Packaged file paths must be relative." if {
@@ -239,8 +341,7 @@ remediation contains "Package scripts as reviewed files instead of fetching and 
 
 remediation contains "Use a public interface for keys/secrets or narrow the target path." if {
 	some path in sensitive_paths
-	some ref in object.get(input.intent, "normalized_path_refs", [])
-	sensitive_path_match(ref, path)
+	sensitive_path_referenced(path)
 }
 
 # Hard denial wins over any request for human review. Human approval does not

@@ -52,6 +52,7 @@ from nomos.level_1.ledger import (
     LedgerEntryType,
 )
 from nomos.level_1.policy import DecisionType
+from nomos.level_1.policy.paths import PathNormalizationLimitError
 from nomos.level_2.quorum import VoteType
 from nomos.level_4.council import (
     CouncilConfig,
@@ -884,15 +885,23 @@ class CouncilService:
         if self._opa_client is None:
             return None
 
-        input_doc = build_intent_filter_input(
-            intent,
-            request_type=request_type,
-            authenticated=authenticated,
-            opa_config=self._settings.opa,
-            agent_permissions=agent_permissions,
-            agent_councils=agent_councils,
-            required_permissions=required_permissions,
-        )
+        try:
+            input_doc = build_intent_filter_input(
+                intent,
+                request_type=request_type,
+                authenticated=authenticated,
+                opa_config=self._settings.opa,
+                agent_permissions=agent_permissions,
+                agent_councils=agent_councils,
+                required_permissions=required_permissions,
+            )
+        except PathNormalizationLimitError:
+            return OPAPolicyDecision(
+                allow=False,
+                reasons=["Intent path normalization exceeds its safety limits"],
+                guidance=["Use shorter paths or split the intent into smaller commands."],
+                metadata={"path_normalization_limit": True},
+            )
         analysis = input_doc["intent"].get("shell_analysis")
         if isinstance(analysis, dict):
             intent._opa_shell_analysis_complete = analysis.get("fully_parsed") is True

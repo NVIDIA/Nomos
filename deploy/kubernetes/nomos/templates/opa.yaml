@@ -41,7 +41,7 @@ spec:
         {{- /* The chart owns its rollout checksum; keep other operator annotations. */}}
         {{- with omit (.Values.global.podAnnotations | default dict) "checksum/opa-policy" }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
     spec:
       {{- include "nomos.commonPodFields" (dict "root" . "component" "opa") | nindent 6 }}
       {{- with include "nomos.topologySpread" (dict "root" . "component" "opa" "config" .Values.opa.topologySpreadConstraints "replicas" .Values.opa.replicas) }}

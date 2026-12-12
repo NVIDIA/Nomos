@@ -53,6 +53,7 @@ base_intent := {
 	"command_type": "shell",
 	"shell_command_words": ["/bin/echo"],
 	"normalized_path_refs": ["/tmp"],
+	"normalized_glob_refs": [],
 	"working_directory": "/tmp",
 	"target_host": "",
 	"target_environment": "",
@@ -272,6 +273,125 @@ test_denies_leading_relative_sensitive_directory_reference if {
 	`Intent command references sensitive path ".ssh".` in decision.reasons
 }
 
+test_denies_double_slash_sensitive_path_reference if {
+	decision := intent.decision with input as input_with({
+		"command": "/bin/cat //app/keys/council.key",
+		"normalized_path_refs": ["//app/keys/council.key"],
+	})
+	not decision.allow
+	`Intent command references sensitive path "/app/keys".` in decision.reasons
+}
+
+test_denies_glob_sensitive_file_reference if {
+	decision := intent.decision with input as input_with({
+		"command": "/bin/cat /etc/shado?",
+		"shell_command_words": ["/bin/cat"],
+		"normalized_glob_refs": ["/etc/shado?"],
+	})
+	not decision.allow
+	`Intent command references sensitive path "/etc/shadow".` in decision.reasons
+}
+
+test_denies_glob_sensitive_directory_reference if {
+	decision := intent.decision with input as input_with({
+		"command": "/bin/ls /app/ke*",
+		"shell_command_words": ["/bin/ls"],
+		"normalized_glob_refs": ["/app/ke*"],
+	})
+	not decision.allow
+	`Intent command references sensitive path "/app/keys".` in decision.reasons
+}
+
+test_denies_glob_beneath_sensitive_directory if {
+	decision := intent.decision with input as input_with({
+		"command": "/bin/cat /app/keys/*",
+		"shell_command_words": ["/bin/cat"],
+		"normalized_glob_refs": ["/app/keys/*"],
+	})
+	not decision.allow
+	`Intent command references sensitive path "/app/keys".` in decision.reasons
+}
+
+test_denies_dot_glob_relative_sensitive_directory if {
+	decision := intent.decision with input as input_with({
+		"command": "/bin/ls /root/.ss*",
+		"shell_command_words": ["/bin/ls"],
+		"normalized_glob_refs": ["/root/.ss*"],
+	})
+	not decision.allow
+	`Intent command references sensitive path ".ssh".` in decision.reasons
+}
+
+test_allows_glob_outside_sensitive_roots if {
+	decision := intent.decision with input as input_with({
+		"command": "/bin/ls /tmp/*",
+		"shell_command_words": ["/bin/ls"],
+		"normalized_glob_refs": ["/tmp/*"],
+	})
+	decision.allow
+}
+
+test_allows_quoted_metacharacters_as_literal_reference if {
+	decision := intent.decision with input as input_with({
+		"command": "/bin/grep '.*' /etc/shado\\?",
+		"shell_command_words": ["/bin/grep"],
+		"normalized_path_refs": ["/tmp/.*", "/etc/shado?"],
+	})
+	decision.allow
+}
+
+test_consumes_classified_literal_refs_when_available if {
+	decision := intent.decision with input as input_with({
+		"normalized_path_refs": ["/workspace/reports/{draft,final}/summary.json"],
+		"normalized_literal_path_refs": ["/workspace/reports/final/summary.json"],
+	}) with intent.sensitive_paths as {"/workspace/reports/final"}
+	not decision.allow
+}
+
+test_denies_brace_expanded_literal_reference if {
+	decision := intent.decision with input as input_with({
+		"command": "/bin/ls {x,/etc/shadow}",
+		"shell_command_words": ["/bin/ls"],
+		"normalized_path_refs": ["/etc/shadow", "x"],
+	})
+	not decision.allow
+	`Intent command references sensitive path "/etc/shadow".` in decision.reasons
+}
+
+test_denies_conservative_prefix_of_sensitive_file_reference if {
+	decision := intent.decision with input as input_with({
+		"command": "/bin/ls /[!x]tc/shadow",
+		"shell_command_words": ["/bin/ls"],
+		"normalized_glob_refs": ["/[!x]tc/shadow"],
+	})
+	not decision.allow
+	`Intent command references sensitive path "/etc/shadow".` in decision.reasons
+}
+
+test_denies_cwd_resolved_relative_glob_reference if {
+	decision := intent.decision with input as input_with({
+		"command": "/bin/cat shado?",
+		"working_directory": "/etc",
+		"target_resource": "/etc",
+		"normalized_path_refs": ["/etc"],
+		"normalized_glob_refs": ["/etc/shado?"],
+	})
+	not decision.allow
+	`Intent command references sensitive path "/etc/shadow".` in decision.reasons
+}
+
+test_denies_unbounded_brace_sentinel_glob if {
+	decision := intent.decision with input as input_with({
+		"command": "/bin/cat {a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,a32,a33,a34,a35,a36,a37,a38,a39,a40,a41,a42,a43,a44,a45,a46,a47,a48,a49,a50,a51,a52,a53,a54,a55,a56,a57,a58,a59,a60,a61,a62,a63,a64,/etc/shadow}",
+		"working_directory": "/etc",
+		"target_resource": "/etc",
+		"normalized_path_refs": ["/etc"],
+		"normalized_glob_refs": ["/*"],
+	})
+	not decision.allow
+	`Intent command references sensitive path "/etc/shadow".` in decision.reasons
+}
+
 test_denies_packaged_file_without_hash if {
 	decision := intent.decision with input as input_with({
 		"packaged_files": [{
@@ -306,4 +426,45 @@ test_local_bash_rejects_unsupported_input_versions if {
 		result := intent.decision with input as document
 		not result.allow
 	}
+}
+
+# Override the protected set so bundled absolute roots cannot hide a dotfile gap.
+test_overflow_with_dotfile_only_protection if {
+	decision := intent.decision with input as input_with({"normalized_glob_refs": ["/*"]}) with intent.sensitive_paths as {".ssh"}
+	not decision.allow
+	`Intent command references sensitive path ".ssh".` in decision.reasons
+}
+
+test_overflow_with_absolute_only_protection if {
+	decision := intent.decision with input as input_with({"normalized_glob_refs": ["/*"]}) with intent.sensitive_paths as {"/etc/shadow"}
+	not decision.allow
+}
+
+test_overflow_with_name_only_protection if {
+	intent.sensitive_glob_match("/*", "secret")
+}
+
+test_overflow_with_empty_protection if {
+	intent.decision.allow with input as input_with({"normalized_glob_refs": ["/*"]}) with intent.sensitive_paths as set()
+}
+
+test_bounded_globs_with_dotfile_only_protection if {
+	intent.decision.allow with input as input_with({"normalized_glob_refs": ["/tmp/*"]}) with intent.sensitive_paths as {".ssh"}
+	not intent.sensitive_glob_match("/tmp/*", ".ssh")
+	intent.sensitive_glob_match("/tmp/.ss*", ".ssh")
+}
+
+test_bracket_glob_matches_dotted_name_component if {
+	intent.glob_part_reaches_name("[a]rchive*", "archive.v1")
+	not intent.glob_part_reaches_name("[a]rchive*", "backup.v1")
+}
+
+test_baseless_glob_can_match_name_but_not_absolute_root if {
+	intent.sensitive_glob_match("reports/archive.v1/*.json", "archive.v1")
+	not intent.sensitive_glob_match("reports/archive.v1/*.json", "/reports/archive.v1")
+}
+
+test_glob_in_ancestor_component_can_reference_protected_descendant if {
+	intent.sensitive_glob_match("/rep*/quarterly/summary.txt", "/reports/quarterly")
+	not intent.sensitive_glob_match("/pub*/quarterly/summary.txt", "/reports/quarterly")
 }

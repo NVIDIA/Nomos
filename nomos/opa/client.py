@@ -25,7 +25,7 @@ import httpx
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent
 from nomos.level_0.types.opa_evaluation import OPAEvaluationSummary
-from nomos.level_1.policy.paths import normalized_path_references
+from nomos.level_1.policy.paths import opa_path_references
 from nomos.level_1.policy.shell import extract_shell_command_words
 from nomos.opa.shell_analysis import analyze_shell_command
 from nomos_runtime import (
@@ -483,6 +483,11 @@ def build_intent_filter_input(
             tool_input["shell_analysis"] = analyze_shell_command(
                 tool_input["tool_arguments"].get(command_key)
             )
+    legacy_refs, literal_refs, glob_refs = opa_path_references(
+        intent.command,
+        working_directory=working_directory,
+        target_resource=intent.target_resource,
+    )
     return {
         "request": {
             "type": request_type,
@@ -528,11 +533,10 @@ def build_intent_filter_input(
             "shell_command_words": extract_shell_command_words(intent.command)
             if str(intent.command_type) == "shell" and intent.command
             else [],
-            "normalized_path_refs": normalized_path_references(
-                intent.command,
-                working_directory=working_directory,
-                target_resource=intent.target_resource,
-            ),
+            # Preserve the original projection for policies that only read this field.
+            "normalized_path_refs": legacy_refs,
+            "normalized_literal_path_refs": literal_refs,
+            "normalized_glob_refs": glob_refs,
             "working_directory": working_directory,
             "target_host": intent.target_host,
             "target_environment": str(intent.target_environment or ""),
