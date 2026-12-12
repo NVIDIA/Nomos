@@ -110,6 +110,12 @@ spec:
             council API and deliberately never receives database credentials. */}}
             - name: MONITOR_LEDGER_SOURCE
               value: api
+            - name: MONITOR_LEDGER_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "nomos.componentSecretName" (dict "root" . "component" "monitor") | quote }}
+                  key: MONITOR_LEDGER_AGENT_TOKEN
+                  optional: true
             - name: MONITOR_LEDGER_API_URL
               value: {{ printf "%s://%s-council:%v" (ternary "https" "http" .Values.mtls.enabled) (include "nomos.fullname" .) .Values.council.service.port | quote }}
             {{- end }}

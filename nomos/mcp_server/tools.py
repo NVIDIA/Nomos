@@ -206,6 +206,9 @@ async def _handle_ledger_page(
             council_id=input_data.council_id,
             error=str(exc),
         ).model_dump_json()
+    error = await service.ledger_read_error(input_data.auth_token)
+    if error:
+        return LedgerPageOutput(error=error).model_dump_json()
     page = await _read_in_thread(service.get_ledger_page, input_data)
     return str(page.model_dump_json())
 
@@ -224,6 +227,9 @@ async def _handle_ledger_get(
             council_id=input_data.council_id,
             error=str(exc),
         ).model_dump_json()
+    error = await service.ledger_read_error(input_data.auth_token)
+    if error:
+        return LedgerEntryOutput(error=error).model_dump_json()
     entry = await _read_in_thread(service.get_ledger_entry, input_data)
     return str(entry.model_dump_json())
 

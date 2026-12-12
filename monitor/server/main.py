@@ -31,7 +31,11 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from monitor.server.ledger import get_ledger_entry, load_ledger_page
-from monitor.server.ledger_api import get_ledger_entry_from_api, load_ledger_page_from_api
+from monitor.server.ledger_api import (
+    LedgerUnavailableError,
+    get_ledger_entry_from_api,
+    load_ledger_page_from_api,
+)
 from monitor.server.metrics import MetricsRegistry, Snapshot
 from monitor.server.proxy import forward_mcp
 from monitor.server.redis_stats import RedisStatsReader
@@ -281,10 +285,16 @@ def build_app(
         tls=upstream_tls,
         label="MONITOR_LEDGER_API_URL",
         strict=strict_transport and ledger_source == "api",
+        require_verified_https=ledger_source == "api"
+        and bool(os.environ.get("MONITOR_LEDGER_AGENT_TOKEN")),
     )
     app = FastAPI(title="Council Monitor", docs_url=None, redoc_url=None)
     app.add_middleware(NoStoreStaticMiddleware)
     app.add_middleware(DashboardBasicAuthMiddleware)
+
+    @app.exception_handler(LedgerUnavailableError)
+    async def ledger_unavailable(_request: Request, _error: LedgerUnavailableError) -> JSONResponse:
+        return JSONResponse({"error": "ledger_unavailable"}, status_code=503)
 
     registry = MetricsRegistry(
         window_seconds=window_seconds,

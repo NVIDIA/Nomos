@@ -12,7 +12,8 @@ services:
       council:
         condition: service_healthy
     environment:
-      COUNCIL_SOURCE_URL: http://council:9901
+      COUNCIL_SOURCE_URL: ${COUNCIL_SOURCE_URL:-http://council:9901}
+      COUNCIL_SOURCE_LEDGER_AGENT_TOKEN: ${COUNCIL_SOURCE_LEDGER_AGENT_TOKEN:-}
       SOURCE_TOKEN: ${ASSURANCE_SOURCE_TOKEN:-}
       COUNCIL_ID: ${ASSURANCE_COUNCIL_ID:-}
       PYTHONDONTWRITEBYTECODE: "1"

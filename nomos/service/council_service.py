@@ -2543,12 +2543,25 @@ class CouncilService:
             ]
         return None
 
+    async def ledger_read_error(self, auth_token: str) -> str | None:
+        """Authorize an authenticated reader for this Council before accessing the ledger."""
+        try:
+            identity = await self._authenticate(auth_token)
+        except DEPENDENCY_TRANSPORT_ERRORS:
+            return "Ledger authentication service unavailable"
+        if identity is None:
+            return "Ledger authentication required"
+        if (
+            PermissionScope.LEDGER_READ.value not in identity.permissions
+            or not AgentAuthenticator.can_petition_council(identity, self.council_id)
+        ):
+            return "Ledger read permission required for this Council"
+        return None
+
     def get_ledger_page(self, input_data: LedgerPageInput) -> LedgerPageOutput:
         """Return a page of ledger entries, newest first.
 
-        This is the monitor's credential-free read path: the monitor calls
-        this tool over HTTP instead of mounting ledger files or holding
-        database credentials.
+        The transport authorizes ledger reads before calling this method.
         """
         ledger = self._council.ledger
         chain_id = ledger.chain_id

@@ -1,10 +1,17 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Deploy Compass monitoring
 
 Assurance is disabled by default. Enable it explicitly to run the ledger bridge
 and observer alongside an existing Nomos council. Neither component receives
-Redis, database, signing, or agent credentials. The bridge exposes only ledger
-reads; the observer verifies signatures against operator-provisioned public keys.
-The bridge token, dashboard password, and machine read token must be distinct.
+Redis, database, or signing credentials. The bridge exposes only ledger reads
+and uses its own Council Service account with `ledger:read`. The observer uses
+a separate bridge credential and verifies ledger signatures against
+operator-provisioned public keys. Use distinct values for the bridge token,
+dashboard password, and machine read token.
 ETHOS inference and validated audit export each require separate opt-in.
 
 ## Prepare the image and configuration
@@ -35,29 +42,35 @@ only tool checks without inference credentials or ETHOS documents.
 
 ## Docker Compose
 
-Use the standard stack plus the explicit assurance overlay and profile. No
-assurance-specific secrets or paths are required when using the standard stack
-alone. The overlay also parses without secrets when the profile is disabled.
-When enabled, missing credentials or invalid trust configuration cause startup
-to fail; a missing bind directory is rejected instead of silently created.
+Use the Assurance overlay and profile with the
+[Compose mTLS overlay](../mtls.md#development-compose-deployment). The reader
+sends its scoped token only over verified HTTPS. See
+[Provision an audit reader](../deployment-setup.md#provision-an-audit-reader)
+for the account and permission. Deployments with the Assurance profile disabled
+do not need its credentials or configuration files.
 
 Copy `deploy/assurance/compose.env.example` to a private, untracked environment
-file and fill the blanks. Set `ASSURANCE_CONFIG_DIR` to an absolute directory
-containing `trusted-keys.json`. Restrict access to the environment file:
+file and fill the blanks. Set `COUNCIL_SOURCE_LEDGER_AGENT_TOKEN` to the
+reader's Council Service token, and set `ASSURANCE_CONFIG_DIR` to an absolute
+directory containing `trusted-keys.json`. Restrict access to the environment
+file and use the same TLS overlay as the Council Service.
 
 ```sh
 chmod 600 /absolute/path/assurance.env
 docker compose --env-file deploy/.env --env-file /absolute/path/assurance.env \
   -f deploy/docker-compose.yml -f deploy/docker-compose.assurance.yml \
+  -f deploy/docker-compose.mtls.yml \
   --profile assurance config --quiet
 docker compose --env-file deploy/.env --env-file /absolute/path/assurance.env \
   -f deploy/docker-compose.yml -f deploy/docker-compose.assurance.yml \
+  -f deploy/docker-compose.mtls.yml \
   --profile assurance up -d assurance-reader assurance
 ```
 
-If your deployment uses Redis Sentinel or service mode, retain its existing
-file combination and add `-f deploy/docker-compose.assurance.yml` last. The
-bridge connects to the same internal `council:9901` MCP origin in either mode.
+For an existing deployment, add the Assurance overlay before the mTLS
+overlays and retain any required topology overrides. The mTLS overlay routes
+the reader to `https://council:9443` by default and mounts its CA and client
+certificate. Follow the mTLS guide for Redis Sentinel and external storage.
 
 Open [the local dashboard](http://127.0.0.1:8090) and authenticate using the
 configured dashboard user and password. Machine clients use
@@ -92,16 +105,20 @@ with the same command prefix followed by `stop assurance assurance-reader`.
 ## Helm
 
 The standard chart renders no assurance workloads or endpoints by default.
+Use a [Helm mTLS configuration](../mtls.md#kubernetes-and-private-pki) with an
+Assurance reader identity before enabling live ledger reads.
 Provision credentials separately, for example by creating a Secret from a
 private file containing these keys:
 
 - `sourceToken`: bridge read credential.
+- `COUNCIL_SOURCE_LEDGER_AGENT_TOKEN`: dedicated Council Service ledger credential for the bridge.
 - `dashboardUser` and `dashboardPassword`: human reviewer credentials.
 - `apiReadToken`: distinct machine read credential.
 - `inferenceApiKey`: only required when ETHOS is enabled.
 
-The chart references this existing Secret; it never generates assurance
-credentials. Secret key names are configurable under `assurance.secretKeys`.
+The chart references this existing Secret. Use the exact key
+`COUNCIL_SOURCE_LEDGER_AGENT_TOKEN` for the Council Service credential.
+The other Assurance Secret key names are configurable under `assurance.secretKeys`.
 Store trusted keys in a versioned ConfigMap with key `trusted-keys.json`.
 For ETHOS, use another versioned ConfigMap containing `ethos.json` and the
 referenced Markdown files. ConfigMaps must fit Kubernetes size limits; do not
@@ -115,6 +132,7 @@ kubectl -n nomos create configmap nomos-assurance-trust-v1 \
 helm lint deploy/kubernetes/nomos -f deploy/assurance/helm-values.yaml
 helm upgrade --install nomos deploy/kubernetes/nomos -n nomos \
   -f /absolute/path/existing-deployment-values.yaml \
+  -f /absolute/path/mtls-values.yaml \
   -f deploy/assurance/helm-values.yaml
 ```
 

@@ -522,6 +522,64 @@ Compose service: `monitor`
 - Reads `MONITOR_INTERNAL_TOKEN` for internal telemetry.
 - Reads `MONITOR_LEDGER_PATHS` for dashboard ledger visibility.
 
+### Provision an audit reader
+
+Create a dedicated account in the Council Service's account store for each
+API-backed reader, a component that fetches audit records through the
+Council Service's MCP tools. Grant `ledger:read` and access to the Council
+whose records it needs. Browser signup and preset roles do not grant this
+permission. Monitor installations that read local ledger files keep using
+those files.
+
+```bash
+./scripts/agent_accounts.sh create nomos-monitor --council council-prod --permission ledger:read
+```
+
+Run the CLI with the deployment's account-store settings and save the issued
+token in a secret manager. Set `MONITOR_LEDGER_AGENT_TOKEN` for Monitor when it
+calls the Council Service directly. The optional [Assurance reader](assurance/DEPLOYMENT.md)
+is a read-only bridge that fetches signed records for the Assurance observer.
+Give the bridge its own scoped account and set
+`COUNCIL_SOURCE_LEDGER_AGENT_TOKEN` on it. The bridge's upstream Council token
+is separate from the `SOURCE_TOKEN` that the observer uses to reach it.
+Monitor uses `MONITOR_LEDGER_API_TOKEN` when it calls a bridge configured to
+require a bearer credential. In Helm, use the exact environment variable names
+as keys in the corresponding Monitor or Assurance Secret.
+
+Provision the account and a verified HTTPS connection before switching an
+API-backed reader to this Council Service. An existing plaintext deployment
+needs a protected reader-to-Council connection before API audit reads can resume.
+Use the [Compose mTLS overlay](mtls.md#development-compose-deployment) or
+configure [Helm mTLS](mtls.md#kubernetes-and-private-pki). The Compose overlay
+points Monitor and the Assurance reader at `https://council:9443` and
+supplies their CA and client certificates.
+If Monitor cannot read the ledger, its dashboard reports it as unavailable.
+If Redis was unavailable when a Council Service instance initialized, restart
+that instance after Redis recovers so it can rebuild its authenticator.
+
+The Assurance live Council validator, QA ladder, and System One validation
+use `NOMOS_LEDGER_READ_TOKEN` for ledger reads. Set it to a dedicated scoped
+reader credential alongside the existing review credentials in the private
+environment or validator environment file. For the live Assurance and QA
+ladder runs, prefer the Council Service's direct mTLS endpoint. For example,
+a ladder running on the Compose network can set
+`LADDER_MCP_URL=https://council:9443/mcp`. Set
+`COUNCIL_MCP_TLS_ENABLED=true` and supply the local paths in
+`COUNCIL_MCP_TLS_CA_FILE`, `COUNCIL_MCP_TLS_CERT_FILE`, and
+`COUNCIL_MCP_TLS_KEY_FILE`. Export these for the QA ladder. The Assurance
+validator also accepts them in its private `--env-file`.
+
+If these tools connect through a route or Council Gateway, configure
+verified TLS on every hop that forwards the reader credential. For example,
+an ingress router that terminates HTTPS must also use TLS to reach the
+Gateway, and the Gateway must use TLS to reach the Council Service. The
+validator can verify its own HTTPS peer. Deployment configuration protects
+the remaining hops.
+
+The System One wrapper
+invokes its check inside the Council pod and supplies its reader token over
+kubectl's stdin.
+
 ### Council gRPC Proxy
 
 Compose service: `council-grpc`

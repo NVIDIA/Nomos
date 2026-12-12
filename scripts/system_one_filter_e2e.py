@@ -13,10 +13,13 @@ import asyncio
 import json
 import os
 import sys
+from urllib.parse import urlsplit
 
 from council_test_helpers import proxy_headers
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
+
+from nomos_runtime import ClientTLSConfig
 
 MCP_URL = os.environ.get("NOMOS_MCP_URL", "http://localhost:9901/mcp")
 AGENT_ID = os.environ.get("NOMOS_AGENT_ID", "dev-agent")
@@ -82,11 +85,26 @@ def _find_attestation(entries: list, intent_id: str):
     return None
 
 
-async def main() -> int:
+async def main(ledger_read_token: str) -> int:
+    endpoint = urlsplit(MCP_URL)
+    if endpoint.scheme != "https" and not (
+        endpoint.scheme == "http" and endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
+    ):
+        print("NOMOS_MCP_URL must use HTTPS or the in-pod loopback endpoint", file=sys.stderr)
+        return 1
+    if not ledger_read_token or ledger_read_token == AUTH_TOKEN:
+        print(
+            "Set NOMOS_LEDGER_READ_TOKEN to a dedicated ledger reader credential", file=sys.stderr
+        )
+        return 1
     print(
         f"endpoint={MCP_URL} agent={AGENT_ID} council={COUNCIL_ID} token={'set' if AUTH_TOKEN else 'MISSING'}"
     )
-    async with streamablehttp_client(MCP_URL, headers=proxy_headers(MCP_URL)) as (r, w, _):
+    async with streamablehttp_client(
+        MCP_URL,
+        headers=proxy_headers(MCP_URL),
+        httpx_client_factory=ClientTLSConfig().mcp_http_client_factory(),
+    ) as (r, w, _):
         async with ClientSession(r, w) as session:
             await session.initialize()
 
@@ -107,7 +125,13 @@ async def main() -> int:
 
             print("reading ledger via council_ledger_page ...")
             page = await session.call_tool(
-                "council_ledger_page", _auth({"cursor": None, "limit": 25})
+                "council_ledger_page",
+                {
+                    "council_id": COUNCIL_ID,
+                    "cursor": None,
+                    "limit": 25,
+                    "auth_token": ledger_read_token,
+                },
             )
             parsed = _parse(page)
             entries = parsed.get("entries") or []
@@ -155,4 +179,9 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    ledger_token = (
+        sys.stdin.read().strip()
+        if sys.argv[1:] == ["--ledger-token-stdin"]
+        else os.environ.get("NOMOS_LEDGER_READ_TOKEN", "")
+    )
+    sys.exit(asyncio.run(main(ledger_token)))
