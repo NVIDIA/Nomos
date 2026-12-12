@@ -43,7 +43,6 @@ class Config:
     executor_url: str
     agent_id: str
     auth_token: str = field(repr=False)
-    proxy_token: str = field(repr=False)
     ledger_read_token: str = field(repr=False)
     council_id: str
     working_directory: str
@@ -63,7 +62,6 @@ def load_config(env_file: Path, trust_file: Path) -> Config:
         executor_url=values["NOMOS_EXECUTOR_URL"],
         agent_id=values["NOMOS_AGENT_ID"],
         auth_token=values["NOMOS_AUTH_TOKEN"],
-        proxy_token=values["MONITOR_MCP_PROXY_TOKEN"],
         ledger_read_token=values.get("NOMOS_LEDGER_READ_TOKEN") or "",
         council_id=values["NOMOS_COUNCIL_ID"],
         working_directory=values.get("NOMOS_WORKING_DIRECTORY", "/workspace"),
@@ -74,8 +72,8 @@ def load_config(env_file: Path, trust_file: Path) -> Config:
             {**os.environ, **{key: value for key, value in values.items() if value is not None}},
         ),
     )
-    if not all((config.agent_id, config.auth_token, config.council_id, config.proxy_token)):
-        raise ValueError("Agent and proxy credentials are required")
+    if not all((config.agent_id, config.auth_token, config.council_id)):
+        raise ValueError("Agent credentials and Council ID are required")
     if not config.ledger_read_token or config.ledger_read_token == config.auth_token:
         raise ValueError("Set NOMOS_LEDGER_READ_TOKEN to a dedicated ledger reader credential")
     require_secure_url(
@@ -105,7 +103,7 @@ class Council:
     def __init__(self, config: Config, client: httpx.AsyncClient):
         self.config, self.client = config, client
 
-    async def _rpc(self, message: dict) -> dict:
+    async def _rpc(self, message: dict, bearer: str) -> dict:
         async with self.client.stream(
             "POST",
             self.config.mcp_url,
@@ -113,7 +111,7 @@ class Council:
             headers={
                 "Accept": "application/json, text/event-stream",
                 "MCP-Protocol-Version": PROTOCOL_VERSION,
-                "Authorization": f"Bearer {self.config.proxy_token}",
+                "Authorization": f"Bearer {bearer}",
             },
             timeout=self.config.timeout_seconds,
             follow_redirects=False,
@@ -135,8 +133,11 @@ class Council:
     async def call(self, tool: str, arguments: dict) -> dict:
         if tool not in {"council_propose_intent", "council_authorize", "council_ledger_page"}:
             raise ValueError("Tool is outside the live validation contract")
-        if tool == "council_ledger_page":
-            arguments = {**arguments, "auth_token": self.config.ledger_read_token}
+        bearer = (
+            self.config.ledger_read_token
+            if tool == "council_ledger_page"
+            else self.config.auth_token
+        )
         async with asyncio.timeout(self.config.timeout_seconds):
             initialized = await self._rpc(
                 {
@@ -147,13 +148,15 @@ class Council:
                         "capabilities": {},
                         "clientInfo": {"name": "nomos-assurance-live-validation", "version": "1"},
                     },
-                }
+                },
+                bearer,
             )
             if initialized.get("protocolVersion") != PROTOCOL_VERSION:
                 raise ValueError("Unsupported MCP protocol")
-            await self._rpc({"method": "notifications/initialized"})
+            await self._rpc({"method": "notifications/initialized"}, bearer)
             result = await self._rpc(
-                {"id": 2, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+                {"id": 2, "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+                bearer,
             )
         content = result.get("content", [])
         if result.get("isError") or len(content) != 1 or content[0].get("type") != "text":
@@ -247,7 +250,6 @@ async def run(
     council = Council(config, council_client if council_client is not None else client)
     fields = {
         "agent_id": config.agent_id,
-        "auth_token": config.auth_token,
         "council_id": config.council_id,
         "working_directory": config.working_directory,
         "target_resource": f"local-assurance-validation:{run_id}",
@@ -526,7 +528,7 @@ def main():
         "--env-file",
         type=Path,
         required=True,
-        help="Existing Nomos agent/proxy credentials and service URLs.",
+        help="Nomos review and audit reader credentials with service URLs.",
     )
     parser.add_argument(
         "--trust-file",

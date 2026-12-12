@@ -388,7 +388,7 @@ def agent_adapter(theme: dict[str, str]) -> Svg:
     s.text(
         452,
         108,
-        "MCP: /mcp (Bearer proxy token)",
+        "MCP: /mcp (account bearer)",
         size=10.5,
         color="muted",
         anchor="middle",

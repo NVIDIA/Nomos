@@ -16,7 +16,7 @@ Usage:
 
 Environment:
   NOMOS_AGENT_ID    Agent identity sent to the council/executor (default: agent-developer)
-  NOMOS_AUTH_TOKEN  Optional council auth token from scripts/seed_accounts.py
+  NOMOS_AUTH_TOKEN  Required agent account token for MCP HTTP authentication
 """
 
 import asyncio
@@ -29,13 +29,13 @@ import time
 import urllib.error
 import urllib.request
 
-from council_test_helpers import proxy_headers
+from council_test_helpers import mcp_probe_headers
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
-COUNCIL_URL = "http://localhost:9900/mcp"
+COUNCIL_URL = os.environ.get("NOMOS_MCP_URL", "http://localhost:9900/mcp")
 EXECUTOR_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9907
 EXECUTOR_URL = f"http://localhost:{EXECUTOR_PORT}"
 WORKSPACE = "/workspace"
@@ -190,7 +190,6 @@ async def authorize(
         session,
         "council_authorize",
         {
-            "auth_token": AUTH_TOKEN,
             "agent_id": AGENT_ID,
             "command": command,
             "working_directory": WORKSPACE,
@@ -642,7 +641,7 @@ async def main():
     if AUTH_TOKEN:
         print("    Auth     configured via NOMOS_AUTH_TOKEN")
     else:
-        print("    Auth     not set; set NOMOS_AUTH_TOKEN for the default fail-closed deployment")
+        print("    Auth     not set; set NOMOS_AUTH_TOKEN to an agent account token")
     print()
 
     # ── Preflight ──
@@ -657,7 +656,7 @@ async def main():
         sys.exit(1)
 
     try:
-        async with streamablehttp_client(COUNCIL_URL, headers=proxy_headers(COUNCIL_URL)) as (
+        async with streamablehttp_client(COUNCIL_URL, headers=mcp_probe_headers(COUNCIL_URL)) as (
             r,
             w,
             _,
@@ -696,7 +695,7 @@ async def main():
     t_start = time.monotonic()
 
     # Both scenarios share one MCP session to avoid reconnect overhead.
-    async with streamablehttp_client(COUNCIL_URL, headers=proxy_headers(COUNCIL_URL)) as (
+    async with streamablehttp_client(COUNCIL_URL, headers=mcp_probe_headers(COUNCIL_URL)) as (
         read,
         write,
         _,

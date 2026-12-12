@@ -23,10 +23,10 @@ import asyncio
 
 from council_test_helpers import (
     MCP_URL,
+    mcp_probe_headers,
     parse_result,
     print_case,
     print_client_config,
-    proxy_headers,
     with_council_auth,
 )
 
@@ -212,7 +212,11 @@ async def run_all():
 
     results = []
 
-    async with streamablehttp_client(MCP_URL, headers=proxy_headers(MCP_URL)) as (read, write, _):
+    async with streamablehttp_client(MCP_URL, headers=mcp_probe_headers(MCP_URL)) as (
+        read,
+        write,
+        _,
+    ):
         async with ClientSession(read, write) as session:
             await session.initialize()
 

@@ -291,3 +291,17 @@ def register(self, context: Any, plugin_config: dict) -> None:
 ```
 
 Next: [the model request (H1)](02-request-path-h1.md).
+
+## Connect to a Council Gateway that requires an agent bearer token
+
+Set `auth_token` in the worker's connection settings to reference its agent
+account token. The worker uses it in the HTTP bearer header on each MCP
+request, including session initialization.
+
+```toml
+[plugins.dynamic.config.connection]
+mcp_url = "https://nomos.example.com/mcp"
+agent_id = "example-agent"
+council_id = "council-prod"
+auth_token = { file = "/run/secrets/nomos-agent-token" }
+```

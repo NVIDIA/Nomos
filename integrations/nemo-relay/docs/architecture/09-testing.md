@@ -52,7 +52,7 @@ The [native test report](../native-testing.md#container-evaluation-with-relay-01
 host; the loopback Executor signs with Nomos's `certify_execution_result`, and the loopback Council runs Nomos's own
 certified-evidence check (a rejected item is an error, as in Nomos):
 
-[`tests/test_e2e_evidence.py` · `nomos_rejects` · lines 94–139](../../tests/test_e2e_evidence.py#L94-L139)
+[`tests/test_e2e_evidence.py` · `nomos_rejects` · lines 95–140](../../tests/test_e2e_evidence.py#L95-L140)
 
 ```python
 def nomos_rejects(item: dict, *, agent_id: str, council_id: str, registry: dict[str, str]) -> str:

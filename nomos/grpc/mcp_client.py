@@ -40,13 +40,15 @@ class MCPResponseError(RuntimeError):
     """Raised when the MCP service returns a response the proxy cannot expose."""
 
 
+class MCPAuthenticationError(MCPResponseError):
+    """Missing or rejected credentials for an upstream MCP call."""
+
+
 class StreamableHttpMCPClient:
     """Thin MCP Streamable HTTP client for council tool calls.
 
-    `headers` are sent on every request and used by the council monitor's
-    proxy to attribute traffic origin (`X-Council-Source`). Pass `None`
-    (the default) for direct callers; the gRPC proxy passes
-    `{"X-Council-Source": "grpc"}`.
+    The bridge uses `X-Council-Source` for dashboard attribution. Each call
+    attaches its own account bearer, including when it reuses a connection.
     """
 
     def __init__(
@@ -98,15 +100,23 @@ class StreamableHttpMCPClient:
 
     async def call_tool(self, tool_name: str, arguments: Mapping[str, Any]) -> MCPToolResult:
         """Call an MCP tool over the pooled HTTP/1.1 keep-alive JSON-RPC client."""
+        payload = dict(arguments)
+        token = payload.pop("auth_token", None)
+        if not isinstance(token, str) or not token:
+            raise MCPAuthenticationError("Agent credentials are required for the MCP call")
         http_client = self._get_or_create_http_client()
         try:
             rpc_result = await call_mcp_tool_http(
                 http_client,
                 self._mcp_url,
                 tool_name,
-                arguments,
-                headers=self._headers,
+                payload,
+                headers={"Authorization": f"Bearer {token}"},
             )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (401, 403):
+                raise MCPAuthenticationError("Council MCP rejected the agent credentials") from None
+            raise MCPResponseError(f"MCP tool {tool_name!r} failed: {exc}") from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise MCPResponseError(f"MCP tool {tool_name!r} failed: {exc}") from exc
         return parse_mcp_tool_result(rpc_result_to_namespace(rpc_result))

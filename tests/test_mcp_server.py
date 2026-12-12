@@ -25,7 +25,9 @@ from nomos.mcp_server import main as mcp_main
 from nomos.mcp_server.app import create_asgi_app, create_mcp_server, resolve_config_file
 from nomos.mcp_server.tools import TOOL_SPECS, list_tool_metadata
 from nomos.service import registry as service_registry
+from nomos.service.council_service import CouncilService
 from nomos.service.schemas import CouncilManagementOutput
+from tests.fixtures.mcp_account import MCP_ACCOUNT_HEADERS, init_test_account
 
 
 def _write_catalog(tmp_path) -> str:
@@ -377,6 +379,7 @@ def test_tool_specs_and_metadata_count_and_schemas() -> None:
 async def test_mcp_server_routes_stateless_wire_and_error_parity(
     monkeypatch, tmp_path, caplog
 ) -> None:
+    monkeypatch.setattr(CouncilService, "init_stores", init_test_account)
     monkeypatch.setattr(service_registry, "_registries", {})
     monkeypatch.delenv("NOMOS_DELIVERY_TRACE", raising=False)
     caplog.set_level(logging.DEBUG)
@@ -386,7 +389,9 @@ async def test_mcp_server_routes_stateless_wire_and_error_parity(
 
     async with _run_asgi_lifespan(app):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:9901") as http:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:9901", headers=MCP_ACCOUNT_HEADERS
+        ) as http:
             health = await http.get("/healthz")
             assert health.status_code == 200
             assert health.json() == {"status": "ok"}
@@ -529,6 +534,7 @@ async def test_mcp_server_routes_stateless_wire_and_error_parity(
 
 @pytest.mark.asyncio
 async def test_per_tool_concurrency_cap_and_lifespan_owner_drain(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(CouncilService, "init_stores", init_test_account)
     monkeypatch.setattr(service_registry, "_registries", {})
     catalog = _write_catalog(tmp_path)
 
@@ -554,7 +560,9 @@ async def test_per_tool_concurrency_cap_and_lifespan_owner_drain(monkeypatch, tm
         reg = await service_registry.get_registry(catalog)
         assert reg._owners == 1
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:9901") as http:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:9901", headers=MCP_ACCOUNT_HEADERS
+        ) as http:
             async with (
                 streamable_http_client("http://127.0.0.1:9901/mcp", http_client=http) as streams,
                 ClientSession(streams[0], streams[1]) as session,

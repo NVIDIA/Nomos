@@ -170,7 +170,7 @@ async def _handle_pending_approvals(
             council_id=input_data.council_id,
             error=str(exc),
         ).model_dump_json()
-    result = await service.get_pending_approvals_async()
+    result = await service.read_pending_approvals()
     return result.model_dump_json()
 
 
@@ -295,7 +295,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="council_pending_approvals",
-        description="List all intents currently awaiting council approval.",
+        description="List intents awaiting approval in a Council the caller can access.",
         input_model=PendingApprovalsInput,
         handler=_handle_pending_approvals,
     ),

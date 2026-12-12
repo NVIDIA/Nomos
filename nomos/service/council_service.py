@@ -133,6 +133,11 @@ from trusted_executor_contract import ExecutionEvidence, ExecutionResult
 
 logger = logging.getLogger(__name__)
 
+
+# The MCP transport binds this after verifying the HTTP credential.
+request_agent_token: ContextVar[str] = ContextVar("mcp_request_agent_token", default="")
+
+
 # Hard ceiling on debate rounds. ``max_debate_rounds`` can originate from
 # request input, so it is clamped to this bound before being used as a loop
 # limit to prevent an unbounded loop on hostile input (sonar S6680).
@@ -769,19 +774,18 @@ class CouncilService:
         """Configured council id for this service instance."""
         return self._settings.council_id
 
-    async def _authenticate(self, auth_token: str) -> AgentIdentity | None:
-        """Authenticate an agent token. Returns None if auth is disabled or fails."""
-        if self._authenticator is None:
-            return None
-        if not auth_token:
+    async def authenticate_agent(self, auth_token: str) -> AgentIdentity | None:
+        """Validate the supplied account token without logging any of its value."""
+        if self._authenticator is None or not auth_token:
             return None
         identity = await self._authenticator.authenticate(auth_token)
         if identity is None:
-            logger.warning(
-                "Authentication failed for token %s...",
-                auth_token[:8] if len(auth_token) > 8 else "***",
-            )
+            logger.warning("Agent authentication failed")
         return identity
+
+    async def _authenticate(self, auth_token: str) -> AgentIdentity | None:
+        """Use the authenticated HTTP bearer when a transport has bound one."""
+        return await self.authenticate_agent(request_agent_token.get() or auth_token)
 
     async def _resolve_request_agent(
         self,
@@ -796,16 +800,22 @@ class CouncilService:
         authenticated callers cannot spoof another identity by passing a
         different string in the payload.
         """
+        authenticated_transport = bool(request_agent_token.get())
+        requires_identity = self.auth_required or authenticated_transport
+        if authenticated_transport and not self.auth_available:
+            return None, "Authentication service unavailable"
         if self.auth_required and not self.auth_available:
             return None, "Authentication service unavailable (fail-closed: require_auth is enabled)"
 
         identity = await self._authenticate(auth_token)
+        if authenticated_transport and identity is None:
+            return None, "Authentication failed for this Council"
         if self.auth_required and identity is None:
             return None, "Authentication failed or missing token (require_auth is enabled)"
 
         if (
             identity is not None
-            and self.auth_required
+            and requires_identity
             and self._settings.require_council_membership
             and not AgentAuthenticator.can_petition_council(identity, self.council_id)
         ):
@@ -3588,6 +3598,25 @@ class CouncilService:
                 else ""
             ),
         )
+
+    async def read_pending_approvals(self) -> PendingApprovalsOutput:
+        """Require the MCP account to belong to this Council before reading its queue."""
+        try:
+            identity = await self.authenticate_agent(request_agent_token.get())
+        except DEPENDENCY_TRANSPORT_ERRORS:
+            return PendingApprovalsOutput(
+                council_id=self.council_id,
+                error="Pending approvals authentication service unavailable",
+            )
+        if identity is None:
+            return PendingApprovalsOutput(
+                council_id=self.council_id, error="Pending approvals authentication required"
+            )
+        if not AgentAuthenticator.can_petition_council(identity, self.council_id):
+            return PendingApprovalsOutput(
+                council_id=self.council_id, error="Pending approvals require access to this Council"
+            )
+        return await self.get_pending_approvals_async()
 
     async def get_pending_approvals_async(self) -> PendingApprovalsOutput:
         loaded: list[dict[str, Any]] = []

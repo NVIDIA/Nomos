@@ -225,7 +225,6 @@ _KIND_SECRET_ENV_KEYS = (
     "MONITOR_DASHBOARD_USER",
     "MONITOR_INTERNAL_TOKEN",
     "MONITOR_REDIS_PASSWORD",
-    "MONITOR_MCP_PROXY_TOKEN",
     "NOMOS_AGENT_ID",
     "NOMOS_AUTH_TOKEN",
     "NOMOS_AUTH_TOKEN_K8S_ADMIN",
@@ -1268,7 +1267,6 @@ def test_compose_mtls_summary_uses_generated_certificate_loopback_san(tmp_path: 
             **os.environ,
             "NOMOS_PUBLIC_HOST": "192.0.2.10",
             "NOMOS_SIGNUP_COUNCIL_ENDPOINT": "",
-            "MONITOR_MCP_PROXY_TOKEN": "fixture-gateway-value",
             "MONITOR_REDIS_PASSWORD": "fixture-reader-password",  # pragma: allowlist secret
         },
         check=True,
@@ -1927,7 +1925,6 @@ esac
             **os.environ,
             "PATH": f"{bindir}:{os.environ['PATH']}",
             "AGENT_TOKEN": "test-agent-token",  # pragma: allowlist secret
-            "MONITOR_MCP_PROXY_TOKEN": "test-proxy-token",  # pragma: allowlist secret
             "CURL_LOG": str(curl_log),
             "ENV_FILE": str(env_file),
             "INGRESSCLASS_RESULT": ingressclass_result,
@@ -3599,59 +3596,33 @@ def test_in_pod_script_attempts_rotation_before_show() -> None:
     assert "rotate_failed" in body, "a failed forced rotation must not report success"
 
 
-def test_kind_secret_values_include_the_mcp_proxy_token() -> None:
-    """The proxy token must be generated, not inherited from the chart default.
-
-    values.yaml ships `monitorMcpProxyToken: kind-monitor-mcp-proxy-change-me`.
-    When deploy_stack.sh did not write this key, that committed placeholder became
-    the live credential for the monitor's /mcp proxy -- a token every reader of the
-    repository already knows, while the proxy still returned 401 for anything else,
-    so it looked authenticated.
-    """
-    script = (ROOT / "scripts/deploy_stack.sh").read_text(encoding="utf-8")
-
-    # Every path that can populate the cluster secret must carry the key, or a
-    # deploy that takes a different branch silently reinstates the placeholder.
-    for writer in (
-        "write_kind_secret_value monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN",
-        "write_kind_secret_patch_value MONITOR_MCP_PROXY_TOKEN MONITOR_MCP_PROXY_TOKEN",
-        "write_kind_secret_value_from_secret monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN",
-    ):
-        assert writer in script, f"missing secret writer: {writer}"
-
-    assert "Generated MONITOR_MCP_PROXY_TOKEN in deploy/.env" in script
+def test_kind_does_not_configure_a_shared_mcp_token() -> None:
+    script = (ROOT / "scripts/deploy_stack.sh").read_text()
+    values = (ROOT / "deploy/kubernetes/nomos/values.yaml").read_text()
+    assert "MONITOR_MCP_PROXY_TOKEN" not in script
+    assert "monitorMcpProxyToken" not in values
 
 
-def test_kind_secret_writers_render_the_mcp_proxy_token() -> None:
-    """Execute each writer and assert its OUTPUT carries the key.
-
-    The test above searches the script's source text, which proves the call site
-    is spelled correctly and nothing about what the function renders. A broken
-    helper -- one that returns early, or emits the wrong yaml key -- passes a
-    source-text search and ships the chart placeholder as the live credential,
-    which is the exact defect this PR exists to fix.
-
-    `write_kind_secret_value_from_secret` reads through kubectl, so it is driven
-    by stubbing kubectl_kind with the base64 a real cluster would return.
-    """
-    token = "generated-proxy-token-abc123456789"  # pragma: allowlist secret
+def test_kind_secret_writers_render_the_monitor_internal_token() -> None:
+    """Verify each Kind secret writer renders the Monitor internal token."""
+    token = "generated-monitor-token-abc123456789"  # pragma: allowlist secret
     encoded = base64.b64encode(token.encode()).decode()
 
     cases = (
         (
-            "write_kind_secret_value monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN",
-            f'MONITOR_MCP_PROXY_TOKEN="{token}"',
-            "monitorMcpProxyToken",
+            "write_kind_secret_value monitorInternalToken MONITOR_INTERNAL_TOKEN",
+            f'MONITOR_INTERNAL_TOKEN="{token}"',
+            "monitorInternalToken",
         ),
         (
-            "write_kind_secret_patch_value MONITOR_MCP_PROXY_TOKEN MONITOR_MCP_PROXY_TOKEN",
-            f'MONITOR_MCP_PROXY_TOKEN="{token}"',
-            "MONITOR_MCP_PROXY_TOKEN",
+            "write_kind_secret_patch_value MONITOR_INTERNAL_TOKEN MONITOR_INTERNAL_TOKEN",
+            f'MONITOR_INTERNAL_TOKEN="{token}"',
+            "MONITOR_INTERNAL_TOKEN",
         ),
         (
-            "write_kind_secret_value_from_secret monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN",
+            "write_kind_secret_value_from_secret monitorInternalToken MONITOR_INTERNAL_TOKEN",
             f'kubectl_kind() {{ printf "%s" "{encoded}"; }}',
-            "monitorMcpProxyToken",
+            "monitorInternalToken",
         ),
     )
 
@@ -3667,7 +3638,7 @@ def test_kind_secret_writers_render_the_mcp_proxy_token() -> None:
         result = subprocess.run(
             ["bash", "-c", command],
             cwd=ROOT,
-            env={**os.environ, "MONITOR_MCP_PROXY_TOKEN": ""},
+            env={**os.environ, "MONITOR_INTERNAL_TOKEN": ""},
             text=True,
             capture_output=True,
             timeout=60,
@@ -3680,54 +3651,6 @@ def test_kind_secret_writers_render_the_mcp_proxy_token() -> None:
         assert token in rendered or encoded in rendered, (
             f"{call!r} rendered the key without the token value: {rendered!r}"
         )
-
-
-def test_mcp_proxy_token_is_generated_into_the_env_file(tmp_path: Path) -> None:
-    """A fresh deploy must leave a real token in deploy/.env, not the placeholder.
-
-    README's end-to-end example tells the reader their credentials are in
-    deploy/.env. Before this, MONITOR_MCP_PROXY_TOKEN was the one credential the
-    example needed that never landed there, so the documented snippet 401'd.
-    """
-    env_file = tmp_path / ".env"
-    command = f"""
-      set -euo pipefail
-      ENV_FILE={env_file}
-      # ensure_env refuses to run without a configured backend key. This test is
-      # about secret generation, not the key gate, so satisfy it with a dummy.
-      NVIDIA_API_KEY=dummy-key-for-test
-      source "{ROOT / "scripts/deploy_stack.sh"}"
-      log() {{ :; }}
-      ensure_env
-      grep -E '^MONITOR_MCP_PROXY_TOKEN=' "{env_file}"
-    """
-    result = subprocess.run(
-        ["bash", "-c", command],
-        cwd=ROOT,
-        env={
-            **os.environ,
-            # Cleared explicitly. The subprocess inherits os.environ, and
-            # ensure_env PERSISTS an already-set value rather than generating
-            # one -- so with this exported in the parent shell the test passed
-            # while testing nothing.
-            "MONITOR_MCP_PROXY_TOKEN": "",
-            "ENV_FILE": str(env_file),
-            "NVIDIA_API_KEY": "dummy-key-for-test",  # pragma: allowlist secret
-        },
-        check=True,
-        text=True,
-        capture_output=True,
-        timeout=60,
-        stdin=subprocess.DEVNULL,
-    )
-
-    line = result.stdout.strip()
-    value = line.split("=", 1)[1]
-    assert value, "MONITOR_MCP_PROXY_TOKEN was written empty"
-    assert value != "kind-monitor-mcp-proxy-change-me", (
-        "the chart's committed placeholder was written as the live token"
-    )
-    assert len(value) >= 24, f"token looks too short to be generated: {len(value)} chars"
 
 
 @pytest.mark.parametrize("value", ["system-one-test", ""], ids=["exported", "unset"])
@@ -4200,6 +4123,8 @@ def test_compose_up_creates_a_missing_account_then_recreates_the_demo(tmp_path: 
     env_text = paths["env"].read_text()
     assert "NOMOS_AGENT_ID=dev-agent\n" in env_text
     assert "NOMOS_AUTH_TOKEN=deadbeef\n" in env_text
+    assert "MONITOR_MCP_PROXY_TOKEN=" not in env_text
+    assert "COUNCIL_MCP_AUTH_MODE=" not in env_text
     assert paths["verify"].read_text() == "deadbeef\n"
 
     assert _cli_calls(paths["args"], "create") == [

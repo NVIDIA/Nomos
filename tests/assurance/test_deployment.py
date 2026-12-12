@@ -157,7 +157,7 @@ def test_helm_existing_claim_is_not_recreated() -> None:
         (True, {"ASSURANCE_STREAM_TIMEOUT": "240", "ASSURANCE_MAX_MODEL_CALLS": "40"}),
     ],
 )
-def test_compose_profile_is_opt_in_and_does_not_need_assurance_secrets_to_parse(
+def test_compose_profile_is_opt_in_and_does_not_need_secrets_to_parse(
     enabled: bool, limits: dict[str, str]
 ) -> None:
     binary = shutil.which("docker")
@@ -168,7 +168,6 @@ def test_compose_profile_is_opt_in_and_does_not_need_assurance_secrets_to_parse(
     # Do not consume developer credentials or .env content during config validation.
     env = {k: v for k, v in os.environ.items() if not k.startswith("ASSURANCE_")}
     env.update(limits)
-    env["MONITOR_MCP_PROXY_TOKEN"] = "fixture-gateway-value"
     env["MONITOR_REDIS_PASSWORD"] = "fixture-reader-password"  # pragma: allowlist secret
     args = [
         binary,
@@ -232,4 +231,4 @@ def test_missing_deployment_tools_fail_in_ci_and_skip_locally(monkeypatch, ci):
     with pytest.raises(error, match="Helm"):
         helm()
     with pytest.raises(error, match="Docker Compose"):
-        test_compose_profile_is_opt_in_and_does_not_need_assurance_secrets_to_parse(False, {})
+        test_compose_profile_is_opt_in_and_does_not_need_secrets_to_parse(False, {})

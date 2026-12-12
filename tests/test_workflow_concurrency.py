@@ -19,7 +19,9 @@ from pydantic import BaseModel, Field, ValidationError
 from nomos.mcp_server import app as mcp_app
 from nomos.mcp_server import security
 from nomos.service import registry as service_registry
+from nomos.service.council_service import CouncilService
 from nomos.service.schemas import CouncilManagementOutput
+from tests.fixtures.mcp_account import MCP_ACCOUNT_HEADERS, init_test_account
 from tests.test_council_registry import _write_catalog
 
 
@@ -71,6 +73,7 @@ def test_workflow_max_concurrency_reads_the_environment(monkeypatch, raw, expect
 async def test_per_tool_concurrency_cap_honors_env_and_explicit_override(
     monkeypatch, tmp_path
 ) -> None:
+    monkeypatch.setattr(CouncilService, "init_stores", init_test_account)
     monkeypatch.setattr(service_registry, "_registries", {})
     monkeypatch.delenv("NOMOS_DELIVERY_TRACE", raising=False)
     catalog = str(_write_catalog(tmp_path))
@@ -97,7 +100,9 @@ async def test_per_tool_concurrency_cap_honors_env_and_explicit_override(
     app = mcp_app.create_asgi_app(catalog, host="127.0.0.1")
     async with _run_asgi_lifespan(app):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:9901") as http:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:9901", headers=MCP_ACCOUNT_HEADERS
+        ) as http:
             async with (
                 streamable_http_client("http://127.0.0.1:9901/mcp", http_client=http) as streams,
                 ClientSession(streams[0], streams[1]) as session,
@@ -116,7 +121,9 @@ async def test_per_tool_concurrency_cap_honors_env_and_explicit_override(
     explicit_app = mcp_app.create_asgi_app(catalog, host="127.0.0.1", max_concurrency=1)
     async with _run_asgi_lifespan(explicit_app):
         transport = httpx.ASGITransport(app=explicit_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:9901") as http:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:9901", headers=MCP_ACCOUNT_HEADERS
+        ) as http:
             async with (
                 streamable_http_client("http://127.0.0.1:9901/mcp", http_client=http) as streams,
                 ClientSession(streams[0], streams[1]) as session,
@@ -405,6 +412,7 @@ async def test_a_failed_authorize_call_through_the_server_logs_no_credential(
     ]
     for watched in watched_loggers:
         monkeypatch.setattr(watched, "filters", [])
+    monkeypatch.setattr(CouncilService, "init_stores", init_test_account)
     monkeypatch.setattr(service_registry, "_registries", {})
     monkeypatch.delenv("NOMOS_DELIVERY_TRACE", raising=False)
     caplog.set_level(logging.DEBUG)
@@ -438,7 +446,9 @@ async def test_a_failed_authorize_call_through_the_server_logs_no_credential(
         transport = httpx.ASGITransport(app=app)
         async with (
             asyncio.timeout(10),
-            httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client,
+            httpx.AsyncClient(
+                transport=transport, base_url="http://127.0.0.1:8000", headers=MCP_ACCOUNT_HEADERS
+            ) as client,
             streamable_http_client("http://127.0.0.1:8000/mcp", http_client=client) as streams,
             ClientSession(streams[0], streams[1]) as session,
         ):

@@ -53,7 +53,9 @@ echo "== Tier 2: end-to-end submit -> ledger attestation slot =="
 # shellcheck disable=SC1090
 set -a; . "$ENV_FILE"; set +a
 : "${NOMOS_LEDGER_READ_TOKEN:?Set NOMOS_LEDGER_READ_TOKEN to a dedicated ledger reader credential}"
+# This process runs alongside the Council listener, inside the same pod.
 printf '%s' "$NOMOS_LEDGER_READ_TOKEN" | kc exec -i "$POD" -c council -- env \
+  NOMOS_MCP_URL=http://127.0.0.1:9901/mcp \
   NOMOS_AGENT_ID="${NOMOS_AGENT_ID:-agent-developer}" \
   NOMOS_AUTH_TOKEN="${NOMOS_AUTH_TOKEN:-}" \
   NOMOS_COUNCIL_ID="$COUNCIL_ID" \

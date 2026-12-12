@@ -1,11 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify source-attribution headers are sent on the deployed MCP HTTP path.
-
-Both the gRPC proxy and the demo's CouncilClient should pass
-`X-Council-Source` upstream so the monitor proxy can attribute traffic.
-"""
+"""Exercise Council MCP authentication and source attribution for bundled clients."""
 
 from __future__ import annotations
 
@@ -15,137 +11,75 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from nomos_runtime import ClientTLSConfig
 
-def _mock_mcp_transport(captured: list[dict]):
-    def handler(request: httpx.Request) -> httpx.Response:
-        rpc = json.loads(request.content)
-        captured.append(
-            {
-                "url": str(request.url),
-                "method": rpc.get("method"),
-                "headers": {k.lower(): v for k, v in request.headers.items()},
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["demo", "grpc"])
+@pytest.mark.parametrize("reject", [False, True])
+async def test_client_uses_agent_bearer_from_mcp_initialization(monkeypatch, source, reject):
+    from demo.server.council import CouncilClient
+    from nomos.grpc.mcp_client import MCPAuthenticationError, StreamableHttpMCPClient
+
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+    endpoint = "https://council.test/mcp"
+    credential = f"fixture-{source}-agent"
+    calls = []
+
+    def handle(request):
+        assert str(request.url) == endpoint
+        assert request.headers["X-Council-Source"] == source
+        assert request.headers["Authorization"] == f"Bearer {credential}"
+        if request.method == "GET":
+            return httpx.Response(405)
+        body = json.loads(request.content)
+        calls.append(body)
+        if reject:
+            return httpx.Response(401)
+        if body["method"] == "initialize":
+            result = {
+                "protocolVersion": body["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fixture", "version": "1"},
             }
-        )
-        method = rpc.get("method")
-        if method == "initialize":
-            return httpx.Response(
-                200,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": rpc["id"],
-                    "result": {"protocolVersion": "2025-03-26"},
-                },
-            )
-        if method == "notifications/initialized":
+        elif body["method"] == "notifications/initialized":
             return httpx.Response(202)
-        return httpx.Response(
-            200,
-            json={
-                "jsonrpc": "2.0",
-                "id": rpc["id"],
-                "result": {
-                    "content": [{"type": "text", "text": '{"ok": true}'}],
-                    "isError": False,
-                },
-            },
+        elif body["method"] == "tools/list":
+            result = {"tools": [{"name": "council_authorize", "inputSchema": {"type": "object"}}]}
+        else:
+            assert body["method"] == "tools/call"
+            result = {"content": [{"type": "text", "text": '{"ok": true}'}]}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    def transport_factory(_tls):
+        return lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handle), **kwargs)
+
+    monkeypatch.setattr(ClientTLSConfig, "mcp_http_client_factory", transport_factory)
+    intent = {"description": "Review the proposed call"}
+    arguments = {**intent, "agent_id": "fixture-agent"}
+    if source == "demo":
+        call = CouncilClient(endpoint).authorize("fixture-agent", credential, intent)
+        rejected = pytest.raises(RuntimeError, match="401")
+    else:
+        call = StreamableHttpMCPClient(endpoint, headers={"X-Council-Source": source}).call_tool(
+            "council_authorize", {**arguments, "auth_token": credential}
         )
+        rejected = pytest.raises(MCPAuthenticationError, match="rejected the agent credentials")
 
-    transport = httpx.MockTransport(handler)
-    return lambda _self: (
-        lambda headers=None, timeout=None, auth=None: httpx.AsyncClient(
-            transport=transport,
-            headers=headers,
-            timeout=timeout,
-            auth=auth,
-        )
-    )
-
-
-@pytest.mark.asyncio
-async def test_grpc_proxy_client_sends_grpc_source_header(monkeypatch):
-    captured: list[dict] = []
-
-    import nomos.grpc.mcp_client as mcp_client
-
-    client = mcp_client.StreamableHttpMCPClient(
-        "http://monitor:9901/mcp",
-        headers={"X-Council-Source": "grpc"},
-    )
-    monkeypatch.setattr(
-        type(client._tls),
-        "mcp_http_client_factory",
-        _mock_mcp_transport(captured),
-    )
-    try:
-        res = await client.call_tool("anything", {})
-    finally:
-        await client.aclose()
-
-    assert res.data == {"ok": True}
-    assert len(captured) == 3
-    assert [req["method"] for req in captured] == [
-        "initialize",
-        "notifications/initialized",
-        "tools/call",
-    ]
-    for req in captured:
-        assert req["url"] == "http://monitor:9901/mcp"
-        assert req["headers"]["x-council-source"] == "grpc"
-
-
-@pytest.mark.asyncio
-async def test_demo_council_client_sends_demo_source_header(monkeypatch):
-    captured: list[dict] = []
-
-    import demo.server.council as council
-
-    client = council.CouncilClient("http://monitor:9901/mcp")
-    monkeypatch.setattr(
-        type(client.tls),
-        "mcp_http_client_factory",
-        _mock_mcp_transport(captured),
-    )
-    try:
-        res = await client.get_public_key()
-    finally:
-        await client.aclose()
-
-    assert res == {"ok": True}
-    assert len(captured) == 3
-    for req in captured:
-        assert req["url"] == "http://monitor:9901/mcp"
-        assert req["headers"]["x-council-source"] == "demo"
-        assert "authorization" not in req["headers"]
-
-
-@pytest.mark.asyncio
-async def test_demo_council_client_authenticates_to_monitor_proxy(monkeypatch):
-    captured: list[dict] = []
-
-    import demo.server.council as council
-
-    client = council.CouncilClient(
-        "http://monitor:9901/mcp",
-        proxy_token="generated-proxy-token",  # pragma: allowlist secret
-    )
-    monkeypatch.setattr(
-        type(client.tls),
-        "mcp_http_client_factory",
-        _mock_mcp_transport(captured),
-    )
-    try:
-        res = await client.get_public_key()
-    finally:
-        await client.aclose()
-
-    assert res == {"ok": True}
-    assert len(captured) == 3
-    for req in captured:
-        assert req["headers"]["x-council-source"] == "demo"
-        assert (
-            req["headers"]["authorization"]
-            == "Bearer generated-proxy-token"  # pragma: allowlist secret
-        )
+    if reject:
+        with rejected:
+            await call
+        assert [body["method"] for body in calls] == ["initialize"]
+    else:
+        result = await call
+        assert (result if source == "demo" else result.data) == {"ok": True}
+        session_calls = [body for body in calls if body["method"] != "tools/list"]
+        assert [body["method"] for body in session_calls] == [
+            "initialize",
+            "notifications/initialized",
+            "tools/call",
+        ]
+        assert session_calls[-1]["params"] == {"name": "council_authorize", "arguments": arguments}
 
 
 def test_demo_council_client_summarizes_exception_groups():

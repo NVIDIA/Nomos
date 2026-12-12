@@ -362,7 +362,7 @@ async def test_every_registered_tool_exposes_metadata_and_dispatch_handler(tmp_p
         (
             "council_pending_approvals",
             {"council_id": "council-a"},
-            "get_pending_approvals_async",
+            "read_pending_approvals",
             True,
         ),
         (

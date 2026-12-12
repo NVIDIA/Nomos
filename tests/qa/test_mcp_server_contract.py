@@ -21,19 +21,16 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from pydantic import ValidationError
 
-from nomos.service.council_service import CouncilService
+from nomos.service.council_service import CouncilService, request_agent_token
 from nomos.service.registry import CouncilRegistry
 from nomos.service.schemas import AuthorizeInput, AuthorizeOutput
+from tests.fixtures.mcp_account import MCP_ACCOUNT_HEADERS, init_test_account
 
 
 @pytest.fixture(autouse=True)
 def _stub_council_init_stores(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep QA in-process tests isolated from external Redis sockets."""
-
-    async def _noop_init_stores(self: CouncilService) -> None:
-        return None
-
-    monkeypatch.setattr(CouncilService, "init_stores", _noop_init_stores)
+    """Use a fixture account instead of an external Redis account store."""
+    monkeypatch.setattr(CouncilService, "init_stores", init_test_account)
 
 
 WILDCARD_HOST = "0.0.0.0"  # noqa: S104
@@ -62,6 +59,7 @@ EXPECTED_18_TOOLS = frozenset(
 )
 
 MCP_HEADERS = {
+    **MCP_ACCOUNT_HEADERS,
     "Accept": "application/json, text/event-stream",
     "Content-Type": "application/json",
     "MCP-Protocol-Version": "2025-03-26",
@@ -203,7 +201,7 @@ async def _open_mcp_session(
         async with httpx.AsyncClient(
             transport=transport,
             base_url=base_url,
-            headers=headers or {},
+            headers={**MCP_ACCOUNT_HEADERS, **(headers or {})},
         ) as http_client:
             async with streamable_http_client(
                 f"{base_url}/mcp",
@@ -360,26 +358,25 @@ async def test_policy_only_mcp_call_requires_auth_even_in_development(tmp_path: 
     catalog_path = _write_multi_council_catalog(tmp_path)
     app = create_asgi_app(config_file=str(catalog_path), host="127.0.0.1")
 
-    async with _open_mcp_session(app) as (session, _):
-        result = await session.call_tool(
-            "council_authorize",
-            {
-                "api_version": "v2",
-                "council_id": "council-alpha",
-                "agent_id": "agent-1",
-                "tool_call": {
-                    "tool_name": "read_file",
-                    "subject": "/tmp/demo.txt",
-                    "arguments": {"path": "/tmp/demo.txt"},
+    async with _run_asgi_lifespan(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:9901"
+        ) as http:
+            response = await http.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "council_authorize",
+                        "arguments": {"policy_only": True},
+                    },
                 },
-                "policy_only": True,
-            },
-        )
+            )
 
-    payload = _assert_success_json_and_structured_content(result)
-    assert payload["status"] == "error"
-    assert payload["error_code"] == "authentication_required"
-    assert payload.get("writ") is None
+    assert response.status_code == 401
+    assert not response.content
 
 
 @pytest.mark.asyncio
@@ -883,43 +880,52 @@ async def test_body_size_limit_middleware_rejects_413_and_408(tmp_path: Path) ->
             resp_cl = await client.post("/mcp", headers=MCP_HEADERS, content=oversized)
             assert resp_cl.status_code == 413
 
-    # Chunked streaming request with NO Content-Length header exceeding max_request_bytes -> 413
-    chunks = [
-        {"type": "http.request", "body": b"a" * 80, "more_body": True},
-        {"type": "http.request", "body": b"b" * 80, "more_body": False},
-    ]
+    async with _run_asgi_lifespan(app):
+        # Chunked streaming request with NO Content-Length header exceeding max_request_bytes -> 413
+        chunks = [
+            {"type": "http.request", "body": b"a" * 80, "more_body": True},
+            {"type": "http.request", "body": b"b" * 80, "more_body": False},
+        ]
 
-    async def chunked_receive() -> dict[str, Any]:
-        return chunks.pop(0) if chunks else {"type": "http.disconnect"}
+        async def chunked_receive() -> dict[str, Any]:
+            return chunks.pop(0) if chunks else {"type": "http.disconnect"}
 
-    status_chunked, _, _ = await _call_raw_asgi_http(
-        app,
-        method="POST",
-        path="/mcp",
-        headers=[(b"host", b"127.0.0.1:9901"), (b"content-type", b"application/json")],
-        receive=chunked_receive,
-    )
-    assert status_chunked == 413
+        status_chunked, _, _ = await _call_raw_asgi_http(
+            app,
+            method="POST",
+            path="/mcp",
+            headers=[
+                (b"host", b"127.0.0.1:9901"),
+                (b"content-type", b"application/json"),
+                (b"authorization", MCP_ACCOUNT_HEADERS["Authorization"].encode()),
+            ],
+            receive=chunked_receive,
+        )
+        assert status_chunked == 413
 
-    # Stalled chunked body exceeding body_read_timeout_seconds -> 408
-    first_sent = False
+        # Stalled chunked body exceeding body_read_timeout_seconds -> 408
+        first_sent = False
 
-    async def stalled_receive() -> dict[str, Any]:
-        nonlocal first_sent
-        if not first_sent:
-            first_sent = True
-            return {"type": "http.request", "body": b"{", "more_body": True}
-        await anyio.sleep(0.5)
-        return {"type": "http.request", "body": b"}", "more_body": False}
+        async def stalled_receive() -> dict[str, Any]:
+            nonlocal first_sent
+            if not first_sent:
+                first_sent = True
+                return {"type": "http.request", "body": b"{", "more_body": True}
+            await anyio.sleep(0.5)
+            return {"type": "http.request", "body": b"}", "more_body": False}
 
-    status_timeout, _, _ = await _call_raw_asgi_http(
-        app,
-        method="POST",
-        path="/mcp",
-        headers=[(b"host", b"127.0.0.1:9901"), (b"content-type", b"application/json")],
-        receive=stalled_receive,
-    )
-    assert status_timeout == 408
+        status_timeout, _, _ = await _call_raw_asgi_http(
+            app,
+            method="POST",
+            path="/mcp",
+            headers=[
+                (b"host", b"127.0.0.1:9901"),
+                (b"content-type", b"application/json"),
+                (b"authorization", MCP_ACCOUNT_HEADERS["Authorization"].encode()),
+            ],
+            receive=stalled_receive,
+        )
+        assert status_timeout == 408
 
 
 @pytest.mark.asyncio
@@ -1080,6 +1086,11 @@ async def test_max_concurrency_bounds_and_uncapped_execution(
     @asynccontextmanager
     async def instrumented_request_scope(self: CouncilRegistry) -> AsyncIterator[Any]:
         nonlocal active, max_active
+        if not request_agent_token.get():
+            # Admission lookups happen outside the tool's concurrency limit.
+            async with original_request_scope(self) as scope_val:
+                yield scope_val
+            return
         active += 1
         max_active = max(max_active, active)
         if active >= expected_overlap:

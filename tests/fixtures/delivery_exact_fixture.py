@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,6 +25,7 @@ from nomos.mcp_server.delivery_trace import DeliverySink, current_trace
 from nomos.service import registry as service_registry
 from nomos.service.council_service import CouncilService
 from nomos.service.schemas import AuthorizeOutput
+from tests.fixtures.mcp_account import init_test_account
 
 logging.disable(logging.CRITICAL)
 seen: list[str] = []
@@ -147,7 +149,14 @@ async def main() -> None:
             writ_id="writ-fixture",
         )
 
-    with patch.object(CouncilService, "_authorize", fake_authorize):
+    with (
+        patch.object(CouncilService, "_authorize", fake_authorize),
+        patch.object(
+            CouncilService,
+            "init_stores",
+            partial(init_test_account, expected_token="CANARY_HEADER_SECRET"),
+        ),
+    ):
         app = mcp_app.create_asgi_app(
             catalog_path,
             host="127.0.0.1",

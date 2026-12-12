@@ -148,7 +148,6 @@ secrets:
     councilManagementToken: kind-council-management-change-me  # pragma: allowlist secret
     monitorInternalToken: kind-monitor-internal-change-me  # pragma: allowlist secret
     monitorRedisPassword: kind-monitor-redis-change-me  # pragma: allowlist secret
-    monitorMcpProxyToken: kind-monitor-mcp-proxy-change-me  # pragma: allowlist secret
     monitorDashboardUser: admin
     monitorDashboardPassword: admin  # pragma: allowlist secret
     signupAdminUser: admin
@@ -176,7 +175,6 @@ secrets:
     councilManagementToken: COUNCIL_MANAGEMENT_TOKEN  # pragma: allowlist secret
     monitorInternalToken: MONITOR_INTERNAL_TOKEN  # pragma: allowlist secret
     monitorRedisPassword: MONITOR_REDIS_PASSWORD  # pragma: allowlist secret
-    monitorMcpProxyToken: MONITOR_MCP_PROXY_TOKEN  # pragma: allowlist secret
     monitorDashboardUser: MONITOR_DASHBOARD_USER
     monitorDashboardPassword: MONITOR_DASHBOARD_PASSWORD  # pragma: allowlist secret
     signupAdminUser: NOMOS_SIGNUP_ADMIN_USER
@@ -234,7 +232,6 @@ externalSecrets:
     councilManagementToken: COUNCIL_MANAGEMENT_TOKEN  # pragma: allowlist secret
     monitorInternalToken: MONITOR_INTERNAL_TOKEN  # pragma: allowlist secret
     monitorRedisPassword: MONITOR_REDIS_PASSWORD  # pragma: allowlist secret
-    monitorMcpProxyToken: MONITOR_MCP_PROXY_TOKEN  # pragma: allowlist secret
     monitorDashboardUser: MONITOR_DASHBOARD_USER
     monitorDashboardPassword: MONITOR_DASHBOARD_PASSWORD  # pragma: allowlist secret
     signupAdminUser: NOMOS_SIGNUP_ADMIN_USER
@@ -488,7 +485,6 @@ councilGateway:
   # Stateless nginx reverse proxy: token-gates the public /mcp endpoint and
   # load-balances per request across the council pods (council MCP is stateless,
   # so plain round-robin to the council ClusterIP needs no session affinity).
-  # Reuses the monitor's MCP proxy token (secrets.keys.monitorMcpProxyToken).
   # Disabled by default; the route -> gateway cutover is a separate step.
   enabled: false
   replicas: 2

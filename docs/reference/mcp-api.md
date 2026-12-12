@@ -16,35 +16,38 @@ see the proto for the exact list.
 The council exposes eighteen MCP tools via `nomos.mcp_server` (Streamable-HTTP):
 authorization/status operations, explicit v1/v2 aliases for authorize and
 propose, signed-ledger reads, and first-class dynamic council management tools.
-Connect with any MCP client:
+The client authenticates each HTTP request with its account token. See
+[Per-agent HTTP authentication](#per-agent-http-authentication).
 
 ```python
-from mcp.client.streamable_http import streamablehttp_client
-from mcp import ClientSession
+import os
 
-# PROXY_TOKEN is MONITOR_MCP_PROXY_TOKEN from deploy/.env. Port 9900 is the
-# Council Gateway, which returns 401 without the Bearer header.
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+# Supply the intent fields in review_arguments.
+AUTH_TOKEN = os.environ["NOMOS_AUTH_TOKEN"]
 async with streamablehttp_client(
     "http://localhost:9900/mcp",
-    headers={"Authorization": f"Bearer {PROXY_TOKEN}"},
+    headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
     timeout=240,
     sse_read_timeout=240,  # response reads must outlast the upstream review
 ) as (r, w, _):
     async with ClientSession(r, w) as session:
         await session.initialize()
-        result = await session.call_tool("council_authorize", arguments={...})
+        result = await session.call_tool("council_authorize", arguments=review_arguments)
 ```
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
 | `council_authorize` | **Full authorization flow** — authenticate, evaluate, mint writ | common intent fields plus either `command` + `working_directory`, or structured `tool_call`; optional `certified_evidence` (earlier signed `ExecutionResult`s) and `evidence` (agent-asserted text, shown to reviewers as unverified; refused when `allow_uncertified_evidence` is off) |
-| `council_propose_intent` | Submit intent for evaluation (without minting writ) | `auth_token`, `agent_id`, `command`, `description`, `target_resource`, `justification` |
+| `council_propose_intent` | Submit intent for evaluation (without minting writ) | `agent_id`, `command`, `description`, `target_resource`, `justification` |
 | `council_v1_authorize` / `council_v1_propose_intent` | Explicit v1 aliases | Same as `council_authorize` / `council_propose_intent` |
 | `council_v2_authorize` / `council_v2_propose_intent` | Explicit multi-council tools | Same as above, with required `council_id` |
 | `council_check_status` | Check intent/workflow status | `intent_id`, optional `council_id` (pass the council the intent was submitted to; the default council is assumed otherwise) |
 | `council_get_public_key` | Get council's Ed25519 public key | optional `council_id` |
-| `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, `auth_token`, optional `council_id` |
-| `council_pending_approvals` | List intents awaiting approval | optional `council_id` |
+| `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, optional `council_id` |
+| `council_pending_approvals` | List intents awaiting approval in a Council the account can access | optional `council_id` (omit to use the default Council) |
 | `council_ledger_page` | Page through signed ledger entries, newest first | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
 | `council_ledger_get` | Get one signed ledger entry by sequence | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, `sequence` |
 | `council_list_councils` | List configured dynamic council profiles | optional `management_token` |
@@ -76,7 +79,6 @@ must name the `council_id`:
 
 ```json
 {
-  "auth_token": "<registered-agent-token>",
   "agent_id": "app-service",
   "council_id": "council-prod",
   "description": "Send the requested Slack message",
@@ -139,6 +141,38 @@ in the service environment or `server.allow_unauthenticated_management_read: fal
 in the council catalog. In PostgreSQL storage mode the mutating tools
 are refused whatever the token: manage the static catalog instead.
 
+### Per-agent HTTP authentication
+
+The Council Gateway verifies the account bearer on every Streamable HTTP
+request, including initialization, notifications, and tool calls. It asks
+the Council Service to check the credential over an internal route before
+forwarding. The Council Service also validates direct requests to its MCP
+endpoint and checks permissions for the selected tool and Council profile.
+
+```http
+Authorization: Bearer <agent-account-token>
+```
+
+Omit the account credential from MCP tool arguments. The Council Service
+uses the header identity even if a request supplies `auth_token` in its body.
+Send any separate credential a tool requires, such as `management_token`,
+in that tool's arguments. For gRPC, use authorization metadata with the same
+bearer value. The bridge also accepts the existing per-call gRPC
+`auth_token` argument and moves it to the upstream HTTP header.
+
+The native Council Service uses the same catalog for HTTP admission and tool
+dispatch. Start it with `nomos-mcp-server --config-file <catalog>` or set
+`COUNCIL_CATALOG_PATH`. The default Council's account store verifies the
+bearer. The selected Council still checks the tool's permissions. An MCP
+HTTP request always needs a valid bearer, including in a development
+deployment that permits unauthenticated calls to in-process service methods.
+
+The Council Service checks the account's membership in the selected Council
+before returning its pending approvals. If `council_id` is omitted, the check
+applies to the default Council. This read requires membership even in
+development configurations that make authentication or membership optional
+for intent submission.
+
 ### Audit ledger access
 
 The Council Service requires an authenticated account with an explicit
@@ -149,13 +183,14 @@ grant audit access.
 
 For example, use these `tools/call` parameters to fetch the newest audit record.
 
+Use the reader account token in the [HTTP bearer header](#per-agent-http-authentication).
+
 ```json
 {
   "name": "council_ledger_page",
   "arguments": {
     "council_id": "council-prod",
-    "limit": 1,
-    "auth_token": "<monitor-agent-token>"
+    "limit": 1
   }
 }
 ```

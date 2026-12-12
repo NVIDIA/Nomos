@@ -27,8 +27,7 @@ def _tool(name: str) -> str:
 
 
 @pytest.fixture(autouse=True)
-def compose_gateway_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "fixture-gateway-value")
+def compose_telemetry_reader(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MONITOR_REDIS_PASSWORD", "fixture-reader-password")
 
 
@@ -668,10 +667,13 @@ def test_helm_mtls_service_ledger_and_custom_redis_port_render_securely() -> Non
         if item.get("kind") == "Deployment" and item["metadata"]["name"] == "nomos-monitor"
     )
     monitor_env = {
-        item["name"]: item.get("value")
-        for item in monitor["spec"]["template"]["spec"]["containers"][0]["env"]
+        item["name"]: item for item in monitor["spec"]["template"]["spec"]["containers"][0]["env"]
     }
-    assert monitor_env["MONITOR_LEDGER_API_URL"] == "https://nomos-council:9901"
+    assert monitor_env["MONITOR_LEDGER_API_URL"]["value"] == "https://nomos-council:9901"
+    reader_credential = monitor_env["MONITOR_LEDGER_AGENT_TOKEN"]["valueFrom"]["secretKeyRef"]
+    assert reader_credential["key"] == "MONITOR_LEDGER_AGENT_TOKEN"
+    assert "COUNCIL_MCP_AUTH_MODE" not in monitor_env
+    assert "MONITOR_MCP_PROXY_TOKEN" not in monitor_env
 
     redis = next(
         item
@@ -1237,6 +1239,7 @@ def test_assurance_reader_ledger_read_over_mutual_tls(
 
     origin, pki, requests = council_mtls_listener
     monkeypatch.setenv("COUNCIL_SOURCE_TLS_ENABLED", "true")
+    monkeypatch.setenv("COUNCIL_SOURCE_LEDGER_AGENT_TOKEN", "fixture-ledger-account")
     ca = pki / "ca.crt"
     if identity == "untrusted":
         other = tmp_path / "other"
@@ -1262,6 +1265,8 @@ def test_assurance_reader_ledger_read_over_mutual_tls(
         assert response.status_code == 200, response.text
         assert response.json() == {"council_id": "test", "entries": []}
         assert len(requests) == 3
+        assert all(bearer == "Bearer fixture-ledger-account" for _, bearer, _ in requests)
+        assert "auth_token" not in requests[-1][0]["params"]["arguments"]
         assert any(
             value == "assurance-reader"
             for rdn in requests[0][2]["subject"]
@@ -1285,14 +1290,28 @@ async def test_ladder_opens_real_mcp_session_over_mutual_tls(monkeypatch, counci
     monkeypatch.setenv("COUNCIL_MCP_TLS_CERT_FILE", str(pki / "assurance-reader.crt"))
     monkeypatch.setenv("COUNCIL_MCP_TLS_KEY_FILE", str(pki / "assurance-reader.key"))
     async with (
-        council_stream(f"{origin}/mcp", "fixture-ladder-token") as (read, write, _),
+        council_stream(f"{origin}/mcp", "fixture-ladder-agent") as (read, write, _),
         ClientSession(read, write) as session,
     ):
         await session.initialize()
-        result = await call(session, "council_ledger_page", {"limit": 1})
+        await session.list_tools()
+        async with (
+            council_stream(f"{origin}/mcp", "fixture-ladder-reader") as (reader, writer, _),
+            ClientSession(reader, writer) as ledger_session,
+        ):
+            await ledger_session.initialize()
+            result = await call(ledger_session, "council_ledger_page", {"limit": 1})
     assert result == {"council_id": "test", "entries": []}
-    assert requests[0][0]["method"] == "initialize"
-    assert all(bearer == "Bearer fixture-ladder-token" and peer for _, bearer, peer in requests)
+    assert [bearer for body, bearer, _ in requests if body["method"] == "initialize"] == [
+        "Bearer fixture-ladder-agent",
+        "Bearer fixture-ladder-reader",
+    ]
+    assert all(peer for _, _, peer in requests)
+    (ledger_call,) = [
+        (body, bearer) for body, bearer, _ in requests if body["method"] == "tools/call"
+    ]
+    assert ledger_call[1] == "Bearer fixture-ladder-reader"
+    assert ledger_call[0]["params"]["arguments"] == {"limit": 1}
 
 
 @pytest.mark.parametrize("client_certificate", [True, False])
@@ -1314,7 +1333,6 @@ def test_assurance_validator_cli_uses_council_tls_configuration(
         "NOMOS_EXECUTOR_URL": "http://executor.test",
         "NOMOS_AGENT_ID": "fixture-agent",
         "NOMOS_AUTH_TOKEN": "fixture-worker",
-        "MONITOR_MCP_PROXY_TOKEN": "fixture-proxy",
         "NOMOS_LEDGER_READ_TOKEN": "fixture-reader",
         "NOMOS_COUNCIL_ID": "test",
         "COUNCIL_MCP_TLS_ENABLED": "true",
@@ -1364,7 +1382,7 @@ def test_assurance_validator_cli_uses_council_tls_configuration(
     assert result.value.code == (0 if client_certificate else 1)
     assert json.loads(output.read_text()) == {"passed": client_certificate}
     if client_certificate:
-        assert all(bearer == "Bearer fixture-proxy" and peer for _, bearer, peer in requests)
-        assert requests[-1][0]["params"]["arguments"]["auth_token"] == "fixture-reader"
+        assert all(bearer == "Bearer fixture-reader" and peer for _, bearer, peer in requests)
+        assert "auth_token" not in requests[-1][0]["params"]["arguments"]
     else:
         assert requests == []

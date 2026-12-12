@@ -172,11 +172,10 @@ authorization mechanism.
 ## Development Compose deployment
 
 Generate throwaway development material and apply the overlay. When running
-Compose directly, first set the gateway and Monitor Redis reader credentials
+Compose directly, first set a Monitor Redis reader credential
 in your private environment. Reuse the saved values when restarting a stack.
 
 ```bash
-export MONITOR_MCP_PROXY_TOKEN="$(openssl rand -hex 32)"
 export MONITOR_REDIS_PASSWORD="$(openssl rand -hex 32)"
 ```
 

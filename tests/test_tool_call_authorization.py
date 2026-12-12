@@ -30,6 +30,7 @@ from nomos.opa.client import build_intent_filter_input
 from nomos.service import registry as service_registry
 from nomos.service.council_service import CouncilService
 from nomos.service.schemas import AuthorizeInput, AuthorizeOutput
+from tests.fixtures.mcp_account import MCP_ACCOUNT_HEADERS, init_test_account
 
 
 @pytest.mark.parametrize("sign", [1, -1])
@@ -204,13 +205,18 @@ async def _authorize_through_mcp(arguments):
             ),
             encoding="utf-8",
         )
-        with patch.object(CouncilService, "authorize", fake_authorize):
+        with (
+            patch.object(CouncilService, "authorize", fake_authorize),
+            patch.object(CouncilService, "init_stores", init_test_account),
+        ):
             app = create_asgi_app(str(catalog_path), host="127.0.0.1", port=9901)
             async with _run_asgi_lifespan(app):
                 transport = httpx.ASGITransport(app=app)
                 async with (
                     httpx.AsyncClient(
-                        transport=transport, base_url="http://127.0.0.1:9901"
+                        transport=transport,
+                        base_url="http://127.0.0.1:9901",
+                        headers=MCP_ACCOUNT_HEADERS,
                     ) as http,
                     streamable_http_client(
                         "http://127.0.0.1:9901/mcp", http_client=http

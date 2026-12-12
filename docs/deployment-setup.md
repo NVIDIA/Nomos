@@ -88,12 +88,10 @@ uv run ./scripts/run_test_suite.py \
   --require-deployed
 ```
 
-Then run the low-risk live MCP tests. The default gateway mode takes
-`MONITOR_MCP_PROXY_TOKEN` in the HTTP `Authorization: Bearer` header.
-For review tools such as `council_authorize`, also send the account credential
-`NOMOS_AUTH_TOKEN` as `auth_token` in the tool arguments. Use the tool-specific
-arguments in the [MCP API reference](reference/mcp-api.md). See
-[Council MCP validation](council-mcp-validation.md) for the full checklist.
+Then run the low-risk live MCP tests. Use `NOMOS_AUTH_TOKEN` as the HTTP
+bearer for the Council Gateway and as authorization metadata for the gRPC
+bridge. See [Council MCP validation](council-mcp-validation.md) for the full
+checklist.
 
 ## Mental Model
 
@@ -374,7 +372,6 @@ selected gRPC, signup, executor, and demo workloads.
 | `COUNCIL_MANAGEMENT_TOKEN` | Yes | Council | Required for mutating dynamic-council MCP tools. |
 | `MONITOR_INTERNAL_TOKEN` | Yes | Council, monitor | Internal telemetry auth from council to monitor. |
 | `MONITOR_REDIS_PASSWORD` | Yes | Redis, Sentinel, Monitor | Separate password for Monitor's read-only telemetry account. |
-| `MONITOR_MCP_PROXY_TOKEN` | Yes | Council Gateway and MCP clients | Shared bearer credential the Council Gateway checks on `/mcp`. |
 | `MONITOR_DASHBOARD_USER` | Defaults `admin` | Monitor | Browser dashboard basic-auth user. |
 | `MONITOR_DASHBOARD_PASSWORD` | Yes | Monitor | Browser dashboard basic-auth password. |
 | `NOMOS_SIGNUP_ADMIN_USER` | Defaults `admin` | Signup | Signup admin user. |
@@ -532,8 +529,7 @@ flowchart LR
 
 For a Compose upgrade from Monitor's former MCP proxy, move clients from port
 9901 to the Council Gateway port (`COUNCIL_GATEWAY_PORT`, default 9900). Keep
-dashboard links on the Monitor port (`MONITOR_PORT`, default 9901). The gateway
-uses the existing `MONITOR_MCP_PROXY_TOKEN` secret for its bearer check. Helm
+dashboard links on the Monitor port (`MONITOR_PORT`, default 9901). Helm
 clients already using the Council Gateway keep their existing MCP URL.
 
 The Gateway carries the full MCP request body, including base64-encoded
@@ -592,6 +588,67 @@ concatenation. For example, `redis.key_prefix: "operations:"` and
 `telemetry.redis_stream: "council:telemetry"` use
 `MONITOR_STATS_STREAM=operations:council:telemetry`.
 
+### Switch the Council Gateway to agent tokens
+
+Every request to `/mcp`, starting with initialization, uses the calling
+account's token in the HTTP `Authorization: Bearer` header. The Council
+Gateway asks the Council Service to validate the credential before
+forwarding the MCP request. The Council Service also checks direct MCP
+requests and enforces the selected Council's permissions for each tool.
+
+```mermaid
+sequenceDiagram
+    participant Client as MCP client
+    participant Gateway as Council Gateway
+    participant Service as Council Service
+    Client->>Gateway: MCP request with the account bearer token
+    Gateway->>Service: Private authentication request
+    alt Valid credential
+        Service-->>Gateway: Account token verified
+        Gateway->>Service: Forward the MCP request
+        Service-->>Gateway: Tool result or permission error
+        Gateway-->>Client: Return response
+    else Authentication fails or is unavailable
+        Service-->>Gateway: Authentication error
+        Gateway-->>Client: Refuse forwarding
+    end
+```
+
+| Before the cutover | After the cutover |
+| --- | --- |
+| Shared gateway credential in the HTTP header and an account token in review tool arguments | Account token in the HTTP header from initialization onward |
+
+1. [Provision audit readers](#provision-an-audit-reader) and verify TLS on
+   both network hops. For Helm, the Council Gateway's upstream uses HTTPS
+   when `mtls.enabled=true`.
+2. Update clients to send the account bearer. Use one account store for
+   the Council profiles behind the endpoint. The default Council profile's
+   store authenticates the token and each tool checks membership and
+   permissions for the selected profile.
+3. Deploy the Council Gateway, Council Service and updated clients together.
+   Existing agent account tokens carry forward. Rollback requires restoring
+   the prior deployment and corresponding client configuration together.
+
+| Configuration | Remove when upgrading |
+| --- | --- |
+| Compose and deployment environment | Shared `MONITOR_MCP_PROXY_TOKEN` and `COUNCIL_MCP_AUTH_MODE` settings |
+| Helm overrides | `councilGateway.authMode` and the `monitorMcpProxyToken` secret entries |
+| Relay worker connection | `proxy_token` and `auth_token_in_header`. Retain `auth_token` with the existing agent account token. |
+
+The Compose demo, Monitor and Assurance use their own configured accounts.
+The gRPC bridge accepts the account token in authorization metadata or the
+existing gRPC tool argument; it forwards the token as the upstream HTTP
+bearer. Relay workers use `connection.auth_token`. See the
+[Relay worker example](../integrations/nemo-relay/docs/architecture/01-deployment-and-configuration.md#connect-to-a-council-gateway-that-requires-an-agent-bearer-token).
+
+The bundled executor reads the Council verification key from a mounted file
+or the Council Service's internal `GET /internal/council-public-key` endpoint
+during bootstrap. The endpoint exposes only the public key and the Council
+Gateway does not route it. For the Assurance, QA ladder, and System One
+validators, configure `NOMOS_AUTH_TOKEN` for review and
+`NOMOS_LEDGER_READ_TOKEN` for a separate audit-read session. See the
+[MCP API reference](reference/mcp-api.md#per-agent-http-authentication).
+
 ### Provision an audit reader
 
 Create a dedicated account in the Council Service's account store for each
@@ -646,18 +703,18 @@ Gateway, and the Gateway must use TLS to reach the Council Service. The
 validator can verify its own HTTPS peer. Deployment configuration protects
 the remaining hops.
 
-The System One wrapper
-invokes its check inside the Council pod and supplies its reader token over
-kubectl's stdin.
+The System One wrapper invokes its check against `http://127.0.0.1:9901/mcp`
+inside the Council pod and supplies its reader token over kubectl's stdin.
 
 ### Council gRPC Proxy
 
 Compose service: `council-grpc`
 
 - Publishes `${COUNCIL_GRPC_BIND_ADDR:-0.0.0.0}:${COUNCIL_GRPC_PORT:-9904}:9904`.
-- Uses `COUNCIL_MCP_URL=http://council-gateway:8080/mcp` and
-  `COUNCIL_MCP_PROXY_TOKEN=${MONITOR_MCP_PROXY_TOKEN}`.
+- Uses `COUNCIL_MCP_URL=http://council-gateway:8080/mcp`.
 - Sends tool calls through the Council Gateway. Completed reviews appear in Monitor's Council Service telemetry.
+- Returns `UNAUTHENTICATED` for missing or rejected credentials. An upstream
+  transport failure such as an unreachable Council returns `UNAVAILABLE`.
 
 ### Agent Signup
 
@@ -758,7 +815,6 @@ Important secret keys:
 | Account integrity key | `COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY` |
 | Council management token | `COUNCIL_MANAGEMENT_TOKEN` |
 | Monitor internal token | `MONITOR_INTERNAL_TOKEN` |
-| Shared Council Gateway bearer token | `MONITOR_MCP_PROXY_TOKEN` |
 | Monitor dashboard user | `MONITOR_DASHBOARD_USER` |
 | Monitor dashboard password | `MONITOR_DASHBOARD_PASSWORD` |
 | Signup admin user | `NOMOS_SIGNUP_ADMIN_USER` |
@@ -1078,7 +1134,7 @@ Compose publishes these by default when the relevant service is enabled:
 | Endpoint | Default URL | Gate |
 |---|---|---|
 | Monitor UI | `http://$NOMOS_PUBLIC_HOST:9901/` | Always in Compose deploy. |
-| MCP | `http://$NOMOS_PUBLIC_HOST:9900/mcp` | Always in Compose deploy. Requires `Authorization: Bearer $MONITOR_MCP_PROXY_TOKEN`. |
+| MCP | `http://$NOMOS_PUBLIC_HOST:9900/mcp` | Council Gateway. Use the [account bearer](#switch-the-council-gateway-to-agent-tokens). |
 | gRPC | `$NOMOS_PUBLIC_HOST:9904` | Always in Compose deploy. |
 | Agent signup | `https://$NOMOS_PUBLIC_HOST:9905/` | `WITH_AGENT_SIGNUP=1` default. |
 | Agent admin | `https://$NOMOS_PUBLIC_HOST:9905/admin` | `WITH_AGENT_SIGNUP=1` default. |

@@ -46,6 +46,7 @@ def _kubectl_calls(tmp_path: Path) -> list[list[str]]:
     env_file = tmp_path / ".env"
     env_file.write_text(
         "NOMOS_AGENT_ID=agent-test\n"
+        "NOMOS_MCP_URL=http://localhost:9900/mcp\n"
         "NOMOS_LEDGER_READ_TOKEN=fixture-reader\n"  # pragma: allowlist secret
     )
 
@@ -113,6 +114,12 @@ def test_probe_scripts_run_from_a_directory_created_in_the_pod(tmp_path: Path) -
     assert calls[-1][-3:] == ["rm", "-rf", str(created)]
     assert any("--ledger-token-stdin" in args for args in calls)
     assert not any("fixture-reader" in " ".join(args) for args in calls)
+
+
+def test_wrapper_uses_council_loopback_even_with_a_host_gateway_url(tmp_path):
+    (tier_two,) = [args for args in _kubectl_calls(tmp_path) if "--ledger-token-stdin" in args]
+    assert "NOMOS_MCP_URL=http://127.0.0.1:9901/mcp" in tier_two
+    assert "NOMOS_MCP_URL=http://localhost:9900/mcp" not in tier_two
 
 
 def _deployed_profile(tmp_path: Path) -> Path:
@@ -245,18 +252,20 @@ def _run_e2e(
 ) -> tuple[int, list[str]]:
     """Run the Tier 2 script against a council that answers with these payloads."""
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))  # for its sibling helper module
+    monkeypatch.setenv("NOMOS_AUTH_TOKEN", "fixture-reviewer")
     e2e = _load_script("system_one_filter_e2e.py")
     calls: list[str] = []
 
     @contextlib.asynccontextmanager
     async def _transport(url, headers=None, httpx_client_factory=None):
+        assert url == os.environ.get("NOMOS_MCP_URL", "http://127.0.0.1:9901/mcp")
         async with httpx_client_factory() as client:
             assert not client.follow_redirects
-        yield None, None, None
+        yield (headers or {}).get("Authorization"), None, None
 
     class _Session:
         def __init__(self, read, write) -> None:
-            pass
+            self.authorization = read
 
         async def __aenter__(self):
             return self
@@ -269,8 +278,9 @@ def _run_e2e(
 
         async def call_tool(self, name: str, arguments: dict):
             calls.append(name)
-            if name == "council_ledger_page":
-                assert arguments["auth_token"] == "fixture-reader"
+            token = "fixture-reader" if name == "council_ledger_page" else e2e.AUTH_TOKEN
+            assert self.authorization == f"Bearer {token}"
+            assert "auth_token" not in arguments
             payload = submitted if name == "council_propose_intent" else {"entries": entries}
             return SimpleNamespace(content=[SimpleNamespace(text=json.dumps(payload))])
 
@@ -307,6 +317,7 @@ def test_e2e_fails_without_reading_the_ledger_when_the_submission_returns_no_int
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An earlier request's attestation must not pass for one that was never evaluated."""
+    monkeypatch.delenv("NOMOS_MCP_URL", raising=False)
     exit_code, calls = _run_e2e(
         monkeypatch,
         {"success": False, "error": "Authentication failed or missing token"},
@@ -323,6 +334,7 @@ def test_e2e_reads_only_the_record_of_the_intent_it_submitted(
     url: str,
 ) -> None:
     monkeypatch.setenv("NOMOS_MCP_URL", url)
+    monkeypatch.setenv("NOMOS_AUTH_TOKEN", "fixture-reviewer")
     submitted = {"success": True, "intent_id": "intent-submitted", "state": "rejected"}
 
     exit_code, _ = _run_e2e(monkeypatch, submitted, [_ledger_entry("intent-earlier", 0.95)])

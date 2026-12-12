@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import threading
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -372,7 +373,11 @@ async def test_streamable_http_mcp_client_reuses_single_tcp_connection_over_8_ca
     try:
         results = []
         for i in range(8):
-            results.append(await client.call_tool("council_authorize", {"seq": i}))
+            results.append(
+                await client.call_tool(
+                    "council_authorize", {"seq": i, "auth_token": "fixture-series"}
+                )
+            )
         pooled = client._http_client
         assert pooled is not None
         assert len(created_clients) == 1
@@ -381,8 +386,8 @@ async def test_streamable_http_mcp_client_reuses_single_tcp_connection_over_8_ca
 
         # Concurrent calls also share the same pooled AsyncClient without closing it.
         r_a, r_b = await asyncio.gather(
-            client.call_tool("council_check_status", {"seq": 8}),
-            client.call_tool("council_get_public_key", {"seq": 9}),
+            client.call_tool("council_check_status", {"seq": 8, "auth_token": "fixture-first"}),
+            client.call_tool("council_get_public_key", {"seq": 9, "auth_token": "fixture-second"}),
         )
         assert client._http_client is pooled
         assert len(created_clients) == 1
@@ -420,7 +425,7 @@ async def test_demo_council_client_reuses_single_tcp_connection_over_8_calls(
         return make
 
     monkeypatch.setattr(ClientTLSConfig, "mcp_http_client_factory", tracked_factory)
-    async with CouncilClient(loopback_mcp.url, proxy_token="demo-secret") as client:
+    async with CouncilClient(loopback_mcp.url, health_agent_token="fixture-health") as client:
         for _ in range(8):
             res = await client.get_public_key()
             assert res["tool"] == "council_get_public_key"
@@ -431,8 +436,8 @@ async def test_demo_council_client_reuses_single_tcp_connection_over_8_calls(
         assert not pooled.is_closed
 
         auth_res, writ_res = await asyncio.gather(
-            client.authorize("agent-dev", "tok", {"command": "/bin/ls"}),
-            client.check_writ_status("agent-dev", "tok", "writ-1"),
+            client.authorize("agent-dev", "fixture-first", {"command": "/bin/ls"}),
+            client.check_writ_status("agent-dev", "fixture-second", "writ-1"),
         )
         assert client._http_client is pooled
         assert len(created_clients) == 1
@@ -446,7 +451,12 @@ async def test_demo_council_client_reuses_single_tcp_connection_over_8_calls(
     assert len(set(loopback_mcp.client_addresses[:24])) == 1
     assert loopback_mcp.deletes == []
     assert all(req[2].get("x-council-source") == "demo" for req in loopback_mcp.requests)
-    assert all(req[2].get("authorization") == "Bearer demo-secret" for req in loopback_mcp.requests)
+    tokens = Counter(req[2].get("authorization") for req in loopback_mcp.requests)
+    assert tokens == {
+        "Bearer fixture-health": 24,
+        "Bearer fixture-first": 3,
+        "Bearer fixture-second": 3,
+    }
 
 
 @pytest.mark.asyncio
@@ -454,8 +464,10 @@ async def test_mcp_clients_support_sse_and_stateful_session_delete(clear_proxies
     srv = _LoopbackMCPServer(sse=True, session_id="sess-42")
     try:
         async with StreamableHttpMCPClient(srv.url) as grpc_client:
-            res = await grpc_client.call_tool("council_get_public_key", {"x": 1})
-        async with CouncilClient(srv.url) as demo_client:
+            res = await grpc_client.call_tool(
+                "council_get_public_key", {"x": 1, "auth_token": "fixture-agent"}
+            )
+        async with CouncilClient(srv.url, health_agent_token="fixture-agent") as demo_client:
             demo_res = await demo_client.get_public_key()
     finally:
         srv.close()
@@ -495,9 +507,11 @@ async def test_mcp_clients_fail_closed_on_jsonrpc_and_http_errors(monkeypatch):
         )
         grpc_client._http_client_loop = asyncio.get_running_loop()
         with pytest.raises(MCPResponseError, match="MCP JSON-RPC error"):
-            await grpc_client.call_tool("council_authorize", {})
+            await grpc_client.call_tool("council_authorize", {"auth_token": "fixture-agent"})
 
-    async with CouncilClient("http://council:9901/mcp") as demo_client:
+    async with CouncilClient(
+        "http://council:9901/mcp", health_agent_token="fixture-agent"
+    ) as demo_client:
         demo_client._http_client = httpx.AsyncClient(
             transport=httpx.MockTransport(lambda _req: httpx.Response(502))
         )

@@ -2441,7 +2441,7 @@ Two paths from a denial:
 
 Don't substitute an equivalent command, decompose the action into smaller pieces, or
 re-ask through the other tool — each call is judged on its own content, so the verdict
-won't change. `error` on a bad/missing `auth_token` is not a denial: fix the token, don't retry blindly.
+won't change. HTTP 401 indicates a missing or invalid account bearer token. Check the runtime's credential before retrying.
 """
 
 _SKILL_CERTIFIED_EVIDENCE = """## Certified evidence (trusted executor)
@@ -2474,7 +2474,6 @@ def _skill_tool_use(agent_id: str, council_id: str) -> str:
             "```json\n"
             "{\n"
             '  "agent_id": "__AGENT__",\n'
-            '  "auth_token": "$NOMOS_AUTH_TOKEN",\n'
             '  "council_id": "__COUNCIL__",\n'
             '  "command": "kubectl rollout restart deployment/api-gateway -n prod",\n'
             '  "working_directory": "/home/agent",\n'
@@ -2491,7 +2490,8 @@ def _skill_tool_use(agent_id: str, council_id: str) -> str:
     )
     return f"""## Mode A — tool use (council tools registered)
 
-Your runtime exposes the council as MCP tools. Two matter:
+Your runtime exposes the Council Service as MCP tools and sends the account token in
+the HTTP bearer header. Two tools matter:
 
 - `council_propose_intent` — dry run: same evaluation, no writ minted. Use when unsure.
 - `council_authorize` — commit: on approval returns a signed **writ** for the trusted executor.
@@ -2509,8 +2509,8 @@ def _skill_mcp(agent_id: str, council_id: str, endpoint: str) -> str:
         "import httpx\n"
         "from mcp import ClientSession\n"
         "from mcp.client.streamable_http import streamable_http_client\n\n"
-        'gateway_token = os.environ.get("MONITOR_MCP_PROXY_TOKEN")\n'
-        'headers = {"Authorization": f"Bearer {gateway_token}"} if gateway_token else {}\n'
+        'token = os.environ["NOMOS_AUTH_TOKEN"]\n'
+        'headers = {"Authorization": f"Bearer {token}"}\n'
         "async with (\n"
         "    httpx.AsyncClient(headers=headers, follow_redirects=False) as client,\n"
         f"    streamable_http_client({endpoint!r}, http_client=client) as (read, write, _),\n"
@@ -2519,7 +2519,6 @@ def _skill_mcp(agent_id: str, council_id: str, endpoint: str) -> str:
         "    await session.initialize()\n"
         '    result = await session.call_tool("council_authorize", arguments={\n'
         f'        "agent_id": {agent_id!r},\n'
-        '        "auth_token": os.environ["NOMOS_AUTH_TOKEN"],\n'
         f'        "council_id": {council_id!r},\n'
         '        "command": "…",\n'
         '        "working_directory": "/home/agent",\n'
@@ -2533,14 +2532,13 @@ def _skill_mcp(agent_id: str, council_id: str, endpoint: str) -> str:
 Open a streamable-HTTP MCP session to the council `/mcp` endpoint (`{endpoint}`) and call
 its tools directly. `council_id` (`{council_id}`) is required by the v2 tools.
 
-When connecting through the Council Gateway, load the operator-provisioned
-`MONITOR_MCP_PROXY_TOKEN` in your local environment. The Gateway checks this bearer
-header during MCP initialization. Your `NOMOS_AUTH_TOKEN` identifies your account
-to the Council Service in the tool arguments.
+Load `NOMOS_AUTH_TOKEN` in your local environment. Send it as the HTTP bearer
+credential from MCP initialization onward. The Council Service uses the account
+from the header for tool permission checks.
 
 1. `initialize` the session.
 2. `tools/list` — `council_propose_intent`, `council_authorize`, `council_check_status`, …
-3. `tools/call` with the same argument object as Mode A.
+3. `tools/call` with the arguments shown below.
 
 {example}
 """

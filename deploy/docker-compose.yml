@@ -229,11 +229,10 @@ services:
     ports:
       - "${COUNCIL_GATEWAY_PORT:-9900}:8080"
     environment:
-      MCP_PROXY_TOKEN: "${MONITOR_MCP_PROXY_TOKEN:?Set an operator-generated gateway credential in MONITOR_MCP_PROXY_TOKEN}"
       MCP_UPSTREAM: http://council:9901
       MCP_LISTEN_OPTIONS: ""
       MCP_CLIENT_MAX_BODY_SIZE: ${COUNCIL_GATEWAY_MAX_BODY_SIZE:-0}
-      NGINX_ENVSUBST_FILTER: "MCP_PROXY_TOKEN|MCP_UPSTREAM|MCP_LISTEN_OPTIONS|MCP_CLIENT_MAX_BODY_SIZE"
+      NGINX_ENVSUBST_FILTER: "MCP_UPSTREAM|MCP_LISTEN_OPTIONS|MCP_CLIENT_MAX_BODY_SIZE"
     volumes:
       - ./nginx/council-gateway.conf.template:/etc/nginx/templates/default.conf.template:ro
     networks:
@@ -296,7 +295,6 @@ services:
       - "${COUNCIL_GRPC_BIND_ADDR:-0.0.0.0}:${COUNCIL_GRPC_PORT:-9904}:9904"
     environment:
       - COUNCIL_MCP_URL=http://council-gateway:8080/mcp
-      - COUNCIL_MCP_PROXY_TOKEN=${MONITOR_MCP_PROXY_TOKEN:-}
       - COUNCIL_GRPC_HOST=0.0.0.0
       - COUNCIL_GRPC_PORT=9904
     entrypoint: ["python", "-m", "nomos.grpc.server"]
@@ -364,7 +362,6 @@ services:
       - "${DEMO_PORT:-8000}:8000"
     environment:
       - NOMOS_COUNCIL_URL=http://council-gateway:8080/mcp
-      - MONITOR_MCP_PROXY_TOKEN=${MONITOR_MCP_PROXY_TOKEN:-}
       - NOMOS_EXECUTOR_URL=${NOMOS_EXECUTOR_URL:-http://executor-openshell:9906}
       - NOMOS_WORKSPACE=/workspace
       - DEMO_AUTH_USER=${DEMO_AUTH_USER:-demo}

@@ -43,7 +43,6 @@ logger = logging.getLogger("council-chamber")
 # ── Config (all overridable by env) ──────────────────────────────────
 
 COUNCIL_URL = os.environ.get("NOMOS_COUNCIL_URL", "http://localhost:9900/mcp")
-COUNCIL_PROXY_TOKEN = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "")
 EXECUTOR_URL = os.environ.get("NOMOS_EXECUTOR_URL", "http://localhost:9907")
 WORKSPACE = os.environ.get("NOMOS_WORKSPACE", "/workspace")
 DEMO_AUTH_USER = os.environ.get("DEMO_AUTH_USER", "demo") or "demo"
@@ -101,7 +100,10 @@ _validate_demo_deployment_preflight(auth_password=DEMO_AUTH_PASSWORD)
 
 # Validate deployment-wide secrets before constructing downstream clients. This
 # keeps startup errors deterministic when more than one strict setting is absent.
-council = CouncilClient(COUNCIL_URL, proxy_token=COUNCIL_PROXY_TOKEN)
+council = CouncilClient(
+    COUNCIL_URL,
+    health_agent_token=next((token for token in AGENT_TOKENS.values() if token), ""),
+)
 executor = ExecutorClient(EXECUTOR_URL)
 
 

@@ -20,6 +20,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 LIVE_MCP_URL = os.environ.get("NOMOS_MCP_LIVE_URL", "")
+AUTH_TOKEN = os.environ.get("NOMOS_AUTH_TOKEN", "")
 MANAGEMENT_TOKEN = os.environ.get("NOMOS_COUNCIL_MANAGEMENT_TOKEN") or os.environ.get(
     "COUNCIL_MANAGEMENT_TOKEN",
     "",
@@ -30,8 +31,8 @@ SMOKE_COUNCIL_ID = os.environ.get("NOMOS_MCP_LIVE_SMOKE_COUNCIL_ID", "live-mcp-s
 pytestmark = [
     pytest.mark.live_mcp,
     pytest.mark.skipif(
-        not LIVE_MCP_URL,
-        reason="set NOMOS_MCP_LIVE_URL to run live multi-council MCP tests",
+        not LIVE_MCP_URL or not AUTH_TOKEN,
+        reason="set NOMOS_MCP_LIVE_URL and NOMOS_AUTH_TOKEN to run live multi-council MCP tests",
     ),
 ]
 
@@ -55,22 +56,11 @@ EXPECTED_TOOLS = {
 }
 
 
-def _proxy_headers() -> dict[str, str]:
-    """Bearer header for the monitor's /mcp proxy, when one is configured.
-
-    The deploy scripts generate MONITOR_MCP_PROXY_TOKEN and the monitor rejects
-    unauthenticated requests once it is set, so a live suite that never sends the
-    header cannot reach its own deployment -- it fails with 401 before any product
-    behaviour is exercised. Empty when unset, which keeps an unauthenticated dev
-    proxy working unchanged.
-    """
-    token = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "").strip()
-    return {"Authorization": f"Bearer {token}"} if token else {}
-
-
 @asynccontextmanager
 async def live_session():
-    async with httpx.AsyncClient(timeout=120.0, headers=_proxy_headers()) as http_client:
+    async with httpx.AsyncClient(
+        timeout=120.0, headers={"Authorization": f"Bearer {AUTH_TOKEN}"}
+    ) as http_client:
         async with streamable_http_client(LIVE_MCP_URL, http_client=http_client) as (
             read,
             write,

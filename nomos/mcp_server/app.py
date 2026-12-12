@@ -17,10 +17,13 @@ from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from nomos.config.settings import _resolve_env_reference
+from nomos.mcp_server.agent_auth import MCPAgentAuth, bearer_token, check_agent_token
 from nomos.mcp_server.debug_routes import debug_tools_list_endpoint, healthz_endpoint
 from nomos.mcp_server.delivery_trace import (
     DeliveryASGI,
@@ -37,6 +40,7 @@ from nomos.mcp_server.security import (
     install_credential_redaction,
 )
 from nomos.mcp_server.tools import register_server_handlers
+from nomos.service.errors import DependencyUnavailableError
 from nomos.service.registry import get_registry
 from nomos.service.telemetry import request_source
 
@@ -209,12 +213,48 @@ def create_asgi_app(
             finally:
                 await registry.release_owner()
 
+        async def authenticate(token: str) -> bool:
+            registry = await get_registry(
+                resolved_config,
+                on_authorize_output=observe_authorize_output if active_sink is not None else None,
+            )
+            async with registry.request_scope():
+                service = await registry.get()
+                if not service.auth_available:
+                    raise DependencyUnavailableError("Authentication")
+                return await service.authenticate_agent(token) is not None
+
+        async def gateway_auth(request: Request) -> Response:
+            return await check_agent_token(bearer_token(request.headers), authenticate)
+
+        async def council_health(_request: Request) -> Response:
+            return Response(status_code=204)
+
+        async def executor_bootstrap_key(_request: Request) -> Response:
+            registry = await get_registry(
+                resolved_config,
+                on_authorize_output=observe_authorize_output if active_sink is not None else None,
+            )
+            async with registry.request_scope():
+                service = await registry.get()
+                key = service.get_public_key()
+            if not key.public_key_hex:
+                return Response(status_code=503)
+            return JSONResponse(
+                {"public_key_hex": key.public_key_hex}, headers={"Cache-Control": "no-store"}
+            )
+
         starlette_app = Starlette(
             routes=[
                 Route(
                     "/mcp",
                     endpoint=asgi_endpoint,
                     methods=["POST", "GET", "DELETE"],
+                ),
+                Route("/health", endpoint=council_health, methods=["GET"]),
+                Route("/internal/mcp/auth", endpoint=gateway_auth, methods=["GET"]),
+                Route(
+                    "/internal/council-public-key", endpoint=executor_bootstrap_key, methods=["GET"]
                 ),
                 Route("/healthz", endpoint=healthz_endpoint, methods=["GET"]),
                 Route(
@@ -234,7 +274,7 @@ def create_asgi_app(
         app = _RequestSourceMiddleware(app)
         if active_sink is not None:
             app = DeliveryASGI(app, active_sink)
-        return app
+        return MCPAgentAuth(app, authenticate=authenticate, mcp_path="/mcp")
     except BaseException:
         if active_sink is not None:
             try:

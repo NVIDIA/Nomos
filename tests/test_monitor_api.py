@@ -105,7 +105,6 @@ def test_monitor_alpha_profile_rejects_blank_dashboard_password(upstream_app, mo
 
     monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
     monkeypatch.setenv("MONITOR_INTERNAL_TOKEN", "generated-monitor-token")
-    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "generated-proxy-token")
     monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
 
     with pytest.raises(DeploymentPreflightError) as exc:
@@ -124,7 +123,6 @@ def test_monitor_alpha_profile_rejects_default_internal_token(upstream_app, monk
     monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
     monkeypatch.setenv("MONITOR_INTERNAL_TOKEN", "nomos-dev-telemetry")
     monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", "generated-dashboard-password")
-    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "generated-proxy-token")
 
     with pytest.raises(DeploymentPreflightError) as exc:
         build_app(

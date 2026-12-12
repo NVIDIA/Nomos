@@ -31,6 +31,7 @@ MODULE_LEVELS: dict[str, int] = {
     "nomos.service.cli": 7,
     # Level 8: MCP security & tracing
     "nomos.mcp_server.security": 8,
+    "nomos.mcp_server.agent_auth": 8,
     "nomos.mcp_server.delivery_trace": 8,
     # Level 9: MCP tool dispatch
     "nomos.mcp_server.tools": 9,

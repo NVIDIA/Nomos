@@ -27,18 +27,15 @@ def _endpoint(url: str) -> tuple[str, str, int | None]:
     return parts.scheme.lower(), host, port
 
 
-def proxy_headers(url: str | None = None) -> dict[str, str]:
-    """Build the gateway bearer header for the configured MCP endpoint.
-
-    Load MONITOR_MCP_PROXY_TOKEN from the private deployment environment.
-    An explicitly different origin receives no credential.
-    """
-    token = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "").strip()
-    target = MCP_URL if url is None else url
-    if _endpoint(target) != _endpoint(MCP_URL):
-        return {}
+def mcp_probe_headers(url: str | None = None, *, agent_token: str | None = None) -> dict[str, str]:
+    """Build an agent bearer header for the configured or explicitly trusted MCP endpoint."""
+    if agent_token is None:
+        if url is not None and _endpoint(url) != _endpoint(MCP_URL):
+            raise ValueError("Set NOMOS_MCP_URL to the intended Council endpoint")
+        agent_token = os.environ.get("NOMOS_AUTH_TOKEN", "")
+    token = agent_token.strip()
     if not token:
-        raise ValueError("Set MONITOR_MCP_PROXY_TOKEN to the Council Gateway credential")
+        raise ValueError("Agent bearer authentication requires an agent account token")
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -51,10 +48,6 @@ def with_council_auth(args: dict, default_agent_id: str) -> dict:
     """Attach standard live-council auth fields when provided by the environment."""
     request = dict(args)
     request["agent_id"] = runtime_agent_id(default_agent_id)
-
-    auth_token = os.environ.get("NOMOS_AUTH_TOKEN", "")
-    if auth_token:
-        request["auth_token"] = auth_token
 
     council_id = os.environ.get("NOMOS_COUNCIL_ID", "")
     if council_id:

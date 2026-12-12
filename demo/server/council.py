@@ -41,11 +41,10 @@ class CouncilClient:
     bake an identity into its constructor.
     """
 
-    # Sent on every MCP request so the monitor proxy can attribute demo
-    # traffic in its dashboard. Ignored by the council itself.
+    # The Council Service records this label for Monitor dashboard attribution.
     _SOURCE_HEADERS: ClassVar[dict[str, str]] = {"X-Council-Source": "demo"}
 
-    def __init__(self, council_url: str, proxy_token: str = ""):
+    def __init__(self, council_url: str, *, health_agent_token: str = ""):
         self.council_url = council_url
         self.tls = ClientTLSConfig.from_env("NOMOS_COUNCIL")
         require_secure_url(
@@ -54,9 +53,7 @@ class CouncilClient:
             label="NOMOS_COUNCIL_URL",
             strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
         )
-        self.headers = dict(self._SOURCE_HEADERS)
-        if proxy_token:
-            self.headers["Authorization"] = f"Bearer {proxy_token}"
+        self.health_agent_token = health_agent_token
         self._http_client: httpx.AsyncClient | None = None
         self._http_client_loop: asyncio.AbstractEventLoop | None = None
 
@@ -72,7 +69,7 @@ class CouncilClient:
         ):
             factory = self.tls.mcp_http_client_factory()
             client: httpx.AsyncClient = factory(
-                headers=self.headers,
+                headers=self._SOURCE_HEADERS,
                 timeout=DEFAULT_MCP_HTTP_TIMEOUT,
                 auth=None,
             )
@@ -99,11 +96,10 @@ class CouncilClient:
     ) -> dict[str, Any]:
         """Submit an intent to `council_authorize` and return the parsed result."""
         args = {
-            "auth_token": auth_token,
             "agent_id": agent_id,
             **intent,
         }
-        result = await self._call_tool("council_authorize", args)
+        result = await self._call_tool("council_authorize", args, agent_token=auth_token)
         return _parse_tool_text(result)
 
     async def check_writ_status(
@@ -111,18 +107,23 @@ class CouncilClient:
     ) -> dict[str, Any]:
         """Call `council_check_writ_status` and return the parsed result."""
         args = {
-            "auth_token": auth_token,
             "writ_id": writ_id,
         }
-        result = await self._call_tool("council_check_writ_status", args)
+        result = await self._call_tool("council_check_writ_status", args, agent_token=auth_token)
         return _parse_tool_text(result)
 
     async def get_public_key(self) -> dict[str, Any]:
         """Call `council_get_public_key` — used to confirm the link is live."""
-        result = await self._call_tool("council_get_public_key", {})
+        result = await self._call_tool(
+            "council_get_public_key", {}, agent_token=self.health_agent_token
+        )
         return _parse_tool_text(result)
 
-    async def _call_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+    async def _call_tool(
+        self, tool_name: str, arguments: dict[str, Any], *, agent_token: str
+    ) -> Any:
+        if not agent_token:
+            raise ValueError("Provide an agent account token for Council MCP calls")
         try:
             http_client = self._get_or_create_http_client()
             rpc_result = await call_mcp_tool_http(
@@ -130,7 +131,7 @@ class CouncilClient:
                 self.council_url,
                 tool_name,
                 arguments,
-                headers=self.headers,
+                headers={"Authorization": f"Bearer {agent_token}"},
             )
             return rpc_result_to_namespace(rpc_result)
         except Exception as exc:

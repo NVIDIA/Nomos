@@ -40,7 +40,7 @@ def test_mcp_suites_run_with_gateway_and_without_monitor(monkeypatch, tmp_path, 
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     monkeypatch.setattr(run_test_suite.subprocess, "run", run)
-    env = {"COUNCIL_GATEWAY_PORT": "19900"}
+    env = {"COUNCIL_GATEWAY_PORT": "19900", "NOMOS_AUTH_TOKEN": "fixture-agent"}
     run_test_suite._set_default_live_env(env)
     result = run_test_suite._run_suite(
         run_test_suite.SUITES[suite_name],
