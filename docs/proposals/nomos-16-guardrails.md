@@ -172,7 +172,24 @@ allowlists remain an operator responsibility; allow only intended destinations.
 Before enabling enforcement, run a clean input and a known block through the
 selected profile from the Council network. Pod readiness and the profile list
 alone do not exercise that path. For an external sidecar, allow Council egress
-to its destination and use HTTPS wherever the network is untrusted.
+to its destination and authenticate its HTTPS endpoint across trust boundaries.
+
+The shipped NeMo listener serves HTTP for local development. In the Alpha
+profile, an enabled screen (including shadow mode) requires an HTTPS URL,
+an explicit CA, a Council client certificate and key, and verification of the
+hostname in that URL. The Council refuses an incompatible configuration before
+sending any prose. Keep screening disabled until the endpoint is ready.
+
+For Compose with the mTLS overlay, set `COUNCIL_GUARDRAILS_URL` to the URL of a
+Guardrails endpoint that requires and validates the Council client certificate.
+For Helm with mTLS enabled, set `council.guardrails.url` to that URL. A
+deployment-managed mTLS gateway can front the local listener, with its upstream
+restricted to the same protected boundary. Both deployment templates provide
+the Council identity and CA to the client. For a custom deployment, set
+`COUNCIL_GUARDRAILS_TLS_ENABLED=true` and the corresponding `_TLS_CA_FILE`,
+`_TLS_CERT_FILE`, and `_TLS_KEY_FILE` variables. The certificate presented by
+the endpoint must cover the hostname in the configured URL. Restart the Council
+after rotating these certificates so new screening clients load the new files.
 Disabled councils do not depend on sidecar health for startup or requests.
 The read-only sidecar filesystem uses a writable runtime volume for temporary
 files, home, and caches. On plain Kubernetes set an allowed writable volume

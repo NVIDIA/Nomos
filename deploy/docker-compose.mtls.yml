@@ -80,6 +80,10 @@ services:
       - COUNCIL_OPA_TLS_CA_FILE=/run/nomos/tls/ca.crt
       - COUNCIL_OPA_TLS_CERT_FILE=/run/nomos/tls/tls.crt
       - COUNCIL_OPA_TLS_KEY_FILE=/run/nomos/tls/tls.key
+      - COUNCIL_GUARDRAILS_TLS_ENABLED=true
+      - COUNCIL_GUARDRAILS_TLS_CA_FILE=/run/nomos/tls/ca.crt
+      - COUNCIL_GUARDRAILS_TLS_CERT_FILE=/run/nomos/tls/tls.crt
+      - COUNCIL_GUARDRAILS_TLS_KEY_FILE=/run/nomos/tls/tls.key
       - COUNCIL_TELEMETRY_URL=https://monitor:9901/internal/council-latency
       - COUNCIL_TELEMETRY_TLS_ENABLED=true
       - COUNCIL_TELEMETRY_TLS_CA_FILE=/run/nomos/tls/ca.crt

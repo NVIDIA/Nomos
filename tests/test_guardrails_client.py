@@ -7,6 +7,7 @@ import gzip
 import json
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -18,6 +19,8 @@ from nomos.guardrails import (
     GuardrailsHttpClient,
     parse_screen_response,
 )
+from nomos_runtime import ServerTLSConfig, TLSConfigurationError
+from scripts.generate_dev_mtls_pki import WORKLOADS, generate
 
 
 def payload(text="safe prose", *, kind="input", stop=False):
@@ -138,8 +141,8 @@ def test_error_message_does_not_echo_remote_data():
     assert "USER_PRIVATE_MARKER" not in str(error)
 
 
-@pytest.fixture
-def local_screen():
+@contextmanager
+def _screen_server(tls=None):
     state = {"mode": "clean", "requests": []}
 
     class Handler(BaseHTTPRequestHandler):
@@ -174,12 +177,80 @@ def local_screen():
                 pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    if tls is not None:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    yield f"http://127.0.0.1:{server.server_port}", state
-    server.shutdown()
-    server.server_close()
-    thread.join(timeout=1)
+    scheme = "https" if tls is not None else "http"
+    try:
+        yield f"{scheme}://127.0.0.1:{server.server_port}", state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1)
+
+
+@pytest.fixture
+def local_screen():
+    with _screen_server() as endpoint:
+        yield endpoint
+
+
+@pytest.fixture
+def screen_pki(tmp_path, monkeypatch):
+    # The fixture CA signs a screen certificate for the loopback IP and screen.test.
+    monkeypatch.setitem(WORKLOADS, "guardrails", ("screen.test",))
+    pki = tmp_path / "pki"
+    generate(pki)
+    return pki
+
+
+def test_strict_screen_requires_https_mutual_tls_and_hostname(monkeypatch, screen_pki):
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
+    for url in ("http://localhost:8000", "https://localhost:8000"):
+        with pytest.raises(TLSConfigurationError, match="mTLS"):
+            GuardrailsHttpClient(GuardrailsConfig(enabled=True, url=url, mode="shadow"))
+    prefix = "COUNCIL_GUARDRAILS_TLS_"
+    monkeypatch.setenv(prefix + "ENABLED", "true")
+    monkeypatch.setenv(prefix + "CA_FILE", str(screen_pki / "ca.crt"))
+    with pytest.raises(TLSConfigurationError, match="mTLS"):
+        GuardrailsHttpClient(GuardrailsConfig(enabled=True, url="https://localhost:8000"))
+    monkeypatch.setenv(prefix + "CERT_FILE", str(screen_pki / "council.crt"))
+    monkeypatch.setenv(prefix + "KEY_FILE", str(screen_pki / "council.key"))
+    monkeypatch.setenv(prefix + "VERIFY_HOSTNAME", "false")
+    with pytest.raises(TLSConfigurationError, match="mTLS"):
+        GuardrailsHttpClient(GuardrailsConfig(enabled=True, url="https://localhost:8000"))
+
+
+@pytest.mark.asyncio
+async def test_strict_screen_presents_identity_and_checks_hostname(monkeypatch, screen_pki):
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
+    prefix = "COUNCIL_GUARDRAILS_TLS_"
+    monkeypatch.setenv(prefix + "ENABLED", "true")
+    monkeypatch.setenv(prefix + "CA_FILE", str(screen_pki / "ca.crt"))
+    monkeypatch.setenv(prefix + "CERT_FILE", str(screen_pki / "council.crt"))
+    monkeypatch.setenv(prefix + "KEY_FILE", str(screen_pki / "council.key"))
+    tls = ServerTLSConfig(
+        enabled=True,
+        cert_file=str(screen_pki / "guardrails.crt"),
+        key_file=str(screen_pki / "guardrails.key"),
+        client_ca_file=str(screen_pki / "ca.crt"),
+        require_client_cert=True,
+    ).ssl_context()
+    assert tls is not None
+    with _screen_server(tls) as (url, state):
+        client = GuardrailsHttpClient(GuardrailsConfig(enabled=True, url=url))
+        assert (await client.evaluate("routine request")).allow
+        assert len(state["requests"]) == 1
+        # The same loopback listener has no localhost DNS SAN.
+        wrong_name = GuardrailsHttpClient(
+            GuardrailsConfig(enabled=True, url=url.replace("127.0.0.1", "localhost"))
+        )
+        with pytest.raises(GuardrailsEvaluationError) as error:
+            await wrong_name.evaluate("routine request")
+        assert error.value.reason_code == "unavailable"
+        assert "certificate verify failed" in str(error.value.__cause__).lower()
+        assert len(state["requests"]) == 1
 
 
 @pytest.mark.asyncio

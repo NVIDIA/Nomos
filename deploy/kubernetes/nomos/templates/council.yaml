@@ -170,6 +170,7 @@ spec:
               value: {{ ternary "true" "false" .Values.council.guardrails.enabled | quote }}
             - name: COUNCIL_GUARDRAILS_URL
               value: {{ default (printf "http://%s-guardrails:%v" (include "nomos.fullname" .) .Values.guardrails.service.port) .Values.council.guardrails.url | quote }}
+            {{- include "nomos.mtlsClientEnv" (dict "root" . "prefix" "COUNCIL_GUARDRAILS") | nindent 12 }}
             - name: COUNCIL_GUARDRAILS_CONFIG_ID
               value: {{ .Values.council.guardrails.configId | quote }}
             - name: COUNCIL_GUARDRAILS_TIMEOUT_MS
