@@ -889,6 +889,7 @@ class CouncilService:
         agent metadata, so it cannot accidentally qualify for a Writ fast path.
         """
         intent._opa_shell_analysis_complete = None
+        intent._opa_shell_parser_degraded = False
         if self._opa_client is None:
             return None
 
@@ -913,9 +914,16 @@ class CouncilService:
                 if isinstance(command, str):
                     start = time.perf_counter()
                     result = await self._shell_parser.analyze(command)
+                    intent._opa_shell_parser_degraded = result.outcome in {
+                        "busy",
+                        "unavailable",
+                        "timeout",
+                        "error",
+                    }
                     elapsed = _elapsed_ms(start)
                     if stages is not None:
                         stages["shell_parser_fallback"] = elapsed
+                        stages[f"shell_parser_fallback_{result.outcome}"] = elapsed
                         if result.parse_ms is not None:
                             stages["shell_parser_parse"] = result.parse_ms
                     logger.info(
@@ -2472,9 +2480,7 @@ class CouncilService:
             "stages": {
                 k: round(
                     v,
-                    3
-                    if k in {"shell_analysis", "shell_parser_fallback", "shell_parser_parse"}
-                    else 1,
+                    3 if k == "shell_analysis" or k.startswith("shell_parser_") else 1,
                 )
                 for k, v in stages.items()
             },
@@ -3936,9 +3942,22 @@ class CouncilService:
         intent._opa_evaluation = describe_opa_evaluation(
             opa_decision, policy_id=self._settings.opa.policy_id
         )
-        if input_data.policy_only and (
-            opa_decision is None or opa_decision.evaluation_state != "evaluated"
-        ):
+        inspection_error = ""
+        retry_inspection = False
+        if input_data.policy_only:
+            if opa_decision is None or opa_decision.evaluation_state != "evaluated":
+                inspection_error = "Policy inspection requires an enabled, healthy OPA decision."
+            elif intent._opa_shell_parser_degraded and (
+                opa_decision.allow or opa_decision.decision == "requires_human_approval"
+            ):
+                # An explicit hard denial remains valid on the facts OPA received.
+                # A lesser verdict cannot clear a replay when expected facts were lost.
+                inspection_error = (
+                    "Policy inspection could not complete because the Bash parser fallback "
+                    "was unavailable. Retry the policy inspection before execution."
+                )
+                retry_inspection = True
+        if inspection_error:
             await self._record_consolidated_review(
                 intent,
                 stages=stages,
@@ -3946,7 +3965,7 @@ class CouncilService:
                 final_state="policy_error",
                 decision="error",
                 opa_decision=opa_decision,
-                denial_reason="Policy inspection requires an enabled, healthy OPA decision.",
+                denial_reason=inspection_error,
             )
             _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
             self._publish_latency(
@@ -3963,7 +3982,9 @@ class CouncilService:
                 council_id=effective_council_id,
                 status="error",
                 decision_id=intent.intent_id,
-                error="Policy inspection requires an enabled, healthy OPA decision.",
+                error=inspection_error,
+                error_code="shell_parser_unavailable" if retry_inspection else None,
+                retryable=retry_inspection,
             )
         if opa_decision is not None and not opa_decision.allow:
             # Only an explicit policy request can enter the host approval flow.

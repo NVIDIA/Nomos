@@ -802,12 +802,30 @@ analyzer established, and eligible requests continue through normal review.
 
 Each enabled Linux Council Service instance starts one subprocess during startup.
 Separate instances can parse in parallel. Within an instance, one request at a
-time uses the helper over local pipes with a 25 ms deadline. A request that finds
-the helper busy keeps the original analysis and proceeds to OPA. Linux seccomp
+time uses the helper over local pipes with a 25 ms deadline. The Council Service
+retires a timed-out helper to stop the parse and discard its pending reply. It
+can start a replacement after a short cooldown. Linux seccomp
 restricts the helper's system calls after it loads the parser. The helper starts
 with an empty environment and no inherited application file descriptors. It
 reads command text from its input pipe without running Bash or opening script
 files.
+
+**Policy-only rechecks.** If the helper is busy, unavailable, times out, or
+returns an error, OPA still checks the available facts. A hard denial still
+blocks the request. If OPA would otherwise allow it or request human approval,
+an authenticated `policy_only: true` recheck returns a retryable
+`shell_parser_unavailable` error. Retry the check before dispatch. A working
+parser can also report unsupported syntax. That is a normal analysis outcome,
+and the existing policy still evaluates the facts it can establish.
+
+**Rollout prerequisite.** The fallback can surface a human-approval requirement
+for a command that previously reached Council review. Before upgrading a
+`local-bash` Council used by clients that require a signed Writ, verify that the
+deployment supports [signed continuation after host approval](https://github.com/NVIDIA/Nomos/pull/196).
+Keep `opa.shell_parser_fallback: false` for that profile until this check passes.
+An authenticated policy-only recheck alone does not issue a Writ. The host-owned
+continuation described in the [human approval guide](opa-human-approval.md)
+requires a separate application authorization before dispatch.
 
 Council timing records and Monitor's existing stage metrics report these
 durations in milliseconds:
@@ -817,6 +835,7 @@ durations in milliseconds:
 | `shell_analysis` | Time in the original analyzer. |
 | `shell_parser_parse` | Time spent parsing the command and walking its syntax tree inside the helper. |
 | `shell_parser_fallback` | Total time spent on the fallback, including the round trip to the helper. |
+| `shell_parser_fallback_<outcome>` | The same duration grouped by parser outcome. Use each stage's sample count to see how often that outcome occurred in the selected window. |
 
 The `opa` stage includes analysis and the subsequent policy evaluation.
 Search Council logs for `council_shell_parser` to correlate the fallback timing

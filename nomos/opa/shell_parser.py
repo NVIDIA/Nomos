@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 import time
 from pathlib import Path
@@ -14,6 +15,8 @@ from typing import Literal, NamedTuple
 
 from . import shell_parser_worker
 from .shell_analysis import ShellCommand
+
+logger = logging.getLogger(__name__)
 
 PARSE_TIMEOUT_SECONDS = 0.025
 STARTUP_TIMEOUT_SECONDS = 2.0
@@ -55,6 +58,11 @@ class ShellParser:
 
     async def start(self) -> None:
         """Warm the child during Council initialization; failure preserves old analysis."""
+        if sys.platform != "linux":
+            logger.warning(
+                "Bash parser fallback requires a Linux Council host with libseccomp.so.2"
+            )
+            return
         self._start_later()
         if self._startup is not None:
             await asyncio.shield(self._startup)
@@ -101,7 +109,13 @@ class ShellParser:
             TimeoutError,
             asyncio.IncompleteReadError,
             asyncio.LimitOverrunError,
-        ):
+        ) as exc:
+            logger.warning(
+                "Bash parser helper failed to start (%s); check that the Council Python "
+                "environment has the shell-parser extra and can load libseccomp.so.2 "
+                "and activate seccomp.",
+                type(exc).__name__,
+            )
             self._restart_at = time.monotonic() + RESTART_DELAY_SECONDS
             if process is not None:
                 self._retire(process)
@@ -138,6 +152,8 @@ class ShellParser:
             self._retire(process)
             raise
         except TimeoutError:
+            # Retire the child to stop an over-budget parse and discard any
+            # partial reply before another request can use the pipe.
             self._retire(process)
             return ShellParserResult("timeout", [])
         except (
