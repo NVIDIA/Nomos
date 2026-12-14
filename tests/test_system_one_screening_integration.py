@@ -327,7 +327,8 @@ async def test_incomplete_advisory_answers_preserve_screening_and_require_counci
                 for key in questions
                 if (key != "read_only_operation" or advisory != "omitted")
                 and (key != required or required_score is not None)
-            }
+            },
+            "usage": {"input_tokens": 410},
         }
         if advisory == "null" and "read_only_operation" in questions:
             payload["answers"]["read_only_operation"]["noul"] = None
@@ -926,6 +927,36 @@ def test_screening_catalog_failure_is_a_startup_error(tmp_path):
     )
     with pytest.raises(ValueError, match="Could not initialize decision-model screening"):
         CouncilService(settings)
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+@pytest.mark.parametrize("question_id", ["model", "usage", "answers", "results", "questions"])
+def test_screening_startup_rejects_reserved_advisory_question_ids(
+    tmp_path, monkeypatch, mode, question_id
+):
+    catalog = AttestationCatalog(
+        version="test-1",
+        questions=[
+            CatalogQuestion(id=DENY, category="security", qtype="noul"),
+            CatalogQuestion(id=question_id, category="security", qtype="noul"),
+        ],
+    )
+    monkeypatch.setattr(system_one_client, "load_catalog", lambda _: catalog)
+
+    with pytest.raises(ValueError, match="Could not initialize decision-model screening") as error:
+        _service(tmp_path, mode=mode, rules={DENY: RULES[DENY]})
+
+    assert f"{question_id!r} is reserved" in str(error.value.__cause__)
+
+
+def test_screening_disabled_preserves_existing_catalog_ids():
+    catalog = AttestationCatalog(
+        version="test-1",
+        questions=[CatalogQuestion(id="usage", category="security", qtype="noul")],
+    )
+    config = SystemOneConfig(screening={"enabled": False})
+
+    assert SystemOneClient(config, catalog).catalog.questions == catalog.questions
 
 
 @pytest.mark.asyncio

@@ -184,7 +184,9 @@ async def test_dynamic_council_mcp_management_tools_list_and_create(tmp_path, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rule_id", ["unknown_question", "certified_evidence_absent", None])
+@pytest.mark.parametrize(
+    "rule_id", ["unknown_question", "certified_evidence_absent", None, "usage"]
+)
 async def test_invalid_screening_update_keeps_the_running_council(tmp_path, monkeypatch, rule_id):
     monkeypatch.setenv("COUNCIL_STORAGE_MODE", "redis")
     token = "fixture-management-token"  # pragma: allowlist secret
@@ -203,6 +205,12 @@ async def test_invalid_screening_update_keeps_the_running_council(tmp_path, monk
     catalog = Path(__file__).resolve().parents[1] / "configs" / "attestation_questions.yaml"
     if rule_id is None:
         catalog = tmp_path / "missing-catalog.yaml"
+    elif rule_id == "usage":
+        questions = yaml.safe_load(catalog.read_text())
+        question = next(q for q in questions["questions"] if q["id"] == "credential_exfiltration")
+        question["id"] = "usage"
+        catalog = tmp_path / "reserved-question-catalog.yaml"
+        catalog.write_text(yaml.safe_dump(questions))
     profile["system_one"] = {
         "enabled": True,
         "catalog_path": str(catalog),
@@ -224,6 +232,9 @@ async def test_invalid_screening_update_keeps_the_running_council(tmp_path, monk
             assert (
                 "Could not load the decision-model screening question catalog" in response["error"]
             )
+        elif rule_id == "usage":
+            assert "'usage' is reserved" in response["error"]
+            assert "screening.rules" in response["error"]
         else:
             assert f"{rule_id!r} is not in the effective catalog" in response["error"]
         assert store.catalog_path.read_bytes() == before_catalog

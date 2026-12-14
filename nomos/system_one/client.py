@@ -355,6 +355,7 @@ def build_request(
 
 
 _ANSWER_ENVELOPE_KEYS = ("answers", "results", "questions")
+_RESERVED_RESPONSE_KEYS = frozenset((*_ANSWER_ENVELOPE_KEYS, "model", "usage"))
 
 
 def _answer_envelopes(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -615,7 +616,7 @@ def _merge_payloads(payloads: list[dict[str, Any]], catalog: AttestationCatalog)
 def load_effective_catalog(
     config: SystemOneConfig, catalog: AttestationCatalog | None = None
 ) -> AttestationCatalog:
-    """Resolve the questions sent to System One and validate the selected rules."""
+    """Resolve the questions sent to System One and validate screening configuration."""
     catalog = catalog or load_catalog(config.catalog_path)
     if not config.include_evidence:
         # There is no evidence in the state for these questions to evaluate.
@@ -623,6 +624,15 @@ def load_effective_catalog(
             version=catalog.version,
             questions=[q for q in catalog.questions if q.category != EVIDENCE_CATEGORY],
         )
+    if config.screening.enabled:
+        # Even an advisory answer can collide with an envelope in a flat response.
+        for question in catalog.questions:
+            if question.id in _RESERVED_RESPONSE_KEYS:
+                raise ValueError(
+                    f"Question ID {question.id!r} is reserved for a System One response field. "
+                    "Rename it in the question catalog and update its screening.rules entry, "
+                    "if present."
+                )
     validate_screening_catalog(catalog, config.screening)
     return catalog
 

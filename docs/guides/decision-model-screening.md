@@ -165,6 +165,13 @@ are enabled together, the selected catalog must contain the questions each
 needs. The limited catalog above omits questions required by the fast paths,
 which is why the example disables them.
 
+When screening is enabled, every question sent to the model needs an ID
+distinct from the response field names `model`, `usage`, `answers`, `results`,
+and `questions`. Council rejects these IDs when it starts or validates a
+managed profile update. This also covers advisory questions, whose IDs can
+otherwise be mistaken for answer containers. To fix a conflict, rename the
+question in the catalog and update any references to its ID in the profile.
+
 The same question ID can appear in both `screening.rules` and
 `mutation_fast_path.question_limits`. Within one authorization request, the
 model answers that question once and both checks reuse the answer:
