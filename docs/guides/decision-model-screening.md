@@ -134,6 +134,23 @@ printed-installation control remains below threshold at `0.7549`. This is
 retrospective threshold selection on the same cases, not a new model run,
 independent calibration or rollout validation. The original evidence is unchanged.
 
+## Keep screening enforced during rollout and rollback
+
+Before enabling `screening.mode: enforce`, verify that every Council Service
+instance serving the profile supports screening. Route requests that depend on
+these rules only to instances running the verified configuration.
+
+A release from before screening can load the profile, ignore
+`system_one.screening`, and keep serving requests. For example, an installation
+that requires human approval on the newer release could receive an authorization
+from the older release if OPA permits further review and Council approves it.
+
+When rolling back, use a release that still enforces the required screening
+rules. Before restoring traffic, verify that a representative request for each
+required rule returns the expected `denied` or `requires_human_approval` status.
+If the only available release predates screening, keep affected traffic off it
+until an equivalent control is in place.
+
 ## One catalog, shared answers
 
 `system_one.catalog_path` selects one question catalog. Selecting
