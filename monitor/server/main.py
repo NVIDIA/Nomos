@@ -64,9 +64,8 @@ def _derive_health_url(upstream_mcp_url: str) -> str:
 def _build_stats_reader(window_seconds: float, history_limit: int) -> RedisStatsReader | None:
     """Build the Redis stats reader when MONITOR_STATS_SOURCE=redis.
 
-    Mirrors the council/executor MONITOR_REDIS_* topology contract (sentinel-aware).
-    Returns None for the default 'inline' source (in-memory registry) or on a
-    misconfiguration — the dashboard then falls back to the registry.
+    Inline mode uses the in-memory registry. A Redis setup failure makes the
+    selected telemetry source unavailable.
     """
     source = os.environ.get("MONITOR_STATS_SOURCE", "inline").strip().lower()
     if source != "redis":
@@ -74,8 +73,7 @@ def _build_stats_reader(window_seconds: float, history_limit: int) -> RedisStats
     try:
         from nomos_runtime.redis_client import RedisConnectionConfig, create_redis_client
     except ImportError as exc:
-        logger.warning("MONITOR_STATS_SOURCE=redis but `redis` is not installed: %s", exc)
-        return None
+        raise RedisStatsUnavailableError("The Redis client dependency is unavailable") from exc
     nodes = tuple(_split_env_list(os.environ.get("MONITOR_REDIS_SENTINEL_NODES", "")))
     tls = ClientTLSConfig.from_env("MONITOR_REDIS")
     require_strict_client(
@@ -86,31 +84,33 @@ def _build_stats_reader(window_seconds: float, history_limit: int) -> RedisStats
     username = os.environ.get("MONITOR_REDIS_USERNAME", "")
     password = os.environ.get("MONITOR_REDIS_PASSWORD", "")
     if not username or username == "default" or not password:
-        logger.warning("Monitor Redis telemetry requires a named reader and its password")
-        return None
-    config = RedisConnectionConfig(
-        mode=os.environ.get("MONITOR_REDIS_MODE", "standalone").strip() or "standalone",
-        host=os.environ.get("MONITOR_REDIS_HOST", "localhost"),
-        port=int(os.environ.get("MONITOR_REDIS_PORT", "6379")),
-        username=username,
-        password=password,
-        sentinel_service_name=os.environ.get("MONITOR_REDIS_SENTINEL_SERVICE_NAME", ""),
-        sentinel_nodes=nodes,
-        sentinel_username=os.environ.get("MONITOR_REDIS_SENTINEL_USERNAME") or username,
-        sentinel_password=os.environ.get("MONITOR_REDIS_SENTINEL_PASSWORD", ""),
-        tls=tls.enabled,
-        tls_ca_file=tls.ca_file,
-        tls_cert_file=tls.cert_file,
-        tls_key_file=tls.key_file,
-        tls_verify_hostname=tls.verify_hostname,
-        tls_minimum_version=tls.minimum_version,
-    )
-    stream = os.environ.get("MONITOR_STATS_STREAM", "nomos:council:telemetry")
+        raise RedisStatsUnavailableError(
+            "Monitor Redis telemetry requires a named reader and its password"
+        )
     try:
+        config = RedisConnectionConfig(
+            mode=os.environ.get("MONITOR_REDIS_MODE", "standalone").strip() or "standalone",
+            host=os.environ.get("MONITOR_REDIS_HOST", "localhost"),
+            port=int(os.environ.get("MONITOR_REDIS_PORT", "6379")),
+            username=username,
+            password=password,
+            sentinel_service_name=os.environ.get("MONITOR_REDIS_SENTINEL_SERVICE_NAME", ""),
+            sentinel_nodes=nodes,
+            sentinel_username=os.environ.get("MONITOR_REDIS_SENTINEL_USERNAME") or username,
+            sentinel_password=os.environ.get("MONITOR_REDIS_SENTINEL_PASSWORD", ""),
+            tls=tls.enabled,
+            tls_ca_file=tls.ca_file,
+            tls_cert_file=tls.cert_file,
+            tls_key_file=tls.key_file,
+            tls_verify_hostname=tls.verify_hostname,
+            tls_minimum_version=tls.minimum_version,
+        )
         client = create_redis_client(config)
-    except Exception as exc:  # bad config must not crash startup
-        logger.warning("MONITOR_STATS_SOURCE=redis but client init failed: %s", exc)
-        return None
+    except Exception as exc:
+        raise RedisStatsUnavailableError(
+            f"Could not initialize the Redis telemetry reader ({type(exc).__name__})"
+        ) from exc
+    stream = os.environ.get("MONITOR_STATS_STREAM", "nomos:council:telemetry")
     logger.info("monitor stats source: redis stream %s (mode=%s)", stream, config.mode)
     return RedisStatsReader(
         client, stream=stream, window_seconds=window_seconds, history_limit=history_limit
@@ -289,10 +289,13 @@ def build_app(
         client_kwargs["transport"] = upstream_transport
     client_kwargs.update(upstream_tls.httpx_kwargs())
     app.state.metrics = registry
-    # Post-gateway stats path: read the council's Redis telemetry stream instead of
-    # proxy-inline recording (which is dead now the gateway owns /mcp). Opt-in via
-    # MONITOR_STATS_SOURCE=redis; falls back to the in-memory registry otherwise.
-    app.state.stats_reader = _build_stats_reader(window_seconds, history_limit)
+    stats_setup_failed = False
+    try:
+        app.state.stats_reader = _build_stats_reader(window_seconds, history_limit)
+    except RedisStatsUnavailableError as exc:
+        logger.warning("Monitor Redis telemetry is unavailable (%s)", exc)
+        app.state.stats_reader = None
+        stats_setup_failed = True
     app.state.upstream = httpx.AsyncClient(**client_kwargs)
     app.state.upstream_url = upstream_url
     app.state.upstream_health_url = upstream_health_url
@@ -310,6 +313,8 @@ def build_app(
 
     async def stats_registry() -> MetricsRegistry:
         """The registry the dashboard reads: the Redis replay when configured."""
+        if stats_setup_failed:
+            raise RedisStatsUnavailableError("Redis telemetry is unavailable")
         reader: RedisStatsReader | None = app.state.stats_reader
         return await reader.registry() if reader is not None else registry
 

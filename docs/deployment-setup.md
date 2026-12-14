@@ -598,7 +598,8 @@ view those reviews. The Compose bootstrap scripts generate
 `MONITOR_DASHBOARD_PASSWORD`. For direct `docker compose` commands, put a
 generated value in your private environment file before starting the stack.
 
-If Monitor cannot read Redis, the dashboard shows **telemetry unavailable**.
+If Monitor cannot initialize its selected Redis reader or read its stream, the
+dashboard shows **telemetry unavailable**.
 The metrics, recent requests, and CSV endpoints return HTTP 503 with
 `{"error": "stats_unavailable"}`. The dashboard shell and audit views remain
 available. A readable stream with no activity still returns zero. The `inline`

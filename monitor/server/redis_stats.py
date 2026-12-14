@@ -37,7 +37,7 @@ REPLAY_TTL_SECONDS = 1.0
 
 
 class RedisStatsUnavailableError(RuntimeError):
-    """The Monitor could not read the configured telemetry stream."""
+    """Monitor could not initialize the Redis reader or read its telemetry stream."""
 
 
 def _entry_ts_seconds(entry_id: str) -> float:

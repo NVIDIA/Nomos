@@ -172,12 +172,14 @@ authorization mechanism.
 ## Development Compose deployment
 
 Generate throwaway development material and apply the overlay. When running
-Compose directly, first set the gateway and Monitor Redis reader credentials
-in your private environment. Reuse the saved values when restarting a stack.
+Compose directly, first set the gateway token and separate passwords for the
+Monitor Redis reader and dashboard in your private environment. Reuse the saved
+values when restarting a stack.
 
 ```bash
 export MONITOR_MCP_PROXY_TOKEN="$(openssl rand -hex 32)"
 export MONITOR_REDIS_PASSWORD="$(openssl rand -hex 32)"
+export MONITOR_DASHBOARD_PASSWORD="$(openssl rand -hex 24)"
 ```
 
 ```bash
@@ -242,20 +244,21 @@ Helm chart rejects this unsafe combination at render time.
 ### Run the downloaded signup example over mTLS
 
 Download the Python example from agent signup after the advertised Council
-endpoint is set to the gateway's HTTPS URL. On the machine running the example,
-point these variables to the files supplied by the deployment operator.
+endpoint is set to the client-reachable HTTPS URL. This can be the Compose
+Gateway or the direct Council mTLS listener for strict Helm deployments. Point
+these variables to the files supplied by the deployment operator.
 
 ```bash
-export COUNCIL_MCP_TLS_CA_FILE=/path/to/gateway-ca.pem
+export COUNCIL_MCP_TLS_CA_FILE=/path/to/council-ca.pem
 export COUNCIL_MCP_TLS_CERT_FILE=/path/to/agent-client.crt
 export COUNCIL_MCP_TLS_KEY_FILE=/path/to/agent-client.key
 ```
 
-The CA bundle verifies the gateway's server certificate, and the URL host must
-match the certificate. The client certificate and private key authenticate the
-client during the TLS handshake. Keep the bearer credentials specified in the
-downloaded example for MCP authentication after the handshake. Signup does not
-issue client certificates or include keys in the download.
+The CA bundle verifies the server certificate, and the URL host must match it.
+The client certificate and private key authenticate the client during the TLS
+handshake. Use the agent account token for protected Council tools. A client
+that connects through the Gateway also supplies the Gateway bearer token.
+Obtain the client certificate and key from your deployment operator.
 
 ## Kubernetes and private PKI
 

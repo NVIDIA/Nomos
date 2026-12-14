@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import threading
 import urllib.error
 from hashlib import sha256
+from html import unescape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -766,6 +768,40 @@ def test_helm_strict_profile_rejects_plaintext_transport(profile: str) -> None:
     )
     assert result.returncode != 0
     assert "requires mtls.enabled=true" in result.stderr
+
+
+def test_documented_strict_helm_install_renders_direct_council_mtls() -> None:
+    guide = (ROOT / "docs/guides/01-council-cluster-deployment.html").read_text()
+    snippet = (
+        "helm upgrade --install "
+        + guide.split("helm upgrade --install ", 1)[1].split("</pre>", 1)[0]
+    )
+    command = shlex.split(unescape(re.sub(r"<[^>]+>", "", snippet)).replace("\\\n", ""))
+    command[command.index("/absolute/path/mtls-values.yaml")] = (
+        "deploy/kubernetes/mtls-values.example.yaml"
+    )
+    result = subprocess.run(
+        [_tool("helm"), "template", *command[3:]],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    resources = {
+        (item["kind"], item["metadata"]["name"]): item
+        for item in yaml.safe_load_all(result.stdout)
+        if item
+    }
+    council = resources["Deployment", "nomos-council"]["spec"]["template"]["spec"]
+    assert {"name": "NOMOS_DEPLOY_PROFILE", "value": "alpha"} in council["containers"][0]["env"]
+    (listener,) = resources["Service", "nomos-council"]["spec"]["ports"]
+    assert listener["targetPort"] == "mtls"
+    assert (
+        "ssl_verify_client on;"
+        in resources["ConfigMap", "nomos-council-mtls"]["data"]["nginx.conf"]
+    )
+    assert ("Service", "nomos-council-gateway") not in resources
+    assert ("NetworkPolicy", "nomos-council") in resources
 
 
 @pytest.mark.parametrize("profile", ["alpha", "production", "prod", "Production"])
