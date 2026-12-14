@@ -24,6 +24,7 @@ class LedgerEntryType(Enum):
     # NOMOS Tier-1b: one consolidated audit record per reviewed intent, replacing
     # the ~7 intermediate review entries above when consolidated_review_audit is on.
     INTENT_REVIEW_RECORDED = "intent_review_recorded"
+    WRIT_ISSUANCE_RECORDED = "writ_issuance_recorded"
     QUORUM_VOTE = "quorum_vote"
     TOKEN_MINTED = "token_minted"  # noqa: S105
     TOKEN_REVOKED = "token_revoked"  # noqa: S105
