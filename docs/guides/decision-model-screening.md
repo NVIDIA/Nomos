@@ -271,22 +271,26 @@ and size checks.
 
 ## Missing answers and audit records
 
-In enforce mode, an omitted advisory answer does not prevent ordinary screening
-from using complete, valid answers to the configured rules. For example, if
+Once the model response passes JSON and batch validation, ordinary enforced
+screening can use valid configured answers when an advisory answer is missing
+or unusable. For example, if
 `package_installation` scores `0.10` against its `0.80` threshold and the
-provider omits `read_only_operation`, that screening rule clears. If OPA also
-allows the request, it proceeds to Council review. Both fast paths and System
-One chairman scoring require a complete response. The audit records the scores
-and the omitted advisory question IDs.
+provider returns `null` for `read_only_operation`, that screening rule clears.
+If OPA allows the request and all configured rules clear, it proceeds to
+Council review. Both fast paths and System One chairman scoring require a
+complete response. The audit records the scores and lists missing or unusable
+advisory questions under `missing_advisory_questions`.
 
 An unavailable model, missing or ambiguous required answer, wrong answer type,
 or nonnumeric/out-of-range probability cannot establish that an operation is
 safe. State above `system_one.max_state_chars` is withheld in full. In `enforce`
-mode these failures return `error` and stop authorization. In `shadow` mode the
-failure is recorded and the ordinary authorization path continues. Shadow mode
-also records duplicate JSON members or answers attributed to the wrong batch as
-screening errors while preserving the legacy-decoded vector. A catalog or
-configuration error stops startup.
+mode these failures return `error` and stop authorization. This includes a
+configured question appearing in two answer representations, such as `answers`
+and `results`, even if all questions were answered. The same check applies to
+policy-only replay. In `shadow` mode the failure is recorded and the ordinary
+authorization path continues. Shadow also records duplicate JSON members and
+answers attributed to the wrong batch as screening errors while preserving the
+legacy-decoded vector. A catalog or configuration error stops startup.
 
 Council warnings for failed screening omit provider error bodies. During ordinary
 authorization, the warning records the intent ID and the exception type.

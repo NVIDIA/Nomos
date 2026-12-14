@@ -284,17 +284,21 @@ async def test_clear_or_shadow_screening_preserves_review(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batch_size", [None, 1])
 @pytest.mark.parametrize(
-    ("required_score", "second_representation", "expected"),
+    ("required_score", "advisory", "second_representation", "expected"),
     [
-        (None, None, "error"),
-        (0.1, None, "continue"),
-        (0.9, None, "denied"),
-        (0.1, "results", "error"),
-        (0.1, "flat", "error"),
+        (None, "omitted", None, "error"),
+        (0.1, "omitted", None, "continue"),
+        (0.9, "omitted", None, "denied"),
+        (0.1, "null", None, "continue"),
+        (0.9, "null", None, "denied"),
+        (0.1, "omitted", "results", "error"),
+        (0.1, "omitted", "flat", "error"),
+        (0.1, "valid", "results", "error"),
+        (0.1, "valid", "flat", "error"),
     ],
 )
-async def test_omitted_advisory_answers_preserve_screening_and_require_council_review(
-    tmp_path, monkeypatch, batch_size, required_score, second_representation, expected
+async def test_incomplete_advisory_answers_preserve_screening_and_require_council_review(
+    tmp_path, monkeypatch, batch_size, required_score, advisory, second_representation, expected
 ):
     catalog_path = str(Path(CATALOG).with_name("screening_questions.yaml"))
     required = "package_installation"
@@ -321,9 +325,12 @@ async def test_omitted_advisory_answers_preserve_screening_and_require_council_r
             "answers": {
                 key: {"type": "noul", "noul": required_score if key == required else 0.1}
                 for key in questions
-                if key != "read_only_operation" and (key != required or required_score is not None)
+                if (key != "read_only_operation" or advisory != "omitted")
+                and (key != required or required_score is not None)
             }
         }
+        if advisory == "null" and "read_only_operation" in questions:
+            payload["answers"]["read_only_operation"]["noul"] = None
         if second_representation and required in questions:
             alternate = {required: {"type": "noul", "noul": 0.99}}
             if second_representation == "flat":
@@ -351,6 +358,37 @@ async def test_omitted_advisory_answers_preserve_screening_and_require_council_r
             with pytest.raises(CouncilReachedError):
                 await service.authorize(_request())
         assert {required, "read_only_operation"} <= requested
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "expected"), [("enforce", "error"), ("shadow", "policy_allowed")])
+async def test_policy_only_treats_competing_configured_answers_as_screening_error(
+    tmp_path, monkeypatch, mode, expected
+):
+    service, _ = _service(tmp_path, mode=mode)
+    client = _client(mode=mode)
+    service._system_one_client = client
+    _no_council(monkeypatch, service)
+
+    def respond(request):
+        assert set(json.loads(request.content)["questions"]) == {DENY}
+        return httpx.Response(
+            200,
+            json={
+                "answers": {DENY: {"type": "noul", "noul": 0.1}},
+                "results": {DENY: {"type": "noul", "noul": 0.99}},
+            },
+        )
+
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    try:
+        result = await service.authorize(_request(policy_only=True))
+        assert result.status == expected
+        assert result.writ is None
+        entry = service.council.ledger.get_review_by_intent(result.decision_id)
+        assert entry.payload["attestation"]["screening"]["decision"] == "error"
     finally:
         await service.aclose()
 

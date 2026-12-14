@@ -361,6 +361,17 @@ def _answer_envelopes(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return [value for key in _ANSWER_ENVELOPE_KEYS if isinstance(value := payload.get(key), dict)]
 
 
+def _secondary_answer_ids(payload: dict[str, Any]) -> set[str]:
+    """Question IDs outside the primary answer representation, when one is wrapped."""
+    envelopes = _answer_envelopes(payload)
+    if not envelopes:
+        return set()
+    ids = payload.keys() - _ANSWER_ENVELOPE_KEYS
+    for alternate in envelopes[1:]:
+        ids.update(alternate)
+    return ids
+
+
 def _answers_map(payload: dict[str, Any], catalog: AttestationCatalog) -> dict[str, Any]:
     """Locate the per-question answers, tolerating a few response envelopes."""
     envelopes = _answer_envelopes(payload)
@@ -493,58 +504,81 @@ def _extract_confidence(
     return 0.0, CONFIDENCE_UNAVAILABLE
 
 
+def _parse_answer(question: CatalogQuestion, answer: Any, *, advisory: bool) -> Attestation:
+    if not isinstance(answer, dict):
+        raise SystemOneEvaluationError(
+            f"system one response missing answer for question {question.id!r}"
+        )
+    if advisory:
+        raw = answer.get(question.qtype)
+        if question.qtype == QuestionType.CHOICE.value:
+            invalid_value = not isinstance(raw, str) or not raw.strip()
+        else:
+            invalid_value = isinstance(raw if raw is not None else answer.get("value"), bool)
+        if invalid_value or answer.get("type", question.qtype) != question.qtype:
+            raise SystemOneEvaluationError(f"Invalid advisory answer for {question.id!r}")
+    if _has_non_finite(answer.get("probabilities")):
+        raise SystemOneEvaluationError(
+            f"system one answer for {question.id!r} has non-finite probabilities"
+        )
+    declared_levels = (
+        len(question.criteria)
+        if question.qtype == QuestionType.SCORE.value and isinstance(question.criteria, list)
+        else 0
+    )
+    value = _extract_value(question.qtype, answer, declared_levels)
+    confidence, confidence_source = _extract_confidence(question.qtype, answer, value)
+    detail: dict[str, Any] = (
+        _score_detail(answer) if question.qtype == QuestionType.SCORE.value else {}
+    )
+    if question.qtype == QuestionType.CHOICE.value and isinstance(
+        answer.get("probabilities"), dict
+    ):
+        detail["probabilities"] = answer["probabilities"]
+    detail["confidence_source"] = confidence_source
+    return Attestation(
+        question_id=question.id,
+        category=question.category,
+        qtype=question.qtype,
+        value=value,
+        confidence=confidence,
+        action=question.action,
+        tier=question.tier,
+        polarity=question.polarity,
+        detail=detail,
+    )
+
+
 def parse_response(
     payload: dict[str, Any],
     *,
     catalog: AttestationCatalog,
     requested_version: str,
     latency_ms: float,
+    required_question_ids: set[str] | None = None,
 ) -> AttestationVector:
-    """Normalize a system one response into an ``AttestationVector``."""
+    """Normalize answers and optionally record missing or unusable advisory questions.
+
+    By default every catalog question is required. Ordinary enforced screening
+    supplies its configured IDs, so other questions contribute only if usable.
+    """
     model_version = str(payload.get("model") or requested_version)
     answers = _answers_map(payload, catalog)
 
     attestations: list[Attestation] = []
+    incomplete: list[str] = []
     for question in catalog.questions:
-        answer = answers.get(question.id)
-        if not isinstance(answer, dict):
-            raise SystemOneEvaluationError(
-                f"system one response missing answer for question {question.id!r}"
+        advisory = required_question_ids is not None and question.id not in required_question_ids
+        try:
+            attestations.append(
+                _parse_answer(question, answers.get(question.id), advisory=advisory)
             )
-        if _has_non_finite(answer.get("probabilities")):
-            raise SystemOneEvaluationError(
-                f"system one answer for {question.id!r} has non-finite probabilities"
-            )
-        declared_levels = (
-            len(question.criteria)
-            if question.qtype == QuestionType.SCORE.value and isinstance(question.criteria, list)
-            else 0
-        )
-        value = _extract_value(question.qtype, answer, declared_levels)
-        confidence, confidence_source = _extract_confidence(question.qtype, answer, value)
-        detail: dict[str, Any] = (
-            _score_detail(answer) if question.qtype == QuestionType.SCORE.value else {}
-        )
-        if question.qtype == QuestionType.CHOICE.value and isinstance(
-            answer.get("probabilities"), dict
-        ):
-            detail["probabilities"] = answer["probabilities"]
-        detail["confidence_source"] = confidence_source
-        attestations.append(
-            Attestation(
-                question_id=question.id,
-                category=question.category,
-                qtype=question.qtype,
-                value=value,
-                confidence=confidence,
-                action=question.action,
-                tier=question.tier,
-                polarity=question.polarity,
-                detail=detail,
-            )
-        )
+        except SystemOneEvaluationError:
+            if not advisory:
+                raise
+            incomplete.append(question.id)
     usage = payload.get("usage")
-    return AttestationVector(
+    vector = AttestationVector(
         model_version=model_version,
         catalog_version=catalog.version,
         attestations=attestations,
@@ -553,6 +587,8 @@ def parse_response(
         outcome="pass",
         usage=usage if isinstance(usage, dict) and not _has_non_finite(usage) else {},
     )
+    vector._missing_advisory_questions = tuple(sorted(incomplete))
+    return vector
 
 
 def _batch_questions(questions: dict[str, Any], size: int | None) -> list[dict[str, Any]]:
@@ -665,8 +701,14 @@ class SystemOneClient:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
         invalid_screening_answers: set[str] = set()
-        missing_advisory_questions: set[str] = set()
         screening = self._config.screening
+        # Only ordinary enforced screening can continue with incomplete advisory
+        # answers. Replay and shadow keep their original parsing requirements.
+        required_question_ids = (
+            set(screening.rules)
+            if screening.enabled and screening.mode == "enforce" and not policy_only
+            else None
+        )
         if screening.enabled:
             # Responses from separate batches must not overwrite each other's
             # answers. Shadow keeps the legacy merge, but records the same
@@ -678,11 +720,15 @@ class SystemOneClient:
             for payload, questions in zip(payloads, batches, strict=True):
                 returned = set(_answers_map(payload, catalog))
                 requested = set(questions)
-                # Enforced ordinary screening only needs the configured answers.
-                # Shadow and policy-only inspection retain their existing contract.
+                if _secondary_answer_ids(payload).intersection(screening.rules):
+                    if screening.mode == "enforce":
+                        raise SystemOneEvaluationError(
+                            "Screening response has competing configured answers"
+                        )
+                    invalid_transport = True
                 required = (
-                    requested.intersection(screening.rules)
-                    if screening.mode == "enforce" and not policy_only
+                    requested.intersection(required_question_ids)
+                    if required_question_ids is not None
                     else requested
                 )
                 if not required <= returned <= requested:
@@ -691,8 +737,6 @@ class SystemOneClient:
                             "Screening response does not match its requested question batch"
                         )
                     invalid_transport = True
-                else:
-                    missing_advisory_questions.update(requested - returned)
             if invalid_transport:
                 invalid_screening_answers.update(
                     q.id for q in catalog.questions if q.id in screening.rules
@@ -721,30 +765,13 @@ class SystemOneClient:
                         raise SystemOneEvaluationError(
                             f"Invalid screening probability for question {question.id!r}"
                         )
-        if missing_advisory_questions:
-            # The partial-response allowance requires one unambiguous source for
-            # every configured answer, including answers in otherwise full batches.
-            for batch_payload in payloads:
-                envelopes = _answer_envelopes(batch_payload)
-                if not envelopes:
-                    continue
-                other_answers = batch_payload.keys() - _ANSWER_ENVELOPE_KEYS
-                for alternate in envelopes[1:]:
-                    other_answers.update(alternate)
-                if other_answers.intersection(screening.rules):
-                    raise SystemOneEvaluationError(
-                        "Partial screening response has competing configured answers"
-                    )
-            catalog = AttestationCatalog(
-                version=catalog.version,
-                questions=[q for q in catalog.questions if q.id not in missing_advisory_questions],
-            )
         latency_ms = (time.perf_counter() - start) * 1000
         vector = parse_response(
             payload,
             catalog=catalog,
             requested_version=self._config.model_version,
             latency_ms=latency_ms,
+            required_question_ids=required_question_ids,
         )
         # Shadow observes strict screening errors without discarding a response
         # accepted by the pre-existing attestation parser. Keep its vector for
@@ -762,7 +789,6 @@ class SystemOneClient:
                     ]
                 }
             )
-        vector._missing_advisory_questions = tuple(sorted(missing_advisory_questions))
         return vector
 
     async def _post(
