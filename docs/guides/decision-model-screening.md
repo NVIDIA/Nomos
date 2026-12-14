@@ -140,6 +140,13 @@ Before enabling `screening.mode: enforce`, verify that every Council Service
 instance serving the profile supports screening. Route requests that depend on
 these rules only to instances running the verified configuration.
 
+Run `council_validate_catalog` or `uv run scripts/councils.py --catalog /path/to/catalog.yaml validate`
+in the deployment environment. For each enabled Council with screening enabled,
+validation loads the configured question catalog and checks that the screening
+rules refer to questions available with the profile's settings. It reports the
+Council ID if that check fails. Use the authorization checks below to verify
+the policy on the running Council Service.
+
 A release from before screening can load the profile, ignore
 `system_one.screening`, and keep serving requests. For example, an installation
 that requires human approval on the newer release could receive an authorization
@@ -167,6 +174,19 @@ these fields:
 
 If the only available release predates screening, keep affected traffic off it
 until an equivalent control is in place.
+
+### Verify live policy after an interrupted profile update
+
+A managed profile update writes the profile and Council index separately. If
+the index already points to that profile, a timeout or write error can leave
+the new rules active even when the management call reports failure.
+
+Keep traffic that depends on those rules off the affected Council. Open the
+Council index and check the profile referenced by its `config_file`. Confirm
+the intended screening mode, rule actions, thresholds, and question catalog.
+If needed, restore the intended profile. Run catalog validation and repeat
+the authorization checks above against the running Council Service before
+restoring traffic.
 
 ## One catalog, shared answers
 

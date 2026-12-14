@@ -67,6 +67,21 @@ def _read_council_mapping(path: Path) -> dict[str, Any]:
         raise CouncilCatalogStoreError(str(exc)) from exc
 
 
+def _validate_screening_questions(settings: CouncilSettings) -> None:
+    """Check the effective question catalog without initializing a model client."""
+    if not settings.system_one.screening.enabled:
+        return
+    try:
+        load_effective_catalog(settings.system_one)
+    except (OSError, SystemOneEvaluationError, yaml.YAMLError) as exc:
+        raise CouncilCatalogStoreError(
+            f"Council {settings.council_id!r}: "
+            "Could not load the decision-model screening question catalog"
+        ) from exc
+    except ValueError as exc:
+        raise CouncilCatalogStoreError(f"Council {settings.council_id!r}: {exc}") from exc
+
+
 @dataclass(frozen=True)
 class CouncilCatalogStore:
     """Manage a writable council catalog and generated profile files."""
@@ -209,15 +224,8 @@ class CouncilCatalogStore:
                     validate_council_deployment_preflight(settings)
         except DeploymentPreflightError as exc:
             raise CouncilCatalogStoreError(str(exc)) from exc
-        if run_preflight and settings.system_one.screening.enabled:
-            try:
-                load_effective_catalog(settings.system_one)
-            except (OSError, SystemOneEvaluationError, yaml.YAMLError) as exc:
-                raise CouncilCatalogStoreError(
-                    "Could not load the decision-model screening question catalog"
-                ) from exc
-            except ValueError as exc:
-                raise CouncilCatalogStoreError(str(exc)) from exc
+        if run_preflight:
+            _validate_screening_questions(settings)
         return settings
 
     def create_council(
@@ -380,8 +388,12 @@ class CouncilCatalogStore:
             return settings
 
     def validate(self) -> CouncilCatalogSettings:
-        """Validate the catalog and all referenced council profiles."""
-        return self.load_catalog()
+        """Validate referenced profiles and effective screening questions for enabled councils."""
+        catalog = self.load_catalog()
+        for settings in catalog.councils.values():
+            if settings.enabled:
+                _validate_screening_questions(settings)
+        return catalog
 
     def list_councils(
         self, *, catalog: CouncilCatalogSettings | None = None

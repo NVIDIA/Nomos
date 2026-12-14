@@ -185,6 +185,48 @@ async def test_dynamic_council_mcp_management_tools_list_and_create(tmp_path, mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("enabled", "catalog_name", "rule_id", "error"),
+    [
+        (True, "missing.yaml", "credential_exfiltration", "Could not load"),
+        (True, "attestation_questions.yaml", "unknown_question", "is not in the effective catalog"),
+        (True, "attestation_questions.yaml", "credential_exfiltration", None),
+        (False, "missing.yaml", "credential_exfiltration", None),
+    ],
+)
+async def test_validate_catalog_checks_screening_for_enabled_councils(
+    tmp_path, monkeypatch, enabled, catalog_name, rule_id, error
+):
+    monkeypatch.setenv("COUNCIL_STORAGE_MODE", "redis")
+    token = "fixture-management-token"  # pragma: allowlist secret
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", token)
+    store = _write_store(tmp_path, monkeypatch)
+    server = Server("test-dynamic-councils")
+    register_server_handlers(server, config_file=str(store.catalog_path))
+
+    profile = _minimal_profile("council-a")
+    profile["enabled"] = enabled
+    catalog_dir = Path(__file__).resolve().parents[1] / "configs"
+    question_catalog = tmp_path if catalog_name == "missing.yaml" else catalog_dir
+    profile["system_one"] = {
+        "enabled": True,
+        "catalog_path": str(question_catalog / catalog_name),
+        "screening": {"enabled": True, "rules": {rule_id: {"threshold": 0.8}}},
+    }
+    # Simulate deploying a profile directly, without the managed-write preflight.
+    (tmp_path / "template.yaml").write_text(yaml.safe_dump(profile))
+
+    response = await _call_registered_tool(
+        server, "council_validate_catalog", {"management_token": token}
+    )
+
+    assert response["success"] is (error is None)
+    if error is not None:
+        assert "council-a" in response["error"]
+        assert error in response["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "rule_id", ["unknown_question", "certified_evidence_absent", None, "usage"]
 )
 async def test_invalid_screening_update_keeps_the_running_council(tmp_path, monkeypatch, rule_id):
