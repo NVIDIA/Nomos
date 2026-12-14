@@ -119,6 +119,9 @@ private file containing these keys:
 The chart references this existing Secret. Use the exact key
 `COUNCIL_SOURCE_LEDGER_AGENT_TOKEN` for the Council Service credential.
 The other Assurance Secret key names are configurable under `assurance.secretKeys`.
+Include your existing deployment values for application Secrets, including the
+[Monitor Redis reader password](../deployment-setup.md#monitor-telemetry-access)
+when using Redis telemetry.
 Store trusted keys in a versioned ConfigMap with key `trusted-keys.json`.
 For ETHOS, use another versioned ConfigMap containing `ethos.json` and the
 referenced Markdown files. ConfigMaps must fit Kubernetes size limits; do not
@@ -129,7 +132,10 @@ kubectl -n nomos create secret generic nomos-assurance-credentials \
   --from-env-file=/absolute/path/assurance-secret-keys.env
 kubectl -n nomos create configmap nomos-assurance-trust-v1 \
   --from-file=trusted-keys.json=/absolute/path/trusted-keys.json
-helm lint deploy/kubernetes/nomos -f deploy/assurance/helm-values.yaml
+helm lint deploy/kubernetes/nomos \
+  -f /absolute/path/existing-deployment-values.yaml \
+  -f /absolute/path/mtls-values.yaml \
+  -f deploy/assurance/helm-values.yaml
 helm upgrade --install nomos deploy/kubernetes/nomos -n nomos \
   -f /absolute/path/existing-deployment-values.yaml \
   -f /absolute/path/mtls-values.yaml \

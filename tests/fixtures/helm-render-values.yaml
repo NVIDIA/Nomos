@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Test fixture for rendering the chart. Never use it in a deployment.
+secrets:
+  stringData:
+    monitorRedisPassword: ci-reader  # pragma: allowlist secret

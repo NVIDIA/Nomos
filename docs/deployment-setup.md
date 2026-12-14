@@ -573,11 +573,14 @@ the accompanying Sentinel account can discover the primary with
   commands, supply a generated password distinct from `REDIS_PASSWORD`. The
   reader and the Redis ACL both use `MONITOR_STATS_STREAM`, which defaults
   to `nomos:council:telemetry`.
-- **Helm:** Provide the same `MONITOR_REDIS_PASSWORD` key in the Redis and
-  Monitor component Secrets when using separate existing Secrets. Bundled
-  Redis and Sentinel provision the ACL on startup. The ACL and the Monitor
-  reader use the same `monitor.statsStream` value with the `nomos:` prefix.
-  Set a generated value when deploying beyond local development.
+- **Helm:** For Redis telemetry, generate a reader password distinct from
+  `REDIS_PASSWORD`. Set `secrets.stringData.monitorRedisPassword` in private
+  values when Helm creates the Secret, or set `MONITOR_REDIS_PASSWORD` in your
+  existing Secret or external secret store. With separate component Secrets,
+  use the same reader password in both Redis and Monitor. Kind bootstrap
+  generates it automatically. Bundled Redis and Sentinel provision the ACL on
+  startup. The ACL and Monitor use the same `monitor.statsStream` value with
+  the `nomos:` prefix.
 - **Custom Redis:** Provision a named ACL user with the same command and key
   restrictions on every eligible primary. For custom credentials, set
   `MONITOR_REDIS_USERNAME` and `MONITOR_REDIS_PASSWORD`. Sentinel discovery
@@ -622,8 +625,9 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml logs --since 
 kubectl logs -l app.kubernetes.io/component=council-gateway --since=15m
 ```
 
-When rotating the bundled reader password, recreate the Redis and Sentinel
-workloads that provision the ACL and roll Monitor with the updated secret.
+If you previously used the bundled development reader password, replace it
+before upgrading. After updating the Secret, recreate the Redis and Sentinel
+workloads that provision the ACL and roll Monitor so all three use the new value.
 
 #### Roll back Compose with existing Sentinel volumes
 
@@ -858,6 +862,7 @@ Important secret keys:
 | Logical value | Default Secret key |
 |---|---|
 | Redis password | `REDIS_PASSWORD` |
+| Monitor Redis reader password | `MONITOR_REDIS_PASSWORD` |
 | NVIDIA API key | `NVIDIA_API_KEY` |
 | Anthropic API key | `ANTHROPIC_API_KEY` |
 | OpenAI API key | `OPENAI_API_KEY` |

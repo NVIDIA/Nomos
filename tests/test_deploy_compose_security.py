@@ -163,6 +163,8 @@ def test_helm_rejects_an_unsupported_bundled_monitor_stream_before_rollout() -> 
             "template",
             "nomos",
             "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
             "--set-string",
             r"monitor.statsStream=council:{telemetry}",
         ],
@@ -173,6 +175,29 @@ def test_helm_rejects_an_unsupported_bundled_monitor_stream_before_rollout() -> 
     )
     assert result.returncode != 0
     assert "monitor.statsStream must use only" in result.stderr
+
+
+@pytest.mark.parametrize("value", ["", "kind-monitor-redis-change-me"])  # pragma: allowlist secret
+def test_helm_rejects_missing_or_bundled_monitor_reader_password(value: str) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the chart")
+    result = subprocess.run(
+        [
+            helm,
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "--set-string",
+            f"secrets.stringData.monitorRedisPassword={value}",
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "Set a deployment-specific secrets.stringData.monitorRedisPassword" in result.stderr
 
 
 @pytest.mark.parametrize(("configured", "expected"), [("", "0"), ("8m", "8m")])

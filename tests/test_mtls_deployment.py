@@ -28,6 +28,17 @@ def _tool(name: str) -> str:
     return path
 
 
+def _helm_template_args() -> list[str]:
+    return [
+        _tool("helm"),
+        "template",
+        "nomos",
+        "deploy/kubernetes/nomos",
+        "-f",
+        str(ROOT / "tests/fixtures/helm-render-values.yaml"),
+    ]
+
+
 @pytest.fixture(autouse=True)
 def compose_gateway_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "fixture-gateway-value")
@@ -337,10 +348,7 @@ def test_redis_cold_start_uses_authoritative_persisted_sentinel_quorum(
 def test_helm_monitor_can_reach_sentinel_without_the_gateway() -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "--set",
             "networkPolicy.enabled=true",
             "--set",
@@ -376,10 +384,7 @@ def test_helm_monitor_can_reach_sentinel_without_the_gateway() -> None:
 def test_helm_admits_ingress_to_the_explicit_direct_council_route(target: str) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "--set",
             "networkPolicy.enabled=true",
             "--set",
@@ -414,10 +419,7 @@ def test_helm_admits_ingress_to_the_explicit_direct_council_route(target: str) -
 def test_helm_monitor_requires_dashboard_auth_for_each_stats_source(stats_source: str) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "--set",
             f"monitor.statsSource={stats_source}",
         ],
@@ -440,10 +442,7 @@ def test_helm_monitor_requires_dashboard_auth_for_each_stats_source(stats_source
 def test_helm_defines_a_scoped_monitor_identity_and_mcp_body_limit() -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "--set",
             "councilGateway.enabled=true",
             "--set",
@@ -505,7 +504,7 @@ def test_helm_mtls_values_render_sidecar_and_projected_identities() -> None:
         "monitor.service.port=10901",
         "council.mtlsResources.requests.cpu=23m",
     ]
-    args = [_tool("helm"), "template", "nomos", "deploy/kubernetes/nomos"]
+    args = _helm_template_args()
     for setting in settings:
         args.extend(("--set", setting))
     result = subprocess.run(
@@ -667,7 +666,7 @@ def test_helm_routes_signup_and_grpc_through_the_configured_transport(
     grpc_endpoint: str,
     gateway_bearer: bool,
 ) -> None:
-    args = [_tool("helm"), "template", "nomos", "deploy/kubernetes/nomos"]
+    args = _helm_template_args()
     if mtls:
         args.extend(("-f", "deploy/kubernetes/mtls-values.example.yaml"))
     for setting in settings:
@@ -695,10 +694,7 @@ def test_helm_routes_signup_and_grpc_through_the_configured_transport(
 def test_helm_mtls_rejects_an_insecure_signup_endpoint(endpoint: str) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/mtls-values.example.yaml",
             "--set",
@@ -719,10 +715,7 @@ def test_helm_mtls_rejects_an_insecure_signup_endpoint(endpoint: str) -> None:
 def test_helm_direct_plaintext_requires_dev_opt_in_for_each_client(disabled_client: str) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "--set",
             "councilGateway.enabled=false",
             "--set",
@@ -740,10 +733,7 @@ def test_helm_direct_plaintext_requires_dev_opt_in_for_each_client(disabled_clie
 def test_helm_gateway_shares_grpc_bearer_and_has_no_external_route_by_default() -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "--set",
             "monitor.enabled=false",
             "--set",
@@ -783,10 +773,7 @@ def test_helm_gateway_shares_grpc_bearer_and_has_no_external_route_by_default() 
 def test_helm_strict_profile_rejects_plaintext_transport(profile: str) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "--set",
             f"deploymentProfile={profile}",
         ],
@@ -838,10 +825,7 @@ def test_documented_strict_helm_install_renders_direct_council_mtls() -> None:
 def test_helm_strict_profile_rejects_plaintext_gateway(profile: str, gateway_enabled: bool) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/mtls-values.example.yaml",
             "--set",
@@ -872,10 +856,7 @@ def test_helm_strict_profile_rejects_plaintext_gateway(profile: str, gateway_ena
 def test_helm_mtls_rejects_plaintext_development_backends(setting: str, message: str) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/mtls-values.example.yaml",
             "--set",
@@ -893,10 +874,7 @@ def test_helm_mtls_rejects_plaintext_development_backends(setting: str, message:
 def test_helm_mtls_service_ledger_and_custom_redis_port_render_securely() -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/mtls-values.example.yaml",
             "--set",
@@ -964,10 +942,7 @@ def test_helm_mtls_service_ledger_and_custom_redis_port_render_securely() -> Non
 def test_helm_plaintext_redis_honors_custom_service_port() -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "--set",
             "redis.service.port=6380",
         ],
@@ -1004,10 +979,7 @@ def test_helm_development_profile_allows_plaintext_vault_wait() -> None:
     """
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/kind-values.yaml",
         ],
@@ -1033,10 +1005,7 @@ def test_helm_development_profile_allows_plaintext_vault_wait() -> None:
 def test_helm_mtls_accepts_modes_without_world_access(mode: int) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/mtls-values.example.yaml",
             "--set",
@@ -1083,10 +1052,7 @@ def test_helm_plain_kubernetes_mtls_requires_group_for_each_workload(
     values_file.write_text(yaml.safe_dump(values))
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             str(values_file),
         ],
@@ -1107,10 +1073,7 @@ def test_helm_mtls_allows_admission_assigned_group(tmp_path: Path) -> None:
     values_file.write_text(yaml.safe_dump(values))
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             str(values_file),
         ],
@@ -1130,10 +1093,7 @@ def test_helm_mtls_allows_admission_assigned_group(tmp_path: Path) -> None:
 def test_helm_mtls_accepts_explicit_group_zero() -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/mtls-values.example.yaml",
             "--set",
@@ -1165,10 +1125,7 @@ def test_helm_mtls_accepts_explicit_group_zero() -> None:
 def test_helm_mtls_rejects_insecure_secret_default_mode(mode: object, message: str) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/mtls-values.example.yaml",
             "--set",
@@ -1185,7 +1142,7 @@ def test_helm_mtls_rejects_insecure_secret_default_mode(mode: object, message: s
 
 @pytest.mark.parametrize("mtls", [False, True])
 def test_executor_network_policy_allows_council_egress(mtls: bool) -> None:
-    args = [_tool("helm"), "template", "nomos", "deploy/kubernetes/nomos"]
+    args = _helm_template_args()
     if mtls:
         args.extend(["-f", "deploy/kubernetes/mtls-values.example.yaml"])
     args.extend(
@@ -1244,10 +1201,7 @@ def test_executor_network_policy_allows_council_egress(mtls: bool) -> None:
 def test_rendered_vault_wait_refuses_redirects(monkeypatch, tmp_path, redirect_on, status):
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/kind-values.yaml",
         ],
@@ -1324,10 +1278,7 @@ def test_rendered_vault_wait_refuses_redirects(monkeypatch, tmp_path, redirect_o
 def test_helm_assurance_mtls_wires_reader_identity_and_destination_port() -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/assurance/helm-values.yaml",
             "-f",
@@ -1369,10 +1320,7 @@ def test_helm_assurance_mtls_wires_reader_identity_and_destination_port() -> Non
 def test_helm_strict_profile_rejects_plaintext_assurance_listeners(profile: str) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/assurance/helm-values.yaml",
             "-f",

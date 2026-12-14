@@ -29,7 +29,15 @@ def helm(*args: str) -> subprocess.CompletedProcess[str]:
     if not binary:
         missing_tool("Helm is not installed")
     return subprocess.run(
-        [binary, "template", "nomos", str(CHART), *args],
+        [
+            binary,
+            "template",
+            "nomos",
+            str(CHART),
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
+            *args,
+        ],
         capture_output=True,
         text=True,
         check=False,

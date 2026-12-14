@@ -147,7 +147,8 @@ secrets:
     councilRedisAccountIntegrityKey: kind-account-integrity-change-me  # pragma: allowlist secret
     councilManagementToken: kind-council-management-change-me  # pragma: allowlist secret
     monitorInternalToken: kind-monitor-internal-change-me  # pragma: allowlist secret
-    monitorRedisPassword: kind-monitor-redis-change-me  # pragma: allowlist secret
+    # Required when Monitor reads Redis and Helm creates the Secret.
+    monitorRedisPassword: ""
     monitorMcpProxyToken: kind-monitor-mcp-proxy-change-me  # pragma: allowlist secret
     monitorDashboardUser: admin
     monitorDashboardPassword: ""

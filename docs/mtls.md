@@ -281,12 +281,16 @@ an enabled mTLS workload whose pod security context omits `fsGroup`. Keep that
 check enabled when supplying your own plain-Kubernetes values. Leave it disabled
 where admission assigns a compatible group, such as OpenShift.
 
-The Helm chart accepts those existing Secrets directly:
+The Helm chart accepts those existing TLS Secrets directly. Use your private
+deployment values to configure the application Secrets, including the
+[Monitor Redis reader password](deployment-setup.md#monitor-telemetry-access)
+when Redis telemetry is enabled.
 
 ```bash
 helm upgrade --install nomos deploy/kubernetes/nomos \
   --namespace nomos --create-namespace \
-  -f deploy/kubernetes/mtls-values.example.yaml
+  -f deploy/kubernetes/mtls-values.example.yaml \
+  -f /absolute/path/private-deployment-values.yaml
 ```
 
 The example enables mTLS but retains the chart's `dev` deployment profile.
