@@ -200,6 +200,68 @@ def test_helm_rejects_missing_or_bundled_monitor_reader_password(value: str) -> 
     assert "Set a deployment-specific secrets.stringData.monitorRedisPassword" in result.stderr
 
 
+@pytest.mark.parametrize(
+    "value",
+    [None, "", "   ", " nomos-dev "],  # pragma: allowlist secret
+    ids=["bundled-default", "empty", "whitespace", "padded-default"],
+)
+def test_helm_requires_a_redis_admin_password_for_monitor_telemetry(value: str | None) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the chart")
+    overrides = (
+        ["--set-string", f"secrets.stringData.redisPassword={value}"] if value is not None else []
+    )
+    result = subprocess.run(
+        [
+            helm,
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "--set-string",
+            "secrets.stringData.monitorRedisPassword=fixture-reader",  # pragma: allowlist secret
+            *overrides,
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "Set a deployment-specific secrets.stringData.redisPassword" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        ["-f", "tests/fixtures/helm-render-values.yaml"],
+        ["--set", "monitor.enabled=false"],
+        ["--set", "monitor.statsSource=inline"],
+        ["--set", "secrets.create=false,secrets.existingSecret=operator-secret"],
+        ["--set", "externalSecrets.enabled=true"],
+    ],
+    ids=[
+        "custom-passwords",
+        "monitor-disabled",
+        "inline-telemetry",
+        "existing-secret",
+        "external-secret",
+    ],
+)
+def test_helm_renders_supported_monitor_credential_configurations(overrides: list[str]) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the chart")
+    result = subprocess.run(
+        [helm, "template", "nomos", "deploy/kubernetes/nomos", *overrides],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(("configured", "expected"), [("", "0"), ("8m", "8m")])
 def test_compose_configures_the_mcp_request_budget(
     tmp_path: Path, configured: str, expected: str

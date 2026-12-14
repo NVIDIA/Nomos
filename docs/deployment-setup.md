@@ -573,14 +573,19 @@ the accompanying Sentinel account can discover the primary with
   commands, supply a generated password distinct from `REDIS_PASSWORD`. The
   reader and the Redis ACL both use `MONITOR_STATS_STREAM`, which defaults
   to `nomos:council:telemetry`.
-- **Helm:** For Redis telemetry, generate a reader password distinct from
-  `REDIS_PASSWORD`. Set `secrets.stringData.monitorRedisPassword` in private
-  values when Helm creates the Secret, or set `MONITOR_REDIS_PASSWORD` in your
-  existing Secret or external secret store. With separate component Secrets,
-  use the same reader password in both Redis and Monitor. Kind bootstrap
-  generates it automatically. Bundled Redis and Sentinel provision the ACL on
-  startup. The ACL and Monitor use the same `monitor.statsStream` value with
-  the `nomos:` prefix.
+- **Helm:** When Monitor reads Redis and Helm creates the Secret, set two
+  distinct, deployment-specific passwords in private values. Use
+  `secrets.stringData.redisPassword` for Redis and the Council Service, and
+  `secrets.stringData.monitorRedisPassword` for Monitor's read-only account.
+  Helm rejects blank passwords and the bundled development defaults for these
+  two settings. If you manage the Secret yourself, supply `REDIS_PASSWORD`
+  and `MONITOR_REDIS_PASSWORD` there. With separate component Secrets, use the
+  same reader password in Redis and Monitor. If upgrading from a deployment
+  that used the bundled Redis password, coordinate its rotation across Redis
+  and its clients before enabling this configuration. Kind bootstrap generates
+  both passwords on fresh installs. Bundled Redis and Sentinel provision the
+  ACL on startup using the same `monitor.statsStream` key as Monitor, with the
+  `nomos:` prefix.
 - **Custom Redis:** Provision a named ACL user with the same command and key
   restrictions on every eligible primary. For custom credentials, set
   `MONITOR_REDIS_USERNAME` and `MONITOR_REDIS_PASSWORD`. Sentinel discovery

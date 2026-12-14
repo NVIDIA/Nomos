@@ -3,4 +3,5 @@
 # Test fixture for rendering the chart. Never use it in a deployment.
 secrets:
   stringData:
+    redisPassword: ci-redis-admin  # pragma: allowlist secret
     monitorRedisPassword: ci-reader  # pragma: allowlist secret

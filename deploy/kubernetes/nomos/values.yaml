@@ -139,6 +139,7 @@ secrets:
     objectStorage: ""
     signer: ""
   stringData:
+    # Replace this development default when Monitor reads Redis and Helm creates the Secret.
     redisPassword: nomos-dev  # pragma: allowlist secret
     nvidiaApiKey: ""
     anthropicApiKey: ""
