@@ -68,6 +68,12 @@ def test_standalone_kind_preserves_its_monitor_redis_password(tmp_path: Path) ->
     assert fresh["MONITOR_REDIS_PASSWORD"] != fresh["REDIS_PASSWORD"]
     assert render_secrets()["MONITOR_REDIS_PASSWORD"] == fresh["MONITOR_REDIS_PASSWORD"]
 
+    # A retained value can contain characters that require quoting in the override.
+    retained = r'fixture\path"quoted' + chr(0x85) + chr(0x1F600)
+    with env_file.open("a") as env_out:
+        env_out.write(f"MONITOR_REDIS_PASSWORD={retained}\n")
+    assert render_secrets()["MONITOR_REDIS_PASSWORD"] == retained
+
 
 def _compose_account_provision_source() -> str:
     shell = (ROOT / "scripts/deploy_stack.sh").read_text()

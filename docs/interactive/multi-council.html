@@ -311,6 +311,7 @@ SPDX-License-Identifier: Apache-2.0
         <h2>Most important rule</h2>
         <p>The URL stays the same. The request body selects the council.</p>
         <pre class="codebox light" style="margin-top:12px">POST http://localhost:9900/mcp
+Authorization: Bearer &lt;Gateway token&gt;
 tool: council_v2_authorize
 arguments.council_id: customer-git</pre>
       </aside>
@@ -423,7 +424,10 @@ arguments.council_id: customer-git</pre>
   "justification": "Validate the generated council against this workflow."
 }</pre>
           <div class="callout" style="margin-top:12px">
-            This same payload shape is used by tests, scenario runners, agents, and CI. Dynamic council creation does not add a special validation API.
+            When connecting through the Council Gateway, use the operator-provisioned
+            <code>MONITOR_MCP_PROXY_TOKEN</code> as the HTTP bearer token on MCP initialization and
+            every subsequent HTTP request. The separate <code>auth_token</code> in the tool arguments
+            identifies your account to Council.
           </div>
         </div>
       </div>

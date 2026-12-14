@@ -8,9 +8,10 @@ import os
 import textwrap
 from urllib.parse import urlsplit
 
-MCP_URL = os.environ.get(
-    "NOMOS_MCP_URL",
-    os.environ.get("NOMOS_COUNCIL_URL", "http://localhost:9900/mcp"),
+MCP_URL = (
+    os.environ.get("NOMOS_MCP_URL")
+    or os.environ.get("NOMOS_COUNCIL_URL")
+    or f"http://localhost:{os.environ.get('COUNCIL_GATEWAY_PORT') or '9900'}/mcp"
 )
 
 
@@ -30,13 +31,19 @@ def _endpoint(url: str) -> tuple[str, str, int | None]:
 def proxy_headers(url: str | None = None) -> dict[str, str]:
     """Build the gateway bearer header for the configured MCP endpoint.
 
-    Load MONITOR_MCP_PROXY_TOKEN from the private deployment environment.
-    An explicitly different origin receives no credential.
+    A direct Council target skips the Gateway header. An explicitly different
+    origin receives no credential.
     """
-    token = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "").strip()
+    target_type = os.environ.get("NOMOS_MCP_TARGET", "gateway")
+    if target_type == "direct":
+        return {}
+    if target_type != "gateway":
+        raise ValueError("NOMOS_MCP_TARGET must be gateway or direct")
+
     target = MCP_URL if url is None else url
     if _endpoint(target) != _endpoint(MCP_URL):
         return {}
+    token = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "").strip()
     if not token:
         raise ValueError("Set MONITOR_MCP_PROXY_TOKEN to the Council Gateway credential")
     return {"Authorization": f"Bearer {token}"}

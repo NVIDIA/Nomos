@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from textwrap import indent
 from typing import Any
@@ -158,11 +159,13 @@ def test_standalone_signup_advertises_the_council_gateway(monkeypatch):
     assert server.settings_from_env().council_endpoint == "http://localhost:9900/mcp"
 
 
-@pytest.mark.parametrize("transport", ["http", "mtls", "missing-client", "wrong-server-ca"])
+@pytest.mark.parametrize(
+    "transport", ["http", "slow-http", "mtls", "missing-client", "wrong-server-ca"]
+)
 def test_generated_signup_example_initializes_through_an_authenticated_gateway(tmp_path, transport):
     tls_env: dict[str, str] = {}
     context = None
-    if transport != "http":
+    if transport in {"mtls", "missing-client", "wrong-server-ca"}:
         pki = tmp_path / "pki"
         generate(pki)
         context = ServerTLSConfig(
@@ -212,6 +215,9 @@ def test_generated_signup_example_initializes_through_an_authenticated_gateway(t
                 }
             else:
                 assert body["method"] == "tools/call"
+                if transport == "slow-http":
+                    # Exceed HTTPX's default read timeout before the verdict is sent.
+                    time.sleep(5.2)
                 result = {"content": [{"type": "text", "text": '{"status":"denied"}'}]}
             response = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode()
             self.send_response(200)

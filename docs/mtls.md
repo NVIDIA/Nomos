@@ -133,8 +133,8 @@ mode for local development.
 | Assurance reader to Council MCP sidecar | `COUNCIL_SOURCE` | nginx Council sidecar |
 | Council Gateway to Council Service sidecar (Compose) | [Gateway NGINX upstream TLS configuration](../deploy/nginx/council-gateway-upstream-mtls.conf). `MCP_UPSTREAM` selects the upstream URL. | NGINX Council sidecar |
 | Monitor to Council MCP sidecar | `MONITOR_UPSTREAM` | nginx Council sidecar |
-| gRPC proxy to Monitor MCP | `COUNCIL_MCP` | `MONITOR_LISTENER` |
-| Demo to Monitor MCP | `NOMOS_COUNCIL` | `MONITOR_LISTENER` |
+| gRPC proxy to Council Gateway MCP (Compose) | `COUNCIL_MCP` | [Gateway NGINX mTLS listener](../deploy/nginx/council-gateway-listener-mtls.conf) |
+| Demo to Council Gateway MCP (Compose) | `NOMOS_COUNCIL` | [Gateway NGINX mTLS listener](../deploy/nginx/council-gateway-listener-mtls.conf) |
 | Demo to executor | `NOMOS_EXECUTOR` | `EXECUTOR_LISTENER` |
 | Executor to Council key bootstrap | `EXECUTOR_COUNCIL` | Council sidecar |
 | Council telemetry to Monitor | `COUNCIL_TELEMETRY` | `MONITOR_LISTENER` |

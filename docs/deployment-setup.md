@@ -284,6 +284,12 @@ container name. The environment file must come from the same Compose deployment
 being tested. For Kind, keep to the portable MCP and gRPC tests unless you add
 matching port-forwards and container lookup logic.
 
+The smoke and end-to-end scripts attach `MONITOR_MCP_PROXY_TOKEN` only to the
+configured Gateway origin. For a remote Gateway, set `NOMOS_MCP_URL` to its
+URL. For a direct Council listener, set `NOMOS_MCP_TARGET=direct` to skip the
+Gateway bearer header. Council account authentication still applies to the tool
+calls.
+
 ## Deployment Control Flags
 
 These are evaluated by `scripts/deploy_stack.sh`.
