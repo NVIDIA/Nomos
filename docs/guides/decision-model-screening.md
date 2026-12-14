@@ -181,6 +181,44 @@ records findings and leaves the existing routing behavior in force.
 Human-approved replay is a separate request with its own denial-only evaluation,
 as described below.
 
+## Deploy a profile with a versioned question catalog
+
+Give each catalog revision its own filename and keep the contents of a
+published revision fixed. If you edit a catalog in place, a running Council
+instance can keep the old wording while a new instance loads the edited
+wording. The two instances could then apply the same rule and threshold to
+different questions.
+
+For example, if you clarify that printing an installation command does not
+install a package, publish the edited questions as `screening-questions-v2.yaml`.
+In the Council profile, change the path to select the new file:
+
+```diff
+ system_one:
+-  catalog_path: /bootstrap-config/screening-questions-v1.yaml
++  catalog_path: /bootstrap-config/screening-questions-v2.yaml
+```
+
+On Kubernetes, the Helm chart creates a `<release-fullname>-council-config`
+ConfigMap and mounts it read-only at `/bootstrap-config`. In your chart or
+deployment overlay, add the versioned catalog as a file in that mount. The
+stock Nomos chart lists its bundled files explicitly in
+[`templates/configmaps.yaml`](../../deploy/kubernetes/nomos/templates/configmaps.yaml),
+so adding a file to the chart directory alone does not mount it.
+
+| Helm storage mode | Where to update the Council profile |
+|---|---|
+| `service` | Update the packaged `council.yaml` or supply `council.configOverride`. The live profile comes from the ConfigMap mounted at `/bootstrap-config`. Changing the profile changes the pod template checksum and triggers a rollout. |
+| `pvc` | Mount the new catalog, then update the live profile under `/app/dynamic-config`. Helm seeds the profile from the ConfigMap on first boot and preserves the existing copy on later rollouts. |
+
+Keep both catalog files available during a rolling update, when pods can be
+using either profile. Wait for the rollout to finish before testing the new
+rules across the service. To roll back, restore the prior profile and make
+sure the catalog it names is still mounted. In PVC mode, restore the live
+profile on the volume as part of that rollback. See
+[changing the Council model configuration](../deployment-setup.md#changing-the-council-model-configuration)
+for the profile locations in each deployment mode.
+
 ## What triggers a rule
 
 | Setting or result | Meaning |
