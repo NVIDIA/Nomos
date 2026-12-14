@@ -12,6 +12,7 @@ import copy
 import logging
 import math
 import os
+import sys
 import unicodedata
 from collections.abc import Mapping
 from enum import StrEnum
@@ -843,10 +844,12 @@ class OPAConfig(BaseModel):
         ),
     )
     shell_parser_fallback: bool = Field(
-        default_factory=lambda data: data["enabled"] and data["policy_id"] == "local-bash",
+        default_factory=lambda data: (
+            sys.platform == "linux" and data["enabled"] and data["policy_id"] == "local-bash"
+        ),
         description=(
             "Use an isolated Linux Bash parser for incomplete analysis. Defaults to true "
-            "only when OPA is enabled and policy_id is local-bash. "
+            "on Linux when OPA is enabled and policy_id is local-bash. "
             "Additional command facts can only supplement the existing policy input."
         ),
     )
@@ -908,6 +911,11 @@ class OPAConfig(BaseModel):
         if self.shell_parser_fallback and (not self.enabled or self.policy_id != "local-bash"):
             raise ValueError(
                 "opa.shell_parser_fallback requires enabled OPA with policy_id local-bash"
+            )
+        if self.shell_parser_fallback and sys.platform != "linux":
+            raise ValueError(
+                "opa.shell_parser_fallback requires Linux with seccomp. "
+                "Disable the fallback or run the Council Service on Linux."
             )
         return self
 

@@ -14,9 +14,10 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from pydantic import ValidationError
 
+from nomos.config import settings
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent, ToolCallRequest
-from nomos.opa import shell_parser
+from nomos.opa import shell_parser, shell_parser_worker
 from nomos.opa.shell_parser import ShellParser, ShellParserResult
 from nomos.opa.shell_parser_worker import MAX_COMMANDS, READY, make_parser, parse_literal_commands
 from tests.opa_test_support import RecordingOPAClient, evaluate_policy_input, make_opa_service
@@ -25,18 +26,21 @@ CONDITIONAL = "if [ -n sample ]; then printf 'checking'; fi; rm -- fixture.txt"
 
 
 @pytest.mark.parametrize(
-    ("policy_id", "enabled", "override", "expected"),
+    ("platform", "policy_id", "enabled", "override", "expected"),
     [
-        ("local-bash", True, {}, True),
-        ("local-bash", True, {"shell_parser_fallback": False}, False),
-        ("local-bash", False, {}, False),
-        ("strict-shell", True, {}, False),
-        ("custom-policy", True, {}, False),
+        ("linux", "local-bash", True, {}, True),
+        ("linux", "local-bash", True, {"shell_parser_fallback": False}, False),
+        ("linux", "local-bash", False, {}, False),
+        ("linux", "strict-shell", True, {}, False),
+        ("linux", "custom-policy", True, {}, False),
+        ("darwin", "local-bash", True, {}, False),
+        ("win32", "local-bash", True, {}, False),
     ],
 )
-def test_fallback_defaults_to_enabled_only_for_active_local_bash(
-    policy_id, enabled, override, expected
+def test_fallback_defaults_to_enabled_only_for_active_linux_local_bash(
+    monkeypatch, platform, policy_id, enabled, override, expected
 ):
+    monkeypatch.setattr(settings, "sys", SimpleNamespace(platform=platform))
     config = OPAConfig(
         enabled=enabled,
         url="https://opa.example",
@@ -61,6 +65,19 @@ def test_explicit_fallback_requires_enabled_local_bash(policy_id, enabled):
         )
 
 
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_explicit_fallback_requires_linux(monkeypatch, platform):
+    monkeypatch.setattr(settings, "sys", SimpleNamespace(platform=platform))
+    with pytest.raises(ValidationError, match="shell_parser_fallback requires Linux"):
+        OPAConfig(
+            policy_id="local-bash",
+            url="https://opa.example",
+            forward_tool_arguments=True,
+            shell_command_arguments={"shell.run": "command"},
+            shell_parser_fallback=True,
+        )
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
@@ -68,12 +85,35 @@ def test_explicit_fallback_requires_enabled_local_bash(policy_id, enabled):
         ("(echo one; printf two)", ["echo", "printf"]),
         ("printf '%s' 'rm example'", ["printf"]),
         ("sample() { printf example; }; echo finished", ["echo"]),
-        ("if [ -n sample ]; then printf", None),
+        ("if [ -n sample ]; then printf", []),
     ],
 )
 def test_fallback_extracts_only_supported_literal_command_nodes(text, expected):
-    commands = parse_literal_commands(make_parser(), text)
-    assert (None if commands is None else [command["name"] for command in commands]) == expected
+    result = parse_literal_commands(make_parser(), text)
+    assert [command["name"] for command in result.commands] == expected
+    assert not result.limit_exceeded
+
+
+def test_command_limit_preserves_collected_facts(monkeypatch):
+    monkeypatch.setattr(shell_parser_worker, "MAX_COMMANDS", 1)
+    result = parse_literal_commands(make_parser(), "(first_fixture; second_fixture)")
+    assert result.limit_exceeded
+    assert [command["name"] for command in result.commands] == ["first_fixture"]
+
+
+def test_node_limit_is_distinct_from_unsupported_syntax(monkeypatch):
+    monkeypatch.setattr(shell_parser_worker, "MAX_NODES", 1)
+    result = parse_literal_commands(make_parser(), "(first_fixture; second_fixture)")
+    assert result.limit_exceeded
+    assert result.commands == []
+
+
+@pytest.mark.asyncio
+async def test_input_limit_is_reported_without_launching_worker():
+    parser = ShellParser()
+    oversized_input = "é" * (shell_parser_worker.MAX_INPUT_BYTES // 2 + 1)
+    assert (await parser.analyze(oversized_input)).outcome == "limit_exceeded"
+    assert parser._startup is None
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="the subprocess requires Linux seccomp")
@@ -87,7 +127,10 @@ async def test_fallback_reuses_restricted_subprocess(monkeypatch):
         process = parser._process
         first = await parser.analyze(CONDITIONAL)
         second = await parser.analyze("(echo finished)")
+        limited = await parser.analyze("(" + ";".join(["echo"] * (MAX_COMMANDS + 1)) + ")")
         assert first.outcome == second.outcome == "parsed"
+        assert limited.outcome == "limit_exceeded"
+        assert len(limited.commands) == MAX_COMMANDS
         assert first.commands[-1]["argv"] == ["--", "fixture.txt"]
         assert first.parse_ms is not None and first.parse_ms >= 0
         assert parser._process is process
@@ -97,9 +140,10 @@ async def test_fallback_reuses_restricted_subprocess(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fallback", ["parsed", "timeout", "disabled"])
+@pytest.mark.parametrize("fallback", ["parsed", "limit_exceeded", "timeout", "disabled"])
 @pytest.mark.parametrize("command", [CONDITIONAL, "rm -- fixture.txt"])
-async def test_policy_receives_fallback_facts_and_timings(tmp_path, fallback, command):
+async def test_policy_receives_fallback_facts_and_timings(tmp_path, monkeypatch, fallback, command):
+    monkeypatch.setattr(settings, "sys", SimpleNamespace(platform="linux"))
     svc = make_opa_service(tmp_path)
     svc._settings.opa = OPAConfig(
         url="https://opa.example",
@@ -109,11 +153,11 @@ async def test_policy_receives_fallback_facts_and_timings(tmp_path, fallback, co
         shell_parser_fallback=fallback != "disabled",
     )
     svc._opa_client = RecordingOPAClient()
-    commands = parse_literal_commands(make_parser(), command) if fallback == "parsed" else []
-    assert commands is not None
+    got_facts = fallback in {"parsed", "limit_exceeded"}
+    commands = parse_literal_commands(make_parser(), command).commands if got_facts else []
     parser = AsyncMock(spec=ShellParser)
     parser.analyze.return_value = ShellParserResult(
-        fallback, commands, 0.043 if fallback == "parsed" else None
+        fallback, commands, 0.043 if got_facts else None
     )
     if fallback != "disabled":
         svc._shell_parser = parser
@@ -147,10 +191,10 @@ async def test_policy_receives_fallback_facts_and_timings(tmp_path, fallback, co
     assert stages["shell_analysis"] >= 0
     assert ("shell_parser_fallback" in stages) is attempted
     assert (f"shell_parser_fallback_{fallback}" in stages) is attempted
-    assert ("shell_parser_parse" in stages) is (attempted and fallback == "parsed")
+    assert ("shell_parser_parse" in stages) is (attempted and got_facts)
     assert intent._opa_shell_analysis_complete is simple
     assert analysis["fully_parsed"] is simple
-    expected_review = simple or fallback == "parsed"
+    expected_review = simple or got_facts
     assert any(item["name"] == "rm" for item in analysis["commands"]) is expected_review
     if expected_review and os.environ.get("NOMOS_TEST_OPA_BINARY"):
         assert evaluate_policy_input(document)["decision"] == "requires_human_approval"
@@ -193,13 +237,16 @@ LITERAL_FACT = {"executable": "printf", "name": "printf", "argv": ["hello"]}
         {"commands": [{**LITERAL_FACT, "argv": [7]}], "parse_ms": 1},
         {"commands": [LITERAL_FACT], "parse_ms": 1001},
         {"commands": [LITERAL_FACT] * (MAX_COMMANDS + 1), "parse_ms": 1},
+        {"commands": [], "parse_ms": 1, "limit_exceeded": "true"},
     ],
 )
 async def test_invalid_child_reply_retires_process(bad_reply):
     parser = ShellParser()
     process = Mock(returncode=None)
     process.stdin.drain = AsyncMock()
-    process.stdout.readuntil = AsyncMock(return_value=json.dumps(bad_reply).encode() + b"\n")
+    process.stdout.readuntil = AsyncMock(
+        return_value=json.dumps({"limit_exceeded": False, **bad_reply}).encode() + b"\n"
+    )
     process.wait = AsyncMock()
     parser._process = process
     try:

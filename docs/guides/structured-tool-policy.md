@@ -766,7 +766,10 @@ separate controls.
 
 ### Bash parser fallback for incomplete analysis
 
-The `local-bash` profile enables the fallback by default when OPA is enabled.
+The `local-bash` profile enables the fallback by default when OPA is enabled
+and the Council Service runs on Linux. On other operating systems the fallback
+defaults to off, and an explicit `opa.shell_parser_fallback: true` is rejected.
+A client on macOS or Windows can use this feature through a Linux Council.
 The Council Service asks a separate Bash parser for command facts when the
 existing analyzer returns `fully_parsed: false`. The Council image
 includes the Python bindings for Tree-sitter, its Bash grammar, and the Linux
@@ -822,13 +825,16 @@ with an empty environment and no inherited application file descriptors. It
 reads command text from its input pipe without running Bash or opening script
 files.
 
-**Policy-only rechecks.** If the helper is busy, unavailable, times out, or
-returns an error, OPA still checks the available facts. A hard denial still
-blocks the request. If OPA would otherwise allow it or request human approval,
-an authenticated `policy_only: true` recheck returns a retryable
-`shell_parser_unavailable` error. Retry the check before dispatch. A working
-parser can also report unsupported syntax. That is a normal analysis outcome,
-and the existing policy still evaluates the facts it can establish.
+**Policy-only rechecks.** OPA checks the available facts, including facts the
+helper collected before reaching a limit. A hard denial still blocks the
+request. If OPA would otherwise allow the operation or request human approval,
+an authenticated `policy_only: true` recheck has these outcomes:
+
+| Helper outcome | Recheck result |
+| --- | --- |
+| Busy, unavailable, timeout, or error | Retryable `shell_parser_unavailable`. Retry the same recheck before dispatch. |
+| Input, node, command, or response limit reached | `shell_parser_limit_exceeded`. Submit a simpler operation for fresh authorization. |
+| Unsupported syntax | OPA uses the facts it can establish and returns its normal policy result. |
 
 **Rollout prerequisite.** The fallback can surface a human-approval requirement
 for a command that previously reached Council review. Before upgrading a

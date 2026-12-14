@@ -22,7 +22,9 @@ PARSE_TIMEOUT_SECONDS = 0.025
 STARTUP_TIMEOUT_SECONDS = 2.0
 RESTART_DELAY_SECONDS = 1.0
 
-ShellParserOutcome = Literal["parsed", "unresolved", "busy", "unavailable", "timeout", "error"]
+ShellParserOutcome = Literal[
+    "parsed", "unresolved", "limit_exceeded", "busy", "unavailable", "timeout", "error"
+]
 
 
 class ShellParserResult(NamedTuple):
@@ -122,11 +124,13 @@ class ShellParser:
 
     async def analyze(self, command: str) -> ShellParserResult:
         """Give one bounded request to the child without shell expansion or disk reads."""
-        if not command or len(command) > shell_parser_worker.MAX_INPUT_BYTES or "\x00" in command:
+        if len(command) > shell_parser_worker.MAX_INPUT_BYTES:
+            return ShellParserResult("limit_exceeded", [])
+        if not command or "\x00" in command:
             return ShellParserResult("unresolved", [])
         try:
             if len(command.encode()) > shell_parser_worker.MAX_INPUT_BYTES:
-                return ShellParserResult("unresolved", [])
+                return ShellParserResult("limit_exceeded", [])
         except UnicodeEncodeError:
             return ShellParserResult("unresolved", [])
         if self._closed:
@@ -182,16 +186,21 @@ def _read_result(reply: bytes) -> ShellParserResult:
     if len(reply) > shell_parser_worker.MAX_MESSAGE_BYTES:
         raise ValueError("Oversized Bash parser response")
     reply_obj = json.loads(reply)
-    if reply_obj is None:
-        return ShellParserResult("unresolved", [])
-    if not isinstance(reply_obj, dict) or reply_obj.keys() != {"commands", "parse_ms"}:
+    if not isinstance(reply_obj, dict) or reply_obj.keys() != {
+        "commands",
+        "limit_exceeded",
+        "parse_ms",
+    }:
         raise ValueError("Invalid Bash parser response")
     raw, parse_ms = reply_obj["commands"], reply_obj["parse_ms"]
+    limit_exceeded = reply_obj["limit_exceeded"]
     if type(parse_ms) not in (int, float) or not 0 <= parse_ms <= 1000:
         raise ValueError("Invalid Bash parser timing")
-    if raw is None:
-        return ShellParserResult("unresolved", [], parse_ms)
-    if not isinstance(raw, list) or len(raw) > shell_parser_worker.MAX_COMMANDS:
+    if (
+        type(limit_exceeded) is not bool
+        or not isinstance(raw, list)
+        or len(raw) > shell_parser_worker.MAX_COMMANDS
+    ):
         raise ValueError("Invalid Bash parser response")
     commands: list[ShellCommand] = []
     for item in raw:
@@ -208,4 +217,6 @@ def _read_result(reply: bytes) -> ShellParserResult:
         ):
             raise ValueError("Invalid Bash parser command fact")
         commands.append({"executable": executable, "name": name, "argv": argv})
+    if limit_exceeded:
+        return ShellParserResult("limit_exceeded", commands, parse_ms)
     return ShellParserResult("parsed" if commands else "unresolved", commands, parse_ms)

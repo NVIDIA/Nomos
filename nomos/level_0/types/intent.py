@@ -12,7 +12,7 @@ import re
 import uuid
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
@@ -178,8 +178,10 @@ class Intent(BaseModel):
     # means no analysis was available; False means it was incomplete. This is
     # a routing condition, never an agent assertion or an execution grant.
     _opa_shell_analysis_complete: bool | None = PrivateAttr(default=None)
-    # A parser runtime failure can omit facts expected in a policy-only recheck.
-    _opa_shell_parser_degraded: bool = PrivateAttr(default=False)
+    # The service records why a fallback could not finish a policy-only recheck.
+    _opa_shell_parser_failure: Literal["limit_exceeded", "unavailable"] | None = PrivateAttr(
+        default=None
+    )
     # Set only by the council service from its own system one call. The chairman and the
     # read-only fast path read it here, never from agent-reachable fields.
     _attestation: AttestationVector | None = PrivateAttr(default=None)

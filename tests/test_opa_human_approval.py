@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from nomos.auth.authenticator import AgentIdentity
 from nomos.auth.permissions import ALL_PERMISSIONS
+from nomos.config import settings
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import ToolCallRequest
 from nomos.level_1.ledger.entry import LedgerEntryType
@@ -630,13 +631,17 @@ async def test_policy_only_authorization_receives_workspace_without_minting_a_wr
         ("unavailable", "allow", "error"),
         ("error", "allow", "error"),
         ("timeout", "deny", "denied"),
+        ("limit_exceeded", "allow", "error"),
+        ("limit_exceeded", "requires_human_approval", "error"),
+        ("limit_exceeded", "deny", "denied"),
         ("parsed", "requires_human_approval", "requires_human_approval"),
         ("unresolved", "allow", "policy_allowed"),
     ],
 )
 async def test_policy_inspection_distinguishes_lost_parser_facts_from_opa_verdicts(
-    tmp_path, parser_outcome, decision, status
+    tmp_path, monkeypatch, parser_outcome, decision, status
 ):
+    monkeypatch.setattr(settings, "sys", SimpleNamespace(platform="linux"))
     service = _authenticated_opa_service(tmp_path, fail_closed=False)
     service._settings.opa = OPAConfig(
         url="https://opa.example",
@@ -646,7 +651,8 @@ async def test_policy_inspection_distinguishes_lost_parser_facts_from_opa_verdic
         fail_closed=False,
     )
     service._shell_parser = AsyncMock()
-    service._shell_parser.analyze.return_value = ShellParserResult(parser_outcome, [])
+    facts = [{"executable": "printf", "name": "printf", "argv": ["hello"]}]
+    service._shell_parser.analyze.return_value = ShellParserResult(parser_outcome, facts)
     opa = RecordingOPAClient(OPAPolicyDecision(allow=decision == "allow", decision=decision))
     service._opa_client = opa
     result = await service.authorize(
@@ -667,12 +673,18 @@ async def test_policy_inspection_distinguishes_lost_parser_facts_from_opa_verdic
 
     service._shell_parser.analyze.assert_awaited_once()
     assert len(opa.calls) == 1
+    assert facts[0] in opa.calls[0]["intent"]["shell_analysis"]["commands"]
     assert result.status == status
     assert result.writ is None
     assert result.opa_evaluation.decision == decision
-    assert result.retryable is (status == "error")
+    assert result.retryable is (status == "error" and parser_outcome != "limit_exceeded")
     if status == "error":
-        assert result.error_code == "shell_parser_unavailable"
+        expected_code = (
+            "shell_parser_limit_exceeded"
+            if parser_outcome == "limit_exceeded"
+            else "shell_parser_unavailable"
+        )
+        assert result.error_code == expected_code
         assert "Bash parser fallback" in result.error
         ledger = service.council.ledger
         record = next(

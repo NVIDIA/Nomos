@@ -11,7 +11,7 @@ import json
 import re
 import sys
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from tree_sitter import Node, Parser
@@ -88,38 +88,49 @@ def _command(node: Node, raw: bytes) -> ShellCommand | None:
     return {"executable": executable, "name": basename, "argv": argv}
 
 
-def parse_literal_commands(parser: Parser, command: str) -> list[ShellCommand] | None:
-    """Return only proven command facts in supported statement positions."""
+class LiteralParse(NamedTuple):
+    """Literal command facts and whether a configured bound prevented further analysis."""
+
+    commands: list[ShellCommand]
+    limit_exceeded: bool = False
+
+
+def parse_literal_commands(parser: Parser, command: str) -> LiteralParse:
+    """Return proven facts, retaining any already collected when a limit is reached."""
     raw = command.encode()
-    if not raw or len(raw) > MAX_INPUT_BYTES or b"\x00" in raw:
-        return None
+    if len(raw) > MAX_INPUT_BYTES:
+        return LiteralParse([], limit_exceeded=True)
+    if not raw or b"\x00" in raw:
+        return LiteralParse([])
     root = parser.parse(raw).root_node
     if root.has_error:
-        return None
+        return LiteralParse([])
     commands: list[ShellCommand] = []
     pending = [root]
     remaining = MAX_NODES
     while pending:
         node = pending.pop()
         remaining -= 1
-        if remaining < 0 or node.is_missing:
-            return None
+        if remaining < 0:
+            return LiteralParse(commands, limit_exceeded=True)
+        if node.is_missing:
+            return LiteralParse([])
         if node.type in _STATEMENT_CONTAINERS:
             if len(pending) + node.named_child_count > remaining:
-                return None
+                return LiteralParse(commands, limit_exceeded=True)
             pending.extend(reversed(node.named_children))
         elif node.type == "command":
             if node.named_child_count > remaining:
-                return None
+                return LiteralParse(commands, limit_exceeded=True)
             remaining -= node.named_child_count
             command_fact = _command(node, raw)
             if command_fact is not None:
                 if len(commands) >= MAX_COMMANDS:
-                    return None
+                    return LiteralParse(commands, limit_exceeded=True)
                 commands.append(command_fact)
         # In particular, a function definition, a redirection, and a string
         # containing shell code do not establish accessible executable facts.
-    return commands
+    return LiteralParse(commands)
 
 
 def _restrict_process() -> None:
@@ -198,10 +209,19 @@ def main() -> None:
         if not isinstance(source, str):
             return
         start = time.perf_counter()
-        commands = parse_literal_commands(parser, source)
+        result = parse_literal_commands(parser, source)
         parse_ms = (time.perf_counter() - start) * 1000
-        response = json.dumps({"commands": commands, "parse_ms": parse_ms}).encode() + b"\n"
-        writer.write(response if len(response) <= MAX_MESSAGE_BYTES else b"null\n")
+        response = {
+            "commands": result.commands,
+            "limit_exceeded": result.limit_exceeded,
+            "parse_ms": parse_ms,
+        }
+        encoded = json.dumps(response).encode() + b"\n"
+        if len(encoded) > MAX_MESSAGE_BYTES:
+            response["commands"] = []
+            response["limit_exceeded"] = True
+            encoded = json.dumps(response).encode() + b"\n"
+        writer.write(encoded)
         writer.flush()
 
 
