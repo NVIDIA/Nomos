@@ -191,10 +191,21 @@ needed for rollback. A failed index write can leave a saved revision with no
 index entry. Remove unused revisions during maintenance after verifying that
 neither the current index nor a retained rollback configuration references them.
 
-If a management request times out, check the index before retrying. The
-server may have saved the index before the client timed out. Run catalog
-validation and repeat the authorization checks above to verify the intended
-screening mode, rules, thresholds, and question catalog on the running service.
+If a management request times out, the server may already have saved the
+index. Before retrying, check each Council Service instance that serves the
+affected Council.
+
+1. Open the index that the instance reads and follow the Council entry's
+   `config_file` to its profile.
+2. Compare each relevant `system_one.screening.rules.<question_id>.threshold`
+   with the intended value. Include any settings inherited from or overridden
+   by the index. Check the screening mode, rule actions, and question catalog
+   at the same time.
+3. Run catalog validation and repeat the authorization checks above against
+   that instance to confirm the expected behavior.
+
+Read the configured threshold directly. For example, a score of `0.95` can
+trigger the same rule outcome with a threshold of either `0.80` or `0.90`.
 
 ## One catalog, shared answers
 
