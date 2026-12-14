@@ -9,13 +9,12 @@ metadata:
     {{- include "nomos.labels" . | nindent 4 }}
     app.kubernetes.io/component: council-gateway
 data:
+  19-validate-mcp-token.sh: |
+    {{- .Files.Get "files/gateway/19-validate-mcp-token.sh" | nindent 4 }}
   default.conf.template: |
-    # The map key is "Bearer <token>"; a long token overflows nginx's default
-    # 64-byte map hash bucket (emerg: could not build map_hash), so size it up.
-    map_hash_bucket_size 256;
-    map $http_authorization $mcp_authorized {
-        default 0;
-        "Bearer ${MCP_PROXY_TOKEN}" 1;
+    map $http_authorization $mcp_bearer {
+        default "";
+        "~*^Bearer +(?<mcp_token>[A-Za-z0-9_-]+)$" $mcp_token;
     }
     server {
         listen {{ .Values.councilGateway.service.port }};
@@ -29,7 +28,8 @@ data:
         }
 
         location /mcp {
-            if ($mcp_authorized = 0) {
+            # NGINX map literals ignore case. Compare the extracted token byte for byte.
+            if ($mcp_bearer != "${MCP_PROXY_TOKEN}") {
                 return 401;
             }
             # Fresh upstream connection per request -> kube-proxy round-robins

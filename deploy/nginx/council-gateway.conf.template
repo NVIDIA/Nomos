@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Council MCP gateway for docker-compose (mirrors the Kind chart's gateway).
 # The nginx image renders the token and upstream/listener settings. The
-# envsubst filter leaves nginx variables intact.
-map_hash_bucket_size 256;
-map $http_authorization $mcp_authorized {
-    default 0;
-    "Bearer ${MCP_PROXY_TOKEN}" 1;
+# entrypoint validates the token before envsubst, which leaves nginx variables intact.
+map $http_authorization $mcp_bearer {
+    default "";
+    "~*^Bearer +(?<mcp_token>[A-Za-z0-9_-]+)$" $mcp_token;
 }
 server {
     listen 127.0.0.1:8081;
@@ -27,7 +26,8 @@ server {
     location = /healthz { return 200 "ok\n"; }
 
     location /mcp {
-        if ($mcp_authorized = 0) {
+        # NGINX map literals ignore case. Compare the extracted token byte for byte.
+        if ($mcp_bearer != "${MCP_PROXY_TOKEN}") {
             return 401;
         }
         proxy_pass ${MCP_UPSTREAM};

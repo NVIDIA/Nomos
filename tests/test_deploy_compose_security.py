@@ -108,13 +108,16 @@ def test_compose_requires_a_telemetry_reader_password(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("key", "password", "error"),
+    ("key", "password", "returncode", "error"),
     [
-        ("test:*", "fixture-reader", "requires a literal telemetry stream key"),
-        ("test:telemetry", "fixture-admin", "must differ from the Redis default-user password"),
+        ("test:*", "fixture-reader", 0, "Monitor telemetry disabled"),
+        ("test:{review}", "fixture-reader", 0, "Monitor telemetry disabled"),
+        ("test:telemetry", "fixture-admin", 1, "must differ from the Redis default-user password"),
     ],
 )
-def test_monitor_acl_refuses_unsafe_configuration(key: str, password: str, error: str) -> None:
+def test_monitor_acl_refuses_unsafe_configuration(
+    key: str, password: str, returncode: int, error: str
+) -> None:
     path = ROOT / "deploy" / "kubernetes" / "nomos" / "files" / "redis" / "monitor-reader.sh"
     result = subprocess.run(
         ["sh", "-c", '. "$1"; monitor_reader_rule stream', "sh", str(path)],
@@ -128,9 +131,31 @@ def test_monitor_acl_refuses_unsafe_configuration(key: str, password: str, error
         capture_output=True,
         text=True,
     )
-    assert result.returncode == 1
+    assert result.returncode == returncode
     assert result.stdout == ""
     assert error in result.stderr
+
+
+def test_helm_rejects_an_unsupported_bundled_monitor_stream_before_rollout() -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the chart")
+    result = subprocess.run(
+        [
+            helm,
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "--set-string",
+            r"monitor.statsStream=council:{telemetry}",
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "monitor.statsStream must use only" in result.stderr
 
 
 @pytest.mark.parametrize(("configured", "expected"), [("", "0"), ("8m", "8m")])

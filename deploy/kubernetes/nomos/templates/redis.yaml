@@ -3,6 +3,9 @@
 {{- if .Values.redis.enabled }}
 {{- $redisMode := include "nomos.redisMode" . }}
 {{- $monitorReader := and .Values.monitor.enabled (eq (include "nomos.monitorStatsSource" .) "redis") }}
+{{- if and $monitorReader (not (regexMatch "^[A-Za-z0-9:._/-]+$" (include "nomos.monitorStatsStream" .))) }}
+{{- fail "monitor.statsStream must use only A-Z, a-z, 0-9, :, ., _, / or - for the bundled Redis ACL" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

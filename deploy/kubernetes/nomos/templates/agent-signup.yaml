@@ -1,6 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 {{- if .Values.agentSignup.enabled }}
+{{- $endpoint := .Values.agentSignup.councilEndpoint }}
+{{- if not $endpoint }}
+{{- if .Values.mtls.enabled }}
+{{- /* The Gateway accepts plaintext even when it uses mTLS upstream. */}}
+{{- $endpoint = printf "https://%s-council:%v/mcp" (include "nomos.fullname" .) .Values.council.service.port }}
+{{- else if .Values.councilGateway.enabled }}
+{{- $endpoint = printf "http://%s-council-gateway:%v/mcp" (include "nomos.fullname" .) .Values.councilGateway.service.port }}
+{{- else }}
+{{- $endpoint = printf "http://%s-council:%v/mcp" (include "nomos.fullname" .) .Values.council.service.port }}
+{{- end }}
+{{- else if .Values.mtls.enabled }}
+{{- $url := urlParse $endpoint }}
+{{- if or (ne $url.scheme "https") (not $url.host) $url.userinfo }}
+{{- fail "agentSignup.councilEndpoint must be an absolute HTTPS URL without embedded credentials when mtls.enabled=true" }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -98,7 +114,7 @@ spec:
             - name: NOMOS_SIGNUP_ALLOWED_ROLES
               value: {{ .Values.agentSignup.allowedRoles | quote }}
             - name: NOMOS_SIGNUP_COUNCIL_ENDPOINT
-              value: {{ default (printf "%s://%s-%s:%v/mcp" (ternary "http" (ternary "https" "http" .Values.mtls.enabled) .Values.councilGateway.enabled) (include "nomos.fullname" .) (ternary "council-gateway" "council" .Values.councilGateway.enabled) (ternary .Values.councilGateway.service.port .Values.council.service.port .Values.councilGateway.enabled)) .Values.agentSignup.councilEndpoint | quote }}
+              value: {{ $endpoint | quote }}
             - name: NOMOS_SIGNUP_ADMIN_USER
               valueFrom:
                 {{- include "nomos.secretKeyRef" (dict "root" . "component" "signup" "key" .Values.secrets.keys.signupAdminUser) | nindent 16 }}

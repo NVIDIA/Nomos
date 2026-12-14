@@ -1414,6 +1414,7 @@ ensure_runtime_read_permissions() {
     "$ROOT_DIR/deploy/executor.yaml"
     "$ROOT_DIR/deploy/executor-dev.yaml"
     "$ROOT_DIR/deploy/executor-openshell.yaml"
+    "$ROOT_DIR/deploy/kubernetes/nomos/files/gateway/19-validate-mcp-token.sh"
     "$ROOT_DIR/deploy/nginx/council-gateway.conf.template"
     "$ROOT_DIR/deploy/nginx/council-gateway-listener-mtls.conf"
     "$ROOT_DIR/deploy/nginx/council-gateway-upstream-mtls.conf"

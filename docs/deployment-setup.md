@@ -90,6 +90,11 @@ uv run ./scripts/run_test_suite.py \
 
 Then run the low-risk live MCP tests. The default gateway mode takes
 `MONITOR_MCP_PROXY_TOKEN` in the HTTP `Authorization: Bearer` header.
+The Compose and Helm gateways match the token exactly and require a nonempty
+value made of ASCII letters, digits, hyphens, or underscores. Generate a token
+with `openssl rand -hex 32`. If an existing token uses another character,
+rotate it in the deployment secret and update every MCP client before using
+the new gateway.
 For review tools such as `council_authorize`, also send the account credential
 `NOMOS_AUTH_TOKEN` as `auth_token` in the tool arguments. Use the tool-specific
 arguments in the [MCP API reference](reference/mcp-api.md). See
@@ -524,8 +529,9 @@ Important volumes:
 The Council Gateway is the NGINX entry point for MCP. The Council Service runs
 the MCP tools and evaluates requests. Monitor serves the dashboard and ledger
 views. Docker Compose publishes the Council Gateway on port 9900 and Monitor
-on port 9901 by default. In Helm deployments that enable the Council Gateway,
-route external MCP traffic to its Service.
+on port 9901 by default. Helm enables the Gateway as a ClusterIP Service. To
+offer a Gateway-backed URL outside the cluster, configure external HTTPS
+routing and provision a unique `MONITOR_MCP_PROXY_TOKEN` for its clients.
 
 ```mermaid
 flowchart LR
@@ -574,17 +580,53 @@ the accompanying Sentinel account can discover the primary with
   uses those credentials by default and supports independent
   `MONITOR_REDIS_SENTINEL_USERNAME` and `MONITOR_REDIS_SENTINEL_PASSWORD`.
 
+For bundled Redis, use only ASCII letters, digits, colons, periods, underscores,
+slashes, and hyphens in the telemetry stream key. Helm rejects an unsupported
+`monitor.statsStream` before applying the chart. In Compose, an unsupported
+`MONITOR_STATS_STREAM` leaves Redis running and logs that Monitor telemetry is
+disabled. Set the same supported key on the Council writer and the Monitor reader
+before enabling that feed.
+
+Monitor’s dashboard stays available when it cannot read Redis. A zero count can
+mean that the feed is unavailable. Check the Monitor logs for a Redis stats
+read error before treating a zero count as an idle Council. The `inline` stats
+source accepts HTTP timing records. Use the Redis source for completed-review
+counts now that MCP requests go through the Gateway.
+
 When rotating the bundled reader password, recreate the Redis and Sentinel
 workloads that provision the ACL and roll Monitor with the updated secret.
 
 ### Council Gateway transport
 
 In Compose mTLS mode, the Council Gateway authenticates client certificates and
-uses its own certificate to connect to the Council Service's mTLS sidecar. For
-Helm, gRPC uses the Council Gateway when enabled with plaintext transport. A
-Helm gRPC bridge with mTLS connects to the Council Service's mTLS endpoint to
-preserve peer verification. Set the signup endpoint explicitly when clients
-use an external ingress hostname.
+uses its own certificate to connect to the Council Service's mTLS sidecar.
+
+| Helm deployment | gRPC upstream and generated signup URL | Transport admission |
+|---|---|---|
+| Gateway enabled, mTLS off (default and Kind) | Gateway Service over HTTP | Gateway bearer |
+| mTLS enabled | Council Service over HTTPS | Client certificate on the Council mTLS listener |
+| Gateway and mTLS off, dev opt-in | Council Service over HTTP | No Gateway bearer or client certificate |
+
+Protected Council tools still authorize the agent account on all three paths.
+The Gateway bearer is checked only on requests sent through the Gateway. If
+NetworkPolicy is enabled, explicitly allow any additional client workload or
+ingress to reach the endpoint you advertise to agents.
+
+For an mTLS deployment, Agent Signup advertises the direct Council HTTPS URL
+by default, even if the Gateway is also running. Set `agentSignup.councilEndpoint`
+to a client-reachable HTTPS URL if enrolled clients use an external hostname.
+An HTTPS route in front of the Helm Gateway terminates TLS before its HTTP
+listener. Strict Helm profiles use the direct Council mTLS listener.
+
+Helm refuses to render gRPC or Agent Signup with both Gateway and mTLS off
+unless you explicitly opt in for isolated development:
+
+```yaml
+deploymentProfile: dev
+councilGateway:
+  enabled: false
+  allowDirectPlaintextClients: true
+```
 
 Monitor uses the Council telemetry stream for completed-review counts, outcomes,
 and latency. Each review record can also include the authenticated account ID,
@@ -857,14 +899,15 @@ Council OPA values:
 
 | Helm value | Default | Effect |
 |---|---:|---|
-| `councilGateway.enabled` | `false` | Render the Council Gateway. The shipped Kind values enable it. |
+| `councilGateway.enabled` | `true` | Render the Council Gateway. Set to `false` for strict mTLS profiles. |
+| `councilGateway.allowDirectPlaintextClients` | `false` | Opt in to direct plaintext gRPC upstream and signup URLs when the Gateway and mTLS are off in an isolated `dev` deployment. |
 | `monitor.enabled` | `true` | Render monitor. |
 | `monitor.service.port` | `9901` | Monitor service port. |
 | `councilGrpc.enabled` | `true` | Render gRPC proxy. |
 | `councilGrpc.service.port` | `9904` | gRPC service port. |
 | `agentSignup.enabled` | `true` | Render signup UI/API. |
 | `agentSignup.service.port` | `9905` | Signup service port. |
-| `agentSignup.councilEndpoint` | generated in-cluster MCP URL | Uses the gateway Service when enabled and the Council Service otherwise. Set this explicitly to advertise a URL reachable by external clients. |
+| `agentSignup.councilEndpoint` | generated in-cluster MCP URL | Advertises the Council HTTPS listener when mTLS is enabled. Otherwise, uses the Gateway when enabled and the Council Service for explicitly allowed plaintext development. Set an explicit client-reachable URL for external clients. mTLS requires HTTPS. |
 | `agentSignup.allowedCouncils` | `council-prod` | Signup allowed councils. |
 | `agentSignup.defaultRole` | `developer` | Signup default role. |
 | `agentSignup.allowedRoles` | `readonly,developer` | Signup allowed roles. |

@@ -2556,10 +2556,10 @@ When connecting through the Council Gateway, load the operator-provisioned
 header during MCP initialization. Your `NOMOS_AUTH_TOKEN` identifies your account
 to the Council Service in the tool arguments.
 
-For a Council Gateway that requires mutual TLS, use its HTTPS URL. Set
-`COUNCIL_MCP_TLS_CA_FILE` to the CA bundle for the gateway and set
+For an MCP endpoint that requires mutual TLS, use its HTTPS URL. Set
+`COUNCIL_MCP_TLS_CA_FILE` to the CA bundle for that endpoint and set
 `COUNCIL_MCP_TLS_CERT_FILE` and `COUNCIL_MCP_TLS_KEY_FILE` to the client certificate
-and private key your operator provided. The example verifies the gateway's
+and private key your operator provided. The example verifies the server's
 certificate and hostname and uses the files from your local environment.
 
 1. `initialize` the session.

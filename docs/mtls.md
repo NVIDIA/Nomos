@@ -302,6 +302,15 @@ incoming listener is plaintext, even when its upstream connection uses mTLS.
 HTTPS termination at an external ingress does not encrypt that internal hop.
 Use the Council mTLS listener directly with a verified client certificate.
 
+With mTLS enabled, Agent Signup advertises the direct Council Service HTTPS
+URL, including in a `dev` deployment that also enables the Gateway. The URL
+is for the enrolled agent's client. If that client runs outside the cluster,
+set `agentSignup.councilEndpoint` to the client-reachable HTTPS MCP URL and
+configure routing and network access for it. The direct listener requires a
+client certificate. A separately configured HTTPS ingress in front of the Helm
+Gateway is available only in a non-strict profile and still uses the Gateway
+bearer for admission.
+
 The chart rejects `mtls.enabled` when either chart-managed development
 PostgreSQL or development Vault is enabled, because those local-only services
 use plaintext listeners. Use external TLS-enabled instances in an mTLS

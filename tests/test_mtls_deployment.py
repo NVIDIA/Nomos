@@ -342,6 +342,8 @@ def test_helm_monitor_can_reach_sentinel_without_the_gateway() -> None:
             "networkPolicy.enabled=true",
             "--set",
             "councilGateway.enabled=false",
+            "--set",
+            "councilGateway.allowDirectPlaintextClients=true",
         ],
         cwd=ROOT,
         check=True,
@@ -549,6 +551,160 @@ def test_helm_mtls_values_render_sidecar_and_projected_identities() -> None:
     assert "fastcgi_temp_path /tmp/fastcgi_temp;" in nginx_config
     assert "uwsgi_temp_path /tmp/uwsgi_temp;" in nginx_config
     assert "scgi_temp_path /tmp/scgi_temp;" in nginx_config
+
+
+@pytest.mark.parametrize(
+    ("mtls", "settings", "endpoint", "grpc_endpoint", "gateway_bearer"),
+    [
+        (
+            False,
+            [],
+            "http://nomos-council-gateway:8080/mcp",
+            "http://nomos-council-gateway:8080/mcp",
+            True,
+        ),
+        (True, [], "https://nomos-council:9901/mcp", "https://nomos-council:9901/mcp", False),
+        (
+            True,
+            ["councilGateway.enabled=true"],
+            "https://nomos-council:9901/mcp",
+            "https://nomos-council:9901/mcp",
+            False,
+        ),
+        (
+            True,
+            [
+                "councilGateway.enabled=true",
+                "agentSignup.councilEndpoint=https://council.example.com/mcp",
+            ],
+            "https://council.example.com/mcp",
+            "https://nomos-council:9901/mcp",
+            False,
+        ),
+        (
+            False,
+            ["councilGateway.enabled=false", "councilGateway.allowDirectPlaintextClients=true"],
+            "http://nomos-council:9901/mcp",
+            "http://nomos-council:9901/mcp",
+            False,
+        ),
+    ],
+)
+def test_helm_routes_signup_and_grpc_through_the_configured_transport(
+    mtls: bool,
+    settings: list[str],
+    endpoint: str,
+    grpc_endpoint: str,
+    gateway_bearer: bool,
+) -> None:
+    args = [_tool("helm"), "template", "nomos", "deploy/kubernetes/nomos"]
+    if mtls:
+        args.extend(("-f", "deploy/kubernetes/mtls-values.example.yaml"))
+    for setting in settings:
+        args.extend(("--set", setting))
+    result = subprocess.run(args, cwd=ROOT, check=True, capture_output=True, text=True)
+    env_by_deployment = {
+        item["metadata"]["name"]: {
+            item_env["name"]: item_env
+            for item_env in item["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        for item in yaml.safe_load_all(result.stdout)
+        if item
+        and item.get("kind") == "Deployment"
+        and item["metadata"]["name"] in {"nomos-agent-signup", "nomos-council-grpc"}
+    }
+    signup_env = env_by_deployment["nomos-agent-signup"]
+    grpc_env = env_by_deployment["nomos-council-grpc"]
+    assert signup_env["NOMOS_SIGNUP_COUNCIL_ENDPOINT"]["value"] == endpoint
+    assert grpc_env["COUNCIL_MCP_URL"]["value"] == grpc_endpoint
+    assert ("COUNCIL_MCP_PROXY_TOKEN" in grpc_env) is gateway_bearer
+    assert ("COUNCIL_MCP_TLS_CA_FILE" in grpc_env) is mtls
+
+
+@pytest.mark.parametrize("endpoint", ["http://council.example.com/mcp", "https:///mcp"])
+def test_helm_mtls_rejects_an_insecure_signup_endpoint(endpoint: str) -> None:
+    result = subprocess.run(
+        [
+            _tool("helm"),
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "-f",
+            "deploy/kubernetes/mtls-values.example.yaml",
+            "--set",
+            "councilGateway.enabled=true",
+            "--set",
+            f"agentSignup.councilEndpoint={endpoint}",
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "agentSignup.councilEndpoint must be an absolute HTTPS URL" in result.stderr
+
+
+@pytest.mark.parametrize("disabled_client", ["agentSignup", "councilGrpc"])
+def test_helm_direct_plaintext_requires_dev_opt_in_for_each_client(disabled_client: str) -> None:
+    result = subprocess.run(
+        [
+            _tool("helm"),
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "--set",
+            "councilGateway.enabled=false",
+            "--set",
+            f"{disabled_client}.enabled=false",
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "councilGateway.allowDirectPlaintextClients=true" in result.stderr
+
+
+def test_helm_gateway_shares_grpc_bearer_and_has_no_external_route_by_default() -> None:
+    result = subprocess.run(
+        [
+            _tool("helm"),
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "--set",
+            "monitor.enabled=false",
+            "--set",
+            "secrets.componentSecrets.enabled=true",
+            "--set",
+            "secrets.componentSecrets.monitor=monitor-credentials",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    resources = {
+        (item["kind"], item["metadata"]["name"]): item
+        for item in yaml.safe_load_all(result.stdout)
+        if item
+    }
+    assert resources["Service", "nomos-council-gateway"]["spec"]["type"] == "ClusterIP"
+    assert not any(kind in {"Ingress", "Route"} for kind, _ in resources)
+    gateway = resources["Deployment", "nomos-council-gateway"]["spec"]["template"]["spec"]
+    grpc = resources["Deployment", "nomos-council-grpc"]["spec"]["template"]["spec"]
+    for pod, token_name in (
+        (gateway, "MCP_PROXY_TOKEN"),
+        (grpc, "COUNCIL_MCP_PROXY_TOKEN"),
+    ):
+        token_ref = next(env for env in pod["containers"][0]["env"] if env["name"] == token_name)
+        assert token_ref["valueFrom"]["secretKeyRef"] == {
+            "name": "monitor-credentials",
+            "key": "MONITOR_MCP_PROXY_TOKEN",
+        }
+    assert gateway["containers"][0]["readinessProbe"]["httpGet"]["path"] == "/healthz"
 
 
 @pytest.mark.parametrize("profile", ["alpha", "production", "prod", "Production"])
@@ -938,6 +1094,10 @@ def test_executor_network_policy_allows_council_egress(mtls: bool) -> None:
             "demo.enabled=false",
             "--set",
             "councilGateway.enabled=false",
+            "--set",
+            "councilGrpc.enabled=false",
+            "--set",
+            "agentSignup.enabled=false",
         ]
     )
     result = subprocess.run(args, cwd=ROOT, check=True, capture_output=True, text=True)

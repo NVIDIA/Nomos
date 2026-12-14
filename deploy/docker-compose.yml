@@ -236,6 +236,7 @@ services:
       NGINX_ENVSUBST_FILTER: "MCP_PROXY_TOKEN|MCP_UPSTREAM|MCP_LISTEN_OPTIONS|MCP_CLIENT_MAX_BODY_SIZE"
     volumes:
       - ./nginx/council-gateway.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./kubernetes/nomos/files/gateway/19-validate-mcp-token.sh:/docker-entrypoint.d/19-validate-mcp-token.sh:ro
     networks:
       - nomos-net
     healthcheck:
