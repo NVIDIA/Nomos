@@ -1172,7 +1172,10 @@ class CouncilService:
         try:
             vector = await self._system_one_client.evaluate(intent)
         except Exception as exc:
-            logger.warning("system one attestation skipped for %s: %s", intent.intent_id, exc)
+            # Provider errors can echo submitted intent data. Log only the error type.
+            logger.warning(
+                "system one attestation skipped for %s (%s)", intent.intent_id, type(exc).__name__
+            )
             return intent, None
         return self._intent_with_attestation(intent, vector), vector
 

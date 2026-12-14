@@ -83,6 +83,10 @@ class SystemOneEvaluationError(RuntimeError):
     """Raised when system one cannot return a usable attestation."""
 
 
+class SystemOneStateTooLargeError(SystemOneEvaluationError):
+    """Raised before dispatch when the serialized state exceeds the configured limit."""
+
+
 class _ObservedPayload(dict[str, Any]):
     """Legacy-decoded response with parser-owned screening provenance.
 
@@ -313,7 +317,7 @@ def build_state(intent: Intent, *, max_chars: int, include_evidence: bool = Fals
         )
     serialized = json.dumps(scrubbed, ensure_ascii=False, sort_keys=True)
     if len(serialized) > max_chars:
-        raise SystemOneEvaluationError(
+        raise SystemOneStateTooLargeError(
             f"system one state is {len(serialized)} chars, over the {max_chars} cap"
         )
     return serialized

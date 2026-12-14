@@ -275,6 +275,9 @@ also records duplicate JSON members or answers attributed to the wrong batch as
 screening errors while preserving the legacy-decoded vector. A catalog or
 configuration error stops startup.
 
+Council warnings for failed screening omit provider error bodies. During ordinary
+authorization, the warning records the intent ID and the exception type.
+
 The audit record includes the screening mode, selected questions, thresholds,
 effective actions, scores when available, and screening outcome alongside the
 model/catalog versions. Keep shadow evidence when moving to enforcement so the

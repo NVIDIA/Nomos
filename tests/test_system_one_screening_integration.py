@@ -483,6 +483,41 @@ async def test_replay_without_deny_rules_does_not_call_model(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected"), [("shadow", "requires_human_approval"), ("enforce", "error")]
+)
+async def test_provider_error_body_stays_out_of_ordinary_screening_logs(
+    tmp_path, monkeypatch, caplog, mode, expected
+):
+    service, _ = _service(
+        tmp_path,
+        mode=mode,
+        opa=OPAPolicyDecision(allow=False, decision="requires_human_approval"),
+    )
+    client = _client(mode=mode)
+    marker = "Synthetic private screening input"
+    request = _request().model_copy(update={"description": marker})
+
+    def echo_input(provider_request):
+        state = json.loads(provider_request.content)["state"]
+        assert json.loads(state)["description"] == marker
+        return httpx.Response(503, text=state)
+
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(echo_input))
+    service._system_one_client = client
+    _no_council(monkeypatch, service)
+    try:
+        result = await service.authorize(request)
+        assert result.status == expected
+        assert result.writ is None
+        assert marker not in caplog.text
+        assert f"system one attestation skipped for {result.decision_id}" in caplog.text
+        assert "SystemOneEvaluationError" in caplog.text
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("mode", "expected"), [("shadow", "policy_allowed"), ("enforce", "error")])
 async def test_replay_screening_uses_system_one_availability(tmp_path, monkeypatch, mode, expected):
     service, _ = _service(tmp_path, mode=mode)

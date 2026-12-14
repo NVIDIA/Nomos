@@ -1017,7 +1017,7 @@ class TestServiceFastPath:
         result = await service.authorize(_request())
 
         assert posted == []
-        assert "over the 256 cap" in caplog.text
+        assert "SystemOneStateTooLargeError" in caplog.text
         assert result.status == "approved", result.error
         assert len(reviewed) == 1
         assert reviewed[0]._attestation is None
