@@ -146,8 +146,25 @@ that requires human approval on the newer release could receive an authorization
 from the older release if OPA permits further review and Council approves it.
 
 When rolling back, use a release that still enforces the required screening
-rules. Before restoring traffic, verify that a representative request for each
-required rule returns the expected `denied` or `requires_human_approval` status.
+rules. Before restoring traffic, send a representative authorization request
+for each required rule. Verify the expected `denied` or `requires_human_approval`
+status, `policy.source` set to `decision_model`, and the tested question ID in
+`policy.question_ids`. OPA can return the same status, so checking attribution
+confirms that the decision-model rule matched.
+
+For example, an installation rule that requires human approval should return
+these fields:
+
+```json
+{
+  "status": "requires_human_approval",
+  "policy": {
+    "source": "decision_model",
+    "question_ids": ["package_installation"]
+  }
+}
+```
+
 If the only available release predates screening, keep affected traffic off it
 until an equivalent control is in place.
 
