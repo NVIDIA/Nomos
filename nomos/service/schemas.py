@@ -234,6 +234,7 @@ class PendingApprovalsInput(BaseModel):
 class LedgerPageInput(BaseModel):
     """Input schema for council_ledger_page."""
 
+    auth_token: str = Field(default="", repr=False, description="Credential with ledger:read")
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council whose ledger to read")
     cursor: int | None = Field(
@@ -262,6 +263,7 @@ class LedgerPageOutput(BaseModel):
 class LedgerEntryInput(BaseModel):
     """Input schema for council_ledger_get."""
 
+    auth_token: str = Field(default="", repr=False, description="Credential with ledger:read")
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council whose ledger to read")
     sequence: int = Field(..., ge=0, description="Entry sequence number")
@@ -562,7 +564,9 @@ class WritStatusOutput(BaseModel):
     status: str = Field(default="unknown", description="'valid', 'expired', 'used', 'not_found'")
     expires_at: float = 0.0
     issued_at: float = 0.0
-    command: str = ""
+    command: str = Field(
+        default="", description="Authorized shell command, visible to the authenticated recipient"
+    )
     error: str = ""
 
 

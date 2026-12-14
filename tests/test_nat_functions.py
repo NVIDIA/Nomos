@@ -971,6 +971,40 @@ class TestCouncilServiceAuth:
         assert "Authentication failed" in result.error
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("caller_id", "recipient_id", "expected_command"),
+        [
+            pytest.param(None, "agent-1", "", id="anonymous"),
+            pytest.param("agent-1", "agent-1", "echo hello", id="recipient"),
+            pytest.param("agent-1", None, "", id="legacy-writ-without-recipient"),
+        ],
+    )
+    async def test_check_writ_status_reveals_command_only_to_recipient(
+        self, caller_id, recipient_id, expected_command
+    ):
+        service = CouncilService(_make_settings_no_backends())
+        writ_data = {"expires_at": 9999999999.0, "issued_at": 1.0, "command": "echo hello"}
+        if recipient_id is not None:
+            writ_data["target_agent_id"] = recipient_id
+        if caller_id is not None:
+            service._authenticator = StubAuthenticator(
+                AgentIdentity(
+                    agent_id=caller_id, display_name="Agent 1", permissions={"shell:read"}
+                )
+            )
+        service._redis_store = StubRedisStore(writ_data)
+
+        result = await service.check_writ_status(
+            WritStatusInput(writ_id="writ-1", auth_token="token" if caller_id else "")
+        )
+
+        assert result.writ_id == "writ-1"
+        assert result.status == "valid"
+        assert result.issued_at == 1.0
+        assert result.expires_at == 9999999999.0
+        assert result.command == expected_command
+
+    @pytest.mark.asyncio
     async def test_check_writ_status_rejects_non_owner(self):
         service = CouncilService(_make_settings_no_backends())
         service._authenticator = StubAuthenticator(
@@ -997,6 +1031,7 @@ class TestCouncilServiceAuth:
 
         assert result.status == "error"
         assert "Not authorized" in result.error
+        assert result.command == ""
 
 
 class TestCouncilServiceWithAgents:

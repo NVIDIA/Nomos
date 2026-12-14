@@ -2585,12 +2585,25 @@ class CouncilService:
             ]
         return None
 
+    async def ledger_read_error(self, auth_token: str) -> str | None:
+        """Authorize an authenticated reader for this Council before accessing the ledger."""
+        try:
+            identity = await self._authenticate(auth_token)
+        except DEPENDENCY_TRANSPORT_ERRORS:
+            return "Ledger authentication service unavailable"
+        if identity is None:
+            return "Ledger authentication required"
+        if (
+            PermissionScope.LEDGER_READ.value not in identity.permissions
+            or not AgentAuthenticator.can_petition_council(identity, self.council_id)
+        ):
+            return "Ledger read permission required for this Council"
+        return None
+
     def get_ledger_page(self, input_data: LedgerPageInput) -> LedgerPageOutput:
         """Return a page of ledger entries, newest first.
 
-        This is the monitor's credential-free read path: the monitor calls
-        this tool over HTTP instead of mounting ledger files or holding
-        database credentials.
+        The transport authorizes ledger reads before calling this method.
         """
         ledger = self._council.ledger
         chain_id = ledger.chain_id
@@ -5157,15 +5170,15 @@ class CouncilService:
 
         expires_at = writ_data.get("expires_at", 0)
         issued_at = writ_data.get("issued_at", 0)
-        command = writ_data.get("command", "")
         nonce = writ_data.get("nonce", "")
         target_agent_id = writ_data.get("target_agent_id", "")
-
-        if (
+        is_recipient = (
             agent_identity is not None
-            and target_agent_id
-            and agent_identity.agent_id != target_agent_id
-        ):
+            and bool(target_agent_id)
+            and agent_identity.agent_id == target_agent_id
+        )
+
+        if agent_identity is not None and target_agent_id and not is_recipient:
             return WritStatusOutput(
                 writ_id=input_data.writ_id,
                 status="error",
@@ -5192,5 +5205,5 @@ class CouncilService:
             status=status,
             expires_at=float(expires_at) if expires_at else 0.0,
             issued_at=float(issued_at) if issued_at else 0.0,
-            command=command,
+            command=writ_data.get("command", "") if is_recipient else "",
         )
