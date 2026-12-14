@@ -150,7 +150,7 @@ secrets:
     monitorRedisPassword: kind-monitor-redis-change-me  # pragma: allowlist secret
     monitorMcpProxyToken: kind-monitor-mcp-proxy-change-me  # pragma: allowlist secret
     monitorDashboardUser: admin
-    monitorDashboardPassword: admin  # pragma: allowlist secret
+    monitorDashboardPassword: ""
     signupAdminUser: admin
     signupAdminPassword: admin  # pragma: allowlist secret
     signupCouncilAdminUser: council-admin

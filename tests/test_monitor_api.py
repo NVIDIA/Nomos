@@ -100,6 +100,11 @@ async def test_monitor_selects_configured_telemetry_at_startup(
         monkeypatch.setattr(redis_client, "create_redis_client", lambda config: redis)
 
     app = build_app(upstream_url="http://upstream/mcp")
+    if source == "redis":
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://monitor"
+        ) as browser:
+            assert (await browser.get("/api/recent")).status_code == 401
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
         base_url="http://monitor",
@@ -177,6 +182,21 @@ def test_monitor_dev_profile_allows_blank_dashboard_password(upstream_app, monke
     )
 
     assert app.state.dashboard_password == ""
+
+
+@pytest.mark.parametrize("password", [None, " ", "admin"])
+def test_monitor_redis_requires_a_nondefault_dashboard_password(monkeypatch, password):
+    from monitor.server.main import build_app
+
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+    monkeypatch.setenv("MONITOR_STATS_SOURCE", " Redis ")
+    if password is None:
+        monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
+    else:
+        monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", password)
+
+    with pytest.raises(ValueError, match=r"MONITOR_DASHBOARD_PASSWORD.*Redis telemetry"):
+        build_app()
 
 
 def test_monitor_alpha_profile_rejects_blank_dashboard_password(upstream_app, monkeypatch):

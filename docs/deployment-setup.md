@@ -594,9 +594,11 @@ before enabling that feed.
 The dashboard shows completed reviews from the configured stream, including
 reviews submitted directly to the Council Service. Dashboard credentials grant
 access to the whole stream displayed there. Give them only to people who may
-view those reviews. The Compose bootstrap scripts generate
-`MONITOR_DASHBOARD_PASSWORD`. For direct `docker compose` commands, put a
-generated value in your private environment file before starting the stack.
+view those reviews. With Redis telemetry selected, Monitor refuses to start
+if `MONITOR_DASHBOARD_PASSWORD` is missing, blank, or a known development default.
+The Compose and Kind bootstrap scripts generate a password when none is set.
+For direct `docker compose` commands, put a generated value in your private
+environment file before starting the stack.
 
 If Monitor cannot initialize its selected Redis reader or read its stream, the
 dashboard shows **telemetry unavailable**.
@@ -830,6 +832,12 @@ The chart can use three secret modes:
 `secrets.keys` maps logical fields to Kubernetes Secret key names. Pods refer to
 those keys through `secretKeyRef`, so the pod specs do not care whether the
 source is Helm stringData, a pre-created Secret, or Vault/ESO.
+
+Redis telemetry is the Helm default. Before upgrading a deployment that used
+the shipped dashboard password, replace it in `secrets.stringData.monitorDashboardPassword`
+in your private Helm values file, or update `MONITOR_DASHBOARD_PASSWORD` in the
+Secret's source. Restart Monitor after the Secret changes so the pod reads the
+new value.
 
 Important secret keys:
 

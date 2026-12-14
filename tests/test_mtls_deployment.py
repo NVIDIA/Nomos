@@ -442,6 +442,8 @@ def test_helm_defines_a_scoped_monitor_identity_and_mcp_body_limit() -> None:
     monitor_env, redis_env, sentinel_env = (
         {entry["name"]: entry for entry in service["env"]} for service in (monitor, redis, sentinel)
     )
+    dashboard_secret = monitor_env["MONITOR_DASHBOARD_PASSWORD"]["valueFrom"]["secretKeyRef"]
+    assert rendered["Secret", dashboard_secret["name"]]["stringData"][dashboard_secret["key"]] == ""
     assert "REDIS_PASSWORD" not in monitor_env
     assert monitor_env["MONITOR_REDIS_USERNAME"]["value"] == "nomos-monitor"
     assert (

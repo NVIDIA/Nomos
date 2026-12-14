@@ -31,6 +31,7 @@ from monitor.server.redis_stats import RedisStatsReader, RedisStatsUnavailableEr
 from nomos_runtime import (
     ClientTLSConfig,
     SecretCheck,
+    is_known_insecure_secret,
     require_secure_url,
     require_strict_client,
     strict_transport_profile,
@@ -61,15 +62,8 @@ def _derive_health_url(upstream_mcp_url: str) -> str:
     return base.rstrip("/") + DEFAULT_HEALTH_PATH
 
 
-def _build_stats_reader(window_seconds: float, history_limit: int) -> RedisStatsReader | None:
-    """Build the Redis stats reader when MONITOR_STATS_SOURCE=redis.
-
-    Inline mode uses the in-memory registry. A Redis setup failure makes the
-    selected telemetry source unavailable.
-    """
-    source = os.environ.get("MONITOR_STATS_SOURCE", "inline").strip().lower()
-    if source != "redis":
-        return None
+def _build_stats_reader(window_seconds: float, history_limit: int) -> RedisStatsReader:
+    """Build the reader for the configured Redis telemetry stream."""
     try:
         from nomos_runtime.redis_client import RedisConnectionConfig, create_redis_client
     except ImportError as exc:
@@ -236,6 +230,14 @@ def build_app(
         internal_token=internal_token,
         dashboard_password=dashboard_password,
     )
+    stats_source = os.environ.get("MONITOR_STATS_SOURCE", "inline").strip().lower()
+    if stats_source == "redis" and (
+        not dashboard_password.strip() or is_known_insecure_secret(dashboard_password)
+    ):
+        raise ValueError(
+            "Set MONITOR_DASHBOARD_PASSWORD to a deployment-specific password "
+            "to enable Redis telemetry."
+        )
     upstream_tls = ClientTLSConfig.from_env("MONITOR_UPSTREAM")
     strict_transport = strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE"))
     require_secure_url(
@@ -289,13 +291,14 @@ def build_app(
         client_kwargs["transport"] = upstream_transport
     client_kwargs.update(upstream_tls.httpx_kwargs())
     app.state.metrics = registry
+    app.state.stats_reader = None
     stats_setup_failed = False
-    try:
-        app.state.stats_reader = _build_stats_reader(window_seconds, history_limit)
-    except RedisStatsUnavailableError as exc:
-        logger.warning("Monitor Redis telemetry is unavailable (%s)", exc)
-        app.state.stats_reader = None
-        stats_setup_failed = True
+    if stats_source == "redis":
+        try:
+            app.state.stats_reader = _build_stats_reader(window_seconds, history_limit)
+        except RedisStatsUnavailableError as exc:
+            logger.warning("Monitor Redis telemetry is unavailable (%s)", exc)
+            stats_setup_failed = True
     app.state.upstream = httpx.AsyncClient(**client_kwargs)
     app.state.upstream_url = upstream_url
     app.state.upstream_health_url = upstream_health_url
