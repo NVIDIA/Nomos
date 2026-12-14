@@ -764,6 +764,61 @@ detect every prohibited effect inside an arbitrary program; runtime isolation
 and host environment integrity, including inherited shell functions, remain
 separate controls.
 
+### Optional Bash parser for incomplete analysis
+
+For `local-bash`, `opa.shell_parser_fallback: true` lets the Council Service
+ask a separate Bash parser for command facts when the existing analyzer
+returns `fully_parsed: false`. The option is off by default. The Council image
+includes the Python bindings for Tree-sitter, its Bash grammar, and the Linux
+`libseccomp2` runtime. For a direct Linux installation, install `nomos[shell-parser]`
+and provide `libseccomp.so.2` through your system package manager.
+
+```yaml
+opa:
+  enabled: true
+  url: https://opa.example.com
+  policy_id: local-bash
+  forward_tool_arguments: true
+  shell_command_arguments:
+    shell.run: command
+  shell_parser_fallback: true
+```
+
+For example, a conditional file check followed by a literal `rm` can stop
+the original analyzer at the conditional. The helper can identify the later
+`rm` and add it to `intent.shell_analysis.commands`. OPA can then request
+human approval under the existing deletion rule. The service preserves the
+original `fully_parsed: false` and keeps both approval fast paths unavailable
+for that request. No Rego change or new OPA input fields are needed.
+
+The helper inspects the submitted text. It can recognize literal commands in
+supported conditionals, subshells, and command lists. It skips unresolved
+command names or arguments, function definitions, and inline script bodies.
+An invocation naming a script does not reveal the contents of that file.
+Syntax recovery, resource limits, a crash, or an unavailable helper can leave
+analysis incomplete. OPA still evaluates any command facts the original
+analyzer established, and eligible requests continue through normal review.
+
+Each enabled Council Service instance keeps one helper running. Council sends
+the command over local pipes with a 25 ms request deadline and skips the helper
+when it is busy. Linux seccomp restricts the helper's system calls after it
+loads the parser. The helper starts with an empty environment and no inherited
+application file descriptors. It reads command text from its input pipe without
+running Bash or opening script files.
+
+Council timing records and Monitor's existing stage metrics report these
+durations in milliseconds:
+
+| Stage | What it measures |
+| --- | --- |
+| `shell_analysis` | Time in the original analyzer. |
+| `shell_parser_parse` | Time spent parsing the command and walking its syntax tree inside the helper. |
+| `shell_parser_fallback` | Total time spent on the fallback, including the round trip to the helper. |
+
+The `opa` stage includes analysis and the subsequent policy evaluation.
+Search Council logs for `council_shell_parser` to correlate the fallback timing
+with its outcome by intent ID. These entries omit the command text and arguments.
+
 ### Shell analysis and approval fast paths
 
 An OPA allow means the policy allowed the input it received. A retained command

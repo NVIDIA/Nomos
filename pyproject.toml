@@ -76,11 +76,15 @@ grpc = [
 postgres = [
     "psycopg[binary,pool]>=3.2",
 ]
+shell-parser = [
+    "tree-sitter==0.27.0",
+    "tree-sitter-bash==0.25.1",
+]
 all-backends = [
     "nomos[openai,anthropic]",
 ]
 dev = [
-    "nomos[grpc,postgres]",
+    "nomos[grpc,postgres,shell-parser]",
     "fastapi>=0.110",
     "mcp>=1.28.1,<2",
     "starlette>=1.3.1",

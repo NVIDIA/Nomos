@@ -842,6 +842,13 @@ class OPAConfig(BaseModel):
             "is enabled. Empty adds no shell analysis; command keys are never inferred."
         ),
     )
+    shell_parser_fallback: bool = Field(
+        default=False,
+        description=(
+            "Use an isolated Linux Bash parser for incomplete analysis under local-bash. "
+            "Additional command facts can only supplement the existing policy input."
+        ),
+    )
 
     workspace_arguments: dict[str, str] = Field(
         default_factory=dict,
@@ -897,6 +904,10 @@ class OPAConfig(BaseModel):
             raise ValueError("OPA argument bindings require forward_tool_arguments: true")
         if self.forward_tool_arguments and not self.url.startswith("https://"):
             raise ValueError("OPA forward_tool_arguments requires an https:// URL")
+        if self.shell_parser_fallback and (not self.enabled or self.policy_id != "local-bash"):
+            raise ValueError(
+                "opa.shell_parser_fallback requires enabled OPA with policy_id local-bash"
+            )
         return self
 
     @field_validator("workspace_arguments")

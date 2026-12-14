@@ -82,6 +82,7 @@ from nomos.opa import (
     build_intent_filter_input,
 )
 from nomos.opa.client import describe_opa_evaluation
+from nomos.opa.shell_parser import ShellParser
 from nomos.service.audit import (
     _is_duplicate_review_violation,
     _is_unique_constraint_violation,
@@ -308,6 +309,7 @@ class CouncilService:
         self._opa_client: OPAHttpClient | None = (
             OPAHttpClient(settings.opa) if settings.opa.enabled else None
         )
+        self._shell_parser = ShellParser() if settings.opa.shell_parser_fallback else None
         # System one attestation filter runs after OPA, before council deliberation.
         # Construction loads the question catalog from disk; a bad path or missing
         # key must not crash council startup — fail open (filter simply disabled).
@@ -423,6 +425,8 @@ class CouncilService:
         await attempt("telemetry", self._telemetry.aclose)
         if self._opa_client is not None:
             await attempt("OPA", self._opa_client.aclose)
+        if self._shell_parser is not None:
+            await attempt("Bash parser", self._shell_parser.aclose)
         if self._system_one_client is not None:
             await attempt("system one", self._system_one_client.aclose)
 
@@ -737,6 +741,8 @@ class CouncilService:
             # Expire rows left by replicas that stopped, without waiting for
             # this replica's first propose/authorize.
             self.start_workflow_maintenance()
+        if self._shell_parser is not None:
+            await self._shell_parser.start()
 
     async def init_redis(self) -> None:
         """Deprecated alias for init_stores()."""
@@ -874,6 +880,7 @@ class CouncilService:
         agent_permissions: set[str],
         agent_councils: set[str],
         required_permissions: set[str],
+        stages: dict[str, float] | None = None,
     ) -> OPAPolicyDecision | None:
         """Evaluate OPA and retain service-derived shell completeness for routing.
 
@@ -893,10 +900,36 @@ class CouncilService:
             agent_permissions=agent_permissions,
             agent_councils=agent_councils,
             required_permissions=required_permissions,
+            stages=stages,
         )
         analysis = input_doc["intent"].get("shell_analysis")
         if isinstance(analysis, dict):
             intent._opa_shell_analysis_complete = analysis.get("fully_parsed") is True
+            if not intent._opa_shell_analysis_complete and self._shell_parser is not None:
+                material = intent._tool_review_material
+                assert material is not None
+                key = self._settings.opa.shell_command_arguments[material.tool_name]
+                command = input_doc["intent"]["tool_arguments"].get(key)
+                if isinstance(command, str):
+                    start = time.perf_counter()
+                    result = await self._shell_parser.analyze(command)
+                    elapsed = _elapsed_ms(start)
+                    if stages is not None:
+                        stages["shell_parser_fallback"] = elapsed
+                        if result.parse_ms is not None:
+                            stages["shell_parser_parse"] = result.parse_ms
+                    logger.info(
+                        "council_shell_parser intent=%s outcome=%s ms=%.3f",
+                        intent.intent_id,
+                        result.outcome,
+                        elapsed,
+                    )
+                    # Preserve baseline facts and the incomplete flag. Broader
+                    # syntax coverage cannot qualify this request for a Writ shortcut.
+                    commands = analysis["commands"]
+                    for fact in result.commands:
+                        if fact not in commands:
+                            commands.append(fact)
         try:
             return await self._opa_client.evaluate(input_doc)
         except OPAEvaluationError:
@@ -2436,7 +2469,15 @@ class CouncilService:
             "council_id": self.council_id,
             "intent_id": intent_id,
             "outcome": outcome,
-            "stages": {k: round(v, 1) for k, v in stages.items()},
+            "stages": {
+                k: round(
+                    v,
+                    3
+                    if k in {"shell_analysis", "shell_parser_fallback", "shell_parser_parse"}
+                    else 1,
+                )
+                for k, v in stages.items()
+            },
             "actors": actors,
             "limiters": [limiter.gauge() for limiter in self._limiters],
         }
@@ -2832,6 +2873,7 @@ class CouncilService:
             agent_permissions=agent_permissions,
             agent_councils=agent_councils,
             required_permissions=required_perms,
+            stages=stages,
         )
         _stage(stages, tool, "opa", stage_start, intent_id=intent.intent_id)
         intent._opa_evaluation = describe_opa_evaluation(
@@ -3888,6 +3930,7 @@ class CouncilService:
             agent_permissions=agent_permissions,
             agent_councils=agent_councils,
             required_permissions={p.value for p in required_perms},
+            stages=stages,
         )
         _stage(stages, tool, "opa", stage_start, intent_id=intent.intent_id)
         intent._opa_evaluation = describe_opa_evaluation(
