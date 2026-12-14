@@ -170,6 +170,7 @@ def test_compose_profile_is_opt_in_and_does_not_need_assurance_secrets_to_parse(
     env.update(limits)
     env["MONITOR_MCP_PROXY_TOKEN"] = "fixture-gateway-value"
     env["MONITOR_REDIS_PASSWORD"] = "fixture-reader-password"  # pragma: allowlist secret
+    env["MONITOR_DASHBOARD_PASSWORD"] = "fixture-dashboard-value"  # pragma: allowlist secret
     args = [
         binary,
         "compose",

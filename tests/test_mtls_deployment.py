@@ -30,6 +30,7 @@ def _tool(name: str) -> str:
 def compose_gateway_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "fixture-gateway-value")
     monkeypatch.setenv("MONITOR_REDIS_PASSWORD", "fixture-reader-password")
+    monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", "fixture-dashboard-value")
 
 
 def test_compose_mtls_overlay_renders_protected_edges() -> None:
@@ -369,6 +370,44 @@ def test_helm_monitor_can_reach_sentinel_without_the_gateway() -> None:
     )
 
 
+@pytest.mark.parametrize("target", ["council", "monitor"])
+def test_helm_admits_ingress_to_the_explicit_direct_council_route(target: str) -> None:
+    result = subprocess.run(
+        [
+            _tool("helm"),
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "--set",
+            "networkPolicy.enabled=true",
+            "--set",
+            "councilGateway.enabled=false",
+            "--set",
+            "councilGateway.allowDirectPlaintextClients=true",
+            "--set",
+            "ingress.enabled=true",
+            "--set",
+            f"ingress.hosts[0].host=mcp.example.test,ingress.hosts[0].service={target},"
+            "ingress.hosts[0].port=9901,ingress.hosts[0].path=/mcp",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    policy = next(
+        item
+        for item in yaml.safe_load_all(result.stdout)
+        if item and item["kind"] == "NetworkPolicy" and item["metadata"]["name"] == "nomos-council"
+    )
+    peers = policy["spec"]["ingress"][0]["from"]
+    ingress_nginx = {
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}
+    }
+    assert (ingress_nginx in peers) is (target == "council")
+    assert policy["spec"]["ingress"][0]["ports"] == [{"protocol": "TCP", "port": 9901}]
+
+
 def test_helm_defines_a_scoped_monitor_identity_and_mcp_body_limit() -> None:
     result = subprocess.run(
         [
@@ -692,6 +731,8 @@ def test_helm_gateway_shares_grpc_bearer_and_has_no_external_route_by_default() 
         if item
     }
     assert resources["Service", "nomos-council-gateway"]["spec"]["type"] == "ClusterIP"
+    gateway_config = resources["ConfigMap", "nomos-council-gateway-config"]["data"]
+    assert "client_max_body_size 1m;" in gateway_config["default.conf.template"]
     assert not any(kind in {"Ingress", "Route"} for kind, _ in resources)
     gateway = resources["Deployment", "nomos-council-gateway"]["spec"]["template"]["spec"]
     grpc = resources["Deployment", "nomos-council-grpc"]["spec"]["template"]["spec"]

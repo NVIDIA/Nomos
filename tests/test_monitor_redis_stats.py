@@ -9,7 +9,12 @@ import json
 import pytest
 
 from monitor.server.metrics import MetricsRegistry
-from monitor.server.redis_stats import RedisStatsReader, _decode_record, _entry_ts_seconds
+from monitor.server.redis_stats import (
+    RedisStatsReader,
+    RedisStatsUnavailableError,
+    _decode_record,
+    _entry_ts_seconds,
+)
 
 
 def _rec(tool, outcome, total_ms, **stages):
@@ -122,9 +127,19 @@ async def test_reader_rebuilds_snapshot_from_stream():
 
 
 @pytest.mark.asyncio
-async def test_reader_degrades_to_empty_on_redis_error():
-    reader = RedisStatsReader(FakeRedisStream([], fail=True), stream="s")
-    snap = (await reader.snapshot()).to_dict()  # must not raise
+async def test_reader_distinguishes_redis_failure_from_an_empty_stream(monkeypatch):
+    client = FakeRedisStream([], fail=True)
+    reader = RedisStatsReader(client, stream="s")
+    with pytest.raises(RedisStatsUnavailableError):
+        await reader.snapshot()
+
+    client._fail = False
+    # A failed read is cached just like a successful one, across dashboard requests.
+    with pytest.raises(RedisStatsUnavailableError):
+        await reader.snapshot()
+
+    monkeypatch.setattr(reader, "_cached_at", float("-inf"))
+    snap = (await reader.snapshot()).to_dict()
     assert snap["completed_in_window"] == 0
 
 

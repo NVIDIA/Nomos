@@ -27,7 +27,7 @@ from monitor.server.ledger_api import (
     load_ledger_page_from_api,
 )
 from monitor.server.metrics import MetricsRegistry, Snapshot
-from monitor.server.redis_stats import RedisStatsReader
+from monitor.server.redis_stats import RedisStatsReader, RedisStatsUnavailableError
 from nomos_runtime import (
     ClientTLSConfig,
     SecretCheck,
@@ -265,6 +265,12 @@ def build_app(
     @app.exception_handler(LedgerUnavailableError)
     async def ledger_unavailable(_request: Request, _error: LedgerUnavailableError) -> JSONResponse:
         return JSONResponse({"error": "ledger_unavailable"}, status_code=503)
+
+    @app.exception_handler(RedisStatsUnavailableError)
+    async def stats_unavailable(
+        _request: Request, _error: RedisStatsUnavailableError
+    ) -> JSONResponse:
+        return JSONResponse({"error": "stats_unavailable"}, status_code=503)
 
     registry = MetricsRegistry(
         window_seconds=window_seconds,

@@ -14,12 +14,14 @@ import csv
 import hashlib
 import io
 import json
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from monitor.server.redis_stats import RedisStatsReader
 from nomos_runtime import DeploymentPreflightError
 
 
@@ -57,6 +59,22 @@ def monitor_app(upstream_app, monkeypatch):
         upstream_health_url="http://upstream/healthz",
         upstream_transport=upstream_transport,
     )
+
+
+@pytest.mark.asyncio
+async def test_monitor_reports_unavailable_redis_telemetry(monitor_app):
+    redis = AsyncMock()
+    redis.xrevrange.side_effect = ConnectionError("Redis fixture is offline")
+    monitor_app.state.stats_reader = RedisStatsReader(redis, stream="test:telemetry")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=monitor_app), base_url="http://monitor"
+    ) as browser:
+        for path in ("/api/metrics", "/api/recent", "/api/export.csv"):
+            result = await browser.get(path)
+            assert result.status_code == 503
+            assert result.json() == {"error": "stats_unavailable"}
+        assert (await browser.get("/livez")).status_code == 200
+    redis.xrevrange.assert_awaited_once()
 
 
 def _ledger_entry(sequence: int, payload: dict, previous_hash: str | None) -> dict:

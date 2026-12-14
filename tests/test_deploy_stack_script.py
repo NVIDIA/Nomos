@@ -1276,6 +1276,7 @@ def test_compose_mtls_summary_uses_generated_certificate_loopback_san(tmp_path: 
             "NOMOS_SIGNUP_COUNCIL_ENDPOINT": "",
             "MONITOR_MCP_PROXY_TOKEN": "fixture-gateway-value",
             "MONITOR_REDIS_PASSWORD": "fixture-reader-password",  # pragma: allowlist secret
+            "MONITOR_DASHBOARD_PASSWORD": "fixture-dashboard-value",  # pragma: allowlist secret
         },
         check=True,
         capture_output=True,

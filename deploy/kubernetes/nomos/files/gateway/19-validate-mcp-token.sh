@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+set -eu
+
 # Run before the NGINX image's 20-envsubst-on-templates.sh. This alphabet is
 # safe to substitute verbatim into a quoted NGINX value.
 export LC_ALL=C

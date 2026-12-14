@@ -35,6 +35,7 @@ def _run_service_compose_config(
     encoded_password: str | None,
     gateway_token: str = "fixture-gateway-value",  # noqa: S107
     reader_password: str = "fixture-reader-password",  # noqa: S107
+    dashboard_password: str = "fixture-dashboard-value",  # noqa: S107
     redis_prefix: str = "nomos:",
     monitor_stream: str = "",
     gateway_body_size: str = "",
@@ -58,6 +59,7 @@ def _run_service_compose_config(
         **os.environ,
         "MONITOR_MCP_PROXY_TOKEN": gateway_token,
         "MONITOR_REDIS_PASSWORD": reader_password,
+        "MONITOR_DASHBOARD_PASSWORD": dashboard_password,
         "COUNCIL_GATEWAY_MAX_BODY_SIZE": gateway_body_size,
         "NOMOS_REDIS_PREFIX": redis_prefix,
         "MONITOR_STATS_STREAM": monitor_stream,
@@ -107,16 +109,31 @@ def test_compose_requires_a_telemetry_reader_password(tmp_path: Path) -> None:
     assert "MONITOR_REDIS_PASSWORD" in result.stderr
 
 
+def test_compose_requires_a_dashboard_password(tmp_path: Path) -> None:
+    fixture_db = "fixture-db"
+    result = _run_service_compose_config(
+        tmp_path, password=fixture_db, encoded_password=fixture_db, dashboard_password=""
+    )
+    assert result.returncode != 0
+    assert "MONITOR_DASHBOARD_PASSWORD" in result.stderr
+
+
 @pytest.mark.parametrize(
-    ("key", "password", "returncode", "error"),
+    ("key", "password", "success", "error"),
     [
-        ("test:*", "fixture-reader", 0, "Monitor telemetry disabled"),
-        ("test:{review}", "fixture-reader", 0, "Monitor telemetry disabled"),
-        ("test:telemetry", "fixture-admin", 1, "must differ from the Redis default-user password"),
+        ("test:*", "fixture-reader", True, "Monitor telemetry disabled"),
+        ("test:{review}", "fixture-reader", True, "Monitor telemetry disabled"),
+        (
+            "test:telemetry",
+            "fixture-admin",
+            False,
+            "must differ from the Redis default-user password",
+        ),
+        ("test:telemetry", "", False, "MONITOR_REDIS_PASSWORD"),
     ],
 )
 def test_monitor_acl_refuses_unsafe_configuration(
-    key: str, password: str, returncode: int, error: str
+    key: str, password: str, success: bool, error: str
 ) -> None:
     path = ROOT / "deploy" / "kubernetes" / "nomos" / "files" / "redis" / "monitor-reader.sh"
     result = subprocess.run(
@@ -131,7 +148,7 @@ def test_monitor_acl_refuses_unsafe_configuration(
         capture_output=True,
         text=True,
     )
-    assert result.returncode == returncode
+    assert (result.returncode == 0) is success
     assert result.stdout == ""
     assert error in result.stderr
 

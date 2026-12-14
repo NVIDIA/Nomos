@@ -5,6 +5,14 @@
 {{- $grpcViaGateway := and .Values.councilGrpc.enabled .Values.councilGateway.enabled (not .Values.mtls.enabled) }}
 {{- $grpcDirect := and .Values.councilGrpc.enabled (not $grpcViaGateway) }}
 {{- $serviceMode := eq (include "nomos.storageMode" .) "service" }}
+{{- $directCouncilIngress := false }}
+{{- if and .Values.ingress.enabled (not .Values.councilGateway.enabled) }}
+  {{- range .Values.ingress.hosts }}
+    {{- if and .host (eq .service "council") }}
+      {{- $directCouncilIngress = true }}
+    {{- end }}
+  {{- end }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -19,9 +27,12 @@ spec:
   {{- /* Adding Egress default-denies everything else, so it is enabled only
   in service mode, where council's full egress set is enumerated below. */}}
   policyTypes: {{ ternary "[\"Ingress\", \"Egress\"]" "[\"Ingress\"]" $serviceMode }}
-  {{- if or .Values.monitor.enabled .Values.demo.enabled .Values.councilGateway.enabled .Values.executorOpenshell.enabled .Values.assurance.enabled $grpcDirect }}
+  {{- if or .Values.monitor.enabled .Values.demo.enabled .Values.councilGateway.enabled .Values.executorOpenshell.enabled .Values.assurance.enabled $grpcDirect $directCouncilIngress }}
   ingress:
     - from:
+        {{- if $directCouncilIngress }}
+        {{- include "nomos.networkPolicyRouteIngressPeers" . | nindent 8 }}
+        {{- end }}
         {{- if .Values.assurance.enabled }}
         - podSelector:
             matchLabels:

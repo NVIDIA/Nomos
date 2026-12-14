@@ -496,9 +496,9 @@ councilGateway:
   allowDirectPlaintextClients: false
   replicas: 2
   upstreamTimeoutSeconds: 3600
-  # Preserve the Council's existing request contract. Set a size such as 8m
-  # to apply an operator-defined limit to MCP request bodies.
-  maxRequestBodySize: "0"
+  # Preserve the existing Helm Gateway limit. Set a larger budget for clients
+  # that move from Monitor and send large encoded files in requests.
+  maxRequestBodySize: "1m"
   service:
     port: 8080
   topologySpreadConstraints:
