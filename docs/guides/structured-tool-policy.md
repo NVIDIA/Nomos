@@ -764,11 +764,11 @@ detect every prohibited effect inside an arbitrary program; runtime isolation
 and host environment integrity, including inherited shell functions, remain
 separate controls.
 
-### Optional Bash parser for incomplete analysis
+### Bash parser fallback for incomplete analysis
 
-For `local-bash`, `opa.shell_parser_fallback: true` lets the Council Service
-ask a separate Bash parser for command facts when the existing analyzer
-returns `fully_parsed: false`. The option is off by default. The Council image
+The `local-bash` profile enables the fallback by default when OPA is enabled.
+The Council Service asks a separate Bash parser for command facts when the
+existing analyzer returns `fully_parsed: false`. The Council image
 includes the Python bindings for Tree-sitter, its Bash grammar, and the Linux
 `libseccomp2` runtime. For a direct Linux installation, install `nomos[shell-parser]`
 and provide `libseccomp.so.2` through your system package manager.
@@ -781,8 +781,9 @@ opa:
   forward_tool_arguments: true
   shell_command_arguments:
     shell.run: command
-  shell_parser_fallback: true
 ```
+
+Set `opa.shell_parser_fallback: false` to turn off the helper for this profile.
 
 For example, a conditional file check followed by a literal `rm` can stop
 the original analyzer at the conditional. The helper can identify the later
@@ -799,12 +800,14 @@ Syntax recovery, resource limits, a crash, or an unavailable helper can leave
 analysis incomplete. OPA still evaluates any command facts the original
 analyzer established, and eligible requests continue through normal review.
 
-Each enabled Council Service instance keeps one helper running. Council sends
-the command over local pipes with a 25 ms request deadline and skips the helper
-when it is busy. Linux seccomp restricts the helper's system calls after it
-loads the parser. The helper starts with an empty environment and no inherited
-application file descriptors. It reads command text from its input pipe without
-running Bash or opening script files.
+Each enabled Linux Council Service instance starts one subprocess during startup.
+Separate instances can parse in parallel. Within an instance, one request at a
+time uses the helper over local pipes with a 25 ms deadline. A request that finds
+the helper busy keeps the original analysis and proceeds to OPA. Linux seccomp
+restricts the helper's system calls after it loads the parser. The helper starts
+with an empty environment and no inherited application file descriptors. It
+reads command text from its input pipe without running Bash or opening script
+files.
 
 Council timing records and Monitor's existing stage metrics report these
 durations in milliseconds:

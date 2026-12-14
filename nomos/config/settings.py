@@ -843,9 +843,10 @@ class OPAConfig(BaseModel):
         ),
     )
     shell_parser_fallback: bool = Field(
-        default=False,
+        default_factory=lambda data: data["enabled"] and data["policy_id"] == "local-bash",
         description=(
-            "Use an isolated Linux Bash parser for incomplete analysis under local-bash. "
+            "Use an isolated Linux Bash parser for incomplete analysis. Defaults to true "
+            "only when OPA is enabled and policy_id is local-bash. "
             "Additional command facts can only supplement the existing policy input."
         ),
     )

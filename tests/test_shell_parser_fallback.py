@@ -21,6 +21,30 @@ CONDITIONAL = "if [ -n sample ]; then printf 'checking'; fi; rm -- fixture.txt"
 
 
 @pytest.mark.parametrize(
+    ("policy_id", "enabled", "override", "expected"),
+    [
+        ("local-bash", True, {}, True),
+        ("local-bash", True, {"shell_parser_fallback": False}, False),
+        ("local-bash", False, {}, False),
+        ("strict-shell", True, {}, False),
+        ("custom-policy", True, {}, False),
+    ],
+)
+def test_fallback_defaults_to_enabled_only_for_active_local_bash(
+    policy_id, enabled, override, expected
+):
+    config = OPAConfig(
+        enabled=enabled,
+        url="https://opa.example",
+        policy_id=policy_id,
+        forward_tool_arguments=True,
+        shell_command_arguments={"shell.run": "command"},
+        **override,
+    )
+    assert config.shell_parser_fallback is expected
+
+
+@pytest.mark.parametrize(
     ("text", "expected"),
     [
         (CONDITIONAL, ["printf", "rm"]),

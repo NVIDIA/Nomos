@@ -43,7 +43,8 @@ class ShellParser:
 
     def _start_later(self) -> None:
         if (
-            self._closed
+            sys.platform != "linux"
+            or self._closed
             or self._process is not None
             or time.monotonic() < self._restart_at
             or (self._stopping is not None and self._stopping.returncode is None)
