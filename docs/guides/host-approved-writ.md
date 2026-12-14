@@ -132,8 +132,8 @@ the saved approval's actual expiry.
 The Council service rejects mismatched operations, untrusted runtime context, stale
 assertions, unauthenticated callers and accounts missing `host_approval:attest`. It
 reauthenticates after inspection and rechecks runtime-reporting authority when runtime
-context is present, so revoking either required attestation permission prevents approval
-consumption and Writ issuance on that request.
+context is present. A revocation observed at that check stops the request before it
+consumes the approval. A request that has already passed the check may finish.
 
 ## What Council returns, and what the worker verifies
 
@@ -417,6 +417,7 @@ COMMIT;
 | INSERT returns a row **and COMMIT succeeds**. | The request owns the new claim. Council may proceed with audit, signing and Writ persistence; those checks must also succeed before returning a Writ. |
 | INSERT returns no row. | The approval was already consumed. Stop without issuing another Writ. |
 | The transaction fails, is cancelled, or its COMMIT acknowledgment is lost. | Withhold the Writ. The claim may have committed despite a lost acknowledgment; do not automatically release it or retry issuance. |
+| PostgreSQL sends a warning during a successful claim transaction. | Withhold the Writ. PostgreSQL can commit locally when it abandons the synchronous standby wait. Reconcile the claim before retrying. |
 
 `SET LOCAL` changes only this transaction, so unrelated uses of the pooled connection
 retain their normal commit settings. The durability achieved by `on` depends on the
@@ -516,7 +517,9 @@ unknown. See [Writ issuance audit](writ-issuance-audit.md) for a query and examp
 
 Suppose the first request consumed the approval and stored a signed Writ, but
 the caller never received the response. An authenticated retry with the same
-current approval can return the original decision ID for audit lookup:
+current approval can return the original decision ID for audit lookup, even
+if OPA is unavailable. The Council Service checks the committed claim and
+review before starting a new policy inspection.
 
 ```json
 {
@@ -535,6 +538,11 @@ the committed review matches the authenticated account, Council, approval and
 tool operation. If the original review is unavailable or the scope cannot be
 verified, `decision_id` is empty. The original claim remains consumed in either
 case, and the retry cannot mint or retrieve a Writ.
+
+Approval IDs are consumed under the attesting account and approval source.
+When moving a worker to a different account, retire its outstanding approvals
+and obtain new approvals. Rotating the token on the same account preserves its
+claim history.
 
 ## Why a separate host signature or JWT is not required here
 

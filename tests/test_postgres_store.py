@@ -245,10 +245,12 @@ async def test_host_approval_consumption_has_one_concurrent_winner(store):
 
 @pytest.mark.parametrize("store", [BACKENDS[0]], indirect=True)
 @pytest.mark.asyncio
+@pytest.mark.parametrize("opa_unavailable", [False, True])
 async def test_host_approval_retry_recovers_original_audit_after_lost_response(
-    store, tmp_path, monkeypatch
+    store, tmp_path, monkeypatch, opa_unavailable
 ):
     from nomos.level_1.ledger import LedgerEntryType
+    from nomos.opa import OPAEvaluationError
     from tests.test_host_approved_writ import request, service
 
     council = service(tmp_path, monkeypatch, store=store)
@@ -266,8 +268,13 @@ async def test_host_approval_retry_recovers_original_audit_after_lost_response(
         assert first.writ is None
         assert not first.writ_id
 
+        if opa_unavailable:
+            council._opa_client.error = OPAEvaluationError("OPA unavailable during recovery")
+        policy_calls = len(council._opa_client.calls)
         retry = await council.authorize(approval_request)
         assert retry.error_code == "host_approval_already_consumed"
+        assert retry.decision_id == first.decision_id
+        assert len(council._opa_client.calls) == policy_calls
         assert retry.writ is None
         assert not retry.writ_id
         attempts = [
@@ -286,6 +293,49 @@ async def test_host_approval_retry_recovers_original_audit_after_lost_response(
             assert await writs.fetchall() == [(attempts[-1]["writ_id"],)]
     finally:
         await council.aclose()
+
+
+@pytest.mark.parametrize("store", [BACKENDS[0]], indirect=True)
+@pytest.mark.asyncio
+async def test_host_approval_commit_warning_withholds_writ(store, tmp_path, monkeypatch):
+    from tests.test_host_approved_writ import request, service
+
+    # A deferred trigger exercises a real PostgreSQL warning during COMMIT,
+    # where synchronous-replication cancellation can also leave a local commit.
+    async with store.pool.connection() as conn:
+        await conn.execute("""
+            CREATE FUNCTION test_warn_approval_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE WARNING 'simulated unconfirmed approval replication';
+                RETURN NEW;
+            END;
+            $$
+            """)
+        await conn.execute("""
+            CREATE CONSTRAINT TRIGGER test_warn_approval_commit
+            AFTER INSERT ON host_approval_claims DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION test_warn_approval_commit()
+            """)
+
+    council = service(tmp_path, monkeypatch, store=store)
+    try:
+        result = await council.authorize(request())
+        assert result.error_code == "host_approval_durability_unavailable"
+        assert result.status == "error"
+        assert result.writ is None
+        assert not result.writ_id
+        async with store.pool.connection() as conn:
+            claims = await conn.execute("SELECT intent_id FROM host_approval_claims")
+            assert await claims.fetchall() == [(result.decision_id,)]
+            writs = await conn.execute("SELECT writ_id FROM writs")
+            assert await writs.fetchall() == []
+    finally:
+        try:
+            async with store.pool.connection() as conn:
+                await conn.execute("DROP TRIGGER test_warn_approval_commit ON host_approval_claims")
+                await conn.execute("DROP FUNCTION test_warn_approval_commit()")
+        finally:
+            await council.aclose()
 
 
 @pytest.mark.parametrize("store", [BACKENDS[0]], indirect=True)

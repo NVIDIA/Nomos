@@ -32,6 +32,7 @@ from nomos.store.base import AccountAuthSnapshot, HostApprovalDurabilityError
 
 if TYPE_CHECKING:
     import psycopg
+    from psycopg.errors import Diagnostic
     from psycopg_pool import AsyncConnectionPool
 
 logger = logging.getLogger(__name__)
@@ -571,7 +572,8 @@ class PostgresStore:
         commits. PostgreSQL then waits for local WAL flush and, when configured,
         synchronous standby flush. Replication and safe promotion belong to the
         database deployment; this method neither configures nor verifies HA.
-        An uncertain commit must propagate without reporting a successful claim.
+        PostgreSQL can send a warning and return a successful COMMIT after
+        abandoning its standby wait. Treat that claim as uncertain too.
         """
         if self._host_approval_claims != "enabled":
             raise HostApprovalDurabilityError(
@@ -584,16 +586,34 @@ class PostgresStore:
                 raise HostApprovalDurabilityError(
                     "Approval consumption requires an independent committing transaction"
                 )
-            async with conn.transaction():
-                # Override weaker connection/user/database defaults for this write.
-                await conn.execute("SET LOCAL synchronous_commit = 'on'")
-                cursor = await conn.execute(
-                    "INSERT INTO host_approval_claims (approval_key, intent_id) VALUES (%s, %s) "
-                    "ON CONFLICT (approval_key) DO NOTHING RETURNING approval_key",
-                    (approval_key, intent_id),
+            claim_warning = False
+
+            def observe_warning(diagnostic: Diagnostic) -> None:
+                nonlocal claim_warning
+                if diagnostic.severity_nonlocalized == "WARNING":
+                    claim_warning = True
+
+            conn.add_notice_handler(observe_warning)
+            try:
+                async with conn.transaction():
+                    # Override weaker defaults for this transaction and ensure
+                    # warnings reach the client, regardless of message locale.
+                    await conn.execute("SET LOCAL synchronous_commit = 'on'")
+                    await conn.execute("SET LOCAL client_min_messages = 'warning'")
+                    cursor = await conn.execute(
+                        "INSERT INTO host_approval_claims (approval_key, intent_id) "
+                        "VALUES (%s, %s) "
+                        "ON CONFLICT (approval_key) DO NOTHING RETURNING approval_key",
+                        (approval_key, intent_id),
+                    )
+                    claimed = await cursor.fetchone() is not None
+            finally:
+                conn.remove_notice_handler(observe_warning)
+            if claimed and claim_warning:
+                raise HostApprovalDurabilityError(
+                    "PostgreSQL warned during the approval claim transaction. "
+                    "The commit may have succeeded locally. Reconcile before retrying."
                 )
-                claimed = await cursor.fetchone() is not None
-            # Leaving transaction() acknowledges COMMIT before exposing success.
         return claimed
 
     async def get_host_approval_intent_id(self, approval_key: str) -> str | None:

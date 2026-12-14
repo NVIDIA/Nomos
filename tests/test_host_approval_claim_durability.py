@@ -60,6 +60,13 @@ class ClaimConnection:
         self.statements = []
         self.committed = False
 
+    def add_notice_handler(self, handler):
+        self.notice_handler = handler
+
+    def remove_notice_handler(self, handler):
+        assert self.notice_handler is handler
+        self.notice_handler = None
+
     @asynccontextmanager
     async def transaction(self):
         yield
@@ -92,6 +99,8 @@ async def test_postgres_claim_forces_sync_commit_and_waits_for_commit():
     conn = ClaimConnection()
     assert await claim_store(conn).claim_host_approval("approval-key", "intent-1") is True
     assert conn.committed
+    assert conn.notice_handler is None
+    assert "SET LOCAL client_min_messages = 'warning'" in conn.statements
     assert "SET LOCAL synchronous_commit = 'on'" in conn.statements
     assert conn.statements.index("SET LOCAL synchronous_commit = 'on'") < next(
         i for i, sql in enumerate(conn.statements) if sql.startswith("INSERT")
@@ -115,3 +124,4 @@ async def test_unacknowledged_commit_never_reports_a_successful_claim(error):
     with pytest.raises(type(error)):
         await claim_store(conn).claim_host_approval("approval-key", "intent-1")
     assert not conn.committed
+    assert conn.notice_handler is None

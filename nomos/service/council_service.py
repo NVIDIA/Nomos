@@ -3761,6 +3761,32 @@ class CouncilService:
                     error="Authenticated host_approval:attest permission required",
                     missing_permissions=["host_approval:attest"],
                 )
+            store = self._durable()
+            approval_key = approval.consumption_key(identity.agent_id)
+            # An exact retry can recover an audit reference while OPA is down.
+            # Requests without a matching record still need policy and an atomic claim.
+            if store is not None and request.council_id == self.council_id:
+                original_id = await self._recover_host_approval_decision_id(
+                    store, approval_key, approval, identity.agent_id
+                )
+                if original_id:
+                    _, runtime_error = self._trusted_runtime_context(request, identity)
+                    recovery_intent = Intent.create(
+                        **self._build_authorize_intent_kwargs(request, identity.agent_id)
+                    )
+                    if not runtime_error and all(
+                        permission.value in identity.permissions
+                        for permission in categorize_intent(recovery_intent)
+                    ):
+                        approval.validate_for(call, time.time())
+                        return AuthorizeOutput(
+                            api_version=request.api_version,
+                            council_id=self.council_id,
+                            status="error",
+                            decision_id=original_id,
+                            error="Host approval already consumed. Reconcile the original attempt.",
+                            error_code="host_approval_already_consumed",
+                        )
             # The explicit assertion selects authorization; policy_only stays
             # inspection-only, including on older callers and ordinary requests.
             inspection_request = request.model_copy(
@@ -3847,11 +3873,9 @@ class CouncilService:
                     )
             finally:
                 await self._release_preflight_safely(preflight)
-            store = self._durable()
             signer = self._active_signer()
             if store is None or signer is None:
                 raise ValueError("host approval requires durable consumption and a Council signer")
-            approval_key = approval.consumption_key(current.agent_id)
             if await store.claim_host_approval(approval_key, intent.intent_id):
                 # Record why authority is granted, with zero fabricated Council votes.
                 await self._record_consolidated_review(
