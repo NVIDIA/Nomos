@@ -176,18 +176,25 @@ these fields:
 If the only available release predates screening, keep affected traffic off it
 until an equivalent control is in place.
 
-### Verify live policy after an interrupted profile update
+### Verify which profile Council is serving
 
-A managed profile update writes the profile and Council index separately. If
-the index already points to that profile, a timeout or write error can leave
-the new rules active even when the management call reports failure.
+Nomos saves a managed replacement as a separate profile file before updating
+the Council index. The index's `config_file` selects the live profile. If
+writing the index fails, Council continues to load the profile that was
+already referenced.
 
-Keep traffic that depends on those rules off the affected Council. Open the
-Council index and check the profile referenced by its `config_file`. Confirm
-the intended screening mode, rule actions, thresholds, and question catalog.
-If needed, restore the intended profile. Run catalog validation and repeat
-the authorization checks above against the running Council Service before
-restoring traffic.
+For example, `config_file` can point to `councils/desktop.yaml` before a
+replacement and to `councils/profile-<revision>.yaml` after it. Find the
+active file in the index when checking a managed Council. Keep the previous
+file while instances may still be reading the earlier index or while it is
+needed for rollback. A failed index write can leave a saved revision with no
+index entry. Remove unused revisions during maintenance after verifying that
+neither the current index nor a retained rollback configuration references them.
+
+If a management request times out, check the index before retrying. The
+server may have saved the index before the client timed out. Run catalog
+validation and repeat the authorization checks above to verify the intended
+screening mode, rules, thresholds, and question catalog on the running service.
 
 ## One catalog, shared answers
 
