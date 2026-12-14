@@ -23,7 +23,7 @@ def _endpoint(url: str) -> tuple[str, str, int | None]:
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
     if host in _LOOPBACK_HOSTS:
-        host = "loopback"
+        host = "localhost"
     port = parts.port or {"http": 80, "https": 443}.get(parts.scheme.lower())
     return parts.scheme.lower(), host, port
 
@@ -31,8 +31,8 @@ def _endpoint(url: str) -> tuple[str, str, int | None]:
 def proxy_headers(url: str | None = None) -> dict[str, str]:
     """Build the gateway bearer header for the configured MCP endpoint.
 
-    A direct Council target skips the Gateway header. An explicitly different
-    origin receives no credential.
+    Direct Council targets and other origins receive no Gateway credential.
+    The configured Gateway must use HTTPS or local loopback HTTP.
     """
     target_type = os.environ.get("NOMOS_MCP_TARGET", "gateway")
     if target_type == "direct":
@@ -41,8 +41,14 @@ def proxy_headers(url: str | None = None) -> dict[str, str]:
         raise ValueError("NOMOS_MCP_TARGET must be gateway or direct")
 
     target = MCP_URL if url is None else url
-    if _endpoint(target) != _endpoint(MCP_URL):
+    origin = _endpoint(target)
+    if origin != _endpoint(MCP_URL):
         return {}
+    scheme, host, _ = origin
+    if not host or (scheme != "https" and (scheme, host) != ("http", "localhost")):
+        raise ValueError(
+            "Use HTTPS for a remote Council Gateway or HTTP through a loopback port-forward"
+        )
     token = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "").strip()
     if not token:
         raise ValueError("Set MONITOR_MCP_PROXY_TOKEN to the Council Gateway credential")

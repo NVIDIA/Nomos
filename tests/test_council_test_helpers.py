@@ -70,6 +70,17 @@ def test_proxy_headers_follows_the_configured_gateway_url(monkeypatch: pytest.Mo
     assert helpers.proxy_headers("http://localhost:9901/mcp") == {}
 
 
+@pytest.mark.parametrize("host", ["gateway.example.net", "loopback"])
+def test_proxy_headers_rejects_remote_plaintext_gateway(
+    monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    monkeypatch.delenv("NOMOS_MCP_TARGET", raising=False)
+    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "test-fixture")
+    monkeypatch.setattr(helpers, "MCP_URL", f"http://{host}/mcp")
+    with pytest.raises(ValueError, match="Use HTTPS for a remote Council Gateway"):
+        helpers.proxy_headers()
+
+
 @pytest.mark.parametrize("gateway_token_set", [False, True])
 def test_direct_council_probe_omits_gateway_header_on_gateway_port(
     monkeypatch: pytest.MonkeyPatch, gateway_token_set: bool

@@ -291,7 +291,10 @@ matching port-forwards and container lookup logic.
 
 The smoke and end-to-end scripts attach `MONITOR_MCP_PROXY_TOKEN` only to the
 configured Gateway origin. For a remote Gateway, set `NOMOS_MCP_URL` to its
-URL. For a direct Council listener, set `NOMOS_MCP_TARGET=direct` to skip the
+HTTPS URL. For local HTTP, use a loopback address such as the standard Kind
+port-forward at `http://127.0.0.1:9900/mcp`. If your environment uses an HTTP
+proxy, include `localhost,127.0.0.1,::1` in `NO_PROXY` so that request stays local.
+For a direct Council listener, set `NOMOS_MCP_TARGET=direct` to skip the
 Gateway bearer header. Council account authentication still applies to the tool
 calls.
 
