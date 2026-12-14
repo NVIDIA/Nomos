@@ -261,7 +261,11 @@ async def test_host_approval_retry_recovers_original_audit_after_lost_response(
 
     monkeypatch.setattr(store, "store_intent", commit_link_then_lose_ack)
     try:
-        await council.authorize(approval_request)  # The caller loses this response.
+        first = await council.authorize(approval_request)
+        assert first.status == "error"
+        assert first.writ is None
+        assert not first.writ_id
+
         retry = await council.authorize(approval_request)
         assert retry.error_code == "host_approval_already_consumed"
         assert retry.writ is None

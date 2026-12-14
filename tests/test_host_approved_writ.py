@@ -20,6 +20,7 @@ from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_1.ledger import LedgerEntryType
 from nomos.opa import OPAEvaluationError, OPAPolicyDecision
 from nomos.opa.client import parse_opa_decision
+from nomos.service.errors import DependencyUnavailableError
 from nomos.service.schemas import AuthorizeInput
 from tests.opa_test_support import RecordingOPAClient, make_opa_service
 
@@ -233,6 +234,25 @@ async def test_unauthenticated_deployment_cannot_attest(tmp_path, monkeypatch):
     result = await svc.authorize(request())
     assert result.status == "denied"
     assert result.writ is None
+
+
+@pytest.mark.asyncio
+async def test_initial_host_approval_authentication_outage_is_retryable(tmp_path, monkeypatch):
+    svc = service(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        svc,
+        "_resolve_pre_intent_agent",
+        AsyncMock(side_effect=DependencyUnavailableError("Authentication")),
+    )
+    result = await svc.authorize(request())
+
+    assert result.status == "error"
+    assert result.error_code == "dependency_unavailable"
+    assert result.retryable
+    assert result.writ is None
+    assert not result.writ_id
+    assert not svc._opa_client.calls
+    assert not svc._durable_store.claims
 
 
 @pytest.mark.asyncio

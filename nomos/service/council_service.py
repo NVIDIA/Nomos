@@ -3736,9 +3736,19 @@ class CouncilService:
             if approval is None or call is None or request.policy_only:
                 raise ValueError("invalid host approval authorization request")
             approval.validate_for(call, time.time())
-            identity, error = await self._resolve_pre_intent_agent(
-                request.agent_id, request.auth_token
-            )
+            try:
+                identity, error = await self._resolve_pre_intent_agent(
+                    request.agent_id, request.auth_token
+                )
+            except DependencyUnavailableError as exc:
+                return AuthorizeOutput(
+                    api_version=request.api_version,
+                    council_id=self.council_id,
+                    status="error",
+                    error=str(exc),
+                    error_code="dependency_unavailable",
+                    retryable=True,
+                )
             if (
                 error
                 or identity is None
