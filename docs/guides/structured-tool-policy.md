@@ -770,8 +770,20 @@ The `local-bash` profile enables the fallback by default when OPA is enabled.
 The Council Service asks a separate Bash parser for command facts when the
 existing analyzer returns `fully_parsed: false`. The Council image
 includes the Python bindings for Tree-sitter, its Bash grammar, and the Linux
-`libseccomp2` runtime. For a direct Linux installation, install `nomos[shell-parser]`
-and provide `libseccomp.so.2` through your system package manager.
+`libseccomp2` runtime. For a direct Linux installation, install
+`nomos[shell-parser]` into the same virtual environment that starts Council, and
+install `libseccomp.so.2` through your system package manager. The helper runs
+with Python's `-I` flag, which excludes packages installed only in the user site
+and entries from `PYTHONPATH`.
+
+To check readiness on Linux, run this with the same Python executable and OS
+user as the Council Service. Replace the example path with your environment's
+Python path. The helper prints `ready` after loading Tree-sitter and activating
+seccomp, then exits on end of input.
+
+```bash
+/opt/nomos/.venv/bin/python -I -m nomos.opa.shell_parser_worker </dev/null
+```
 
 ```yaml
 opa:
