@@ -856,6 +856,36 @@ durations in milliseconds:
 | `shell_parser_fallback_<outcome>` | The same duration grouped by parser outcome. Use each stage's sample count to see how often that outcome occurred in the selected window. |
 
 The `opa` stage includes analysis and the subsequent policy evaluation.
+
+#### Collect parser timings in Monitor
+
+Council publishes the per-request durations in the telemetry record's `stages`
+object. The Monitor deployment determines where those samples are read from:
+
+| Monitor stats source | Sample storage |
+| --- | --- |
+| Redis (`MONITOR_STATS_SOURCE=redis`) | Council appends the record to a capped Redis stream. The default key is `nomos:council:telemetry`, built from `redis.key_prefix` and `telemetry.redis_stream`. Monitor reads its configured `MONITOR_STATS_STREAM`, which must match that key. |
+| Inline (`MONITOR_STATS_SOURCE=inline`) | When Council's HTTP telemetry sink is configured, Monitor receives the records at `/internal/council-latency` and keeps a bounded set of samples in memory. |
+
+In the Monitor dashboard, open **Council Latency Tables → Council stages**.
+The table shows count, average, p95, maximum, and latest duration for each
+retained stage. A simple command that the original analyzer fully parses
+will not produce a fallback stage.
+
+For sub-millisecond values or automated collection, query the Monitor
+Service's `GET /api/metrics` endpoint. Use `council_stage_latency_window` for
+the rolling window or `council_stage_latency` for all retained samples.
+The dashboard currently displays values below 1 ms as `0ms`.
+
+```bash
+curl --fail --silent --show-error "$MONITOR_URL/api/metrics" |
+  jq '.council_stage_latency_window | with_entries(select(.key | startswith("shell_parser_")))'
+```
+
+Set `MONITOR_URL` to your Monitor URL and use the authentication configured
+for that deployment. Each `shell_parser_fallback_<outcome>` record's `count`
+shows how many samples Monitor received for that outcome in the chosen view.
+
 Search Council logs for `council_shell_parser` to correlate the fallback timing
 with its outcome by intent ID. These entries omit the command text and arguments.
 
