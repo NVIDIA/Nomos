@@ -1138,10 +1138,14 @@ class CouncilService:
     @staticmethod
     def _intent_with_attestation(intent: Intent, vector: AttestationVector) -> Intent:
         metadata = dict(intent.metadata)
-        metadata["attestation"] = vector.to_dict()
+        attestation = vector.to_dict()
+        if vector._missing_advisory_questions:
+            attestation["missing_advisory_questions"] = list(vector._missing_advisory_questions)
+        metadata["attestation"] = attestation
         annotated = intent.model_copy(update={"metadata": metadata})
-        # The trusted copy the chairman and fast path read; metadata is for display.
-        annotated._attestation = vector
+        # Partial answers can enforce screening and appear in the audit. Require
+        # a complete vector before using it for fast paths or Council deliberation.
+        annotated._attestation = None if vector._missing_advisory_questions else vector
         return annotated
 
     @staticmethod
@@ -1186,8 +1190,9 @@ class CouncilService:
 
         A host approval satisfies human-review rules, not hard denials. Replay
         therefore asks a request-local subset without an original conversation
-        snapshot. Ordinary authorization reuses the same vector as the council
-        and fast paths; a screening error never becomes a human approval request.
+        snapshot. Ordinary authorization shares a complete vector with the
+        Council and fast paths. Partial answers are usable for screening only.
+        A screening error never becomes a human approval request.
         """
         config = self._settings.system_one.screening
         vector = None
@@ -1225,7 +1230,7 @@ class CouncilService:
                 ),
             },
         }
-        return intent.model_copy(update={"metadata": metadata}), vector, result
+        return intent.model_copy(update={"metadata": metadata}), intent._attestation, result
 
     async def _record_screening_outcome(
         self,

@@ -54,6 +54,7 @@ from nomos.level_0.types.attestation import QuestionType
 from nomos.strict_json import DuplicateJsonMemberError, strict_json_loads
 
 from .redact import redact_value
+from .screening import validate_screening_catalog
 
 # Connections kept open to the backend. An authorize holds at most one, or one
 # per batch for a provider with a per-request question cap.
@@ -353,12 +354,18 @@ def build_request(
     }
 
 
+_ANSWER_ENVELOPE_KEYS = ("answers", "results", "questions")
+
+
+def _answer_envelopes(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    return [value for key in _ANSWER_ENVELOPE_KEYS if isinstance(value := payload.get(key), dict)]
+
+
 def _answers_map(payload: dict[str, Any], catalog: AttestationCatalog) -> dict[str, Any]:
     """Locate the per-question answers, tolerating a few response envelopes."""
-    for key in ("answers", "results", "questions"):
-        candidate = payload.get(key)
-        if isinstance(candidate, dict):
-            return candidate
+    envelopes = _answer_envelopes(payload)
+    if envelopes:
+        return envelopes[0]
     # Otherwise assume answers are keyed by question id at the top level.
     ids = {q.id for q in catalog.questions}
     return {k: v for k, v in payload.items() if k in ids}
@@ -569,23 +576,27 @@ def _merge_payloads(payloads: list[dict[str, Any]], catalog: AttestationCatalog)
     return {"model": payloads[0].get("model"), "answers": answers, "usage": usage}
 
 
+def load_effective_catalog(
+    config: SystemOneConfig, catalog: AttestationCatalog | None = None
+) -> AttestationCatalog:
+    """Resolve the questions sent to System One and validate the selected rules."""
+    catalog = catalog or load_catalog(config.catalog_path)
+    if not config.include_evidence:
+        # There is no evidence in the state for these questions to evaluate.
+        catalog = AttestationCatalog(
+            version=catalog.version,
+            questions=[q for q in catalog.questions if q.category != EVIDENCE_CATEGORY],
+        )
+    validate_screening_catalog(catalog, config.screening)
+    return catalog
+
+
 class SystemOneClient:
     """Async wrapper around the system one REST endpoint."""
 
     def __init__(self, config: SystemOneConfig, catalog: AttestationCatalog | None = None):
         self._config = config
-        catalog = catalog or load_catalog(config.catalog_path)
-        if not config.include_evidence:
-            # The state carries no evidence, so its questions have nothing to judge.
-            catalog = AttestationCatalog(
-                version=catalog.version,
-                questions=[q for q in catalog.questions if q.category != EVIDENCE_CATEGORY],
-            )
-        if config.screening.enabled:
-            from .screening import validate_screening_catalog
-
-            validate_screening_catalog(catalog, config.screening)
-        self._catalog = catalog
+        self._catalog = load_effective_catalog(config, catalog)
         self._client: httpx.AsyncClient | None = None
         self._replay_slots = asyncio.Semaphore(_MAX_REPLAY_CONNECTIONS)
 
@@ -654,7 +665,9 @@ class SystemOneClient:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
         invalid_screening_answers: set[str] = set()
-        if self._config.screening.enabled:
+        missing_advisory_questions: set[str] = set()
+        screening = self._config.screening
+        if screening.enabled:
             # Responses from separate batches must not overwrite each other's
             # answers. Shadow keeps the legacy merge, but records the same
             # invalid attribution that enforcement rejects.
@@ -663,24 +676,35 @@ class SystemOneClient:
                 for payload in payloads
             )
             for payload, questions in zip(payloads, batches, strict=True):
-                if set(_answers_map(payload, catalog)) != set(questions):
-                    if self._config.screening.mode == "enforce":
+                returned = set(_answers_map(payload, catalog))
+                requested = set(questions)
+                # Enforced ordinary screening only needs the configured answers.
+                # Shadow and policy-only inspection retain their existing contract.
+                required = (
+                    requested.intersection(screening.rules)
+                    if screening.mode == "enforce" and not policy_only
+                    else requested
+                )
+                if not required <= returned <= requested:
+                    if screening.mode == "enforce":
                         raise SystemOneEvaluationError(
                             "Screening response does not match its requested question batch"
                         )
                     invalid_transport = True
+                else:
+                    missing_advisory_questions.update(requested - returned)
             if invalid_transport:
                 invalid_screening_answers.update(
-                    q.id for q in catalog.questions if q.id in self._config.screening.rules
+                    q.id for q in catalog.questions if q.id in screening.rules
                 )
         payload = _merge_payloads(list(payloads), catalog)
-        if self._config.screening.enabled:
+        if screening.enabled:
             # Legacy attestation parsing tolerates numeric strings and missing
             # type tags. Enforceable answers must be genuine typed probabilities,
             # before normalization can coerce malformed values into numbers.
             answers = _answers_map(payload, catalog)
             for question in catalog.questions:
-                if question.id not in self._config.screening.rules:
+                if question.id not in screening.rules:
                     continue
                 answer = answers.get(question.id)
                 raw = answer.get("noul") if isinstance(answer, dict) else None
@@ -693,10 +717,28 @@ class SystemOneClient:
                     or not 0 <= raw <= 1
                 ):
                     invalid_screening_answers.add(question.id)
-                    if self._config.screening.mode == "enforce":
+                    if screening.mode == "enforce":
                         raise SystemOneEvaluationError(
                             f"Invalid screening probability for question {question.id!r}"
                         )
+        if missing_advisory_questions:
+            # The partial-response allowance requires one unambiguous source for
+            # every configured answer, including answers in otherwise full batches.
+            for batch_payload in payloads:
+                envelopes = _answer_envelopes(batch_payload)
+                if not envelopes:
+                    continue
+                other_answers = batch_payload.keys() - _ANSWER_ENVELOPE_KEYS
+                for alternate in envelopes[1:]:
+                    other_answers.update(alternate)
+                if other_answers.intersection(screening.rules):
+                    raise SystemOneEvaluationError(
+                        "Partial screening response has competing configured answers"
+                    )
+            catalog = AttestationCatalog(
+                version=catalog.version,
+                questions=[q for q in catalog.questions if q.id not in missing_advisory_questions],
+            )
         latency_ms = (time.perf_counter() - start) * 1000
         vector = parse_response(
             payload,
@@ -720,6 +762,7 @@ class SystemOneClient:
                     ]
                 }
             )
+        vector._missing_advisory_questions = tuple(sorted(missing_advisory_questions))
         return vector
 
     async def _post(

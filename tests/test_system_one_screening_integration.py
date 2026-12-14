@@ -282,6 +282,80 @@ async def test_clear_or_shadow_screening_preserves_review(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batch_size", [None, 1])
+@pytest.mark.parametrize(
+    ("required_score", "second_representation", "expected"),
+    [
+        (None, None, "error"),
+        (0.1, None, "continue"),
+        (0.9, None, "denied"),
+        (0.1, "results", "error"),
+        (0.1, "flat", "error"),
+    ],
+)
+async def test_omitted_advisory_answers_preserve_screening_and_require_council_review(
+    tmp_path, monkeypatch, batch_size, required_score, second_representation, expected
+):
+    catalog_path = str(Path(CATALOG).with_name("screening_questions.yaml"))
+    required = "package_installation"
+    rules = {required: {"threshold": 0.8}}
+    service, _ = _service(tmp_path, rules=rules, catalog_path=catalog_path)
+    client = SystemOneClient(
+        SystemOneConfig(
+            enabled=True,
+            api_key="test-authentication",  # pragma: allowlist secret -- offline test fixture
+            base_url="https://backend.example",
+            catalog_path=catalog_path,
+            max_questions_per_request=batch_size,
+            screening={"enabled": True, "mode": "enforce", "rules": rules},
+        )
+    )
+    service._system_one_client = client
+    _no_council(monkeypatch, service)
+    requested = set()
+
+    def respond(request):
+        questions = json.loads(request.content)["questions"]
+        requested.update(questions)
+        payload = {
+            "answers": {
+                key: {"type": "noul", "noul": required_score if key == required else 0.1}
+                for key in questions
+                if key != "read_only_operation" and (key != required or required_score is not None)
+            }
+        }
+        if second_representation and required in questions:
+            alternate = {required: {"type": "noul", "noul": 0.99}}
+            if second_representation == "flat":
+                payload.update(alternate)
+            else:
+                payload[second_representation] = alternate
+        return httpx.Response(200, json=payload)
+
+    async def reached(intent):
+        assert expected == "continue"
+        assert intent._attestation is None
+        evidence = intent.metadata["attestation"]
+        assert evidence["missing_advisory_questions"] == ["read_only_operation"]
+        assert evidence["screening"]["decision"] == "continue"
+        raise CouncilReachedError
+
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(service, "_run_code_review", reached)
+    try:
+        if expected != "continue":
+            result = await service.authorize(_request())
+            assert result.status == expected
+            assert result.writ is None
+        else:
+            with pytest.raises(CouncilReachedError):
+                await service.authorize(_request())
+        assert {required, "read_only_operation"} <= requested
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("score", "expected"), [(0.1, "policy_allowed"), (0.9, "denied")])
 async def test_approved_replay_only_requests_effective_denial_questions(
     tmp_path,

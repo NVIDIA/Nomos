@@ -186,6 +186,11 @@ question IDs, incompatible question types, and invalid thresholds are rejected
 during startup. Enforced screening must not silently disable itself when a
 catalog cannot load.
 
+Managed profile updates check screening rules against the effective catalog
+before saving. For example, a rule for `certified_evidence_absent` is rejected
+when `include_evidence` is `false`. A rejected update leaves the previous
+profile and running Council in place.
+
 ## Preserve denial precedence
 
 An OPA hard denial stops the request without a model call. If OPA requests human
@@ -266,7 +271,15 @@ and size checks.
 
 ## Missing answers and audit records
 
-An unavailable model, malformed or missing required answer, wrong answer type,
+In enforce mode, an omitted advisory answer does not prevent ordinary screening
+from using complete, valid answers to the configured rules. For example, if
+`package_installation` scores `0.10` against its `0.80` threshold and the
+provider omits `read_only_operation`, that screening rule clears. If OPA also
+allows the request, it proceeds to Council review. Both fast paths and System
+One chairman scoring require a complete response. The audit records the scores
+and the omitted advisory question IDs.
+
+An unavailable model, missing or ambiguous required answer, wrong answer type,
 or nonnumeric/out-of-range probability cannot establish that an operation is
 safe. State above `system_one.max_state_chars` is withheld in full. In `enforce`
 mode these failures return `error` and stop authorization. In `shadow` mode the

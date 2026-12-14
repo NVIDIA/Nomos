@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -12,6 +14,7 @@ from nomos.config import council_catalog_store as catalog_store
 from nomos.config.council_catalog_store import CouncilCatalogStore, CouncilCatalogStoreError
 from nomos.config.settings import load_council_catalog
 from nomos.mcp_server.tools import register_server_handlers
+from nomos.service.council_service import CouncilService
 from nomos.service.management import authorize_management_call
 from nomos.service.registry import CouncilRegistry
 from nomos.service.schemas import ProposeIntentInput
@@ -178,6 +181,56 @@ async def test_dynamic_council_mcp_management_tools_list_and_create(tmp_path, mo
     assert created["success"] is True
     assert created["council_id"] == "customer-git"
     assert created["council"]["enabled"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule_id", ["unknown_question", "certified_evidence_absent", None])
+async def test_invalid_screening_update_keeps_the_running_council(tmp_path, monkeypatch, rule_id):
+    monkeypatch.setenv("COUNCIL_STORAGE_MODE", "redis")
+    token = "fixture-management-token"  # pragma: allowlist secret
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", token)
+    monkeypatch.setattr(CouncilService, "init_redis", AsyncMock())
+    store = _write_store(tmp_path, monkeypatch)
+    store.create_council("council-b", template="test-template", enabled=True)
+    profile_path = store.profile_path("council-b")
+    before_profile = profile_path.read_bytes()
+    before_catalog = store.catalog_path.read_bytes()
+    server = Server("test-dynamic-councils")
+    register_server_handlers(server, config_file=str(store.catalog_path))
+    registry = CouncilRegistry(load_council_catalog(str(store.catalog_path)), store.catalog_path)
+
+    profile = yaml.safe_load(before_profile)
+    catalog = Path(__file__).resolve().parents[1] / "configs" / "attestation_questions.yaml"
+    if rule_id is None:
+        catalog = tmp_path / "missing-catalog.yaml"
+    profile["system_one"] = {
+        "enabled": True,
+        "catalog_path": str(catalog),
+        "include_evidence": False,
+        "screening": {
+            "enabled": True,
+            "rules": {rule_id or "credential_exfiltration": {"threshold": 0.8}},
+        },
+    }
+    try:
+        original = await registry.get("council-b")
+        response = await _call_registered_tool(
+            server,
+            "council_put_council_profile",
+            {"council_id": "council-b", "management_token": token, "profile": profile},
+        )
+        assert response["success"] is False
+        if rule_id is None:
+            assert (
+                "Could not load the decision-model screening question catalog" in response["error"]
+            )
+        else:
+            assert f"{rule_id!r} is not in the effective catalog" in response["error"]
+        assert store.catalog_path.read_bytes() == before_catalog
+        assert profile_path.read_bytes() == before_profile
+        assert await registry.get("council-b") is original
+    finally:
+        await registry.aclose()
 
 
 @pytest.mark.asyncio

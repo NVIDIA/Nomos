@@ -28,6 +28,7 @@ from nomos.config.settings import (
     resolve_catalog_council_settings,
     validate_council_deployment_preflight,
 )
+from nomos.system_one.client import SystemOneEvaluationError, load_effective_catalog
 from nomos_runtime import DeploymentPreflightError
 
 COUNCIL_ID_RE = re.compile(r"^[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.(?=[A-Za-z0-9_-]))*$")
@@ -195,19 +196,29 @@ class CouncilCatalogStore:
         try:
             if raw_catalog is not None:
                 effective_id = council_id or str(profile.get("council_id") or "")
-                return resolve_catalog_council_settings(
+                settings = resolve_catalog_council_settings(
                     raw_catalog,
                     effective_id,
                     profile,
                     entry_overrides=entry_overrides,
                     run_preflight=run_preflight,
                 )
-            settings = CouncilSettings.model_validate(profile)
-            if run_preflight:
-                validate_council_deployment_preflight(settings)
-            return settings
+            else:
+                settings = CouncilSettings.model_validate(profile)
+                if run_preflight:
+                    validate_council_deployment_preflight(settings)
         except DeploymentPreflightError as exc:
             raise CouncilCatalogStoreError(str(exc)) from exc
+        if run_preflight and settings.system_one.screening.enabled:
+            try:
+                load_effective_catalog(settings.system_one)
+            except (OSError, SystemOneEvaluationError, yaml.YAMLError) as exc:
+                raise CouncilCatalogStoreError(
+                    "Could not load the decision-model screening question catalog"
+                ) from exc
+            except ValueError as exc:
+                raise CouncilCatalogStoreError(str(exc)) from exc
+        return settings
 
     def create_council(
         self,

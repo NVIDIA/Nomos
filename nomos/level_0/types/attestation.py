@@ -15,7 +15,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class QuestionType(StrEnum):
@@ -108,6 +108,9 @@ class AttestationVector(BaseModel):
         default_factory=dict,
         description="system one token usage for this call (input/output tokens)",
     )
+
+    # Set by the response parser. Model output cannot mark a partial vector complete.
+    _missing_advisory_questions: tuple[str, ...] = PrivateAttr(default=())
 
     def by_id(self, question_id: str) -> Attestation | None:
         """Return the attestation for a question id, or None if absent."""
