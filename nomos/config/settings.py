@@ -312,7 +312,7 @@ class MCPServerConfig(BaseModel):
     allow_unauthenticated_management_read: bool | None = Field(
         default=None,
         description=(
-            "Allow unauthenticated council_list_councils/show_council/validate_catalog reads "
+            "Allow unauthenticated council_list_councils and council_show_council calls "
             "(None falls back to COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ, default true)"
         ),
     )

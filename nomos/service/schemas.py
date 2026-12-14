@@ -615,7 +615,7 @@ class CouncilCatalogValidateInput(BaseModel):
     """Input for validating the dynamic council catalog."""
 
     management_token: str = Field(
-        default="", description="Optional management token for deployments that require read auth"
+        default="", description="Management token required to validate the Council catalog"
     )
 
 

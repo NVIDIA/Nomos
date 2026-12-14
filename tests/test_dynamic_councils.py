@@ -556,6 +556,40 @@ async def test_management_read_auth_controlled_by_config_and_env(tmp_path, monke
     assert authorize_management_call("", mutating=False, allow_unauthenticated_read=True) != ""
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("storage_mode", ["redis", "postgres"])
+async def test_mcp_catalog_validation_requires_token_before_loading_catalog(
+    tmp_path, monkeypatch, mocker, storage_mode
+):
+    monkeypatch.setenv("COUNCIL_STORAGE_MODE", storage_mode)
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", "true")
+    token = "test-management-token"  # pragma: allowlist secret
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", token)
+    store = _write_store(tmp_path, monkeypatch)
+    server = Server("test-mgmt-validate-auth")
+    register_server_handlers(server, config_file=str(store.catalog_path))
+    load_catalog = mocker.spy(CouncilCatalogStore, "load_catalog")
+    validate = mocker.spy(CouncilCatalogStore, "validate")
+
+    for args in ({}, {"management_token": "wrong-token"}):
+        denied = await _call_registered_tool(server, "council_validate_catalog", args)
+        assert denied["success"] is False
+        assert "Invalid or missing council management token" in denied["error"]
+    validate.assert_not_called()
+    load_catalog.assert_not_called()
+
+    listed = await _call_registered_tool(server, "council_list_councils", {})
+    shown = await _call_registered_tool(server, "council_show_council", {"council_id": "council-a"})
+    assert listed["success"] is True
+    assert shown["success"] is True
+
+    allowed = await _call_registered_tool(
+        server, "council_validate_catalog", {"management_token": token}
+    )
+    assert allowed["success"] is True
+    validate.assert_called_once()
+
+
 def test_catalog_store_serializes_concurrent_mutations(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 

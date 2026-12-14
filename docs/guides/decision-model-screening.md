@@ -140,8 +140,9 @@ Before enabling `screening.mode: enforce`, verify that every Council Service
 instance serving the profile supports screening. Route requests that depend on
 these rules only to instances running the verified configuration.
 
-Run `council_validate_catalog` or `uv run scripts/councils.py --catalog /path/to/catalog.yaml validate`
-in the deployment environment. For each enabled Council with screening enabled,
+Call `council_validate_catalog` with the Council management token, or run
+`uv run scripts/councils.py --catalog /path/to/catalog.yaml validate` in the
+deployment environment. For each enabled Council with screening enabled,
 validation loads the configured question catalog and checks that the screening
 rules refer to questions available with the profile's settings. It reports the
 Council ID if that check fails. Use the authorization checks below to verify
