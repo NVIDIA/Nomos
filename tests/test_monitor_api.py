@@ -185,18 +185,35 @@ def test_monitor_dev_profile_allows_blank_dashboard_password(upstream_app, monke
 
 
 @pytest.mark.parametrize("password", [None, " ", "admin"])
-def test_monitor_redis_requires_a_nondefault_dashboard_password(monkeypatch, password):
+@pytest.mark.parametrize("source", ["redis", "inline"])
+def test_monitor_requires_a_nondefault_dashboard_password(monkeypatch, password, source):
     from monitor.server.main import build_app
 
     monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
-    monkeypatch.setenv("MONITOR_STATS_SOURCE", " Redis ")
+    monkeypatch.setenv("MONITOR_STATS_SOURCE", f" {source.upper()} ")
+    if source == "inline":
+        monkeypatch.setenv("MONITOR_REQUIRE_DASHBOARD_PASSWORD", "true")
+    else:
+        monkeypatch.delenv("MONITOR_REQUIRE_DASHBOARD_PASSWORD", raising=False)
     if password is None:
         monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
     else:
         monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", password)
 
-    with pytest.raises(ValueError, match=r"MONITOR_DASHBOARD_PASSWORD.*Redis telemetry"):
+    with pytest.raises(ValueError, match="MONITOR_DASHBOARD_PASSWORD"):
         build_app()
+
+
+def test_monitor_inline_starts_with_a_configured_dashboard_password(monkeypatch):
+    from monitor.server.main import build_app
+
+    dashboard_password = "fixture-dashboard-value"  # pragma: allowlist secret
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+    monkeypatch.setenv("MONITOR_STATS_SOURCE", "inline")
+    monkeypatch.setenv("MONITOR_REQUIRE_DASHBOARD_PASSWORD", "true")
+    monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", dashboard_password)
+
+    assert build_app().state.dashboard_password == dashboard_password
 
 
 def test_monitor_alpha_profile_rejects_blank_dashboard_password(upstream_app, monkeypatch):

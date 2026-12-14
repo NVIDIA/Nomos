@@ -231,12 +231,16 @@ def build_app(
         dashboard_password=dashboard_password,
     )
     stats_source = os.environ.get("MONITOR_STATS_SOURCE", "inline").strip().lower()
-    if stats_source == "redis" and (
+    require_dashboard_password = (
+        stats_source == "redis"
+        or os.environ.get("MONITOR_REQUIRE_DASHBOARD_PASSWORD", "").strip().lower() == "true"
+    )
+    if require_dashboard_password and (
         not dashboard_password.strip() or is_known_insecure_secret(dashboard_password)
     ):
         raise ValueError(
             "Set MONITOR_DASHBOARD_PASSWORD to a deployment-specific password "
-            "to enable Redis telemetry."
+            "to start the Monitor dashboard."
         )
     upstream_tls = ClientTLSConfig.from_env("MONITOR_UPSTREAM")
     strict_transport = strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE"))

@@ -594,11 +594,13 @@ before enabling that feed.
 The dashboard shows completed reviews from the configured stream, including
 reviews submitted directly to the Council Service. Dashboard credentials grant
 access to the whole stream displayed there. Give them only to people who may
-view those reviews. With Redis telemetry selected, Monitor refuses to start
-if `MONITOR_DASHBOARD_PASSWORD` is missing, blank, or a known development default.
-The Compose and Kind bootstrap scripts generate a password when none is set.
-For direct `docker compose` commands, put a generated value in your private
-environment file before starting the stack.
+view those reviews. Helm requires a deployment-specific dashboard password in
+both `redis` and `inline` modes. Monitor also requires one whenever Redis
+telemetry is selected. It refuses to start if `MONITOR_DASHBOARD_PASSWORD` is
+missing, blank, or a known development default. The Compose and Kind bootstrap
+scripts generate a password when none is set. For direct `docker compose`
+commands, put a generated value in your private environment file before
+starting the stack.
 
 If Monitor cannot initialize its selected Redis reader or read its stream, the
 dashboard shows **telemetry unavailable**.
@@ -607,6 +609,18 @@ The metrics, recent requests, and CSV endpoints return HTTP 503 with
 available. A readable stream with no activity still returns zero. The `inline`
 stats source accepts HTTP timing records. Use the Redis source for
 completed-review counts now that MCP requests go through the Gateway.
+
+An MCP request that fails between the Gateway and the Council Service has no
+Council review record. A quiet Monitor dashboard can therefore coincide with
+Gateway upstream failures. The Gateway's `/healthz` responds locally. When MCP
+clients see errors such as HTTP 502 or 504, check the Gateway logs alongside
+Council readiness. For example, from the repo root in Compose or from the
+deployment namespace in Kubernetes:
+
+```sh
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml logs --since 15m council-gateway
+kubectl logs -l app.kubernetes.io/component=council-gateway --since=15m
+```
 
 When rotating the bundled reader password, recreate the Redis and Sentinel
 workloads that provision the ACL and roll Monitor with the updated secret.

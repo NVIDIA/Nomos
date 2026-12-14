@@ -410,6 +410,33 @@ def test_helm_admits_ingress_to_the_explicit_direct_council_route(target: str) -
     assert policy["spec"]["ingress"][0]["ports"] == [{"protocol": "TCP", "port": 9901}]
 
 
+@pytest.mark.parametrize("stats_source", ["redis", "inline"])
+def test_helm_monitor_requires_dashboard_auth_for_each_stats_source(stats_source: str) -> None:
+    result = subprocess.run(
+        [
+            _tool("helm"),
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "--set",
+            f"monitor.statsSource={stats_source}",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    monitor = next(
+        item
+        for item in yaml.safe_load_all(result.stdout)
+        if item and (item["kind"], item["metadata"]["name"]) == ("Deployment", "nomos-monitor")
+    )
+    container = monitor["spec"]["template"]["spec"]["containers"][0]
+    env = {entry["name"]: entry for entry in container["env"]}
+    assert env["MONITOR_STATS_SOURCE"]["value"] == stats_source
+    assert env["MONITOR_REQUIRE_DASHBOARD_PASSWORD"]["value"] == "true"
+
+
 def test_helm_defines_a_scoped_monitor_identity_and_mcp_body_limit() -> None:
     result = subprocess.run(
         [
