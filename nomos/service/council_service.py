@@ -1194,7 +1194,7 @@ class CouncilService:
                 try:
                     if self._system_one_client is not None:
                         vector = await self._system_one_client.evaluate(
-                            intent, question_ids=set(selected)
+                            intent, question_ids=set(selected), policy_only=True
                         )
                         intent = self._intent_with_attestation(intent, vector)
                 except Exception:

@@ -23,6 +23,7 @@ from nomos.opa import OPAPolicyDecision
 from nomos.service import council_service
 from nomos.service.council_service import CouncilService
 from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
+from nomos.system_one import client as system_one_client
 from nomos.system_one.client import (
     AttestationCatalog,
     CatalogQuestion,
@@ -65,9 +66,11 @@ class RecordingDecisionClient:
         self.scores = scores or {DENY: 0.1, ASK: 0.1}
         self.error = error
         self.calls = []
+        self.policy_only_calls = []
 
-    async def evaluate(self, intent, *, question_ids=None):
+    async def evaluate(self, intent, *, question_ids=None, policy_only=False):
         self.calls.append(question_ids)
+        self.policy_only_calls.append(policy_only)
         if self.error:
             raise self.error
         return _vector(
@@ -293,6 +296,7 @@ async def test_approved_replay_only_requests_effective_denial_questions(
         assert result.status == expected
         assert result.writ is None
         assert client.calls == [{DENY}]
+        assert client.policy_only_calls == [True]
     finally:
         await service.aclose()
 
@@ -669,6 +673,60 @@ async def test_overlapping_full_and_replay_requests_keep_independent_catalogs(mo
     assert {answer.question_id for answer in replay.attestations} == {DENY}
     assert requests == [{DENY, ASK}, {DENY}]
     assert {question.id for question in client.catalog.questions} == {DENY, ASK}
+
+
+@pytest.mark.asyncio
+async def test_replay_batches_leave_http_capacity_for_ordinary_screening(monkeypatch):
+    monkeypatch.setattr(system_one_client, "_MAX_REPLAY_CONNECTIONS", 1)
+    client = _client()
+    client._config.max_questions_per_request = 1
+    replay_started = asyncio.Event()
+    release_replay = asyncio.Event()
+    replay_requests = []
+
+    async def respond(request):
+        body = json.loads(request.content)
+        questions = body["questions"]
+        if json.loads(body["state"])["command"] == "/bin/echo replay":
+            replay_requests.append(set(questions))
+            replay_started.set()
+            await release_replay.wait()
+        return httpx.Response(
+            200, json={"answers": {key: {"type": "noul", "noul": 0.1} for key in questions}}
+        )
+
+    replay_intent = _intent().model_copy(update={"command": "/bin/echo replay"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
+        client._client = transport
+        replay = asyncio.create_task(
+            client.evaluate(replay_intent, question_ids={DENY, ASK}, policy_only=True)
+        )
+        try:
+            async with asyncio.timeout(2):
+                await replay_started.wait()
+                ordinary = await client.evaluate(_intent())
+                assert {answer.question_id for answer in ordinary.attestations} == {DENY, ASK}
+                assert len(replay_requests) == 1
+                release_replay.set()
+                await replay
+                assert replay_requests == [{DENY}, {ASK}]
+        finally:
+            replay.cancel()
+            await asyncio.gather(replay, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_replay_http_capacity_uses_the_request_timeout(monkeypatch):
+    monkeypatch.setattr(system_one_client, "_MAX_REPLAY_CONNECTIONS", 1)
+    client = _client()
+    client._config.timeout_ms = 25
+    post = AsyncMock()
+    monkeypatch.setattr(client, "_http_client", lambda: SimpleNamespace(post=post))
+
+    async with client._replay_slots, asyncio.timeout(2):
+        with pytest.raises(SystemOneEvaluationError, match="no answer within 25 ms"):
+            await client.evaluate(_intent(), question_ids={DENY}, policy_only=True)
+    post.assert_not_awaited()
 
 
 @pytest.mark.asyncio

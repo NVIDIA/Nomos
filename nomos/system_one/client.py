@@ -38,8 +38,10 @@ import json
 import math
 import ssl
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +58,9 @@ from .redact import redact_value
 # Connections kept open to the backend. An authorize holds at most one, or one
 # per batch for a provider with a per-request question cap.
 _MAX_CONNECTIONS = 128
+# Keep most of the shared pool available for ordinary authorization, even
+# when one replay fans out into several provider requests.
+_MAX_REPLAY_CONNECTIONS = _MAX_CONNECTIONS // 8
 _KEEPALIVE_EXPIRY_SECONDS = 30.0
 
 _VALID_TYPES = {t.value for t in QuestionType}
@@ -578,6 +583,7 @@ class SystemOneClient:
             validate_screening_catalog(catalog, config.screening)
         self._catalog = catalog
         self._client: httpx.AsyncClient | None = None
+        self._replay_slots = asyncio.Semaphore(_MAX_REPLAY_CONNECTIONS)
 
     @property
     def catalog(self) -> AttestationCatalog:
@@ -607,7 +613,7 @@ class SystemOneClient:
             await client.aclose()
 
     async def evaluate(
-        self, intent: Intent, *, question_ids: set[str] | None = None
+        self, intent: Intent, *, question_ids: set[str] | None = None, policy_only: bool = False
     ) -> AttestationVector:
         """Produce the attestation vector for one intent.
 
@@ -616,6 +622,7 @@ class SystemOneClient:
         parsing, so any failed batch fails the whole evaluation. ``question_ids``
         requests a nonempty, known subset without changing the shared catalog;
         policy inspection uses it to avoid repeating human-review questions.
+        With ``policy_only``, each batch uses the shared replay capacity limit.
         """
         # A replay checks only hard-denial questions. Never mutate the shared
         # catalog: full authorizations and replays can overlap on this client.
@@ -630,8 +637,9 @@ class SystemOneClient:
         request_body = build_request(intent, catalog, self._config)
         start = time.perf_counter()
         batches = _batch_questions(request_body["questions"], self._config.question_batch_size)
+        post = partial(self._post, policy_only=True) if policy_only else self._post
         tasks = [
-            asyncio.create_task(self._post({**request_body, "questions": questions}))
+            asyncio.create_task(post({**request_body, "questions": questions}))
             for questions in batches
         ]
         try:
@@ -710,18 +718,20 @@ class SystemOneClient:
             )
         return vector
 
-    async def _post(self, request_body: dict[str, Any]) -> dict[str, Any]:
+    async def _post(
+        self, request_body: dict[str, Any], *, policy_only: bool = False
+    ) -> dict[str, Any]:
         if not self._config.api_key:
             raise SystemOneEvaluationError(
                 "System one api_key is not configured for provider "
                 f"{self._config.provider} (set {self._config.api_key_env})"
             )
         timeout_seconds = self._config.timeout_ms / 1000
+        admission = self._replay_slots if policy_only else nullcontext()
         try:
-            # httpx applies its timeout to each phase of a request. The deadline
-            # here bounds the call as a whole, so a slow backend delays an
-            # authorize by timeout_ms at most before it goes to the council.
-            async with asyncio.timeout(timeout_seconds):
+            # Bound the entire provider request, including any wait for replay
+            # capacity. HTTPX's timeout alone applies to individual phases.
+            async with asyncio.timeout(timeout_seconds), admission:
                 response = await self._http_client().post(
                     f"{self._config.base_url}{self._config.endpoint_path}",
                     content=json.dumps(request_body, separators=(",", ":")).encode("utf-8"),

@@ -234,10 +234,14 @@ in enforce mode still stops replay.
 
 Policy-only inspection checks OPA first and returns a hard OPA denial
 immediately. If OPA allows the operation or asks for a person, a replay with
-hard-denial questions uses System One's own HTTP connection pool and request
-deadline. The Council voting queue does not gate that request. An unavailable
-System One endpoint stops replay in enforce mode. In shadow mode, the service
-records the screening failure and returns the OPA result.
+hard-denial questions uses System One's HTTP connection pool, independently of
+the Council voting queue. Each Council Service instance allows up to 16 replay
+HTTP requests in the 128-connection pool. Each question batch counts toward
+that limit. Ordinary authorizations can use the rest of the pool while replay
+is busy. Waiting for a replay slot counts toward `system_one.timeout_ms`.
+The provider's own rate limits still apply. A timeout or unavailable endpoint
+stops replay in enforce mode. In shadow mode, the service records the screening
+failure and returns the OPA result.
 
 Policy inspections and requests that end after screening still publish timing
 telemetry. Their durations stay out of the latency average used to admit
