@@ -173,6 +173,7 @@ def test_openshell_config_loads_backend_section(tmp_path, monkeypatch, mocker):
         "  request_timeout: 12\n"
     )
     monkeypatch.setenv("EXECUTOR_CONFIG", str(config))
+    monkeypatch.delenv("OPENSHELL_ENDPOINT", raising=False)
     read_yaml = mocker.spy(yaml, "safe_load")
 
     loaded = OpenShellExecutorConfig.load()
@@ -182,6 +183,33 @@ def test_openshell_config_loads_backend_section(tmp_path, monkeypatch, mocker):
     assert loaded.openshell_endpoint == "http://openshell.test:8080"
     assert loaded.openshell_request_timeout == 12
     read_yaml.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("destination_id", "yaml_endpoint", "env_endpoint", "expected"),
+    [
+        ("node-a", "http://sandbox-a:8080", "http://sandbox-b:8080", None),
+        ("node-a", "", "http://sandbox-a:8080", None),
+        ("node-a", "http://sandbox-a:8080", "http://sandbox-a:8080/", "http://sandbox-a:8080"),
+        ("", "http://sandbox-a:8080", "http://sandbox-b:8080", "http://sandbox-b:8080"),
+    ],
+)
+def test_openshell_config_keeps_destination_id_and_endpoint_paired(
+    tmp_path, monkeypatch, destination_id, yaml_endpoint, env_endpoint, expected
+):
+    config = tmp_path / "executor-openshell.yaml"
+    config.write_text(
+        f"executor:\n  destination_id: {json.dumps(destination_id)}\n"
+        f"openshell:\n  endpoint: {json.dumps(yaml_endpoint)}\n"
+    )
+    monkeypatch.setenv("EXECUTOR_CONFIG", str(config))
+    monkeypatch.setenv("OPENSHELL_ENDPOINT", env_endpoint)
+
+    if expected is None:
+        with pytest.raises(ValueError, match=r"openshell\.endpoint"):
+            OpenShellExecutorConfig.load()
+    else:
+        assert OpenShellExecutorConfig.load().openshell_endpoint == expected
 
 
 @pytest.mark.asyncio

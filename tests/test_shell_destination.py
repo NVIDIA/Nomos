@@ -36,8 +36,12 @@ def test_authorization_rejects_noncanonical_destination(host):
 @pytest.mark.parametrize("config_type", [ExecutorConfig, OpenShellExecutorConfig])
 def test_destination_policy_loads_from_executor_yaml(tmp_path, monkeypatch, config_type):
     path = tmp_path / "executor.yaml"
-    path.write_text("executor:\n  destination_id: node-a\n  require_target_host: true\n")
+    path.write_text(
+        "executor:\n  destination_id: node-a\n  require_target_host: true\n"
+        "openshell:\n  endpoint: http://sandbox-a:8080\n"
+    )
     monkeypatch.setenv("EXECUTOR_CONFIG", str(path))
+    monkeypatch.delenv("OPENSHELL_ENDPOINT", raising=False)
     config = config_type.load()
     assert config.destination_id == "node-a"
     assert config.require_target_host is True
