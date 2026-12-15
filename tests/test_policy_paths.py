@@ -131,6 +131,7 @@ def test_comment_arguments_follow_the_executor_mode():
         (r"report\?*", "report?1", "reportA1", "report[?]*"),
         ("report?'*'", "report1*", "report1A", "report?[*]"),
         ("report'['?", "report[1", "reportA1", "report[[]?"),
+        ("report'?'[[:digit:]]", "report?1", "reportA1", "report[?]*"),
     ],
 )
 def test_literal_wildcards_in_active_globs_match_only_intended_files(

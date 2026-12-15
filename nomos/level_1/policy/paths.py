@@ -402,7 +402,19 @@ def _glob_pattern(word: str, syntax: str) -> str:
             parts.append(glob.escape(char))
         else:
             parts.append(char)
-    return "".join(parts)
+    pattern = "".join(parts)
+    if not any(escape in pattern for escape in ("[*]", "[?]", "[[]")):
+        return pattern
+    # Locale classes and dialect-specific syntax cannot be matched identically
+    # by Python and OPA. Widen only the affected component, keeping the known
+    # prefix and the other components (including literal wildcard constraints).
+    components = pattern.split("/")
+    for i, part in enumerate(components):
+        if any(mark in part for mark in ("[:", "[.", "[=", "[^", "\\", "{", "}")):
+            prefix = re.match(r"(?:\[\*\]|\[\?\]|\[\[\]|[^\\{}\[])*", part)
+            assert prefix is not None
+            components[i] = prefix.group() + "*"
+    return "/".join(components)
 
 
 def _resolve_glob(value: str, base: str) -> str:
