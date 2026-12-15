@@ -470,7 +470,7 @@ class TestLoadConfig:
         )
         catalog = tmp_path / "catalog.yaml"
         catalog.write_text("councils: {example: {config_file: council.yaml}}\n")
-        duplicate_error = r"duplicate YAML key at .*council\.yaml:6"
+        duplicate_error = r"council\.yaml: duplicate YAML mapping key at line 6, column 5"
         if load_path == "managed":
             store = CouncilCatalogStore(catalog, tmp_path / "profiles")
             with pytest.raises(CouncilCatalogStoreError, match=duplicate_error):

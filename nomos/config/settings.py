@@ -13,15 +13,24 @@ import logging
 import math
 import os
 import unicodedata
-from collections.abc import Hashable, Mapping
+from collections.abc import Mapping
 from enum import StrEnum
 from itertools import pairwise
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
-import yaml  # type: ignore[import-untyped]
-from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
+from nomos.config.strict_yaml import strict_safe_load
+from nomos.level_0.tool_catalog import resolve_tool_review_context
+from nomos.level_0.types.tool_definition import TrustedToolDefinition
 from nomos_runtime import BindCheck, SecretCheck, validate_deployment_preflight
 
 logger = logging.getLogger(__name__)
@@ -490,6 +499,14 @@ class StorageConfig(BaseModel):
         validate_default=True,
         description="Durable storage backend: redis or postgres",
     )
+    host_approval_claims: Literal["disabled", "enabled"] = Field(
+        default="disabled",
+        description=(
+            "Enable PostgreSQL approval claims before issuing host-approved Writs. "
+            "Claims use synchronous_commit=on; the database deployment must preserve "
+            "acknowledged commits across recovery and any failover."
+        ),
+    )
     dsn: str = Field(
         default="${COUNCIL_DATABASE_URL:-}",
         validate_default=True,
@@ -528,6 +545,11 @@ class StorageConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_postgres_requirements(self) -> "StorageConfig":
+        if self.host_approval_claims != "disabled" and self.mode != "postgres":
+            raise ValueError(
+                "storage.host_approval_claims=enabled requires storage.mode=postgres; "
+                f"received {self.mode}"
+            )
         if self.mode == "postgres" and not self.dsn:
             raise ValueError(
                 "storage.dsn (or COUNCIL_DATABASE_URL) is required when storage.mode=postgres"
@@ -1529,6 +1551,34 @@ class CouncilSettings(BaseModel):
     def reject_unenforced_council_controls(cls, data: Any) -> Any:
         return _reject_unenforced_keys(data, _UNENFORCED_COUNCIL_KEYS, "council")
 
+    tools: tuple[TrustedToolDefinition, ...] | None = None
+
+    @field_validator("tools", mode="before")
+    @classmethod
+    def validate_tools_presence(cls, value: Any) -> Any:
+        if not isinstance(value, list | tuple) or len(value) > 32:
+            raise ValueError(
+                "tools must be a list of at most 32 definitions; omit it for legacy behavior"
+            )
+        return value
+
+    @field_validator("tools")
+    @classmethod
+    def validate_tool_catalog(
+        cls, value: tuple[TrustedToolDefinition, ...] | None
+    ) -> tuple[TrustedToolDefinition, ...] | None:
+        resolve_tool_review_context(council_id="", tools=value)
+        return value
+
+    @model_serializer(mode="wrap")
+    def serialize_tools(self, handler: Any):
+        # No return annotation: preserve the model's field-level serialization
+        # schema instead of replacing it with an unstructured dict.
+        data: dict[str, Any] = handler(self)
+        if self.tools is None:
+            data.pop("tools", None)
+        return data
+
     @model_validator(mode="before")
     @classmethod
     def reject_obsolete_runtime_trust_config(cls, data: Any) -> Any:
@@ -1856,36 +1906,6 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
-class _CouncilYamlLoader(yaml.SafeLoader):
-    """Reject duplicate keys within a document before overlay resolution."""
-
-    def __init__(self, stream: Any) -> None:
-        super().__init__(stream)
-        self._checked_mappings: set[yaml.MappingNode] = set()
-
-    def flatten_mapping(self, node: Any) -> None:
-        # Inspect each mapping before PyYAML expands YAML merge keys. Explicit
-        # overrides and merges from other mappings keep their existing precedence.
-        if node in self._checked_mappings:
-            super().flatten_mapping(node)
-            return
-        self._checked_mappings.add(node)
-        seen: set[Hashable] = set()
-        for key_node, _ in node.value:
-            if key_node.tag in ("tag:yaml.org,2002:merge", "tag:yaml.org,2002:value"):
-                key = key_node.value
-            else:
-                key = self.construct_object(key_node)
-            if isinstance(key, Hashable):
-                if key in seen:
-                    raise ValueError(
-                        f"duplicate YAML key at {key_node.start_mark.name}:"
-                        f"{key_node.start_mark.line + 1}"
-                    )
-                seen.add(key)
-        super().flatten_mapping(node)
-
-
 def load_council_yaml_mapping(path: str | Path) -> dict[str, Any]:
     """Read a Council YAML document without dropping duplicate keys."""
     config_path = Path(path)
@@ -1893,11 +1913,11 @@ def load_council_yaml_mapping(path: str | Path) -> dict[str, Any]:
         raise FileNotFoundError(f"Config file not found: {path}")
 
     with config_path.open() as stream:
-        loader = _CouncilYamlLoader(stream)
         try:
-            raw = loader.get_single_data()
-        finally:
-            loader.dispose()
+            raw = strict_safe_load(stream)
+        except ValueError as exc:
+            # Keep the parser's exception type while identifying the Council file.
+            raise type(exc)(f"{config_path}: {exc}") from None
     if not isinstance(raw, dict):
         raise ValueError(f"Config file {path} must contain a YAML mapping")
     return raw

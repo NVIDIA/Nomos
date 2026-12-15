@@ -27,7 +27,9 @@ class PermissionScope(StrEnum):
     FILE_DELETE = "file:delete"  # Delete files
     INFRA_DEPLOY = "infra:deploy"  # Deploy infrastructure
     INFRA_DESTROY = "infra:destroy"  # Destroy infrastructure
+    LEDGER_READ = "ledger:read"  # Read signed audit records
     TOOL_WRITE = "tool:write"  # Invoke an external application tool
+    HOST_APPROVAL_ATTEST = "host_approval:attest"  # Vouch for verified host human approval
     # Permit host runtime reporting, not execution or human-approval attestation.
     RUNTIME_CONTEXT_ATTEST = "runtime_context:attest"
 
@@ -59,9 +61,16 @@ ROLE_PERMISSIONS: dict[str, tuple[str, ...]] = {
         PermissionScope.FILE_WRITE.value,
         PermissionScope.INFRA_DEPLOY.value,
     ),
-    # Runtime reporting is granted explicitly, including for admin accounts.
+    # Audit reads and host attestations require explicit grants, even for admins.
     "admin": tuple(
-        scope for scope in ALL_PERMISSIONS if scope != PermissionScope.RUNTIME_CONTEXT_ATTEST
+        scope
+        for scope in ALL_PERMISSIONS
+        if scope
+        not in {
+            PermissionScope.LEDGER_READ,
+            PermissionScope.HOST_APPROVAL_ATTEST,
+            PermissionScope.RUNTIME_CONTEXT_ATTEST,
+        }
     ),
     # demo mirrors developer; kept distinct so the demo persona can be
     # re-scoped without affecting real developer accounts.

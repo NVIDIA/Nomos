@@ -32,6 +32,8 @@ from nomos.system_one.client import (
 )
 from nomos.system_one.router import FastPathResult
 from nomos.system_one.screening import evaluate_screening
+from tests.test_host_approved_writ import request as host_approval_request
+from tests.test_host_approved_writ import service as make_host_approval_service
 from tests.test_opa_nat_integration import RecordingOPAClient
 
 CATALOG = str(Path(__file__).resolve().parents[1] / "configs/attestation_questions.yaml")
@@ -410,6 +412,36 @@ async def test_approved_replay_only_requests_effective_denial_questions(
         assert result.writ is None
         assert client.calls == [{DENY}]
         assert client.policy_only_calls == [True]
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("score", "expected"), [(0.1, "approved"), (0.9, "denied")])
+async def test_host_approved_writ_respects_current_screening_denials(
+    tmp_path, monkeypatch, score, expected
+):
+    service = make_host_approval_service(tmp_path, monkeypatch)
+    service._settings.system_one = SystemOneConfig(
+        enabled=True,
+        catalog_path=CATALOG,
+        screening={"enabled": True, "mode": "enforce", "rules": RULES},
+    )
+    client = RecordingDecisionClient({DENY: score, ASK: 0.99})
+    service._system_one_client = client
+    _no_council(monkeypatch, service)
+    try:
+        result = await service.authorize(host_approval_request())
+        assert result.status == expected, result.error
+        assert client.calls == [{DENY}]
+        assert client.policy_only_calls == [True]
+        if expected == "denied":
+            assert result.policy.source == "decision_model"
+            assert result.writ is None
+            assert not service._durable_store.claims
+        else:
+            assert result.writ
+            assert len(service._durable_store.claims) == 1
     finally:
         await service.aclose()
 

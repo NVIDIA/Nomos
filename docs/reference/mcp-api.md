@@ -45,8 +45,8 @@ async with streamablehttp_client(
 | `council_get_public_key` | Get council's Ed25519 public key | optional `council_id` |
 | `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, `auth_token`, optional `council_id` |
 | `council_pending_approvals` | List intents awaiting approval | optional `council_id` |
-| `council_ledger_page` | Page through signed ledger entries, newest first | `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
-| `council_ledger_get` | Get one signed ledger entry by sequence | `council_id`, `sequence` |
+| `council_ledger_page` | Page through signed ledger entries, newest first | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
+| `council_ledger_get` | Get one signed ledger entry by sequence | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, `sequence` |
 | `council_list_councils` | List configured dynamic council profiles | optional `management_token` |
 | `council_show_council` | Describe one council profile | `council_id`, optional `management_token` |
 | `council_create_council` | Create a generated profile from a server-side template | `management_token`, `council_id`, optional `template` (default `strict-production`), `enabled` (default `false`) |
@@ -131,6 +131,10 @@ application must also:
 The authenticated agent needs the dedicated `tool:write` scope. Existing shell
 requests and trusted-executor writs retain their current command contract.
 
+A council that declares a `tools` catalog also requires `tool_name` to match a
+catalog entry exactly and `arguments` to satisfy its JSON Schema before OPA or
+review. See [Trusted council tools](../guides/trusted-council-tools.md).
+
 `council_validate_catalog` and the dynamic Council write tools require a
 token configured through `COUNCIL_MANAGEMENT_TOKEN` or
 `NOMOS_COUNCIL_MANAGEMENT_TOKEN`. Catalog validation checks the token before
@@ -140,6 +144,30 @@ loading profiles or screening question files. To also require the token for
 or `server.allow_unauthenticated_management_read: false` in the Council catalog.
 Token-authenticated catalog validation is available in PostgreSQL storage
 mode. In that mode, manage catalog changes through the static configuration.
+
+### Audit ledger access
+
+The Council Service requires an authenticated account with an explicit
+`ledger:read` grant and access to the requested Council. Omit `council_id`
+to use the default Council. Both ledger tools check the grant, including for
+direct calls from inside the deployment. A worker's review permissions do not
+grant audit access.
+
+For example, use these `tools/call` parameters to fetch the newest audit record.
+
+```json
+{
+  "name": "council_ledger_page",
+  "arguments": {
+    "council_id": "council-prod",
+    "limit": 1,
+    "auth_token": "<monitor-agent-token>"
+  }
+}
+```
+
+The same request with an ordinary worker credential returns a permission error
+without ledger metadata or entries.
 
 ### Trusted Executor API
 

@@ -155,6 +155,8 @@ class CouncilCatalogStore:
         return load_council_catalog(str(self.catalog_path))
 
     def load_raw_catalog(self) -> dict[str, Any]:
+        if not self.catalog_path.exists():
+            raise CouncilCatalogStoreError(f"catalog file not found: {self.catalog_path}")
         raw = _read_council_mapping(self.catalog_path)
         if "councils" not in raw or not isinstance(raw["councils"], dict):
             raise CouncilCatalogStoreError("catalog file must contain a councils mapping")
@@ -173,6 +175,8 @@ class CouncilCatalogStore:
         if not path.is_absolute():
             candidate = self.catalog_dir / path
             path = candidate if candidate.exists() else Path.cwd() / path
+        if not path.exists():
+            raise CouncilCatalogStoreError(f"template config not found: {template_path}")
         return _read_council_mapping(path)
 
     def _relative_profile_ref(self, path: Path) -> str:
@@ -317,6 +321,8 @@ class CouncilCatalogStore:
         council_id = self.validate_council_id(council_id)
         with self._mutation_lock():
             raw_catalog = self.load_raw_catalog()
+            if not source_path.exists():
+                raise CouncilCatalogStoreError(f"profile file not found: {source_path}")
             profile = _read_council_mapping(source_path)
             return self._update_council_profile_locked(
                 council_id,
@@ -446,6 +452,11 @@ class CouncilCatalogStore:
         except KeyError as exc:
             raise CouncilCatalogStoreError(f"unknown council {council_id!r}") from exc
         return {
+            **(
+                {"tools": [tool.to_public_dict() for tool in settings.tools]}
+                if settings.tools is not None
+                else {}
+            ),
             "council_id": council_id,
             "default": council_id == loaded.default_council_id,
             "enabled": settings.enabled,
