@@ -1617,9 +1617,14 @@ class CouncilService:
                     logger.warning("Workflow cache maintenance failed")
 
     @property
-    def has_pending_review_appends(self) -> bool:
-        """Only an unacknowledged terminal append needs the retiring ledger."""
-        return any(review.payload is not None for review in self._undecided_reviews.values())
+    def has_pending_review_audits(self) -> bool:
+        """Retain terminal retries and screened reviews still awaiting expiry."""
+        if not self._council.config.consolidated_review_audit:
+            return False
+        return any(
+            review.payload is not None or review.guardrails_decision is not None
+            for review in self._undecided_reviews.values()
+        )
 
     async def _record_expired_reviews(self) -> None:
         """Record expired reviews and retry failed appends of aborted audits.

@@ -145,12 +145,13 @@ chairman evaluation after screening waits for the consolidated append.
 Cancellation propagates after the append attempt. If storage fails, the request returns an
 error and this pre-workflow path has no pending workflow to retry the append.
 
-An aborted workflow can have an unconfirmed terminal audit write. On a
-catalog reload the replacement handles new requests while the retired service
-keeps retrying the captured payload against its original ledger. An unresolved
-outage can keep old services and their connections alive. Restore ledger access
-before repeating a rollout or shutting down. The retry queue is in memory.
-Shutdown reports unconfirmed writes and can lose them if the outage persists.
+On reload the replacement handles new requests. A retired service retains
+screened proposals awaiting approval until their deadline and checks for a
+recorded decision before recording expiry. It also retries unconfirmed terminal
+writes against the original ledger. Long deadlines or an unresolved outage
+can keep old services and their connections alive. Restore ledger access
+before repeating a rollout. Pending screens and failed writes are in memory.
+Final shutdown logs outstanding work and can lose it.
 
 ## Sidecar protocol and deployment
 
@@ -211,8 +212,16 @@ For Compose with the mTLS overlay, set `COUNCIL_GUARDRAILS_URL` to the URL of a
 Guardrails endpoint that requires and validates the Council client certificate.
 For Helm with mTLS enabled, set `council.guardrails.url` to that URL. A
 deployment-managed mTLS gateway can front the local listener, with its upstream
-restricted to the same protected boundary. Both deployment templates provide
-the Council identity and CA to the client. For a custom deployment, set
+restricted to the same protected boundary. The chart admits the Council pod,
+so a gateway inside that pod can reach the listener. For a separate gateway,
+supply an additional NetworkPolicy selecting the Guardrails pods by Helm
+release and component. Allow inbound TCP on the named `http` port only from
+the gateway pod labels in its specific namespace. Put the namespace and pod
+selectors in the same peer. If egress is restricted, permit the Council to
+reach the gateway TLS port and the gateway to reach the listener. Test the
+complete path from a Council pod before enabling enforcement.
+
+Both deployment templates provide the Council identity and CA to the client. For a custom deployment, set
 `COUNCIL_GUARDRAILS_TLS_ENABLED=true` and the corresponding `_TLS_CA_FILE`,
 `_TLS_CERT_FILE`, and `_TLS_KEY_FILE` variables. The certificate presented by
 the endpoint must cover the hostname in the configured URL. Restart the Council

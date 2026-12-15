@@ -590,7 +590,7 @@ async def test_catalog_reload_drains_aborted_screen_on_original_ledger(
         assert svc._close_task is None
         if not restore:
             await asyncio.wait_for(registry.aclose(), 5)
-            assert "shutting down with unconfirmed review audit writes" in caplog.text
+            assert "shutting down with pending review audits" in caplog.text
             assert not registry._retired
             return
         restored = True
@@ -673,3 +673,51 @@ def test_bundled_screen_restricts_ingress_without_chart_wide_policy():
     [peer] = rule["from"]
     assert peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "council"
     assert rule["ports"] == [{"protocol": "TCP", "port": "http"}]
+
+
+@pytest.mark.asyncio
+async def test_reload_preserves_screen_until_pending_proposal_expires(tmp_path, monkeypatch):
+    from nomos.config.settings import load_council_catalog
+    from nomos.service.registry import CouncilRegistry
+    from tests.test_council_registry import _write_catalog
+
+    path = _write_catalog(tmp_path)
+    registry = CouncilRegistry(load_council_catalog(str(path)), path)
+    monkeypatch.setattr(CouncilService, "init_stores", AsyncMock())
+    svc = await registry.get("council-a")
+    svc._settings.guardrails = GuardrailsConfig(enabled=True, mode="shadow")
+    svc._guardrails_client = Screen("blocked")
+    clock = MockClock()
+    svc.council._clock = clock
+    svc.council.config.default_token_ttl_seconds = 1
+
+    async def stay_pending(_intent, *, workflow, **_kwargs):
+        return [], [], 0, workflow, True
+
+    monkeypatch.setattr(svc, "_collect_review_outcome", stay_pending)
+    try:
+        result = await invoke(svc, "propose_intent", tmp_path)
+        assert result.state == WorkflowState.AWAITING_APPROVAL.value
+        key = result.intent_id
+        assert svc._undecided_reviews[key].payload is None
+
+        catalog = yaml.safe_load(path.read_text())
+        catalog["councils"]["council-b"]["enabled"] = False
+        path.write_text(yaml.safe_dump(catalog))
+        successor = await registry.get("council-a")
+        assert successor is not svc
+        retirement = registry._close_tasks[svc]
+        await asyncio.sleep(0)
+        assert svc._close_task is None
+        assert svc.council.ledger.get_review_by_intent(key) is None
+
+        clock.advance(seconds=2)
+        await asyncio.wait_for(asyncio.shield(retirement), 5)
+        audit = svc.council.ledger.get_review_by_intent(key)
+        assert audit.payload["final"]["state"] == "expired"
+        assert audit.payload["guardrails"]["blocked"] is True
+        assert audit.payload["guardrails"]["allow"] is True
+        assert successor.council.ledger.get_review_by_intent(key) is None
+        assert svc not in registry._retired
+    finally:
+        await registry.aclose()
