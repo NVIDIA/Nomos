@@ -473,6 +473,11 @@ class CouncilRegistry:
         await self.reload_if_changed()
         return await self._get_current(council_id)
 
+    async def get_transport_auth_service(self) -> CouncilService:
+        """Use the default profile's account store even when its review tools are disabled."""
+        await self.reload_if_changed()
+        return await self._get_current("", for_transport_auth=True)
+
     def set_authorize_observer(
         self,
         observer: Callable[[AuthorizeOutput], None] | None,
@@ -487,13 +492,19 @@ class CouncilRegistry:
         if observer is not None:
             observer(output)
 
-    async def _get_current(self, council_id: str) -> CouncilService:
+    async def _get_current(
+        self, council_id: str, *, for_transport_auth: bool = False
+    ) -> CouncilService:
         """Select after the caller's reload check, rechecking generations on awaits."""
         while True:
             if self._closed:
                 raise RuntimeError("Council registry is closed")
             generation = self._generation
-            selected = self.resolve_council_id(council_id)
+            selected = (
+                self.default_council_id
+                if for_transport_auth
+                else self.resolve_council_id(council_id)
+            )
             lock = self._locks.setdefault(selected, asyncio.Lock())
             async with lock:
                 if generation != self._generation:

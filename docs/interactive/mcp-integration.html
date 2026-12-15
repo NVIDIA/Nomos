@@ -172,6 +172,7 @@ uv run pytest \
       </table>
     </section>
 
+    <p>Send the agent account token as <code>Authorization: Bearer &lt;agent-account-token&gt;</code> on every MCP HTTP request.</p>
     <footer>Reference: <a href="../reference/mcp-api.md#mcp-tools-reference">MCP tools reference</a>.</footer>
   </main>
 
@@ -201,7 +202,6 @@ uv run pytest \
       if (els.tool.value === "public_key") return {};
       if (els.tool.value === "writ_status") return { writ_id: "writ-019c4e848c7774e6c2d7" };
       const out = {
-        auth_token: "replace-with-agent-token",
         agent_id: "agent-developer",
         command: els.command.value,
         working_directory: "/workspace/projects/example",

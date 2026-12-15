@@ -26,7 +26,7 @@ from .values import ConfigReferenceError, ExcludedToolOffer, checked_excluded_of
 
 RESERVED_PREFIX = "nomos_"
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
-SECRET_FIELDS = (("connection", "auth_token"), ("connection", "proxy_token"), (None, "signing_key"))
+SECRET_FIELDS = (("connection", "auth_token"), (None, "signing_key"))
 EXECUTORS = ("nomos_http", "local")
 CLAIMS = ("auto", "executor", "local_ledger", "council")
 COUNCIL_KEY_SOURCES = ("pinned", "council")
@@ -231,10 +231,7 @@ SCHEMA: dict[str, Any] = {
                 "executor_url": _string("Trusted Executor base URL.", "http://127.0.0.1:9907"),
                 "agent_id": _string("Nomos agent account id.", minLength=1),
                 "council_id": _string("Council that authorizes this agent's calls.", minLength=1),
-                "auth_token": _string("Nomos agent token, sent in council_authorize.", "", secret=True),
-                "proxy_token": _string(
-                    "Bearer token for the Monitor MCP proxy, if it requires one.", "", secret=True
-                ),
+                "auth_token": _string("Nomos agent account token.", "", secret=True),
                 "working_directory": _string(
                     "Working directory authorized for commands.", "/workspace", minLength=1
                 ),
@@ -484,7 +481,6 @@ class Connection:
     mcp_url: str = "http://127.0.0.1:9900/mcp"
     executor_url: str = "http://127.0.0.1:9907"
     auth_token: str = field(default="", repr=False)
-    proxy_token: str = field(default="", repr=False)
     working_directory: str = "/workspace"
     timeout_s: float = 180.0
     allow_insecure_http: bool = False
@@ -791,6 +787,7 @@ def _coerce(value: Any, schema: dict) -> Any:
 def _semantic(cfg: dict) -> list[Diagnostic]:
     out: list[Diagnostic] = []
     native = cfg.get("native", {})
+    auth_token = cfg.get("connection", {}).get("auth_token", "")
     try:
         exclusions = checked_excluded_offers(
             tuple(ExcludedToolOffer(**row) for row in native.get("excluded_offers", []))
@@ -822,15 +819,16 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
         for key, value in native.get("limits", {}).items():
             if not math.isfinite(value):
                 out.append(Diagnostic("native.limits." + key, "must be finite"))
-        for key in ("auth_token", "proxy_token"):
-            if cfg.get("connection", {}).get(key):
-                out.append(
-                    Diagnostic(
-                        "connection." + key, "native worker cannot hold broker-only Council credentials"
-                    )
+        if auth_token:
+            out.append(
+                Diagnostic(
+                    "connection.auth_token", "native worker cannot hold broker-only Council credentials"
                 )
+            )
         if cfg.get("signing_key"):
             out.append(Diagnostic("signing_key", "native worker cannot hold the broker-only signing key"))
+    elif not auth_token.strip():
+        out.append(Diagnostic("connection.auth_token", "a Council account token is required in direct mode"))
     tools = cfg.get("tools", DIRECT_SHELL_TOOLS)
     guard_cfg = cfg.get("guard", {})
     guard = Guard(tuple(guard_cfg.get("include", ["run_shell"])), tuple(guard_cfg.get("exclude", [])))

@@ -36,9 +36,22 @@ import uvicorn
 from mcp.server.fastmcp import FastMCP
 from nemo_relay import LLMRequest, ToolExecutionResult, adaptive, llm, plugin, subscribers, tools
 from nemo_relay.codecs import OpenAIChatCodec
-from starlette.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
-from support import INTENT, LOCAL_TOOL, TOOL, TURN, Council, base_config, call, cite, history, sign_result
+from support import (
+    FIXTURE_ACCOUNT_TOKEN,
+    INTENT,
+    LOCAL_TOOL,
+    TOOL,
+    TURN,
+    Council,
+    base_config,
+    call,
+    cite,
+    history,
+    sign_result,
+)
 
 pytestmark = pytest.mark.installed
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -94,10 +107,23 @@ def write_config(registry: Path, cfg: dict) -> None:
     registry.write_text(tomli_w.dumps(document))
 
 
+def require_mcp_bearer(app, account_token):
+    """The loopback Council requires its account token starting at MCP initialization."""
+
+    async def authenticate_mcp(request, call_next):
+        if request.url.path.rstrip("/") == "/mcp" and request.headers.getlist("authorization") != [
+            f"Bearer {account_token}"
+        ]:
+            return Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
+        return await call_next(request)
+
+    app.add_middleware(BaseHTTPMiddleware, dispatch=authenticate_mcp)
+
+
 class Services:
     """A loopback Council (MCP) and Executor (HTTP) with test-only signing keys."""
 
-    def __init__(self):
+    def __init__(self, *, account_token: str = FIXTURE_ACCOUNT_TOKEN):
         self.council, self.results = Council(), []
         self.tamper_next = False
         self.council_delay_s = 0.0
@@ -106,7 +132,6 @@ class Services:
         @mcp.tool()
         async def council_authorize(
             agent_id: str,
-            auth_token: str,
             council_id: str,
             description: str,
             justification: str,
@@ -140,6 +165,7 @@ class Services:
             return JSONResponse(result)
 
         self.app = mcp.streamable_http_app()
+        require_mcp_bearer(self.app, account_token)
         self.app.routes.append(Route("/execute", execute, methods=["POST"]))
 
     async def __aenter__(self):
@@ -303,7 +329,7 @@ async def test_installed_worker_governs_an_uninstrumented_application(tmp_path, 
     token.write_text("worker-file-token\n")
     token.chmod(0o600)
     cfg["connection"]["auth_token"] = {"file": str(token)}
-    async with Services() as services:
+    async with Services(account_token="worker-file-token") as services:
         cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)
         registry = install(tmp_path, cfg, monkeypatch)
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
@@ -319,7 +345,7 @@ async def test_installed_worker_governs_an_uninstrumented_application(tmp_path, 
             first = await run(first_call)
             assert first.result["status"] == "executed", first.result
             assert first.result["evidence_status"] == "locally_verified"
-            assert services.council.calls[0]["auth_token"] == "worker-file-token"
+            assert "auth_token" not in services.council.calls[0]
             assert first.annotation["nomos"]["evidence_id"] == first.result["evidence_id"]
             eid = first.result["evidence_id"]
 

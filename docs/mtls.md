@@ -171,13 +171,13 @@ authorization mechanism.
 
 ## Development Compose deployment
 
-Generate throwaway development material and apply the overlay. When running
-Compose directly, first set the gateway token and separate passwords for the
-Monitor Redis reader and dashboard in your private environment. Reuse the saved
-values when restarting a stack.
+Generate throwaway development material and apply the overlay with Docker
+Compose 2.24.4 or later. When running
+Compose directly, first set separate passwords for the Monitor Redis reader
+and dashboard in your private environment. Reuse the saved values when
+restarting a stack.
 
 ```bash
-export MONITOR_MCP_PROXY_TOKEN="$(openssl rand -hex 32)"
 export MONITOR_REDIS_PASSWORD="$(openssl rand -hex 32)"
 export MONITOR_DASHBOARD_PASSWORD="$(openssl rand -hex 24)"
 ```
@@ -224,13 +224,6 @@ is ignored by Git and private keys are written with mode `0600`. On a native
 Linux Docker host, copy keys into Docker secrets or adjust ownership so the
 non-root container UID can read only its own key; do not make keys world-readable.
 
-For a Compose mTLS deployment, `deploy_stack.sh` prints loopback endpoints because
-the generated certificates cover `127.0.0.1` but not a detected public host.
-For remote clients, provide certificates with the remote hostname or IP in
-their SANs and use URLs with that same host. Set
-`NOMOS_SIGNUP_COUNCIL_ENDPOINT` to the verified remote Council Gateway MCP URL when
-advertising that endpoint through the signup UI.
-
 The overlay is an executable example, not production PKI. It turns Redis and
 OPA into mTLS-only servers, places an mTLS nginx listener in front of FastMCP,
 and configures first-party clients/listeners with separate identities.
@@ -240,6 +233,28 @@ plaintext local-development services. Do not combine them with an mTLS security
 claim. Use external TLS-enabled PostgreSQL and Vault endpoints, configure the
 client prefixes above, and enforce client certificates at those servers. The
 Helm chart rejects this unsafe combination at render time.
+
+### Remote Compose MCP access
+
+Base Compose publishes the Gateway on loopback and advertises that local URL
+in Signup. For direct remote MCP access, apply the mTLS overlay and provide a
+Gateway certificate with the external hostname or IP in its SANs. Include the
+internal `council-gateway` name for Compose clients such as the demo. Remote
+clients need the trusted CA and a client certificate and key.
+
+```bash
+export COUNCIL_GATEWAY_TLS_BIND_ADDR=0.0.0.0
+export NOMOS_SIGNUP_COUNCIL_ENDPOINT=https://nomos.example.com:9900/mcp
+```
+
+Set the bind address to a specific host interface if you want to limit where
+the Gateway listens. The HTTPS URL is what Signup puts in the downloaded client
+example. Use a hostname that resolves to that interface and matches the certificate.
+The overlay also secures the Gateway-to-Council Service hop.
+
+The generated development certificates cover loopback and internal service
+names. For local development, keep the default loopback publish and use
+`https://127.0.0.1:9900/mcp` with the test CA and client identity.
 
 ### Run the downloaded signup example over mTLS
 
@@ -256,8 +271,8 @@ export COUNCIL_MCP_TLS_KEY_FILE=/path/to/agent-client.key
 
 The CA bundle verifies the server certificate, and the URL host must match it.
 The client certificate and private key authenticate the client during the TLS
-handshake. Use the agent account token for protected Council tools. A client
-that connects through the Gateway also supplies the Gateway bearer token.
+handshake. Send the account token as the HTTP bearer from MCP initialization
+onward, both through the Gateway and through the direct Council listener.
 Obtain the client certificate and key from your deployment operator.
 
 ## Kubernetes and private PKI
