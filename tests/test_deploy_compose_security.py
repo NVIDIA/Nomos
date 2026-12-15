@@ -33,12 +33,12 @@ def _run_service_compose_config(
     *,
     password: str | None,
     encoded_password: str | None,
-    gateway_token: str = "fixture-gateway-value",  # noqa: S107
     reader_password: str = "fixture-reader-password",  # noqa: S107
     dashboard_password: str = "fixture-dashboard-value",  # noqa: S107
     redis_prefix: str = "nomos:",
     monitor_stream: str = "",
     gateway_body_size: str = "",
+    gateway_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     docker = shutil.which("docker")
     if docker is None:
@@ -57,12 +57,12 @@ def _run_service_compose_config(
     env_file.write_text("")
     env = {
         **os.environ,
-        "MONITOR_MCP_PROXY_TOKEN": gateway_token,
         "MONITOR_REDIS_PASSWORD": reader_password,
         "MONITOR_DASHBOARD_PASSWORD": dashboard_password,
         "COUNCIL_GATEWAY_MAX_BODY_SIZE": gateway_body_size,
         "NOMOS_REDIS_PREFIX": redis_prefix,
         "MONITOR_STATS_STREAM": monitor_stream,
+        **(gateway_env or {}),
     }
     env.pop("POSTGRES_PASSWORD", None)  # pragma: allowlist secret
     env.pop("POSTGRES_PASSWORD_URLENCODED", None)  # pragma: allowlist secret
@@ -89,15 +89,6 @@ def _run_service_compose_config(
         text=True,
         capture_output=True,
     )
-
-
-def test_compose_requires_the_shared_gateway_token(tmp_path: Path) -> None:
-    db_fixture = "fixture-db-value"
-    result = _run_service_compose_config(
-        tmp_path, password=db_fixture, encoded_password=db_fixture, gateway_token=""
-    )
-    assert result.returncode != 0
-    assert "MONITOR_MCP_PROXY_TOKEN" in result.stderr
 
 
 def test_compose_requires_a_telemetry_reader_password(tmp_path: Path) -> None:
@@ -278,6 +269,41 @@ def test_compose_configures_the_mcp_request_budget(
     assert template.index("client_max_body_size ${MCP_CLIENT_MAX_BODY_SIZE};") < template.index(
         "location /mcp"
     )
+
+
+def test_base_compose_publishes_mcp_on_loopback_and_advertises_that_url(tmp_path: Path) -> None:
+    fixture_db = "fixture-db"
+    result = _run_service_compose_config(
+        tmp_path,
+        password=fixture_db,
+        encoded_password=fixture_db,
+        gateway_env={
+            "NOMOS_PUBLIC_HOST": "nomos.example.com",
+            "NOMOS_SIGNUP_COUNCIL_ENDPOINT": "",
+            "COUNCIL_GATEWAY_PORT": "19900",
+            "COUNCIL_GATEWAY_TLS_BIND_ADDR": "192.0.2.10",
+            "COUNCIL_GATEWAY_AUTH_REQUESTS_PER_SECOND": "250",
+            "COUNCIL_GATEWAY_AUTH_BURST": "500",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    services = yaml.safe_load(result.stdout)["services"]
+    (port,) = services["council-gateway"]["ports"]
+    assert port["host_ip"] == "127.0.0.1"
+    assert port["published"] == "19900"
+    assert services["agent-signup"]["environment"]["NOMOS_SIGNUP_COUNCIL_ENDPOINT"] == (
+        "http://127.0.0.1:19900/mcp"
+    )
+    gateway = services["council-gateway"]["environment"]
+    assert gateway["MCP_AUTH_REQUESTS_PER_SECOND"] == "250"
+    assert gateway["MCP_AUTH_BURST"] == "500"
+    for key in ("MCP_AUTH_REQUESTS_PER_SECOND", "MCP_AUTH_BURST"):
+        assert key in gateway["NGINX_ENVSUBST_FILTER"].split("|")
+    template = (ROOT / "deploy" / "nginx" / "council-gateway.conf.template").read_text()
+    mcp_location = template.split("location /mcp {", 1)[1]
+    assert "rate=${MCP_AUTH_REQUESTS_PER_SECOND}r/s" in template
+    assert "limit_req zone=nomos_mcp_admission burst=${MCP_AUTH_BURST} nodelay;" in mcp_location
+    assert "limit_req_status 429;" in mcp_location
 
 
 @pytest.mark.parametrize(
@@ -669,40 +695,9 @@ def test_council_image_installs_backends_the_default_config_needs() -> None:
     )
 
 
-def test_grpc_proxy_receives_the_monitor_mcp_bearer_token() -> None:
-    """The gRPC proxy must be able to authenticate to the monitor's /mcp proxy.
-
-    COUNCIL_MCP_URL points the gRPC proxy at the monitor, whose /mcp route
-    requires a Bearer token once MONITOR_MCP_PROXY_TOKEN is set (which the chart
-    does). Without COUNCIL_MCP_PROXY_TOKEN the proxy 401s on every call and gRPC
-    is entirely non-functional:
-
-        httpx.HTTPStatusError: Client error '401 Unauthorized'
-          for url 'http://nomos-monitor:9901/mcp'
-
-    docker-compose.yml already wires it; the Helm chart did not.
-    """
-    grpc_template = (
-        ROOT / "deploy" / "kubernetes" / "nomos" / "templates" / "council-grpc.yaml"
-    ).read_text(encoding="utf-8")
-
-    assert "COUNCIL_MCP_URL" in grpc_template
-    assert "COUNCIL_MCP_PROXY_TOKEN" in grpc_template, (
-        "council-grpc must receive the monitor /mcp bearer token or every gRPC call 401s"
-    )
-    assert "monitorMcpProxyToken" in grpc_template, (
-        "the token must come from the same secret key the monitor uses"
-    )
-
-    compose = (ROOT / "deploy" / "docker-compose.yml").read_text(encoding="utf-8")
-    assert "COUNCIL_MCP_PROXY_TOKEN" in compose, "compose parity check"
-
-
-def test_demo_receives_the_monitor_mcp_bearer_token() -> None:
-    """The demo must authenticate when it routes MCP calls through the monitor."""
+def test_demo_receives_an_agent_account_token() -> None:
     demo_environment = _compose()["services"]["demo"]["environment"]
-
-    assert "MONITOR_MCP_PROXY_TOKEN=${MONITOR_MCP_PROXY_TOKEN:-}" in demo_environment
+    assert "NOMOS_AUTH_TOKEN=${NOMOS_AUTH_TOKEN:-}" in demo_environment
 
 
 def _duration_seconds(value: str) -> int:
@@ -1106,25 +1101,18 @@ def test_register_manifest_is_built_without_running_stray_commands() -> None:
     )
 
 
-def test_grpc_and_gateway_read_the_proxy_token_from_one_secret() -> None:
-    """When the bridge uses the gateway, both resolve the same Secret."""
-    templates = ROOT / "deploy/kubernetes/nomos/templates"
-    grpc = (templates / "council-grpc.yaml").read_text()
-    gateway = (templates / "council-gateway.yaml").read_text()
-
-    def proxy_token_component(template: str) -> str | None:
-        for line in template.splitlines():
-            if "monitorMcpProxyToken" not in line or "secretKeyRef" not in line:
-                continue
-            match = re.search(r'"component"\s+"([^"]+)"', line)
-            return match.group(1) if match else None
-        return None
-
-    grpc_component = proxy_token_component(grpc)
-    assert grpc_component is not None, "council-grpc no longer wires the proxy token"
-    assert grpc_component == proxy_token_component(gateway), (
-        "council-gateway and council-grpc disagree on the proxy token's component"
-    )
+def test_gateway_always_requires_agent_authentication() -> None:
+    deploy = ROOT / "deploy"
+    for path in (
+        deploy / "nginx/council-gateway.conf.template",
+        deploy / "kubernetes/nomos/templates/council-gateway-config.yaml",
+    ):
+        config = path.read_text()
+        assert "auth_request /__nomos_agent_auth;" in config
+        assert "/internal/mcp/auth" in config
+        assert "/internal/council-public-key" not in config
+        assert "MCP_PROXY_TOKEN" not in config
+        assert "authMode" not in config
 
 
 def _dc_files_for(script: str, env: dict[str, str], args: tuple[str, ...] = ()) -> list[str]:

@@ -124,7 +124,7 @@ async def _call_tool(
         mcp_url = base_url if base_url.endswith("/mcp") else f"{base_url}/mcp"
         async with asyncio.timeout_at(deadline), asyncio.timeout(_MCP_REQUEST_TIMEOUT):
             return await _call_mcp_tool(
-                client, mcp_url, tool, {**payload, "auth_token": agent_token}, {}
+                client, mcp_url, tool, payload, {"Authorization": f"Bearer {agent_token}"}
             )
 
     # A read-only MCP bridge can provide the /debug HTTP contract while

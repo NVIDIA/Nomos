@@ -13,6 +13,7 @@ import asyncio
 import json
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar
 
@@ -29,11 +30,15 @@ class _Backend(BaseHTTPRequestHandler):
     status = 200
     raw: bytes | None = None
     connections: ClassVar[set[tuple[str, int]]] = set()
+    before_response: ClassVar[Callable[[], None] | None] = None
 
     def do_POST(self):
         type(self).connections.add(self.client_address)
         length = int(self.headers.get("Content-Length", 0))
         request_body = json.loads(self.rfile.read(length).decode("utf-8"))
+        before_response = type(self).before_response
+        if before_response is not None:
+            before_response()
         if self.delay:
             time.sleep(self.delay)
         body = (
@@ -100,34 +105,38 @@ async def test_one_connection_serves_consecutive_calls(backend):
 @pytest.mark.asyncio
 async def test_slow_backend_calls_overlap_without_holding_the_event_loop(backend):
     handler, url = backend
-    handler.delay = 0.3
-    client = _client(url)
-    gaps: list[float] = []
+    client = _client(url, timeout_ms=15_000)
+    loop = asyncio.get_running_loop()
+    both_requests_received = asyncio.Event()
+    release_responses = threading.Event()
+    requests_received = 0
 
-    async def ticker(stop: asyncio.Event) -> None:
-        last = time.perf_counter()
-        while not stop.is_set():
-            await asyncio.sleep(0.01)
-            now = time.perf_counter()
-            gaps.append(now - last)
-            last = now
+    def record_request():
+        nonlocal requests_received
+        requests_received += 1
+        if requests_received == 2:
+            both_requests_received.set()
 
-    stop = asyncio.Event()
-    watching = asyncio.create_task(ticker(stop))
-    started = time.perf_counter()
+    def hold_response():
+        loop.call_soon_threadsafe(record_request)
+        release_responses.wait(timeout=10)
+
+    handler.before_response = hold_response
+    evaluations = [asyncio.create_task(client.evaluate(_make_intent())) for _ in range(2)]
     try:
-        vectors = await asyncio.gather(*(client.evaluate(_make_intent()) for _ in range(20)))
+        # The loop must see both arrivals while neither backend response has
+        # returned. The timeout only bounds a hung test.
+        await asyncio.wait_for(both_requests_received.wait(), timeout=5)
+        assert all(not evaluation.done() for evaluation in evaluations)
+        release_responses.set()
+        vectors = await asyncio.gather(*evaluations)
+        assert all(len(vector.attestations) == len(client.catalog.questions) for vector in vectors)
     finally:
-        stop.set()
-        await watching
+        release_responses.set()
+        for evaluation in evaluations:
+            evaluation.cancel()
+        await asyncio.gather(*evaluations, return_exceptions=True)
         await client.aclose()
-    elapsed = time.perf_counter() - started
-
-    assert len(vectors) == 20
-    # Twenty 0.3 s calls one after another would take 6 s, and a blocked loop
-    # would stop the ticker for at least one whole call.
-    assert elapsed < 3.0
-    assert max(gaps) < 0.29
 
 
 @pytest.mark.asyncio

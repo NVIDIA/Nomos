@@ -74,7 +74,7 @@ Add to `/etc/hosts`:
 
 | URL | Auth |
 |---|---|
-| `http://mcp.nomos.local/mcp` | Bearer = `MONITOR_MCP_PROXY_TOKEN` (in `deploy/.env`) |
+| `http://mcp.nomos.local/mcp` | Bearer = `NOMOS_AUTH_TOKEN` (in `deploy/.env`) |
 | `http://monitor.nomos.local/` | Basic = `MONITOR_DASHBOARD_USER` / `_PASSWORD` |
 | `https://signup.nomos.local/` | Basic = `NOMOS_SIGNUP_ADMIN_USER` / `_PASSWORD` |
 

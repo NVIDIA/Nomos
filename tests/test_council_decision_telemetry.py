@@ -18,7 +18,7 @@ from nomos.auth.writ_factory import WritFactory
 from nomos.config.settings import ChairmanConfig, CouncilSettings, OPAConfig
 from nomos.level_0.types import CouncilMember, Intent
 from nomos.llm.council_agent import ChairmanDecision, IntentEvaluation
-from nomos.service.council_service import CouncilService
+from nomos.service.council_service import CouncilService, request_agent_token
 from nomos.service.errors import DependencyUnavailableError
 from nomos.service.schemas import AuthorizeInput, AuthorizeOutput, ProposeIntentInput
 
@@ -330,3 +330,23 @@ async def test_native_undefined_policy_denial_is_attributed_to_opa(tool, monkeyp
     assert len(records) == 1
     assert records[0]["outcome"] == "denied"
     assert records[0]["error_class"] == "opa"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["authorize", "propose_intent"])
+async def test_transport_refusal_uses_pre_auth_stream_when_local_auth_is_optional(tool):
+    service = _service(require_auth=False)
+    records = _records(service)
+    request = _authorization() if tool == "authorize" else _proposal()
+
+    token = request_agent_token.set("fixture-agent")
+    try:
+        result = await getattr(service, tool)(request)
+    finally:
+        request_agent_token.reset(token)
+
+    assert "Authentication" in result.error
+    assert len(records) == 1
+    assert records[0]["error_class"] == "auth"
+    assert records[0]["agent_authenticated"] is False
+    assert records[0]["pre_auth_refusal"] is True

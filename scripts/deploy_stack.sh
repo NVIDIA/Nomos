@@ -385,7 +385,6 @@ write_kind_secret_values() {
     write_kind_secret_value councilManagementToken COUNCIL_MANAGEMENT_TOKEN
     write_kind_secret_value monitorInternalToken MONITOR_INTERNAL_TOKEN
     write_kind_secret_value monitorRedisPassword MONITOR_REDIS_PASSWORD
-    write_kind_secret_value monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN
     write_kind_secret_value monitorDashboardUser MONITOR_DASHBOARD_USER admin
     write_kind_secret_value monitorDashboardPassword MONITOR_DASHBOARD_PASSWORD
     write_kind_secret_value signupAdminUser NOMOS_SIGNUP_ADMIN_USER admin
@@ -439,7 +438,6 @@ write_kind_secret_patch() {
     write_kind_secret_patch_value COUNCIL_MANAGEMENT_TOKEN COUNCIL_MANAGEMENT_TOKEN
     write_kind_secret_patch_value MONITOR_INTERNAL_TOKEN MONITOR_INTERNAL_TOKEN
     write_kind_secret_patch_value MONITOR_REDIS_PASSWORD MONITOR_REDIS_PASSWORD
-    write_kind_secret_patch_value MONITOR_MCP_PROXY_TOKEN MONITOR_MCP_PROXY_TOKEN
     write_kind_secret_patch_value MONITOR_DASHBOARD_USER MONITOR_DASHBOARD_USER admin
     write_kind_secret_patch_value MONITOR_DASHBOARD_PASSWORD MONITOR_DASHBOARD_PASSWORD
     write_kind_secret_patch_value NOMOS_SIGNUP_ADMIN_USER NOMOS_SIGNUP_ADMIN_USER admin
@@ -769,7 +767,6 @@ ensure_kind_existing_secret_only() {
     COUNCIL_MANAGEMENT_TOKEN
     MONITOR_INTERNAL_TOKEN
     MONITOR_REDIS_PASSWORD
-    MONITOR_MCP_PROXY_TOKEN
     MONITOR_DASHBOARD_USER
     MONITOR_DASHBOARD_PASSWORD
     NOMOS_SIGNUP_ADMIN_USER
@@ -818,7 +815,6 @@ write_kind_secret_values_from_existing_secret() {
     write_kind_secret_value_from_secret councilManagementToken COUNCIL_MANAGEMENT_TOKEN
     write_kind_secret_value_from_secret monitorInternalToken MONITOR_INTERNAL_TOKEN
     write_kind_secret_value_from_secret monitorRedisPassword MONITOR_REDIS_PASSWORD
-    write_kind_secret_value_from_secret monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN
     write_kind_secret_value_from_secret monitorDashboardUser MONITOR_DASHBOARD_USER
     write_kind_secret_value_from_secret monitorDashboardPassword MONITOR_DASHBOARD_PASSWORD
     write_kind_secret_value_from_secret signupAdminUser NOMOS_SIGNUP_ADMIN_USER
@@ -1167,7 +1163,6 @@ COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY=
 COUNCIL_MANAGEMENT_TOKEN=
 MONITOR_INTERNAL_TOKEN=
 MONITOR_REDIS_PASSWORD=
-MONITOR_MCP_PROXY_TOKEN=
 MONITOR_DASHBOARD_USER=admin
 MONITOR_DASHBOARD_PASSWORD=
 NOMOS_SIGNUP_ADMIN_USER=admin
@@ -1256,23 +1251,6 @@ EOF
     monitor_internal_token="$(random_secret)"
     set_env_var MONITOR_INTERNAL_TOKEN "$monitor_internal_token"
     log "Generated MONITOR_INTERNAL_TOKEN in deploy/.env"
-  fi
-
-  if [[ -n "${MONITOR_MCP_PROXY_TOKEN:-}" ]]; then
-    set_env_var MONITOR_MCP_PROXY_TOKEN "$MONITOR_MCP_PROXY_TOKEN"
-  fi
-
-  # Without this the chart's committed placeholder (values.yaml
-  # secrets.stringData.monitorMcpProxyToken) becomes the live credential for the
-  # Council Gateway -- a token anyone with the repository already knows.
-  # Generating it here also puts it in deploy/.env, which is where README's
-  # end-to-end example tells the reader their credentials live.
-  local monitor_mcp_proxy_token
-  monitor_mcp_proxy_token="$(current_value MONITOR_MCP_PROXY_TOKEN)"
-  if [[ -z "$monitor_mcp_proxy_token" ]]; then
-    monitor_mcp_proxy_token="$(random_secret)"
-    set_env_var MONITOR_MCP_PROXY_TOKEN "$monitor_mcp_proxy_token"
-    log "Generated MONITOR_MCP_PROXY_TOKEN in deploy/.env"
   fi
 
   if [[ -n "${MONITOR_DASHBOARD_USER:-}" ]]; then
@@ -1414,7 +1392,6 @@ ensure_runtime_read_permissions() {
     "$ROOT_DIR/deploy/executor.yaml"
     "$ROOT_DIR/deploy/executor-dev.yaml"
     "$ROOT_DIR/deploy/executor-openshell.yaml"
-    "$ROOT_DIR/deploy/kubernetes/nomos/files/gateway/19-validate-mcp-token.sh"
     "$ROOT_DIR/deploy/nginx/council-gateway.conf.template"
     "$ROOT_DIR/deploy/nginx/council-gateway-listener-mtls.conf"
     "$ROOT_DIR/deploy/nginx/council-gateway-upstream-mtls.conf"
@@ -1993,6 +1970,9 @@ main_compose() {
 
   if [[ "$WITH_DEMO" == "1" || "$WITH_DEMO" == "true" ]]; then
     log "Starting demo UI"
+    if [[ "${COMPOSE_EXTRA_FILES:-}" != *docker-compose.mtls.yml* ]]; then
+      log "Demo tool calls require verified HTTPS. Use the Compose mTLS overlay for authenticated demo actions."
+    fi
     compose_up_with_optional_build demo
     wait_for_health demo
   fi
@@ -2007,14 +1987,21 @@ main_compose() {
   monitor_port="$(current_or_default MONITOR_PORT 9901)"
   redis_port="$(current_or_default REDIS_PORT 6379)"
   council_grpc_port="$(current_or_default COUNCIL_GRPC_PORT 9904)"
-  local transport_scheme=http
+  local transport_scheme=http mcp_host=127.0.0.1
   if [[ "${COMPOSE_EXTRA_FILES:-}" == *docker-compose.mtls.yml* ]]; then
     transport_scheme=https
     # The generated development certificates cover loopback, not the detected
     # public host. Keep the printed endpoints usable with hostname verification.
     public_host=127.0.0.1
+    mcp_host="$(current_or_default COUNCIL_GATEWAY_TLS_BIND_ADDR 127.0.0.1)"
   fi
-  printf 'Council MCP:     %s://%s:%s/mcp\n' "$transport_scheme" "$public_host" "$(current_or_default COUNCIL_GATEWAY_PORT 9900)"
+  local mcp_port
+  mcp_port="$(current_or_default COUNCIL_GATEWAY_PORT 9900)"
+  if [[ "$mcp_host" == 127.0.0.1 ]]; then
+    printf 'Council MCP:     %s://127.0.0.1:%s/mcp\n' "$transport_scheme" "$mcp_port"
+  else
+    printf 'Council Gateway: TLS on %s:%s. Use the certificate hostname in NOMOS_SIGNUP_COUNCIL_ENDPOINT.\n' "$mcp_host" "$mcp_port"
+  fi
   printf 'Monitor UI:      %s://%s:%s/\n' "$transport_scheme" "$public_host" "$monitor_port"
   printf 'Monitor auth:    user %s, password in %s\n' "$(current_value MONITOR_DASHBOARD_USER)" "$ENV_FILE"
   printf 'Redis:           %s:%s\n' "$public_host" "$redis_port"
@@ -2028,7 +2015,10 @@ main_compose() {
     printf 'Agent admin:     https://%s:%s/admin\n' "$public_host" "$agent_signup_port"
     printf 'Agent auth:      user %s, password in %s\n' "$(current_value NOMOS_SIGNUP_ADMIN_USER)" "$ENV_FILE"
   fi
-  printf 'Council gRPC:    %s:%s\n' "$public_host" "$council_grpc_port"
+  local grpc_host
+  grpc_host="$(current_or_default COUNCIL_GRPC_BIND_ADDR 127.0.0.1)"
+  if [[ "$grpc_host" == 0.0.0.0 ]]; then grpc_host="$public_host"; fi
+  printf 'Council gRPC:    %s:%s\n' "$grpc_host" "$council_grpc_port"
   if [[ "$EXECUTOR_PROFILE" == "executor-default" ]]; then
     printf 'Executor:        %s://%s:%s\n' "$transport_scheme" "$public_host" "$(current_or_default EXECUTOR_DEFAULT_PORT 9902)"
   fi

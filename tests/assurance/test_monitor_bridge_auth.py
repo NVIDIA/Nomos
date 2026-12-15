@@ -1,15 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import json
+
 import httpx
 import pytest
 
-from monitor.server.ledger_api import _call_tool
+from monitor.server.ledger_api import LedgerUnavailableError, _call_tool, load_ledger_page_from_api
 from monitor.server.main import build_app
+from nomos.mcp_server.agent_auth import MCPAgentAuth
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("token", [None, "", "test-reader-token"])
 async def test_monitor_sends_only_optional_reader_credential(monkeypatch, token):
+    monkeypatch.delenv("MONITOR_LEDGER_AGENT_TOKEN", raising=False)
     monkeypatch.delenv("MONITOR_LEDGER_API_TOKEN", raising=False)
     monkeypatch.setenv("MONITOR_INTERNAL_TOKEN", "must-not-be-forwarded")
     if token is not None:
@@ -27,6 +31,7 @@ async def test_monitor_sends_only_optional_reader_credential(monkeypatch, token)
 
 @pytest.mark.asyncio
 async def test_monitor_propagates_rejected_reader_credential(monkeypatch):
+    monkeypatch.delenv("MONITOR_LEDGER_AGENT_TOKEN", raising=False)
     monkeypatch.setenv("MONITOR_LEDGER_API_TOKEN", "rejected-token")
 
     def handle(request):
@@ -40,26 +45,56 @@ async def test_monitor_propagates_rejected_reader_credential(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_monitor_scoped_account_calls_council_over_mcp(monkeypatch):
+@pytest.mark.parametrize("reject", [False, True])
+async def test_monitor_scoped_account_calls_council_over_mcp(monkeypatch, reject):
     from mcp.server.fastmcp import FastMCP
 
     monkeypatch.setenv("MONITOR_LEDGER_AGENT_TOKEN", "scoped-monitor")
     council = FastMCP("fixture", stateless_http=True)
+    requests = []
+    tool_calls = []
 
     @council.tool()
-    async def council_ledger_page(limit: int, auth_token: str) -> str:
-        assert (limit, auth_token) == (1, "scoped-monitor")
-        return '{"chain_id":"fixture","head_sequence":1}'
+    async def council_ledger_page(limit: int, cursor: int | None) -> str:
+        tool_calls.append((limit, cursor))
+        return '{"chain_id":"fixture","head_sequence":-1}'
+
+    async def authenticate(credential):
+        return credential == "scoped-monitor" and not reject
+
+    async def record(request):
+        assert request.headers["Authorization"] == "Bearer scoped-monitor"
+        if request.method == "POST":
+            requests.append(json.loads(request.content))
 
     app = council.streamable_http_app()
+    app.add_middleware(MCPAgentAuth, authenticate=authenticate, mcp_path="/mcp")
+
     async with (
         council.session_manager.run(),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), event_hooks={"request": [record]}
+        ) as client,
     ):
-        result = await _call_tool(
-            client, "https://localhost:8000", "council_ledger_page", {"limit": 1}
-        )
-    assert result["chain_id"] == "fixture"
+        if reject:
+            with pytest.raises(LedgerUnavailableError, match="council ledger API unavailable"):
+                await load_ledger_page_from_api(client, "https://localhost:8000")
+            assert [body["method"] for body in requests] == ["initialize"]
+            assert tool_calls == []
+        else:
+            result = await load_ledger_page_from_api(client, "https://localhost:8000")
+            assert result["chains"][0]["chain_id"] == "fixture"
+            assert tool_calls == [(1, None)]
+            session_calls = [body for body in requests if body["method"] != "tools/list"]
+            assert [body["method"] for body in session_calls] == [
+                "initialize",
+                "notifications/initialized",
+                "tools/call",
+            ]
+            assert session_calls[-1]["params"] == {
+                "name": "council_ledger_page",
+                "arguments": {"cursor": None, "limit": 1},
+            }
 
 
 def test_monitor_refuses_plaintext_for_scoped_reads(monkeypatch):

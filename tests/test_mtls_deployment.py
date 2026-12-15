@@ -40,13 +40,14 @@ def _helm_template_args() -> list[str]:
 
 
 @pytest.fixture(autouse=True)
-def compose_gateway_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "fixture-gateway-value")
+def compose_telemetry_reader(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MONITOR_REDIS_PASSWORD", "fixture-reader-password")
     monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", "fixture-dashboard-value")
 
 
-def test_compose_mtls_overlay_renders_protected_edges() -> None:
+def test_compose_mtls_overlay_renders_protected_edges(monkeypatch) -> None:
+    monkeypatch.setenv("COUNCIL_GATEWAY_TLS_BIND_ADDR", "192.0.2.10")
+    monkeypatch.setenv("NOMOS_SIGNUP_COUNCIL_ENDPOINT", "https://nomos.example.com:9900/mcp")
     result = subprocess.run(
         [
             _tool("docker"),
@@ -85,8 +86,15 @@ def test_compose_mtls_overlay_renders_protected_edges() -> None:
     assert services["council"]["entrypoint"][-1] == "127.0.0.1"
     assert services["monitor"]["environment"]["MONITOR_UPSTREAM"].startswith("https://")
     assert services["monitor"]["environment"]["MONITOR_LISTENER_TLS_ENABLED"] == "true"
-    assert services["agent-signup"]["environment"]["NOMOS_SIGNUP_COUNCIL_ENDPOINT"].startswith(
-        "https://"
+    assert services["agent-signup"]["environment"]["NOMOS_SIGNUP_COUNCIL_ENDPOINT"] == (
+        "https://nomos.example.com:9900/mcp"
+    )
+    (gateway_port,) = services["council-gateway"]["ports"]
+    assert gateway_port["host_ip"] == "192.0.2.10"
+    assert services["council-gateway"]["environment"]["MCP_LISTEN_OPTIONS"] == "ssl"
+    assert services["council-gateway"]["environment"]["MCP_UPSTREAM"] == "https://council:9443"
+    assert (
+        services["demo"]["environment"]["NOMOS_COUNCIL_URL"] == "https://council-gateway:8080/mcp"
     )
     for name in ("executor-default", "executor-openshell"):
         environment = services[name]["environment"]
@@ -448,6 +456,10 @@ def test_helm_defines_a_scoped_monitor_identity_and_mcp_body_limit() -> None:
             "--set",
             "councilGateway.maxRequestBodySize=8m",
             "--set",
+            "councilGateway.authRequestsPerSecond=250",
+            "--set",
+            "councilGateway.authBurst=500",
+            "--set",
             "monitor.statsStream=custom:telemetry",
         ],
         cwd=ROOT,
@@ -484,6 +496,10 @@ def test_helm_defines_a_scoped_monitor_identity_and_mcp_body_limit() -> None:
         )
     gateway = rendered["ConfigMap", "nomos-council-gateway-config"]["data"]["default.conf.template"]
     assert gateway.index("client_max_body_size 8m;") < gateway.index("location /mcp")
+    assert "limit_req_zone $server_name zone=nomos_mcp_admission:1m rate=250r/s;" in gateway
+    mcp_location = gateway.split("location /mcp {", 1)[1]
+    assert "limit_req zone=nomos_mcp_admission burst=500 nodelay;" in mcp_location
+    assert "limit_req_status 429;" in mcp_location
 
 
 def test_helm_mtls_values_render_sidecar_and_projected_identities() -> None:
@@ -623,22 +639,20 @@ def test_helm_mtls_values_render_sidecar_and_projected_identities() -> None:
 
 
 @pytest.mark.parametrize(
-    ("mtls", "settings", "endpoint", "grpc_endpoint", "gateway_bearer"),
+    ("mtls", "settings", "endpoint", "grpc_endpoint"),
     [
         (
             False,
             [],
             "http://nomos-council-gateway:8080/mcp",
             "http://nomos-council-gateway:8080/mcp",
-            True,
         ),
-        (True, [], "https://nomos-council:9901/mcp", "https://nomos-council:9901/mcp", False),
+        (True, [], "https://nomos-council:9901/mcp", "https://nomos-council:9901/mcp"),
         (
             True,
             ["councilGateway.enabled=true"],
             "https://nomos-council:9901/mcp",
             "https://nomos-council:9901/mcp",
-            False,
         ),
         (
             True,
@@ -648,14 +662,12 @@ def test_helm_mtls_values_render_sidecar_and_projected_identities() -> None:
             ],
             "https://council.example.com/mcp",
             "https://nomos-council:9901/mcp",
-            False,
         ),
         (
             False,
             ["councilGateway.enabled=false", "councilGateway.allowDirectPlaintextClients=true"],
             "http://nomos-council:9901/mcp",
             "http://nomos-council:9901/mcp",
-            False,
         ),
     ],
 )
@@ -664,7 +676,6 @@ def test_helm_routes_signup_and_grpc_through_the_configured_transport(
     settings: list[str],
     endpoint: str,
     grpc_endpoint: str,
-    gateway_bearer: bool,
 ) -> None:
     args = _helm_template_args()
     if mtls:
@@ -686,7 +697,7 @@ def test_helm_routes_signup_and_grpc_through_the_configured_transport(
     grpc_env = env_by_deployment["nomos-council-grpc"]
     assert signup_env["NOMOS_SIGNUP_COUNCIL_ENDPOINT"]["value"] == endpoint
     assert grpc_env["COUNCIL_MCP_URL"]["value"] == grpc_endpoint
-    assert ("COUNCIL_MCP_PROXY_TOKEN" in grpc_env) is gateway_bearer
+    assert "COUNCIL_MCP_PROXY_TOKEN" not in grpc_env
     assert ("COUNCIL_MCP_TLS_CA_FILE" in grpc_env) is mtls
 
 
@@ -730,7 +741,7 @@ def test_helm_direct_plaintext_requires_dev_opt_in_for_each_client(disabled_clie
     assert "councilGateway.allowDirectPlaintextClients=true" in result.stderr
 
 
-def test_helm_gateway_shares_grpc_bearer_and_has_no_external_route_by_default() -> None:
+def test_helm_gateway_checks_agent_bearer_and_has_no_external_route_by_default() -> None:
     result = subprocess.run(
         [
             *_helm_template_args(),
@@ -754,6 +765,7 @@ def test_helm_gateway_shares_grpc_bearer_and_has_no_external_route_by_default() 
     assert resources["Service", "nomos-council-gateway"]["spec"]["type"] == "ClusterIP"
     gateway_config = resources["ConfigMap", "nomos-council-gateway-config"]["data"]
     assert "client_max_body_size 1m;" in gateway_config["default.conf.template"]
+    assert "auth_request /__nomos_agent_auth;" in gateway_config["default.conf.template"]
     assert not any(kind in {"Ingress", "Route"} for kind, _ in resources)
     gateway = resources["Deployment", "nomos-council-gateway"]["spec"]["template"]["spec"]
     grpc = resources["Deployment", "nomos-council-grpc"]["spec"]["template"]["spec"]
@@ -761,11 +773,7 @@ def test_helm_gateway_shares_grpc_bearer_and_has_no_external_route_by_default() 
         (gateway, "MCP_PROXY_TOKEN"),
         (grpc, "COUNCIL_MCP_PROXY_TOKEN"),
     ):
-        token_ref = next(env for env in pod["containers"][0]["env"] if env["name"] == token_name)
-        assert token_ref["valueFrom"]["secretKeyRef"] == {
-            "name": "monitor-credentials",
-            "key": "MONITOR_MCP_PROXY_TOKEN",
-        }
+        assert all(env["name"] != token_name for env in pod["containers"][0].get("env", []))
     assert gateway["containers"][0]["readinessProbe"]["httpGet"]["path"] == "/healthz"
 
 
@@ -927,10 +935,13 @@ def test_helm_mtls_service_ledger_and_custom_redis_port_render_securely() -> Non
         if item.get("kind") == "Deployment" and item["metadata"]["name"] == "nomos-monitor"
     )
     monitor_env = {
-        item["name"]: item.get("value")
-        for item in monitor["spec"]["template"]["spec"]["containers"][0]["env"]
+        item["name"]: item for item in monitor["spec"]["template"]["spec"]["containers"][0]["env"]
     }
-    assert monitor_env["MONITOR_LEDGER_API_URL"] == "https://nomos-council:9901"
+    assert monitor_env["MONITOR_LEDGER_API_URL"]["value"] == "https://nomos-council:9901"
+    reader_credential = monitor_env["MONITOR_LEDGER_AGENT_TOKEN"]["valueFrom"]["secretKeyRef"]
+    assert reader_credential["key"] == "MONITOR_LEDGER_AGENT_TOKEN"
+    assert "COUNCIL_MCP_AUTH_MODE" not in monitor_env
+    assert "MONITOR_MCP_PROXY_TOKEN" not in monitor_env
 
     redis = next(
         item
@@ -1470,6 +1481,7 @@ def test_assurance_reader_ledger_read_over_mutual_tls(
 
     origin, pki, requests = council_mtls_listener
     monkeypatch.setenv("COUNCIL_SOURCE_TLS_ENABLED", "true")
+    monkeypatch.setenv("COUNCIL_SOURCE_LEDGER_AGENT_TOKEN", "fixture-ledger-account")
     ca = pki / "ca.crt"
     if identity == "untrusted":
         other = tmp_path / "other"
@@ -1495,6 +1507,8 @@ def test_assurance_reader_ledger_read_over_mutual_tls(
         assert response.status_code == 200, response.text
         assert response.json() == {"council_id": "test", "entries": []}
         assert len(requests) == 3
+        assert all(bearer == "Bearer fixture-ledger-account" for _, bearer, _ in requests)
+        assert "auth_token" not in requests[-1][0]["params"]["arguments"]
         assert any(
             value == "assurance-reader"
             for rdn in requests[0][2]["subject"]
@@ -1504,6 +1518,93 @@ def test_assurance_reader_ledger_read_over_mutual_tls(
     else:
         assert response.status_code == 502
         assert requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trusted", [True, False])
+async def test_demo_mcp_verifies_tls_before_sending_account_bearer(
+    monkeypatch, tmp_path, council_mtls_listener, trusted
+):
+    from demo.server.council import CouncilClient
+    from scripts.generate_dev_mtls_pki import generate
+
+    origin, pki, requests = council_mtls_listener
+    ca = pki / "ca.crt"
+    if not trusted:
+        other = tmp_path / "other-ca"
+        generate(other)
+        ca = other / "ca.crt"
+    monkeypatch.setenv("NOMOS_COUNCIL_TLS_ENABLED", "true")
+    monkeypatch.setenv("NOMOS_COUNCIL_TLS_CA_FILE", str(ca))
+    monkeypatch.setenv("NOMOS_COUNCIL_TLS_CERT_FILE", str(pki / "demo.crt"))
+    monkeypatch.setenv("NOMOS_COUNCIL_TLS_KEY_FILE", str(pki / "demo.key"))
+
+    async with CouncilClient(f"{origin}/mcp") as client:
+        if not trusted:
+            with pytest.raises(RuntimeError, match="CERTIFICATE_VERIFY_FAILED"):
+                await client.authorize("agent", "fixture-demo-account", {"command": "echo demo"})
+            assert not requests
+            return
+        await client.authorize("agent", "fixture-demo-account", {"command": "echo demo"})
+
+    assert len(requests) == 3
+    assert all(bearer == "Bearer fixture-demo-account" for _, bearer, _ in requests)
+    assert all(peer for _, _, peer in requests)
+    (call,) = [body for body, _, _ in requests if body["method"] == "tools/call"]
+    assert call["params"]["name"] == "council_authorize"
+
+
+@pytest.mark.asyncio
+async def test_grpc_bridge_forwards_account_bearer_over_mutual_tls(council_mtls_listener):
+    import grpc
+
+    from nomos.grpc.mcp_client import StreamableHttpMCPClient
+    from nomos.grpc.server import CouncilGrpcProxy
+    from nomos.grpc.v1 import council_pb2, council_pb2_grpc
+    from nomos_runtime import ClientTLSConfig, ServerTLSConfig
+
+    origin, pki, requests = council_mtls_listener
+
+    def client_tls(identity: str) -> ClientTLSConfig:
+        return ClientTLSConfig(
+            enabled=True,
+            ca_file=str(pki / "ca.crt"),
+            cert_file=str(pki / f"{identity}.crt"),
+            key_file=str(pki / f"{identity}.key"),
+        )
+
+    listener_tls = ServerTLSConfig(
+        enabled=True,
+        cert_file=str(pki / "council-grpc.crt"),
+        key_file=str(pki / "council-grpc.key"),
+        client_ca_file=str(pki / "ca.crt"),
+    )
+    url = f"{origin}/mcp"
+    server = grpc.aio.server()
+    async with StreamableHttpMCPClient(url, tls=client_tls("council-grpc")) as upstream:
+        council_pb2_grpc.add_CouncilProxyServicer_to_server(
+            CouncilGrpcProxy(upstream, mcp_url=url), server
+        )
+        port = server.add_secure_port("127.0.0.1:0", listener_tls.grpc_server_credentials())
+        await server.start()
+        try:
+            async with grpc.aio.secure_channel(
+                f"localhost:{port}", client_tls("admin").grpc_channel_credentials()
+            ) as channel:
+                stub = council_pb2_grpc.CouncilProxyStub(channel)
+                result = await stub.GetPublicKey(
+                    council_pb2.CouncilToolRequest(),
+                    metadata=(("authorization", "Bearer fixture-bridge-account"),),
+                    timeout=10,
+                )
+        finally:
+            await server.stop(0)
+
+    assert result.tool_name == "council_get_public_key"
+    assert all(bearer == "Bearer fixture-bridge-account" for _, bearer, _ in requests)
+    assert all(peer for _, _, peer in requests)
+    (call,) = [body for body, _, _ in requests if body["method"] == "tools/call"]
+    assert call["params"] == {"name": "council_get_public_key", "arguments": {}}
 
 
 @pytest.mark.asyncio
@@ -1518,14 +1619,28 @@ async def test_ladder_opens_real_mcp_session_over_mutual_tls(monkeypatch, counci
     monkeypatch.setenv("COUNCIL_MCP_TLS_CERT_FILE", str(pki / "assurance-reader.crt"))
     monkeypatch.setenv("COUNCIL_MCP_TLS_KEY_FILE", str(pki / "assurance-reader.key"))
     async with (
-        council_stream(f"{origin}/mcp", "fixture-ladder-token") as (read, write, _),
+        council_stream(f"{origin}/mcp", "fixture-ladder-agent") as (read, write, _),
         ClientSession(read, write) as session,
     ):
         await session.initialize()
-        result = await call(session, "council_ledger_page", {"limit": 1})
+        await session.list_tools()
+        async with (
+            council_stream(f"{origin}/mcp", "fixture-ladder-reader") as (reader, writer, _),
+            ClientSession(reader, writer) as ledger_session,
+        ):
+            await ledger_session.initialize()
+            result = await call(ledger_session, "council_ledger_page", {"limit": 1})
     assert result == {"council_id": "test", "entries": []}
-    assert requests[0][0]["method"] == "initialize"
-    assert all(bearer == "Bearer fixture-ladder-token" and peer for _, bearer, peer in requests)
+    assert [bearer for body, bearer, _ in requests if body["method"] == "initialize"] == [
+        "Bearer fixture-ladder-agent",
+        "Bearer fixture-ladder-reader",
+    ]
+    assert all(peer for _, _, peer in requests)
+    (ledger_call,) = [
+        (body, bearer) for body, bearer, _ in requests if body["method"] == "tools/call"
+    ]
+    assert ledger_call[1] == "Bearer fixture-ladder-reader"
+    assert ledger_call[0]["params"]["arguments"] == {"limit": 1}
 
 
 @pytest.mark.parametrize("client_certificate", [True, False])
@@ -1547,7 +1662,6 @@ def test_assurance_validator_cli_uses_council_tls_configuration(
         "NOMOS_EXECUTOR_URL": "http://executor.test",
         "NOMOS_AGENT_ID": "fixture-agent",
         "NOMOS_AUTH_TOKEN": "fixture-worker",
-        "MONITOR_MCP_PROXY_TOKEN": "fixture-proxy",
         "NOMOS_LEDGER_READ_TOKEN": "fixture-reader",
         "NOMOS_COUNCIL_ID": "test",
         "COUNCIL_MCP_TLS_ENABLED": "true",
@@ -1597,7 +1711,7 @@ def test_assurance_validator_cli_uses_council_tls_configuration(
     assert result.value.code == (0 if client_certificate else 1)
     assert json.loads(output.read_text()) == {"passed": client_certificate}
     if client_certificate:
-        assert all(bearer == "Bearer fixture-proxy" and peer for _, bearer, peer in requests)
-        assert requests[-1][0]["params"]["arguments"]["auth_token"] == "fixture-reader"
+        assert all(bearer == "Bearer fixture-reader" and peer for _, bearer, peer in requests)
+        assert "auth_token" not in requests[-1][0]["params"]["arguments"]
     else:
         assert requests == []

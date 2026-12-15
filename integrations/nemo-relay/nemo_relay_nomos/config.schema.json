@@ -416,19 +416,7 @@
           ]
         },
         "auth_token": {
-          "description": "Nomos agent token, sent in council_authorize. Secret: supply it as a file reference rather than inline.",
-          "default": "",
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "$ref": "#/$defs/reference"
-            }
-          ]
-        },
-        "proxy_token": {
-          "description": "Bearer token for the Monitor MCP proxy, if it requires one. Secret: supply it as a file reference rather than inline.",
+          "description": "Nomos agent account token. Secret: supply it as a file reference rather than inline.",
           "default": "",
           "anyOf": [
             {

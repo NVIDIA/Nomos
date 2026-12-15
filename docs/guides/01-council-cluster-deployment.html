@@ -430,7 +430,7 @@ code_review:
     <div class="card">
       <h3>Same-cluster</h3>
       <p>Same-cluster agents can call <code>https://nomos-council.nomos.svc.cluster.local:9901/mcp</code> with a client certificate and key. Use a Service DNS name listed in the Council certificate and allow the agent pods to reach the listener.</p>
-      <p style="margin-top:10px">Authenticated Council tools also take the agent account token in their arguments.</p>
+      <p style="margin-top:10px">Send the enrolled account's token in the HTTP bearer header for MCP requests.</p>
     </div>
   </div>
 
