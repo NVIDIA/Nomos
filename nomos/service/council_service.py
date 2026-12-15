@@ -1230,8 +1230,7 @@ class CouncilService:
             attestation["missing_advisory_questions"] = list(vector._missing_advisory_questions)
         metadata["attestation"] = attestation
         annotated = intent.model_copy(update={"metadata": metadata})
-        # Partial answers can inform screening and appear in the audit. Require
-        # a complete vector before using it for fast paths or Council deliberation.
+        # The chairman and fast paths consume only complete vectors.
         annotated._attestation = None if vector._missing_advisory_questions else vector
         return annotated
 
@@ -1277,8 +1276,8 @@ class CouncilService:
 
         A host approval satisfies human-review rules, not hard denials. Replay
         therefore asks a request-local subset without an original conversation
-        snapshot. Ordinary authorization shares a complete vector with the
-        Council and fast paths. Partial answers are usable for screening only.
+        snapshot. Ordinary authorization shares complete answers with all
+        existing consumers and validated partial evidence with voting members.
         A screening error never becomes a human approval request.
         """
         config = self._settings.system_one.screening
@@ -1317,7 +1316,15 @@ class CouncilService:
                 ),
             },
         }
-        return intent.model_copy(update={"metadata": metadata}), intent._attestation, result
+        annotated = intent.model_copy(update={"metadata": metadata})
+        if (
+            not policy_only
+            and result.decision != "error"
+            and vector is not None
+            and vector._missing_advisory_questions
+        ):
+            annotated._partial_attestation = vector
+        return annotated, annotated._attestation, result
 
     async def _record_screening_outcome(
         self,

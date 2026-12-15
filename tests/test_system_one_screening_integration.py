@@ -18,6 +18,7 @@ from nomos.auth.authenticator import AgentIdentity
 from nomos.auth.permissions import ALL_PERMISSIONS
 from nomos.config.settings import CouncilSettings, OPAConfig, SystemOneConfig
 from nomos.level_0.types import Attestation, AttestationVector, Intent, ToolCallRequest
+from nomos.llm.council_agent import _format_intent_for_review
 from nomos.llm.limiter import EndpointLimiter
 from nomos.opa import OPAPolicyDecision
 from nomos.service import council_service
@@ -354,9 +355,16 @@ async def test_incomplete_advisory_answers_preserve_screening_and_require_counci
         evidence = intent.metadata["attestation"]
         assert evidence["screening"]["decision"] == expected
         assert evidence["screening"]["enforced_decision"] == "continue"
+        prompt = _format_intent_for_review(intent, include_partial_attestation=True)
         if expected != "error":
             assert evidence["missing_advisory_questions"] == ["read_only_operation"]
             assert intent._attestation is None
+            assert f"{required} [attestation, adverse, flag]: {required_score:.2f}" in prompt
+            assert 'Unavailable question IDs: ["read_only_operation"]' in prompt
+            assert "  - read_only_operation [" not in prompt
+        elif advisory != "valid":
+            assert intent._partial_attestation is None
+            assert "Pre-Council Attestations" not in prompt
         raise CouncilReachedError
 
     client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))

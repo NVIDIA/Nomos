@@ -482,10 +482,11 @@ or unusable. For example, if
 provider returns `null` for `read_only_operation`, that screening rule clears.
 If OPA allows the request and all configured rules clear, it proceeds to
 Council review. Shadow records the same screening decision and leaves
-authorization to the ordinary path. When authorization continues with an
-incomplete response, Council review proceeds without using the vector for
-fast paths or System One chairman scoring.
-The audit lists the affected questions under `missing_advisory_questions`.
+authorization to the ordinary path. When the configured answers are valid,
+voting members see the available scores and the IDs of unavailable answers in
+their review and debate prompts. Fast paths, chairman decisions and the
+packaged-file Code Review still receive only complete vectors. The audit lists
+the affected questions under `missing_advisory_questions`.
 
 An unavailable model, missing or ambiguous required answer, wrong answer type,
 or nonnumeric/out-of-range probability cannot establish that an operation is
