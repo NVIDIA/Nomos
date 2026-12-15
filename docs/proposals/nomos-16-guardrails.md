@@ -92,12 +92,14 @@ Existing authenticated council profile operations persist these fields. Supply
 the complete intended profile when replacing it. The existing registry
 fingerprint/reload mechanism rebuilds services for future requests; an in-flight
 request retains its original configuration. Updating A must not mutate B.
-A managed replacement writes a separate profile file, then publishes it by
-replacing the catalog index. This keeps the old endpoint overrides paired with
-the old profile until the update succeeds. After a failed or interrupted update,
-read the active `config_file` from the index and verify the effective endpoint and
-screening mode on each replica before retrying. Older files can remain on disk.
-Retain them until you confirm that no catalog or rollback procedure uses them.
+A replacement atomically updates the profile file when the store manages it
+and only this council references it without overrides. Otherwise the store
+writes a new profile and switches the index, keeping the old endpoint overrides
+paired with the old profile until publication succeeds. Back up the index and
+the contents of its referenced profiles together. After an interrupted update,
+check the active `config_file`, endpoint and screening mode on each replica
+before retrying. See [profile rollback and cleanup](../council-mcp-validation.md)
+before removing retired files.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -138,9 +140,17 @@ Older records lacking it remain valid. Cancellation propagates to the caller.
 
 Enable consolidated review audit when screening decisions must be recorded.
 The deployed Council enables it by default. Legacy in-memory integrations can
-enforce a block without writing a screening decision row. A pre-workflow veto
-waits for the consolidated append. If storage fails, the request returns an
+enforce a block without writing a screening decision row. A pre-workflow veto or an aborted
+chairman evaluation after screening waits for the consolidated append.
+Cancellation propagates after the append attempt. If storage fails, the request returns an
 error and this pre-workflow path has no pending workflow to retry the append.
+
+An aborted workflow can have an unconfirmed terminal audit write. On a
+catalog reload the replacement handles new requests while the retired service
+keeps retrying the captured payload against its original ledger. An unresolved
+outage can keep old services and their connections alive. Restore ledger access
+before repeating a rollout or shutting down. The retry queue is in memory.
+Shutdown reports unconfirmed writes and can lose them if the outage persists.
 
 ## Sidecar protocol and deployment
 
@@ -179,8 +189,10 @@ Helm's `guardrails.enabled` provisions the optional service. Independently,
 `guardrails.configId` selects the chart's bundled sidecar config;
 `council.guardrails.configId` selects the council's requested profile. Keep them
 aligned for the internal sidecar. Multi-council catalogs still supply explicit
-per-council profiles and endpoints. Network policies and external endpoint
-allowlists remain an operator responsibility; allow only intended destinations.
+per-council profiles and endpoints. The bundled service renders a Council-only
+ingress policy even when chart-wide network policies are disabled. Verify that
+the cluster enforces NetworkPolicy and that no other policy opens access.
+Chart-wide policies also disable outbound traffic from the bundled screen.
 Before enabling enforcement, run a clean input and a known block through the
 selected profile from the Council network. Pod readiness and the profile list
 alone do not exercise that path. For an external sidecar, allow Council egress

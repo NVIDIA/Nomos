@@ -119,6 +119,10 @@ def test_catalog_store_updates_council_from_profile_mapping(tmp_path, monkeypatc
 def test_catalog_store_keeps_live_profile_if_index_write_fails(tmp_path, monkeypatch, force_create):
     store = _write_store(tmp_path, monkeypatch)
     store.create_council("council-b", template="test-template", enabled=True)
+    index = store.load_raw_catalog()
+    index["councils"]["council-b"]["enabled"] = True
+    store.catalog_path.write_text(yaml.safe_dump(index))
+    files_before = set(tmp_path.rglob("*"))
     index_before = store.catalog_path.read_bytes()
     active_path = store.profile_path("council-b")
     profile_before = active_path.read_bytes()
@@ -140,6 +144,7 @@ def test_catalog_store_keeps_live_profile_if_index_write_fails(tmp_path, monkeyp
         with pytest.raises(CouncilCatalogStoreError, match="Could not publish the profile"):
             disable_via_replacement()
 
+    assert set(tmp_path.rglob("*")) == files_before
     assert store.catalog_path.read_bytes() == index_before
     assert active_path.read_bytes() == profile_before
     assert store.load_catalog().get("council-b").enabled is True
@@ -147,6 +152,91 @@ def test_catalog_store_keeps_live_profile_if_index_write_fails(tmp_path, monkeyp
     disable_via_replacement()
     assert store.load_catalog().get("council-b").enabled is False
     assert active_path.read_bytes() == profile_before
+
+
+def test_repeated_managed_replacements_keep_one_profile(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    store.create_council("council-b", template="test-template", enabled=True)
+    index = store.catalog_path.read_bytes()
+    files = set(tmp_path.rglob("*"))
+    for owner in ["first", "second", "third"]:
+        profile = {**_minimal_profile(), "metadata": {"owner": owner}}
+        store.update_council_profile("council-b", profile)
+        assert store.load_catalog().get("council-b").metadata["owner"] == owner
+        assert store.catalog_path.read_bytes() == index
+        assert set(tmp_path.rglob("*")) == files
+
+
+def test_failed_managed_file_replace_preserves_live_bytes_and_cleans_temp(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    store.create_council("council-b", template="test-template", enabled=True)
+    active = store.profile_path("council-b")
+    files = set(tmp_path.rglob("*"))
+    contents = (active.read_bytes(), store.catalog_path.read_bytes())
+    replace = Path.replace
+
+    def fail_profile_replace(path, target):
+        if target == active:
+            raise OSError("simulated profile rename failure")
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_profile_replace)
+    with pytest.raises(CouncilCatalogStoreError, match="Could not write the profile"):
+        store.update_council_profile("council-b", _minimal_profile(), enabled=False)
+    assert (active.read_bytes(), store.catalog_path.read_bytes()) == contents
+    assert set(tmp_path.rglob("*")) == files
+
+
+def test_reported_index_failure_after_publication_preserves_referenced_candidate(
+    tmp_path, monkeypatch
+):
+    store = _write_store(tmp_path, monkeypatch)
+    replace = Path.replace
+
+    def lose_index_acknowledgement(path, target):
+        result = replace(path, target)
+        if target == store.catalog_path:
+            raise OSError("missing acknowledgement after rename")
+        return result
+
+    monkeypatch.setattr(Path, "replace", lose_index_acknowledgement)
+    with pytest.raises(CouncilCatalogStoreError, match="Could not publish the profile"):
+        store.update_council_profile("council-a", _minimal_profile(), enabled=False)
+
+    assert store.load_catalog().get("council-a").enabled is False
+    assert len(list(store.profile_dir.iterdir())) == 1
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_replacement_preserves_operator_and_shared_profiles(tmp_path, monkeypatch, shared):
+    store = _write_store(tmp_path, monkeypatch)
+    canonical = store.profile_path("council-a")
+    canonical.parent.mkdir(exist_ok=True)
+    if shared:
+        store.create_council("council-a", template="test-template", force=True)
+        original = canonical.read_bytes()
+    else:
+        original = b"enabled: true\n"
+        canonical.write_bytes(original)
+    raw = store.load_raw_catalog()
+    raw["councils"]["council-a"] = {"config_file": store._relative_profile_ref(canonical)}
+    if shared:
+        alias = canonical.parent / "alias.yaml"
+        alias.symlink_to(canonical)
+        raw["councils"]["sibling"] = {
+            "config_file": store._relative_profile_ref(alias),
+            "council_id": "sibling",
+        }
+    store.catalog_path.write_text(yaml.safe_dump(raw))
+    store.update_council_profile("council-a", _minimal_profile(), enabled=False)
+    first = store.catalog_path.read_bytes()
+    files = set(tmp_path.rglob("*"))
+    store.update_council_profile("council-a", _minimal_profile(), enabled=True)
+    assert store.catalog_path.read_bytes() == first
+    assert set(tmp_path.rglob("*")) == files
+    assert canonical.read_bytes() == original
+    if shared:
+        assert alias.read_bytes() == original
 
 
 async def _call_registered_tool(server: Server, name: str, arguments: dict) -> dict:

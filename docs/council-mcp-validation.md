@@ -95,6 +95,25 @@ env -u NVIDIA_API_KEY -u ANTHROPIC_API_KEY -u OPENAI_API_KEY \
   --config "path/to/the/current/council-profile.yaml"
 ```
 
+Managed replacements update the active profile file atomically when the entry
+contains only its generated file reference and no other entry points there.
+When the entry has overrides, shares a profile, or points to an operator-owned
+or legacy file, the store writes a new managed profile and switches the index.
+The existing file stays available to its other readers. The first line of a
+generated profile identifies its owning Council. Leave that line intact when
+maintaining a managed file.
+
+For rollback, back up the index **and the contents of its referenced profiles**
+together before replacing a profile. An index backup alone can point to a file
+whose contents have since changed. Protect the backups and retired profiles
+with the same access controls as the live configuration, especially when they
+contain inline credentials. Give independently managed catalogs separate
+profile directories so a live file cannot also serve as another catalog's
+rollback copy. Remove a retired file during maintenance only
+after checking that other catalogs, readers and retained rollback copies no
+longer depend on it. If an index write reports an error and the index cannot
+be read, verify its active reference before removing any candidate file.
+
 Save the per-role `requested_model` records, then run the deployed MCP requests
 below for the same council. In a shared environment, correlate those MCP request
 timestamps with the provider's request log. A deployment validation using a

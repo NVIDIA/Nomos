@@ -304,6 +304,17 @@ class CouncilRegistry:
 
         async def close() -> None:
             try:
+                # An interrupted request can leave a terminal audit payload with
+                # the original service. Its maintenance loop retries once a second.
+                # The replacement may use a different signer or ledger entirely.
+                while getattr(service, "has_pending_review_appends", False) is True:
+                    if self._closed:
+                        logger.error(
+                            "Council %s shutting down with unconfirmed review audit writes",
+                            service.council_id,
+                        )
+                        break
+                    await asyncio.sleep(1)
                 await service.aclose()
             except Exception as exc:
                 logger.error("Council service close failed: %s", type(exc).__name__)

@@ -489,6 +489,8 @@ opa:
 # NeMo Guardrails prose-screen sidecar. Disabled by default; the council also
 # gates it per council via council.guardrails.enabled and its own config.
 # V1 rails are local and model-free (no GPU, no API keys).
+# Provisioning this service also renders Council-only ingress even when
+# chart-wide networkPolicy.enabled is false. Use a policy-enforcing CNI.
 guardrails:
   enabled: false
   replicas: 1

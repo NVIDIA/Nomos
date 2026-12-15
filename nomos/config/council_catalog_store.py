@@ -176,49 +176,103 @@ class CouncilCatalogStore:
         except ValueError:
             return str(path)
 
-    def _atomic_write_yaml(self, path: Path, data: dict[str, Any]) -> None:
+    @staticmethod
+    def _profile_header(council_id: str) -> str:
+        return f"# Nomos-managed Council profile: {council_id}\n"
+
+    def _has_profile_header(self, path: Path, council_id: str) -> bool:
+        header = self._profile_header(council_id).encode()
+        try:
+            with path.open("rb") as profile:
+                return profile.read(len(header)) == header
+        except FileNotFoundError:
+            return False
+
+    def _atomic_write_yaml(self, path: Path, data: dict[str, Any], *, header: str = "") -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        encoded = yaml.safe_dump(data, sort_keys=False)
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            dir=str(path.parent),
-            delete=False,
-        ) as tmp:
-            tmp.write(encoded)
-            tmp_path = Path(tmp.name)
-        tmp_path.replace(path)
+        encoded = header + yaml.safe_dump(data, sort_keys=False)
+        tmp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+        tmp_path = Path(tmp.name)
+        try:
+            with tmp:
+                tmp.write(encoded)
+            tmp_path.replace(path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def _profile_references(self, councils: dict[str, Any]) -> dict[str, Path]:
+        return {
+            key: (self.catalog_dir / ref).resolve()
+            for key, entry in councils.items()
+            if isinstance(entry, dict) and isinstance(ref := entry.get("config_file"), str) and ref
+        }
 
     def _publish_profile(
         self, council_id: str, profile: dict[str, Any], raw_catalog: dict[str, Any]
     ) -> None:
-        """Write the candidate first and make it live by replacing the index."""
-        profile_path = self.profile_path(council_id)
+        """Replace an exclusively managed profile, or publish a fresh one through the index."""
         councils = raw_catalog["councils"]
-        # A catalog entry may refer to a file that is currently missing.
-        # Keep the old index's view intact even in that case.
-        if profile_path.exists() or any(
-            isinstance(entry, dict)
-            and isinstance(ref := entry.get("config_file"), str)
-            and ref
-            and (self.catalog_dir / ref).resolve() == profile_path
-            for entry in councils.values()
-        ):
-            profile_path = profile_path.with_name(f"profile-{uuid4().hex}.yaml")
-
+        refs = self._profile_references(councils)
+        active = refs.get(council_id)
+        directory = self.profile_dir.resolve()
+        canonical = directory / f"{council_id}.yaml"
+        header = self._profile_header(council_id)
         try:
-            self._atomic_write_yaml(profile_path, profile)
+            if (
+                active is not None
+                and active.parent == directory
+                and (
+                    active == canonical
+                    or re.fullmatch(r"\.nomos-managed-[0-9a-f]{32}\.yaml", active.name)
+                )
+                and councils[council_id] == {"config_file": self._relative_profile_ref(active)}
+                and sum(path == active for path in refs.values()) == 1
+                and self._has_profile_header(active, council_id)
+            ):
+                self._atomic_write_yaml(active, profile, header=header)
+                return
+
+            # Never overwrite an operator file, an alias, or a missing file named
+            # by the current index. Exclusive creation also protects canonical
+            # names when separate catalogs use the same profile directory.
+            directory.mkdir(parents=True, exist_ok=True)
+            candidate = canonical
+            while True:
+                if candidate not in refs.values():
+                    try:
+                        fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    except FileExistsError:
+                        pass
+                    else:
+                        break
+                candidate = directory / f".nomos-managed-{uuid4().hex}.yaml"
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(header)
+                    yaml.safe_dump(profile, stream, sort_keys=False)
+            except BaseException:
+                candidate.unlink(missing_ok=True)
+                raise
         except OSError as exc:
             raise CouncilCatalogStoreError(
                 f"Could not write the profile for {council_id!r}"
             ) from exc
 
-        entry = {"config_file": self._relative_profile_ref(profile_path)}
+        entry = {"config_file": self._relative_profile_ref(candidate)}
         try:
             self._atomic_write_yaml(
                 self.catalog_path, {**raw_catalog, "councils": {**councils, council_id: entry}}
             )
         except OSError as exc:
+            # A filesystem can report an ambiguous rename result. Remove only
+            # this call's candidate, and only if the live index still excludes it.
+            try:
+                live_refs = self._profile_references(self.load_raw_catalog()["councils"])
+            except (OSError, ValueError, CouncilCatalogStoreError):
+                pass
+            else:
+                if candidate not in live_refs.values():
+                    candidate.unlink(missing_ok=True)
             raise CouncilCatalogStoreError(
                 f"Could not publish the profile for {council_id!r} in the Council index"
             ) from exc
@@ -365,12 +419,17 @@ class CouncilCatalogStore:
         """Replace a council profile with a validated profile mapping."""
         council_id = self.validate_council_id(council_id)
         with self._mutation_lock():
+            current = self.load_raw_catalog()
+            if raw_catalog is not None and raw_catalog != current:
+                raise CouncilCatalogStoreError(
+                    "catalog changed since it was read; reload and retry"
+                )
             return self._update_council_profile_locked(
                 council_id,
                 profile,
                 enabled=enabled,
                 metadata_updates=metadata_updates,
-                raw_catalog=raw_catalog,
+                raw_catalog=current,
             )
 
     def set_enabled(self, council_id: str, enabled: bool) -> CouncilSettings:
@@ -407,7 +466,12 @@ class CouncilCatalogStore:
                     f"catalog entry in {self.catalog_path} overrides enabled={settings.enabled!r}; "
                     "update the catalog entry directly"
                 )
-            self._atomic_write_yaml(profile_ref, profile)
+            header = (
+                self._profile_header(council_id)
+                if self._has_profile_header(profile_ref, council_id)
+                else ""
+            )
+            self._atomic_write_yaml(profile_ref, profile, header=header)
             return settings
 
     def validate(self) -> CouncilCatalogSettings:

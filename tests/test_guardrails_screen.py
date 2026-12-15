@@ -539,3 +539,137 @@ async def test_host_grant_screens_before_claim(tmp_path, monkeypatch, verdict, m
             assert check.payload["guardrails"]["allow"] == issued
     finally:
         await svc.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", [True, False], ids=["recover", "shutdown"])
+async def test_catalog_reload_drains_aborted_screen_on_original_ledger(
+    tmp_path, monkeypatch, caplog, restore
+):
+    from nomos.config.settings import load_council_catalog
+    from nomos.service.registry import CouncilRegistry
+    from tests.test_council_registry import _write_catalog
+
+    path = _write_catalog(tmp_path)
+    registry = CouncilRegistry(load_council_catalog(str(path)), path)
+    monkeypatch.setattr(CouncilService, "init_stores", AsyncMock())
+    svc = await registry.get("council-a")
+    svc._settings.guardrails = GuardrailsConfig(enabled=True, mode="shadow")
+    svc._guardrails_client = Screen("blocked")
+    started = asyncio.Event()
+
+    async def stay_pending(_intent, **_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(svc, "_collect_review_outcome", stay_pending)
+    append = svc._append_review_entry
+    restored = False
+
+    def unavailable(payload, intent_id):
+        if not restored:
+            raise OSError("ledger unavailable")
+        return append(payload, intent_id)
+
+    monkeypatch.setattr(svc, "_append_review_entry", unavailable)
+    task = asyncio.create_task(invoke(svc, "propose_intent", tmp_path))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        [(key, pending)] = svc._undecided_reviews.items()
+        assert pending.payload["guardrails"]["blocked"] is True
+
+        catalog = yaml.safe_load(path.read_text())
+        catalog["councils"]["council-b"]["enabled"] = False
+        path.write_text(yaml.safe_dump(catalog))
+        successor = await registry.get("council-a")
+        assert successor is not svc
+        await asyncio.sleep(0)
+        assert svc._close_task is None
+        if not restore:
+            await asyncio.wait_for(registry.aclose(), 5)
+            assert "shutting down with unconfirmed review audit writes" in caplog.text
+            assert not registry._retired
+            return
+        restored = True
+        await asyncio.wait_for(asyncio.shield(registry._close_tasks[svc]), 5)
+        assert svc.council.ledger.get_review_by_intent(key).payload == pending.payload
+        assert not svc._undecided_reviews
+        assert successor.council.ledger.get_review_by_intent(key) is None
+        assert svc not in registry._retired
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await registry.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["authorize", "propose_intent"])
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_chairman_abort_records_completed_screen_once(
+    tmp_path, monkeypatch, route, parallel, cancel
+):
+    svc = refusing_chairman_service(tmp_path, monkeypatch, parallel, "shadow", "blocked")
+    entered = asyncio.Event()
+
+    async def fail_chairman(*args, **kwargs):
+        entered.set()
+        if cancel:
+            await asyncio.Event().wait()
+        raise RuntimeError("chairman unavailable")
+
+    svc._chairman.pre_authorize = fail_chairman
+    svc._chairman.decide_threshold = fail_chairman
+    task = asyncio.create_task(invoke(svc, route, tmp_path))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif parallel:
+            result = await task
+            assert result.error == "Chairman evaluation failed"
+        else:
+            with pytest.raises(RuntimeError, match="chairman unavailable"):
+                await task
+        assert not svc.council._submission_preflights
+        [review] = [
+            entry
+            for entry in svc.council.ledger._storage.iterate()
+            if entry.entry_type == LedgerEntryType.INTENT_REVIEW_RECORDED
+        ]
+        assert review.payload["guardrails"]["blocked"] is True
+        assert review.payload["final"]["decision"] == "aborted"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await svc.aclose()
+
+
+def test_bundled_screen_restricts_ingress_without_chart_wide_policy():
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required for the offline Guardrails policy regression")
+    chart = Path(__file__).resolve().parents[1] / "deploy/kubernetes/nomos"
+    rendered = subprocess.run(
+        [helm, "template", "nomos", str(chart), "--set", "guardrails.enabled=true"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    [policy] = [
+        doc["spec"]
+        for doc in yaml.safe_load_all(rendered.stdout)
+        if doc and doc["kind"] == "NetworkPolicy"
+    ]
+    assert policy["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "guardrails"
+    assert policy["policyTypes"] == ["Ingress"]
+    [rule] = policy["ingress"]
+    [peer] = rule["from"]
+    assert peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "council"
+    assert rule["ports"] == [{"protocol": "TCP", "port": "http"}]

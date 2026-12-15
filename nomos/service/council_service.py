@@ -1528,6 +1528,21 @@ class CouncilService:
                 for key, intent in scope.intents.items():
                     workflow = self._council._workflows.get(key)
                     if workflow is None:
+                        # A chairman failure or cancellation can end a screened
+                        # request before submission creates a managed workflow.
+                        if key in scope.guardrails:
+                            try:
+                                await self._record_consolidated_review(
+                                    intent,
+                                    request_type=request_type,
+                                    final_state=WorkflowState.FAILED.value,
+                                    decision="aborted",
+                                    denial_reason="Review ended before workflow submission",
+                                )
+                            except Exception:
+                                if not interrupted:
+                                    raise
+                                logger.exception("Interrupted pre-submission review audit failed")
                         continue
                     # A review that expired before the request was interrupted is
                     # already terminal and its vote already aborted, so it is not
@@ -1600,6 +1615,11 @@ class CouncilService:
                     )
                 except Exception:
                     logger.warning("Workflow cache maintenance failed")
+
+    @property
+    def has_pending_review_appends(self) -> bool:
+        """Only an unacknowledged terminal append needs the retiring ledger."""
+        return any(review.payload is not None for review in self._undecided_reviews.values())
 
     async def _record_expired_reviews(self) -> None:
         """Record expired reviews and retry failed appends of aborted audits.
@@ -2293,6 +2313,10 @@ class CouncilService:
         scope = _workflow_request.get()
         if guardrails_decision is None and scope is not None:
             guardrails_decision = scope.guardrails.get(key)
+        if scope is not None and workflow is None:
+            # A pre-workflow outcome owns this screen, even if acknowledgement
+            # fails. The finalizer must never substitute a second outcome.
+            scope.guardrails.pop(key, None)
         pending = self._undecided_reviews.get(key)
         payload = pending.payload if pending is not None and decision == "aborted" else None
         if payload is None:
@@ -3010,6 +3034,7 @@ class CouncilService:
         stage_start = time.perf_counter()
         guardrails_decision = await self._evaluate_guardrails(intent)
         if guardrails_decision is not None and (scope := _workflow_request.get()) is not None:
+            scope.intents[intent.intent_id] = intent
             scope.guardrails[intent.intent_id] = guardrails_decision
         _stage(stages, tool, "guardrails", stage_start, intent_id=intent.intent_id)
         if guardrails_decision is not None and not guardrails_decision.allow:
@@ -4473,6 +4498,7 @@ class CouncilService:
             stage_start = time.perf_counter()
             guardrails_decision = await self._evaluate_guardrails(intent)
             if guardrails_decision is not None and (scope := _workflow_request.get()) is not None:
+                scope.intents[intent.intent_id] = intent
                 scope.guardrails[intent.intent_id] = guardrails_decision
             _stage(stages, tool, "guardrails", stage_start, intent_id=intent.intent_id)
         if guardrails_decision is not None and not guardrails_decision.allow:
