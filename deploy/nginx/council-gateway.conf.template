@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Council MCP gateway for docker-compose (mirrors the Kind chart's gateway).
+# Bound the aggregate load on the account store before the auth subrequest.
+limit_req_zone $server_name zone=nomos_mcp_admission:1m rate=${MCP_AUTH_REQUESTS_PER_SECOND}r/s;
+
 server {
     listen 127.0.0.1:8081;
     server_name _;
@@ -36,6 +39,8 @@ server {
     }
 
     location /mcp {
+        limit_req zone=nomos_mcp_admission burst=${MCP_AUTH_BURST} nodelay;
+        limit_req_status 429;
         auth_request /__nomos_agent_auth;
         proxy_pass ${MCP_UPSTREAM};
         include /etc/nginx/gateway-upstream/*.conf;

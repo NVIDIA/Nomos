@@ -1136,6 +1136,7 @@ def _run_compose_summary(
     extra_files: str = "",
     public_host: str = "nomos.example.com",
     executor_profile: str = "",
+    gateway_tls_bind: str = "",
 ) -> str:
     env_file = tmp_path / ".env"
     env_file.write_text(
@@ -1175,6 +1176,7 @@ def _run_compose_summary(
         "WITH_DEMO": "1" if with_demo else "0",
         "EXECUTOR_PROFILE": executor_profile,
         "NOMOS_PUBLIC_HOST": "",
+        "COUNCIL_GATEWAY_TLS_BIND_ADDR": gateway_tls_bind,
         "AGENT_SIGNUP_PORT": "",
         "DEMO_PORT": "",
     }
@@ -1227,6 +1229,25 @@ def test_compose_summary_uses_https_for_browser_services(tmp_path: Path) -> None
     assert "Agent signup:    https://nomos.example.com:19905/" in output
     assert "Agent admin:     https://nomos.example.com:19905/admin" in output
     assert "Demo UI:         https://nomos.example.com:18000" in output
+    assert "Council MCP:     http://127.0.0.1:9900/mcp" in output
+    assert "Council gRPC:    127.0.0.1:9904" in output
+    assert "Use the Compose mTLS overlay for authenticated demo actions." in output
+
+
+def test_compose_summary_distinguishes_the_tls_bind_from_the_client_hostname(
+    tmp_path: Path,
+) -> None:
+    output = _run_compose_summary(
+        tmp_path,
+        with_agent_signup=True,
+        with_demo=False,
+        extra_files="deploy/docker-compose.mtls.yml",
+        gateway_tls_bind="192.0.2.10",
+    )
+
+    assert "Council Gateway: TLS on 192.0.2.10:9900." in output
+    assert "Use the certificate hostname in NOMOS_SIGNUP_COUNCIL_ENDPOINT." in output
+    assert "https://192.0.2.10:9900/mcp" not in output
 
 
 def test_compose_mtls_summary_uses_generated_certificate_loopback_san(tmp_path: Path) -> None:

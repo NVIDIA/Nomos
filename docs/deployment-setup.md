@@ -66,17 +66,20 @@ enough:
 ./scripts/deploy_stack.sh
 ```
 
-For remote Docker Compose:
+For local Docker Compose or a remote machine you access through a tunnel:
 
 ```bash
 DEPLOY_TARGET=compose ./scripts/deploy_stack.sh
 ```
 
-For remote Docker Compose with the demo UI:
+To start the demo UI:
 
 ```bash
 DEPLOY_TARGET=compose WITH_DEMO=1 ./scripts/deploy_stack.sh
 ```
+
+Authenticated demo commands and directly reachable remote MCP clients use the
+[Compose mTLS setup](mtls.md#development-compose-deployment).
 
 After deployment, run the post-deploy validation ladder before connecting
 agents:
@@ -182,7 +185,9 @@ Starts:
 DEPLOY_TARGET=compose WITH_DEMO=1 ./scripts/deploy_stack.sh
 ```
 
-The demo publishes `${DEMO_PORT:-8000}:8000`.
+The demo publishes `${DEMO_PORT:-8000}:8000`. The base configuration serves the
+UI and connectivity checks. Use the [mTLS overlay](mtls.md#development-compose-deployment)
+for authenticated demo commands on the Compose network.
 
 ### Docker Compose Standalone Redis
 
@@ -385,7 +390,7 @@ selected gRPC, signup, executor, and demo workloads.
 | `NOMOS_SIGNUP_ADMIN_PASSWORD` | Yes | Signup | Signup admin password. |
 | `DEMO_AUTH_USER` | Defaults `demo` | Demo | Demo UI/API basic-auth user. |
 | `DEMO_AUTH_PASSWORD` | Yes | Demo | Demo UI/API basic-auth password. |
-| `NOMOS_PUBLIC_HOST` | Auto-detected | Deploy output, signup endpoint | Public host/IP advertised to users. |
+| `NOMOS_PUBLIC_HOST` | Auto-detected | Deploy output | Host/IP shown for browser and other non-loopback service endpoints. |
 | `COUNCIL_OPA_ENABLED` | Defaults `true` | Council | Enable council-side OPA callout. |
 | `COUNCIL_ALLOW_UNCERTIFIED_EVIDENCE` | Depends on profile | Council | Allow plain evidence instead of certified executor evidence. |
 | `NOMOS_DEPLOY_PROFILE` | Defaults `dev` | Council, monitor, signup | Deployment profile. `prod`/`production` is normalized to `alpha`. |
@@ -422,6 +427,9 @@ Optional values commonly added to `deploy/.env`:
 | `OPA_LOG_LEVEL` | `info` | Compose OPA | OPA log level. |
 | `MONITOR_PORT` | `9901` | Compose, deploy output | Monitor dashboard port. |
 | `COUNCIL_GATEWAY_PORT` | `9900` | Compose, Kind port-forward, signup | Published or forwarded Council Gateway port. |
+| `COUNCIL_GATEWAY_TLS_BIND_ADDR` | `127.0.0.1` | Compose mTLS overlay | Host address for the Gateway TLS listener. |
+| `COUNCIL_GATEWAY_AUTH_REQUESTS_PER_SECOND` | `200` | Compose Gateway | Aggregate rate of MCP requests admitted to authentication, per Gateway. |
+| `COUNCIL_GATEWAY_AUTH_BURST` | `400` | Compose Gateway | Extra requests admitted in a burst before the Gateway returns HTTP 429. |
 | `MONITOR_LEDGER_PATHS` | `/app/ledger/*.jsonl` | Monitor | Ledger files used by dashboard. |
 | `REDIS_BIND_ADDR` | `0.0.0.0` | Compose Redis | Host bind address. |
 | `REDIS_PORT` | `6379` | Compose Redis, output | Host Redis port. |
@@ -650,13 +658,14 @@ uses its own certificate to connect to the Council Service's mTLS sidecar.
 
 | Helm deployment | gRPC upstream and generated signup URL | Transport admission |
 |---|---|---|
-| Gateway enabled, mTLS off (default and Kind) | Gateway Service over HTTP | Gateway bearer |
-| mTLS enabled | Council Service over HTTPS | Client certificate on the Council mTLS listener |
-| Gateway and mTLS off, dev opt-in | Council Service over HTTP | No Gateway bearer or client certificate |
+| Gateway enabled, mTLS off (default and Kind) | Gateway Service over HTTP | Agent account bearer |
+| mTLS enabled | Council Service over HTTPS | Client certificate and agent account bearer |
+| Gateway and mTLS off, dev opt-in | Council Service over HTTP | Agent account bearer |
 
-Protected Council tools still authorize the agent account on all three paths.
-The Gateway bearer is checked only on requests sent through the Gateway. With
-the Gateway disabled and `networkPolicy.enabled: true`, the chart admits
+The Council Service verifies the account bearer and applies tool permissions on
+all three paths. When requests go through the Gateway, it verifies the same
+bearer before forwarding. With the Gateway disabled and
+`networkPolicy.enabled: true`, the chart admits
 `ingress-nginx` to the Council Service when an enabled chart ingress host
 explicitly targets `service: council`. For an ingress managed outside the
 chart or a controller in another namespace, add a NetworkPolicy that allows
@@ -740,6 +749,9 @@ sequenceDiagram
 The Compose demo, Monitor and Assurance use their own configured accounts for MCP calls.
 The demo health check uses the credential-free `/health` route to check Council
 Service reachability. Validate account authentication with a separate MCP call.
+The demo sends account credentials only over verified HTTPS or a direct local
+loopback connection. The mTLS overlay supplies the HTTPS connection for the
+Compose demo.
 The gRPC bridge accepts the account token in authorization metadata or the
 existing gRPC tool argument; it forwards the token as the upstream HTTP
 bearer. Relay workers use `connection.auth_token`. See the
@@ -752,6 +764,17 @@ and uses HTTP on the private development network. The live gRPC smoke suite uses
 TLS for remote targets and accepts configured CA and client credentials via
 `COUNCIL_GRPC_CLIENT_TLS_*`. Its health RPC checks connectivity. The
 authenticated tool RPCs verify the credential cutover.
+
+Base Compose publishes the Council Gateway on `127.0.0.1`. For direct remote
+access, use the mTLS overlay and set `COUNCIL_GATEWAY_TLS_BIND_ADDR` and
+`NOMOS_SIGNUP_COUNCIL_ENDPOINT` for the reachable HTTPS listener. The base
+Signup endpoint is relative to the machine running the client. See
+[remote Compose MCP access](mtls.md#remote-compose-mcp-access).
+
+The Gateway limits aggregate `/mcp` requests per instance before performing an
+account lookup. Excess requests receive HTTP 429. The limit applies to both
+authenticated and unauthenticated MCP requests. Health routes are outside this
+budget. Tune the rate and burst together for the deployed Gateway and account store.
 
 The bundled executor reads the Council verification key from a mounted file
 or the Council Service's internal `GET /internal/council-public-key` endpoint
@@ -836,8 +859,9 @@ Compose service: `agent-signup`
 - Uses Redis for account storage.
 - Uses `NOMOS_ACCOUNT_INTEGRITY_KEY` from
   `COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY`.
-- Advertises `NOMOS_SIGNUP_COUNCIL_ENDPOINT` as
-  `http://${NOMOS_PUBLIC_HOST:-localhost}:${COUNCIL_GATEWAY_PORT:-9900}/mcp`.
+- Advertises `NOMOS_SIGNUP_COUNCIL_ENDPOINT`. The base default is
+  `http://127.0.0.1:${COUNCIL_GATEWAY_PORT:-9900}/mcp`. For remote deployments, set
+  it to the verified HTTPS URL the enrolled client can reach.
 - Controlled by `WITH_AGENT_SIGNUP`.
 
 ### Demo
@@ -846,7 +870,8 @@ Compose service: `demo`
 
 - Controlled by `WITH_DEMO=1`.
 - Publishes `${DEMO_PORT:-8000}:8000`.
-- Uses `NOMOS_COUNCIL_URL=http://council-gateway:8080/mcp`.
+- Uses `NOMOS_COUNCIL_URL=http://council-gateway:8080/mcp` to check connectivity
+  in base Compose. The mTLS overlay sets an HTTPS URL for account-bearing calls.
 - Uses `NOMOS_EXECUTOR_URL`, default `http://executor-openshell:9906`.
 - Reads `NOMOS_AUTH_TOKEN`, `NOMOS_AGENT_ID`, and optional K8s persona tokens.
 
@@ -1029,6 +1054,8 @@ Council OPA values:
 | `councilGateway.enabled` | `true` | Render the Council Gateway. Set to `false` for strict mTLS profiles. |
 | `councilGateway.allowDirectPlaintextClients` | `false` | Opt in to direct plaintext gRPC upstream and signup URLs when the Gateway and mTLS are off in an isolated `dev` deployment. |
 | `councilGateway.maxRequestBodySize` | `"1m"` | MCP request body limit at the Helm Gateway. |
+| `councilGateway.authRequestsPerSecond` | `200` | Aggregate MCP requests per second admitted to authentication, per Gateway pod. |
+| `councilGateway.authBurst` | `400` | Additional requests admitted in a burst, per Gateway pod. |
 | `monitor.enabled` | `true` | Render monitor. |
 | `monitor.service.port` | `9901` | Monitor service port. |
 | `councilGrpc.enabled` | `true` | Render gRPC proxy. |
@@ -1255,8 +1282,8 @@ Compose publishes these by default when the relevant service is enabled:
 | Endpoint | Default URL | Gate |
 |---|---|---|
 | Monitor UI | `http://$NOMOS_PUBLIC_HOST:9901/` | Always in Compose deploy. |
-| MCP | `http://$NOMOS_PUBLIC_HOST:9900/mcp` | Council Gateway. Use the [account bearer](#switch-the-council-gateway-to-agent-tokens). |
-| gRPC | `$NOMOS_PUBLIC_HOST:9904` | Always in Compose deploy. |
+| MCP | `http://127.0.0.1:9900/mcp` | Council Gateway. Use the [account bearer](#switch-the-council-gateway-to-agent-tokens). |
+| gRPC | `127.0.0.1:9904` | Always in Compose deploy. |
 | Agent signup | `https://$NOMOS_PUBLIC_HOST:9905/` | `WITH_AGENT_SIGNUP=1` default. |
 | Agent admin | `https://$NOMOS_PUBLIC_HOST:9905/admin` | `WITH_AGENT_SIGNUP=1` default. |
 | OpenShell executor | `http://$NOMOS_PUBLIC_HOST:9907` | `EXECUTOR_PROFILE=executor-openshell`. |
@@ -1309,17 +1336,14 @@ Helm PVCs:
 
 ## Common Recipes
 
-Remote Compose with Sentinel, OpenShell, signup, and demo:
+Local Compose with Sentinel, OpenShell, signup, and the demo UI:
 
 ```bash
 DEPLOY_TARGET=compose WITH_DEMO=1 EXECUTOR_PROFILE=executor-openshell ./scripts/deploy_stack.sh
 ```
 
-Remote Compose with explicit public host:
-
-```bash
-NOMOS_PUBLIC_HOST=203.0.113.10 DEPLOY_TARGET=compose WITH_DEMO=1 ./scripts/deploy_stack.sh
-```
+For authenticated demo calls or remote MCP access, use the
+[Compose mTLS recipe](mtls.md#development-compose-deployment).
 
 Remote Compose with external OPA:
 
@@ -1420,7 +1444,9 @@ Set:
 NOMOS_PUBLIC_HOST=<reachable-ip-or-dns>
 ```
 
-The deploy script writes it to `deploy/.env` and prints URLs from that value.
+The deploy script writes it to `deploy/.env` and uses it for applicable service
+URLs. The base MCP and gRPC endpoints use loopback. Use the
+[remote MCP settings](mtls.md#remote-compose-mcp-access) for a shared endpoint.
 
 ### Port conflict
 

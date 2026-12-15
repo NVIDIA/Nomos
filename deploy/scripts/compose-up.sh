@@ -301,7 +301,7 @@ ${C_G}${C_B}Nomos dev stack (docker-compose) is up and verified.${C_0}
   monitor      : http://localhost:${MONITOR_PORT}/        $(env_get MONITOR_DASHBOARD_USER) / $(env_get MONITOR_DASHBOARD_PASSWORD)
   agent-signup : https://localhost:${SIGNUP_PORT}/        $(env_get NOMOS_SIGNUP_ADMIN_USER) / $(env_get NOMOS_SIGNUP_ADMIN_PASSWORD)
                  council-create login:                    $(env_get NOMOS_SIGNUP_COUNCIL_ADMIN_USER) / $(env_get NOMOS_SIGNUP_COUNCIL_ADMIN_PASSWORD)
-  demo         : http://localhost:${DEMO_PORT}/
+  demo         : https://localhost:${DEMO_PORT}/        Use the Compose mTLS overlay for authenticated demo actions.
   demo agent   : ${AGENT_ID}  (token in deploy/.env: NOMOS_AUTH_TOKEN)
 
 All dev credentials live in ${ENV_FILE} (gitignored). Re-run compose-up.sh anytime

@@ -24,7 +24,7 @@ from monitor.server.ledger_api import (
     load_ledger_page_from_api,
 )
 from nomos.grpc.mcp_client import MCPResponseError, StreamableHttpMCPClient
-from nomos_runtime import ClientTLSConfig
+from nomos_runtime import ClientTLSConfig, TLSConfigurationError
 
 
 class _LoopbackMCPServer:
@@ -420,11 +420,13 @@ async def test_demo_council_client_reuses_single_tcp_connection_over_8_calls(
     loopback_mcp, monkeypatch
 ):
     monkeypatch.delenv("NOMOS_DEPLOY_PROFILE", raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
     created_clients: list[httpx.AsyncClient] = []
     real_factory = ClientTLSConfig.mcp_http_client_factory
 
-    def tracked_factory(self: ClientTLSConfig):
-        inner = real_factory(self)
+    def tracked_factory(self: ClientTLSConfig, *, trust_env=True):
+        assert trust_env is False
+        inner = real_factory(self, trust_env=trust_env)
 
         def make(headers=None, timeout=None, auth=None):
             created = inner(headers=headers, timeout=timeout, auth=auth)
@@ -516,6 +518,18 @@ async def test_demo_health_requests_council_connectivity_without_credentials(mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["http://council-gateway:8080/mcp", "http://localhost.invalid/mcp"])
+async def test_demo_refuses_non_loopback_http_before_constructing_a_client(monkeypatch, url):
+    monkeypatch.delenv("NOMOS_DEPLOY_PROFILE", raising=False)
+    async with CouncilClient(url) as client:
+        with pytest.raises(
+            TLSConfigurationError, match="NOMOS_COUNCIL_URL must use verified HTTPS"
+        ):
+            await client.authorize("agent", "fixture-agent", {"command": "echo demo"})
+        assert client._http_client is None
+
+
+@pytest.mark.asyncio
 async def test_mcp_clients_fail_closed_on_jsonrpc_and_http_errors(monkeypatch):
     monkeypatch.delenv("NOMOS_DEPLOY_PROFILE", raising=False)
 
@@ -545,7 +559,7 @@ async def test_mcp_clients_fail_closed_on_jsonrpc_and_http_errors(monkeypatch):
         with pytest.raises(MCPResponseError, match="MCP JSON-RPC error"):
             await grpc_client.call_tool("council_authorize", {"auth_token": "fixture-agent"})
 
-    async with CouncilClient("http://council:9901/mcp") as demo_client:
+    async with CouncilClient("https://council:9901/mcp") as demo_client:
         demo_client._http_client = httpx.AsyncClient(
             transport=httpx.MockTransport(lambda _req: httpx.Response(502))
         )

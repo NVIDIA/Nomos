@@ -75,7 +75,10 @@ On success it prints the published URLs + credentials (also in `deploy/.env`):
 | council `/mcp` (gateway) | `http://localhost:9900/mcp` | `Authorization: Bearer <NOMOS_AUTH_TOKEN>` |
 | monitor dashboard | `http://localhost:9901/` | `MONITOR_DASHBOARD_USER` / `…_PASSWORD` |
 | agent-signup console | `https://localhost:9905/` | `NOMOS_SIGNUP_ADMIN_USER` / `…_PASSWORD` |
-| demo UI | `https://localhost:8000/` | — |
+| demo UI | `https://localhost:8000/` | `DEMO_AUTH_USER` / `DEMO_AUTH_PASSWORD` |
+
+Base Compose keeps the Council Gateway on loopback. For authenticated demo
+actions or direct remote MCP access, use the [Compose mTLS overlay](../docs/mtls.md#development-compose-deployment).
 
 ## Other commands
 
@@ -130,10 +133,11 @@ steps for Kind, see
   Vault with `VAULT_ROLE_ID` / `VAULT_SECRET_ID` (the only non-k8s auth the app supports). The
   dev Vault is `server -dev` (in-memory) — its keys are **ephemeral**, so `compose-down.sh`
   clears the Postgres volume too, keeping the pair consistent.
-- **Gateway** — `council-gateway` (nginx, `nginx/council-gateway.conf.template`) is the
-  token-gated `/mcp` entrypoint: `Bearer <NOMOS_AUTH_TOKEN>` → council, anything else →
-  `401`. The monitor remains the internal proxy + dashboard and reads the ledger via the council
-  API (`MONITOR_LEDGER_SOURCE=api`).
+- **Gateway** — `council-gateway` verifies account bearers with the Council Service
+  before forwarding `/mcp`. An invalid or missing bearer receives HTTP 401.
+  The Gateway returns HTTP 429 when its aggregate authentication budget is exceeded.
+  Monitor serves the dashboard and reads the ledger through the Council API
+  (`MONITOR_LEDGER_SOURCE=api`).
 - **agent-signup** runs the service-mode (Postgres) console. If the service is not
   healthy, verification reports it as a non-fatal soft failure.
 

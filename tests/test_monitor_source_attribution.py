@@ -51,8 +51,10 @@ async def test_client_uses_agent_bearer_from_mcp_initialization(monkeypatch, sou
             result = {"content": [{"type": "text", "text": '{"ok": true}'}]}
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
 
-    def transport_factory(_tls):
-        return lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handle), **kwargs)
+    def transport_factory(_tls, *, trust_env=True):
+        return lambda **kwargs: httpx.AsyncClient(
+            transport=httpx.MockTransport(handle), trust_env=trust_env, **kwargs
+        )
 
     monkeypatch.setattr(ClientTLSConfig, "mcp_http_client_factory", transport_factory)
     intent = {"description": "Review the proposed call"}

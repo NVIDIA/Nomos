@@ -38,6 +38,7 @@ def _run_service_compose_config(
     redis_prefix: str = "nomos:",
     monitor_stream: str = "",
     gateway_body_size: str = "",
+    gateway_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     docker = shutil.which("docker")
     if docker is None:
@@ -61,6 +62,7 @@ def _run_service_compose_config(
         "COUNCIL_GATEWAY_MAX_BODY_SIZE": gateway_body_size,
         "NOMOS_REDIS_PREFIX": redis_prefix,
         "MONITOR_STATS_STREAM": monitor_stream,
+        **(gateway_env or {}),
     }
     env.pop("POSTGRES_PASSWORD", None)  # pragma: allowlist secret
     env.pop("POSTGRES_PASSWORD_URLENCODED", None)  # pragma: allowlist secret
@@ -267,6 +269,41 @@ def test_compose_configures_the_mcp_request_budget(
     assert template.index("client_max_body_size ${MCP_CLIENT_MAX_BODY_SIZE};") < template.index(
         "location /mcp"
     )
+
+
+def test_base_compose_publishes_mcp_on_loopback_and_advertises_that_url(tmp_path: Path) -> None:
+    fixture_db = "fixture-db"
+    result = _run_service_compose_config(
+        tmp_path,
+        password=fixture_db,
+        encoded_password=fixture_db,
+        gateway_env={
+            "NOMOS_PUBLIC_HOST": "nomos.example.com",
+            "NOMOS_SIGNUP_COUNCIL_ENDPOINT": "",
+            "COUNCIL_GATEWAY_PORT": "19900",
+            "COUNCIL_GATEWAY_TLS_BIND_ADDR": "192.0.2.10",
+            "COUNCIL_GATEWAY_AUTH_REQUESTS_PER_SECOND": "250",
+            "COUNCIL_GATEWAY_AUTH_BURST": "500",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    services = yaml.safe_load(result.stdout)["services"]
+    (port,) = services["council-gateway"]["ports"]
+    assert port["host_ip"] == "127.0.0.1"
+    assert port["published"] == "19900"
+    assert services["agent-signup"]["environment"]["NOMOS_SIGNUP_COUNCIL_ENDPOINT"] == (
+        "http://127.0.0.1:19900/mcp"
+    )
+    gateway = services["council-gateway"]["environment"]
+    assert gateway["MCP_AUTH_REQUESTS_PER_SECOND"] == "250"
+    assert gateway["MCP_AUTH_BURST"] == "500"
+    for key in ("MCP_AUTH_REQUESTS_PER_SECOND", "MCP_AUTH_BURST"):
+        assert key in gateway["NGINX_ENVSUBST_FILTER"].split("|")
+    template = (ROOT / "deploy" / "nginx" / "council-gateway.conf.template").read_text()
+    mcp_location = template.split("location /mcp {", 1)[1]
+    assert "rate=${MCP_AUTH_REQUESTS_PER_SECOND}r/s" in template
+    assert "limit_req zone=nomos_mcp_admission burst=${MCP_AUTH_BURST} nodelay;" in mcp_location
+    assert "limit_req_status 429;" in mcp_location
 
 
 @pytest.mark.parametrize(

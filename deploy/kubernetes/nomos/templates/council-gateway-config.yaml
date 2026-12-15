@@ -10,6 +10,9 @@ metadata:
     app.kubernetes.io/component: council-gateway
 data:
   default.conf.template: |
+    # Shared by this Gateway pod's workers, ahead of the account lookup.
+    limit_req_zone $server_name zone=nomos_mcp_admission:1m rate={{ .Values.councilGateway.authRequestsPerSecond }}r/s;
+
     server {
         listen {{ .Values.councilGateway.service.port }};
         server_name _;
@@ -52,6 +55,8 @@ data:
         }
 
         location /mcp {
+            limit_req zone=nomos_mcp_admission burst={{ .Values.councilGateway.authBurst }} nodelay;
+            limit_req_status 429;
             auth_request /__nomos_agent_auth;
             # Fresh upstream connection per request -> kube-proxy round-robins
             # across council pods (stateless council = any pod is correct).

@@ -19,6 +19,7 @@ import json
 import logging
 import os
 from typing import Any, ClassVar
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -46,11 +47,12 @@ class CouncilClient:
     def __init__(self, council_url: str):
         self.council_url = council_url
         self.tls = ClientTLSConfig.from_env("NOMOS_COUNCIL")
+        self.strict = strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE"))
         require_secure_url(
             council_url,
             tls=self.tls,
             label="NOMOS_COUNCIL_URL",
-            strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
+            strict=self.strict,
         )
         self._http_client: httpx.AsyncClient | None = None
         self._http_client_loop: asyncio.AbstractEventLoop | None = None
@@ -65,7 +67,10 @@ class CouncilClient:
             or self._http_client.is_closed
             or self._http_client_loop is not loop
         ):
-            factory = self.tls.mcp_http_client_factory()
+            # Keep development HTTP on a direct connection, even when a proxy is configured.
+            factory = self.tls.mcp_http_client_factory(
+                trust_env=urlsplit(self.council_url).scheme != "http"
+            )
             client: httpx.AsyncClient = factory(
                 headers=self._SOURCE_HEADERS,
                 timeout=DEFAULT_MCP_HTTP_TIMEOUT,
@@ -124,6 +129,14 @@ class CouncilClient:
     ) -> Any:
         if not agent_token:
             raise ValueError("Provide an agent account token for Council MCP calls")
+        require_secure_url(
+            self.council_url,
+            tls=self.tls,
+            label="NOMOS_COUNCIL_URL",
+            strict=self.strict,
+            require_verified_https=True,
+            allow_loopback_http=True,
+        )
         try:
             http_client = self._get_or_create_http_client()
             rpc_result = await call_mcp_tool_http(

@@ -45,7 +45,9 @@ def compose_telemetry_reader(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", "fixture-dashboard-value")
 
 
-def test_compose_mtls_overlay_renders_protected_edges() -> None:
+def test_compose_mtls_overlay_renders_protected_edges(monkeypatch) -> None:
+    monkeypatch.setenv("COUNCIL_GATEWAY_TLS_BIND_ADDR", "192.0.2.10")
+    monkeypatch.setenv("NOMOS_SIGNUP_COUNCIL_ENDPOINT", "https://nomos.example.com:9900/mcp")
     result = subprocess.run(
         [
             _tool("docker"),
@@ -84,8 +86,15 @@ def test_compose_mtls_overlay_renders_protected_edges() -> None:
     assert services["council"]["entrypoint"][-1] == "127.0.0.1"
     assert services["monitor"]["environment"]["MONITOR_UPSTREAM"].startswith("https://")
     assert services["monitor"]["environment"]["MONITOR_LISTENER_TLS_ENABLED"] == "true"
-    assert services["agent-signup"]["environment"]["NOMOS_SIGNUP_COUNCIL_ENDPOINT"].startswith(
-        "https://"
+    assert services["agent-signup"]["environment"]["NOMOS_SIGNUP_COUNCIL_ENDPOINT"] == (
+        "https://nomos.example.com:9900/mcp"
+    )
+    (gateway_port,) = services["council-gateway"]["ports"]
+    assert gateway_port["host_ip"] == "192.0.2.10"
+    assert services["council-gateway"]["environment"]["MCP_LISTEN_OPTIONS"] == "ssl"
+    assert services["council-gateway"]["environment"]["MCP_UPSTREAM"] == "https://council:9443"
+    assert (
+        services["demo"]["environment"]["NOMOS_COUNCIL_URL"] == "https://council-gateway:8080/mcp"
     )
     for name in ("executor-default", "executor-openshell"):
         environment = services[name]["environment"]
@@ -447,6 +456,10 @@ def test_helm_defines_a_scoped_monitor_identity_and_mcp_body_limit() -> None:
             "--set",
             "councilGateway.maxRequestBodySize=8m",
             "--set",
+            "councilGateway.authRequestsPerSecond=250",
+            "--set",
+            "councilGateway.authBurst=500",
+            "--set",
             "monitor.statsStream=custom:telemetry",
         ],
         cwd=ROOT,
@@ -483,6 +496,10 @@ def test_helm_defines_a_scoped_monitor_identity_and_mcp_body_limit() -> None:
         )
     gateway = rendered["ConfigMap", "nomos-council-gateway-config"]["data"]["default.conf.template"]
     assert gateway.index("client_max_body_size 8m;") < gateway.index("location /mcp")
+    assert "limit_req_zone $server_name zone=nomos_mcp_admission:1m rate=250r/s;" in gateway
+    mcp_location = gateway.split("location /mcp {", 1)[1]
+    assert "limit_req zone=nomos_mcp_admission burst=500 nodelay;" in mcp_location
+    assert "limit_req_status 429;" in mcp_location
 
 
 def test_helm_mtls_values_render_sidecar_and_projected_identities() -> None:
@@ -1501,6 +1518,40 @@ def test_assurance_reader_ledger_read_over_mutual_tls(
     else:
         assert response.status_code == 502
         assert requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trusted", [True, False])
+async def test_demo_mcp_verifies_tls_before_sending_account_bearer(
+    monkeypatch, tmp_path, council_mtls_listener, trusted
+):
+    from demo.server.council import CouncilClient
+    from scripts.generate_dev_mtls_pki import generate
+
+    origin, pki, requests = council_mtls_listener
+    ca = pki / "ca.crt"
+    if not trusted:
+        other = tmp_path / "other-ca"
+        generate(other)
+        ca = other / "ca.crt"
+    monkeypatch.setenv("NOMOS_COUNCIL_TLS_ENABLED", "true")
+    monkeypatch.setenv("NOMOS_COUNCIL_TLS_CA_FILE", str(ca))
+    monkeypatch.setenv("NOMOS_COUNCIL_TLS_CERT_FILE", str(pki / "demo.crt"))
+    monkeypatch.setenv("NOMOS_COUNCIL_TLS_KEY_FILE", str(pki / "demo.key"))
+
+    async with CouncilClient(f"{origin}/mcp") as client:
+        if not trusted:
+            with pytest.raises(RuntimeError, match="CERTIFICATE_VERIFY_FAILED"):
+                await client.authorize("agent", "fixture-demo-account", {"command": "echo demo"})
+            assert not requests
+            return
+        await client.authorize("agent", "fixture-demo-account", {"command": "echo demo"})
+
+    assert len(requests) == 3
+    assert all(bearer == "Bearer fixture-demo-account" for _, bearer, _ in requests)
+    assert all(peer for _, _, peer in requests)
+    (call,) = [body for body, _, _ in requests if body["method"] == "tools/call"]
+    assert call["params"]["name"] == "council_authorize"
 
 
 @pytest.mark.asyncio

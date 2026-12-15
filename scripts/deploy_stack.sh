@@ -1970,6 +1970,9 @@ main_compose() {
 
   if [[ "$WITH_DEMO" == "1" || "$WITH_DEMO" == "true" ]]; then
     log "Starting demo UI"
+    if [[ "${COMPOSE_EXTRA_FILES:-}" != *docker-compose.mtls.yml* ]]; then
+      log "Demo tool calls require verified HTTPS. Use the Compose mTLS overlay for authenticated demo actions."
+    fi
     compose_up_with_optional_build demo
     wait_for_health demo
   fi
@@ -1984,14 +1987,21 @@ main_compose() {
   monitor_port="$(current_or_default MONITOR_PORT 9901)"
   redis_port="$(current_or_default REDIS_PORT 6379)"
   council_grpc_port="$(current_or_default COUNCIL_GRPC_PORT 9904)"
-  local transport_scheme=http
+  local transport_scheme=http mcp_host=127.0.0.1
   if [[ "${COMPOSE_EXTRA_FILES:-}" == *docker-compose.mtls.yml* ]]; then
     transport_scheme=https
     # The generated development certificates cover loopback, not the detected
     # public host. Keep the printed endpoints usable with hostname verification.
     public_host=127.0.0.1
+    mcp_host="$(current_or_default COUNCIL_GATEWAY_TLS_BIND_ADDR 127.0.0.1)"
   fi
-  printf 'Council MCP:     %s://%s:%s/mcp\n' "$transport_scheme" "$public_host" "$(current_or_default COUNCIL_GATEWAY_PORT 9900)"
+  local mcp_port
+  mcp_port="$(current_or_default COUNCIL_GATEWAY_PORT 9900)"
+  if [[ "$mcp_host" == 127.0.0.1 ]]; then
+    printf 'Council MCP:     %s://127.0.0.1:%s/mcp\n' "$transport_scheme" "$mcp_port"
+  else
+    printf 'Council Gateway: TLS on %s:%s. Use the certificate hostname in NOMOS_SIGNUP_COUNCIL_ENDPOINT.\n' "$mcp_host" "$mcp_port"
+  fi
   printf 'Monitor UI:      %s://%s:%s/\n' "$transport_scheme" "$public_host" "$monitor_port"
   printf 'Monitor auth:    user %s, password in %s\n' "$(current_value MONITOR_DASHBOARD_USER)" "$ENV_FILE"
   printf 'Redis:           %s:%s\n' "$public_host" "$redis_port"
@@ -2005,7 +2015,10 @@ main_compose() {
     printf 'Agent admin:     https://%s:%s/admin\n' "$public_host" "$agent_signup_port"
     printf 'Agent auth:      user %s, password in %s\n' "$(current_value NOMOS_SIGNUP_ADMIN_USER)" "$ENV_FILE"
   fi
-  printf 'Council gRPC:    %s:%s\n' "$public_host" "$council_grpc_port"
+  local grpc_host
+  grpc_host="$(current_or_default COUNCIL_GRPC_BIND_ADDR 127.0.0.1)"
+  if [[ "$grpc_host" == 0.0.0.0 ]]; then grpc_host="$public_host"; fi
+  printf 'Council gRPC:    %s:%s\n' "$grpc_host" "$council_grpc_port"
   if [[ "$EXECUTOR_PROFILE" == "executor-default" ]]; then
     printf 'Executor:        %s://%s:%s\n' "$transport_scheme" "$public_host" "$(current_or_default EXECUTOR_DEFAULT_PORT 9902)"
   fi

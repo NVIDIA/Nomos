@@ -495,6 +495,9 @@ councilGateway:
   allowDirectPlaintextClients: false
   replicas: 2
   upstreamTimeoutSeconds: 3600
+  # Aggregate MCP requests per second and burst, per Gateway pod, before account lookup.
+  authRequestsPerSecond: 200
+  authBurst: 400
   # Preserve the existing Helm Gateway limit. Set a larger budget for clients
   # that move from Monitor and send large encoded files in requests.
   maxRequestBodySize: "1m"

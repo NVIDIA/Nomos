@@ -2516,6 +2516,8 @@ def _skill_mcp(agent_id: str, council_id: str, endpoint: str) -> str:
         'headers = {"Authorization": f"Bearer {token}"}\n'
         f"endpoint = {endpoint!r}\n"
         "url = urlsplit(endpoint)\n"
+        "if not url.hostname or url.username is not None or url.password is not None:\n"
+        '    raise ValueError("Set a Council MCP URL with a host and no embedded credentials")\n'
         "try:\n"
         '    loopback = ip_address(url.hostname or "").is_loopback\n'
         "except ValueError:\n"
@@ -2537,6 +2539,7 @@ def _skill_mcp(agent_id: str, council_id: str, endpoint: str) -> str:
         "async with (\n"
         "    httpx.AsyncClient(\n"
         "        headers=headers, verify=verify, follow_redirects=False,\n"
+        '        trust_env=url.scheme == "https",\n'
         "        timeout=httpx.Timeout(30.0, read=300.0),\n"
         "    ) as client,\n"
         "    streamable_http_client(endpoint, http_client=client) as (read, write, _),\n"

@@ -33,8 +33,10 @@ Useful environment variables:
 - `AGENT_SIGNUP_BIND_ADDR`: host bind address, default `0.0.0.0`
 - `NOMOS_SIGNUP_COUNCIL_ENDPOINT`: endpoint shown to users. Set a verified HTTPS
   URL for remote clients. The generated Python example accepts HTTP on loopback
-  for local development. The base Compose URL defaults to
-  `http://${NOMOS_PUBLIC_HOST}:9900/mcp`.
+  for local development. The base Compose URL defaults to `http://127.0.0.1:9900/mcp`,
+  with the port set by `COUNCIL_GATEWAY_PORT`. For remote Compose access, apply the
+  mTLS overlay and set `NOMOS_SIGNUP_COUNCIL_ENDPOINT` to the reachable HTTPS URL.
+  Its hostname must match the Gateway certificate.
 - `NOMOS_SIGNUP_COUNCIL_ID`: default council grant, default `council-prod`
 - `NOMOS_SIGNUP_ALLOWED_COUNCILS`: comma-separated public signup council
   choices, default `council-prod`. Admins can update the live list from
