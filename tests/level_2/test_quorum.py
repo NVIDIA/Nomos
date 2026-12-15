@@ -140,6 +140,57 @@ class TestQuorumManager:
         assert len(result.record.votes) == 3
         assert result.record.closed_at is not None
 
+    @pytest.mark.parametrize(
+        ("required_weight", "decisions", "outcome"),
+        [
+            (3, ("approve", "deny", "requires_human_approval"), "requires_human_approval"),
+            (4, ("approve", "deny", "requires_human_approval"), "deny"),
+            (
+                3,
+                ("deny", "requires_human_approval", "requires_human_approval"),
+                "requires_human_approval",
+            ),
+            (3, ("requires_human_approval", "approve", "approve"), "approve"),
+            (3, ("deny", "approve", "approve"), "approve"),
+            (4, ("approve", "approve", "requires_human_approval"), "requires_human_approval"),
+        ],
+    )
+    def test_conditional_approval_uses_same_weight_threshold(
+        self, manager, members, required_weight, decisions, outcome
+    ):
+        manager.open_vote("intent-123", required_weight=required_weight)
+        for member, decision in zip(members, decisions, strict=True):
+            manager.cast_vote("intent-123", member.member_id, VoteType(decision), auto_close=False)
+
+        result = manager.finalize_vote("intent-123")
+        assert result.record.outcome == VoteType(outcome)
+        assert manager.get_status("intent-123").status == result.status
+        assert VoteRecord.from_dict(result.record.to_dict()).outcome == result.record.outcome
+
+    def test_conditional_ballot_does_not_close_before_later_unconditional_majority(
+        self, manager, members
+    ):
+        manager.open_vote("intent-123", required_weight=2)
+        manager.cast_vote("intent-123", "alice", VoteType.REQUIRES_HUMAN_APPROVAL)
+        result = manager.cast_vote("intent-123", "bob", VoteType.APPROVE)
+        assert result.status == QuorumStatus.PENDING
+
+        result = manager.cast_vote("intent-123", "carol", VoteType.APPROVE)
+        assert result.status == QuorumStatus.APPROVED
+
+    def test_missing_debate_ballot_cannot_supply_conditional_quorum(self, manager, members):
+        manager.open_vote("intent-123", required_weight=3)
+        manager.cast_vote("intent-123", "alice", VoteType.APPROVE, auto_close=False)
+        manager.cast_vote("intent-123", "bob", VoteType.DENY, auto_close=False)
+        manager.cast_vote("intent-123", "carol", VoteType.REQUIRES_HUMAN_APPROVAL, auto_close=False)
+        manager.revise_vote(
+            "intent-123", "alice", VoteType.REQUIRES_HUMAN_APPROVAL, auto_close=False
+        )
+
+        result = manager.finalize_vote("intent-123", partial_voters={"alice", "bob"})
+        assert result.status == QuorumStatus.PENDING
+        assert result.record.human_approval_weight == 1
+
     def test_cannot_revise_closed_vote(self, manager, members):
         manager.open_vote("intent-123", required_weight=2)
         manager.cast_vote("intent-123", "alice", VoteType.APPROVE)

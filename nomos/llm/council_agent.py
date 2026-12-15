@@ -100,7 +100,7 @@ class ReviewFailure:
 class IntentEvaluation(BaseModel):
     """Structured evaluation result from an LLM council member."""
 
-    decision: str = Field(..., description="'approve' or 'deny'")
+    decision: str = Field(..., description="Council review decision")
     reasoning: str = Field(default="", description="Detailed reasoning")
     risk_concerns: list[str] = Field(default_factory=list, description="Specific risk concerns")
     conditions: list[str] = Field(default_factory=list, description="Conditions for approval")
@@ -1102,6 +1102,7 @@ class CouncilMemberAgent:
         self._retry_budget_seconds = retry_budget_seconds
         self._max_retry_after_seconds = max_retry_after_seconds
         self._system_prompt = member_config.build_system_prompt()
+        self._tool_system_prompt = member_config.build_system_prompt(allow_human_approval=True)
 
     @property
     def member_id(self) -> str:
@@ -1124,7 +1125,7 @@ class CouncilMemberAgent:
         Evaluate an intent and return a structured decision.
 
         The LLM receives the full intent details and responds
-        with approve/deny plus reasoning. Retries on failure.
+        with a decision and reasoning. Structured tool calls also support human approval.
 
         Parameters
         ----------
@@ -1138,10 +1139,9 @@ class CouncilMemberAgent:
         """
         review_prompt = _format_intent_for_review(intent)
 
+        system_prompt = self._tool_system_prompt if intent.operation else self._system_prompt
         messages = [
-            LLMMessage(
-                role=LLMRole.SYSTEM, content=_review_system_prompt(self._system_prompt, intent)
-            ),
+            LLMMessage(role=LLMRole.SYSTEM, content=_review_system_prompt(system_prompt, intent)),
             *_trusted_tool_messages(intent),
             LLMMessage(role=LLMRole.USER, content=review_prompt),
         ]
@@ -1152,7 +1152,7 @@ class CouncilMemberAgent:
                 messages,
                 temperature=self._temperature,
                 max_tokens=self._max_tokens,
-                parse=_parse_evaluation,
+                parse=lambda content: _parse_evaluation(content, council_vote_decisions(intent)),
                 log_ctx=f"Council member {self.member_id} evaluating {intent.intent_id}",
                 max_retries=self._max_retries,
                 retry_budget_seconds=self._retry_budget_seconds,
@@ -1210,10 +1210,9 @@ class CouncilMemberAgent:
         review_prompt = _format_intent_for_review(intent)
         debate_message = f"{review_prompt}\n\n---\n\n{debate_context}"
 
+        system_prompt = self._tool_system_prompt if intent.operation else self._system_prompt
         messages = [
-            LLMMessage(
-                role=LLMRole.SYSTEM, content=_review_system_prompt(self._system_prompt, intent)
-            ),
+            LLMMessage(role=LLMRole.SYSTEM, content=_review_system_prompt(system_prompt, intent)),
             *_trusted_tool_messages(intent),
             LLMMessage(role=LLMRole.USER, content=debate_message),
         ]
@@ -1224,7 +1223,7 @@ class CouncilMemberAgent:
                 messages,
                 temperature=self._temperature,
                 max_tokens=self._max_tokens,
-                parse=_parse_evaluation,
+                parse=lambda content: _parse_evaluation(content, council_vote_decisions(intent)),
                 log_ctx=f"Council member {self.member_id} debating {intent.intent_id}",
                 max_retries=self._max_retries,
                 retry_budget_seconds=self._retry_budget_seconds,
@@ -1567,7 +1566,17 @@ class _EmptyReasoningError(ValueError):
     """Raised when the LLM returned valid JSON but omitted reasoning."""
 
 
-def _parse_evaluation(content: str) -> IntentEvaluation:
+def council_vote_decisions(intent: Intent) -> tuple[str, ...]:
+    """Only structured tool calls support replay of host-approved operations."""
+    decisions = ("approve", "deny")
+    if intent.operation is not None:
+        return (*decisions, "requires_human_approval")
+    return decisions
+
+
+def _parse_evaluation(
+    content: str, allowed_decisions: tuple[str, ...] = ("approve", "deny")
+) -> IntentEvaluation:
     """Parse a vote, rejecting responses without a valid decision or reasoning."""
     try:
         data = _load_json_object(content)
@@ -1576,8 +1585,8 @@ def _parse_evaluation(content: str) -> IntentEvaluation:
 
     value = data.get("decision")
     decision = value.lower().strip() if isinstance(value, str) else ""
-    if decision not in ("approve", "deny"):
-        raise ValueError("LLM evaluation decision must be approve or deny")
+    if decision not in allowed_decisions:
+        raise ValueError(f"LLM evaluation decision must be {' or '.join(allowed_decisions)}")
 
     value = data.get("reasoning")
     reasoning = value.strip() if isinstance(value, str) else ""

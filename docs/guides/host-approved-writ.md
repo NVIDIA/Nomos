@@ -69,6 +69,74 @@ The tool-execution callback runs only if every applicable check permits it. The 
 service relies on the trusted application's approval assertion; it does not
 independently observe the human approval or the host filesystem.
 
+## When Council reviewers ask for human approval
+
+For a structured tool call, any Council reviewer can vote `approve`, `deny`,
+or `requires_human_approval`. The third vote means the reviewer is willing
+to let the exact operation proceed once a person approves it. A reviewer
+who believes consent would leave a concern unresolved should vote `deny`.
+Each reviewer still supplies their reasoning. Legacy command reviews and
+the separate packaged-file Code Review member keep their two-vote format.
+
+### How the Council counts the votes
+
+The Council uses the required vote weight already selected for the review.
+With three equally weighted reviewers, majority normally requires two votes and
+unanimity requires three. A stricter configured minimum still applies.
+
+1. If the **approve** votes alone reach the required weight, approve.
+2. Otherwise, if **approve + require human approval** reach the weight,
+   ask for human approval.
+3. If the votes cannot reach either threshold, the review grants no authorization.
+   A completed ballot without enough support is denied.
+
+| Final votes from three equal reviewers | Majority | Unanimity |
+| --- | --- | --- |
+| Approve, approve, require human approval | Approve | Ask for approval |
+| Require human approval, require human approval, deny | Ask for approval | Deny |
+| Approve, require human approval, deny | Ask for approval | Deny |
+| Approve, approve, deny | Approve | Deny |
+
+An enforced OPA or decision-model hard denial can stop a request before
+the vote. A dissenting reviewer vote is counted under the Council's voting
+rule, so two unconditional approvals can still outweigh one reviewer who
+identifies a credential concern. Use a hard-deny rule when an independently
+confirmed condition must always block execution.
+
+### Walkthrough for a package install
+
+1. An application proposes installing dependencies from its project's
+   lockfile. Its decision-model screening does not detect the installation
+   with enough confidence to ask for approval, so the Council reviews the
+   proposal. The application's review instructions say to ask before installing.
+2. Two reviewers vote `requires_human_approval` and the third votes `approve`.
+   When the required weight is three, the Council reaches it only by counting
+   the two conditional votes. The service returns the following fields from
+   `council_authorize` and records the votes in the review audit.
+
+   ```json
+   {
+     "status": "requires_human_approval",
+     "decision_id": "<council-decision-id>",
+     "error": "Council review requires human approval before this tool call can run.",
+     "writ": null
+   }
+   ```
+
+3. A compatible host displays an approval request for the exact operation.
+   If the person approves, the host verifies that saved approval and submits
+   the existing [host approval assertion](#request-assert-approval-for-the-exact-structured-operation).
+   The Council rechecks current OPA policy and enforced deny-only screening
+   before it can issue a Writ. A denial at either check stops execution.
+   The full Council ballot is not repeated during this replay.
+
+To run an operation through this flow, the host and any Relay worker must support
+the `requires_human_approval` response and the host-approved replay described
+in this guide. Signed replay also requires an evaluated OPA result, a worker
+account with `host_approval:attest`, and PostgreSQL approval claims. Upgrade
+Council replicas that share workflow storage together before serving reviews
+that can produce the new `requires_human_approval` workflow state.
+
 ## Request: assert approval for the exact structured operation
 
 The Nomos Relay worker validates the host's `execution_context.data.host_approval`

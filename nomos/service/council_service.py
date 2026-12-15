@@ -78,6 +78,7 @@ from nomos.llm.council_agent import (
     IntentEvaluation,
     ReviewFailure,
     _deterministic_threshold_floor,
+    council_vote_decisions,
     create_backend,
     format_code_review_analysis,
     format_code_review_result_json,
@@ -162,6 +163,7 @@ _REVIEW_FAILED_MESSAGE = "Council review could not complete"
 _REVIEW_DECISIONS = {
     WorkflowState.APPROVED: "approve",
     WorkflowState.DENIED: "deny",
+    WorkflowState.REQUIRES_HUMAN_APPROVAL: "requires_human_approval",
     WorkflowState.EXPIRED: "aborted",
     WorkflowState.FAILED: "aborted",
 }
@@ -2194,7 +2196,12 @@ class CouncilService:
             workflow = result.workflow
             state = workflow.state
             if result.success and (
-                state in (WorkflowState.APPROVED, WorkflowState.DENIED)
+                state
+                in (
+                    WorkflowState.APPROVED,
+                    WorkflowState.DENIED,
+                    WorkflowState.REQUIRES_HUMAN_APPROVAL,
+                )
                 or (review_round.complete and state == WorkflowState.AWAITING_APPROVAL)
             ):
                 return workflow, True
@@ -3580,7 +3587,8 @@ class CouncilService:
 
             evaluation = (
                 outcome
-                if isinstance(outcome, IntentEvaluation) and outcome.decision in ("approve", "deny")
+                if isinstance(outcome, IntentEvaluation)
+                and outcome.decision in council_vote_decisions(intent)
                 else None
             )
             if actor_timings is not None:
@@ -3623,7 +3631,7 @@ class CouncilService:
             vote_result = self._council.cast_member_vote(
                 intent.intent_id,
                 agent.member_id,
-                VoteType.APPROVE if eval_result.decision == "approve" else VoteType.DENY,
+                VoteType(eval_result.decision),
                 reason=eval_result.reasoning,
                 finalize=False,
             )
@@ -3654,7 +3662,7 @@ class CouncilService:
 
     @staticmethod
     def _all_agree(votes: list[MemberVote]) -> bool:
-        """Check if all votes agree (all approve or all deny).
+        """Check whether all reviewers voted for the same outcome.
 
         Returns False for an empty list — no votes cast is not consensus.
         The debate loop guards against empty lists via ``if votes and not _all_agree(votes)``,
@@ -5232,9 +5240,49 @@ class CouncilService:
                 debate_history=debate_history,
             )
 
-        approved = state == WorkflowState.APPROVED
+        if state == WorkflowState.REQUIRES_HUMAN_APPROVAL:
+            reason = "Council review requires human approval before this tool call can run."
+            await self._record_consolidated_review(
+                intent,
+                stages=stages,
+                request_type="authorize",
+                final_state=state.value,
+                decision=_REVIEW_DECISIONS[state],
+                workflow=reviewed_workflow,
+                opa_decision=opa_decision,
+                votes=votes,
+                chairman=chairman_info,
+                code_review=code_review_vote,
+                debate_history=debate_history,
+                timing=self._review_timing(stages, actors, stage_intervals, timing_model),
+            )
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome=state.value,
+                stages=stages,
+                actors=actors,
+                stage_intervals=stage_intervals or None,
+                timing_model=timing_model,
+            )
+            if deferred_cancellation:
+                raise asyncio.CancelledError
+            return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="requires_human_approval",
+                decision_id=intent.intent_id,
+                error=reason,
+                council_members=votes,
+                chairman=chairman_info,
+                code_review=code_review_vote,
+                debate_rounds=debate_rounds_completed,
+                debate_history=debate_history,
+            )
 
-        if not approved:
+        if state != WorkflowState.APPROVED:
             guidance_parts = build_denial_guidance(votes)
             # A review whose deadline passed while the members deliberated is
             # EXPIRED: not approved, so no writ, and final, so it gets the same

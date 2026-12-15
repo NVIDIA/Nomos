@@ -23,7 +23,16 @@ class QuorumStatus(Enum):
     PENDING = "pending"
     APPROVED = "approved"
     DENIED = "denied"
+    REQUIRES_HUMAN_APPROVAL = "requires_human_approval"
     EXPIRED = "expired"
+
+
+def _closed_vote_status(outcome: VoteType | None) -> QuorumStatus:
+    if outcome == VoteType.APPROVE:
+        return QuorumStatus.APPROVED
+    if outcome == VoteType.REQUIRES_HUMAN_APPROVAL:
+        return QuorumStatus.REQUIRES_HUMAN_APPROVAL
+    return QuorumStatus.DENIED
 
 
 @dataclass
@@ -150,9 +159,7 @@ class QuorumManager:
 
         if record.closed_at is not None:
             return QuorumResult(
-                status=QuorumStatus.APPROVED
-                if record.outcome == VoteType.APPROVE
-                else QuorumStatus.DENIED,
+                status=_closed_vote_status(record.outcome),
                 record=record,
                 message="Vote is already closed",
             )
@@ -203,8 +210,13 @@ class QuorumManager:
                 },
             )
 
-        if auto_close and record.is_decided():
-            return self._close_vote(record, recorded=True)
+        if auto_close:
+            outcome = record.get_outcome()
+            if outcome is not None and (
+                outcome != VoteType.REQUIRES_HUMAN_APPROVAL
+                or self._all_active_members_voted(record)
+            ):
+                return self._close_vote(record, outcome=outcome, recorded=True)
 
         return QuorumResult(
             status=QuorumStatus.PENDING,
@@ -240,9 +252,7 @@ class QuorumManager:
 
         if record.closed_at is not None:
             return QuorumResult(
-                status=QuorumStatus.APPROVED
-                if record.outcome == VoteType.APPROVE
-                else QuorumStatus.DENIED,
+                status=_closed_vote_status(record.outcome),
                 record=record,
                 message="Vote is already closed",
             )
@@ -285,8 +295,13 @@ class QuorumManager:
                 },
             )
 
-        if auto_close and record.is_decided():
-            return self._close_vote(record, recorded=True)
+        if auto_close:
+            outcome = record.get_outcome()
+            if outcome is not None and (
+                outcome != VoteType.REQUIRES_HUMAN_APPROVAL
+                or self._all_active_members_voted(record)
+            ):
+                return self._close_vote(record, outcome=outcome, recorded=True)
 
         return QuorumResult(
             status=QuorumStatus.PENDING,
@@ -313,9 +328,7 @@ class QuorumManager:
             )
 
         if record.closed_at is not None:
-            status = (
-                QuorumStatus.APPROVED if record.outcome == VoteType.APPROVE else QuorumStatus.DENIED
-            )
+            status = _closed_vote_status(record.outcome)
             return QuorumResult(status=status, record=record, message="Vote is already closed")
 
         if allow_pending:
@@ -336,9 +349,7 @@ class QuorumManager:
         if record.is_decided():
             return self._close_vote(record)
 
-        active_member_ids = {member.member_id for member in self.get_active_members()}
-        all_active_members_voted = active_member_ids.issubset(record.votes.keys())
-        if partial_voters is None and all_active_members_voted:
+        if partial_voters is None and self._all_active_members_voted(record):
             return self._close_vote(record, outcome=VoteType.DENY)
 
         return QuorumResult(
@@ -347,6 +358,9 @@ class QuorumManager:
             message=f"Approve: {record.approve_weight}/{record.required_weight}",
         )
 
+    def _all_active_members_voted(self, record: VoteRecord) -> bool:
+        return all(member.member_id in record.votes for member in self.get_active_members())
+
     def _close_vote(
         self, record: VoteRecord, outcome: VoteType | None = None, *, recorded: bool = False
     ) -> QuorumResult:
@@ -354,9 +368,7 @@ class QuorumManager:
         record.closed_at = self._clock.now()
         record.outcome = outcome or record.get_outcome()
 
-        status = (
-            QuorumStatus.APPROVED if record.outcome == VoteType.APPROVE else QuorumStatus.DENIED
-        )
+        status = _closed_vote_status(record.outcome)
 
         if self._record_audit_entries:
             self._ledger.append(
@@ -365,6 +377,7 @@ class QuorumManager:
                     "intent_id": record.intent_id,
                     "outcome": record.outcome.value if record.outcome else "undecided",
                     "approve_weight": record.approve_weight,
+                    "human_approval_weight": record.human_approval_weight,
                     "deny_weight": record.deny_weight,
                     "required_weight": record.required_weight,
                     "closed_at": record.closed_at.isoformat(),
@@ -415,6 +428,7 @@ class QuorumManager:
                     "intent_id": record.intent_id,
                     "outcome": "aborted",
                     "approve_weight": record.approve_weight,
+                    "human_approval_weight": record.human_approval_weight,
                     "deny_weight": record.deny_weight,
                     "required_weight": record.required_weight,
                     "closed_at": aborted_at.isoformat(),
@@ -434,9 +448,7 @@ class QuorumManager:
             )
 
         if record.closed_at:
-            status = (
-                QuorumStatus.APPROVED if record.outcome == VoteType.APPROVE else QuorumStatus.DENIED
-            )
+            status = _closed_vote_status(record.outcome)
         else:
             status = QuorumStatus.PENDING
 

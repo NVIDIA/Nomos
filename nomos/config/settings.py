@@ -191,7 +191,7 @@ class CouncilMemberConfig(BaseModel):
         description="Named criteria with descriptions for structured evaluation",
     )
 
-    def build_system_prompt(self) -> str:
+    def build_system_prompt(self, *, allow_human_approval: bool = False) -> str:
         """
         Build the system prompt from priorities and criteria.
 
@@ -200,14 +200,35 @@ class CouncilMemberConfig(BaseModel):
         str
             The complete system prompt for the council member.
         """
+        decision_rules = ['- "decision" must be exactly "approve" or "deny".']
+        if allow_human_approval:
+            decision_rules = [
+                'For this tool call, "decision" must be exactly "approve", '
+                '"requires_human_approval", or "deny".',
+                'Use "requires_human_approval" only when human consent would resolve '
+                'your remaining concern. Use "deny" if the operation should remain blocked '
+                "even with human consent. Explain what the person would need to approve.",
+            ]
+
         if self.system_prompt_override:
-            return self.system_prompt_override
+            if not allow_human_approval:
+                return self.system_prompt_override
+            return "\n\n".join(
+                [
+                    self.system_prompt_override,
+                    "Council response protocol for this tool call:\n" + "\n".join(decision_rules),
+                ]
+            )
 
         prompt_parts = [
             "You are a council member reviewing privileged action"
             " requests in a multi-agent system.",
-            "Your role is to evaluate whether an intent"
-            " (a proposed action) should be APPROVED or DENIED.",
+            (
+                "Your role is to evaluate whether a proposed tool call should proceed."
+                if allow_human_approval
+                else "Your role is to evaluate whether an intent"
+                " (a proposed action) should be APPROVED or DENIED."
+            ),
             "",
             "You will receive the full intent including the exact command, target environment,",
             "context, justification, and blast radius. Evaluate it carefully.",
@@ -263,13 +284,17 @@ class CouncilMemberConfig(BaseModel):
                 "",
                 "REASONING IS MANDATORY. A response with an empty, missing, null,",
                 "or whitespace-only reasoning field is a protocol violation and",
-                "will be rejected. Every decision — approve OR deny — must cite",
+                (
+                    "will be rejected. Every decision must cite"
+                    if allow_human_approval
+                    else "will be rejected. Every decision — approve OR deny — must cite"
+                ),
                 "concrete evidence from the intent fields (description,",
                 "justification, command, target, blast radius, rollback plan,",
                 "and clearly labeled agent-asserted or certified evidence).",
                 "",
                 "Allowed values:",
-                '- "decision" must be exactly "approve" or "deny".',
+                *decision_rules,
                 "",
                 "Be rigorous and security-conscious, but do not deny solely because",
                 "a request uses a powerful tool or because incidental business metadata",

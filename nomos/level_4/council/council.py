@@ -510,6 +510,13 @@ class SecurityCouncil:
             workflow.approved_at = self._clock.now()
             workflow.denial_reason = ""
             self._persist_workflow(workflow)
+        elif (
+            status == QuorumStatus.REQUIRES_HUMAN_APPROVAL
+            and workflow.state == WorkflowState.AWAITING_APPROVAL
+        ):
+            workflow.transition_to(WorkflowState.REQUIRES_HUMAN_APPROVAL)
+            workflow.completed_at = self._clock.now()
+            self._persist_workflow(workflow)
         elif status == QuorumStatus.DENIED and workflow.state == WorkflowState.AWAITING_APPROVAL:
             workflow.transition_to(WorkflowState.DENIED)
             workflow.denied_at = self._clock.now()
@@ -848,13 +855,14 @@ class SecurityCouncil:
                 error=f"Intent is not awaiting approval (state: {workflow.state.value})",
             )
 
-        from nomos.level_2.quorum.vote import VoteType
-
-        vt = VoteType.APPROVE if vote_type_str == "approve" else VoteType.DENY
+        try:
+            vote_type = VoteType(vote_type_str)
+        except ValueError:
+            return SubmitResult(success=False, workflow=workflow, error="Invalid vote type")
         result = self._quorum_manager.revise_vote(
             intent_id=intent_id,
             voter_id=voter_id,
-            vote_type=vt,
+            vote_type=vote_type,
             reason=reason,
             debate_round=debate_round,
             auto_close=finalize,

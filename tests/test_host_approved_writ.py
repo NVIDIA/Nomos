@@ -7,6 +7,7 @@ import asyncio
 import base64
 import json
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,9 +16,11 @@ from pydantic import ValidationError
 from nomos.auth.authenticator import AgentIdentity
 from nomos.auth.permissions import PermissionScope, permissions_for_role
 from nomos.auth.writ_factory import WritFactory
+from nomos.level_0.types import CouncilMember
 from nomos.level_0.types.host_approval import HostApprovalAttestation
 from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_1.ledger import LedgerEntryType
+from nomos.llm.council_agent import IntentEvaluation
 from nomos.opa import OPAEvaluationError, OPAPolicyDecision
 from nomos.opa.client import parse_opa_decision
 from nomos.service.errors import DependencyUnavailableError
@@ -195,6 +198,58 @@ async def test_valid_assertion_yields_signed_bound_grant(tmp_path, monkeypatch, 
     assert [entry["outcome"] for entry in attempts] == ["started", "completed"]
     assert attempts[-1]["writ_id"] == result.writ_id
     assert attempts[-1]["writ_storage"] == attempts[-1]["intent_link"] == "acknowledged"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replay_verdict", ["allow", "deny"])
+async def test_council_human_approval_waits_for_verified_host_and_current_policy(
+    tmp_path, monkeypatch, replay_verdict
+):
+    svc = service(tmp_path, monkeypatch, verdict="allow")
+    replay = request()
+    review = replay.model_copy(update={"host_approval": None})
+    evaluate = AsyncMock(
+        return_value=IntentEvaluation(
+            decision="requires_human_approval",
+            reasoning="This tool call changes a file and requires the user's consent.",
+        )
+    )
+    svc._agents.append(
+        SimpleNamespace(
+            member_id="reviewer",
+            display_name="Reviewer",
+            provider_name="fixture",
+            evaluate_intent=evaluate,
+        )
+    )
+    svc.council.register_council_member(
+        CouncilMember(member_id="reviewer", public_key_hex="", display_name="Reviewer", weight=1)
+    )
+
+    result = await svc.authorize(review)
+
+    assert result.status == "requires_human_approval", result.error
+    assert result.writ is None
+    assert not svc._durable_store.claims
+    assert not svc._durable_store.writs
+    assert svc.council.mint_token(result.decision_id) is None
+    workflow = svc.council.get_workflow(result.decision_id)
+    assert workflow.is_terminal and workflow.approved_at is None
+    restored = type(workflow).from_durable_dict(workflow.to_durable_dict())
+    assert restored.state == workflow.state and restored.is_terminal
+    assert restored.completed_at == workflow.completed_at
+    audit = svc.council.ledger.get_review_by_intent(result.decision_id)
+    assert audit.payload["final"]["decision"] == "requires_human_approval"
+    assert audit.payload["quorum"]["human_approval_weight"] == 1
+
+    svc._opa_client = RecordingOPAClient(
+        OPAPolicyDecision(allow=replay_verdict == "allow", decision=replay_verdict)
+    )
+    replay_result = await svc.authorize(replay)
+
+    assert replay_result.status == ("approved" if replay_verdict == "allow" else "denied")
+    assert bool(replay_result.writ) == (replay_verdict == "allow")
+    evaluate.assert_awaited_once()
 
 
 @pytest.mark.asyncio
