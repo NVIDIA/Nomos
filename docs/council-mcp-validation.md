@@ -84,12 +84,15 @@ env -u NVIDIA_API_KEY -u ANTHROPIC_API_KEY -u OPENAI_API_KEY \
   --config deploy/dynamic-config/council.yaml
 ```
 
-For a dynamically created council, pass its profile instead:
+For a dynamically created council, use the `config_file` in its entry in
+`deploy/dynamic-config/local_council_catalog.yaml`. A managed replacement
+can change the filename. Resolve a relative reference from the index's
+directory and pass the resulting path:
 
 ```bash
 env -u NVIDIA_API_KEY -u ANTHROPIC_API_KEY -u OPENAI_API_KEY \
   uv run --extra openai --env-file deploy/.env python scripts/test_public_nim_smoke.py \
-  --config "deploy/dynamic-config/councils/$COUNCIL_ID.yaml"
+  --config "path/to/the/current/council-profile.yaml"
 ```
 
 Save the per-role `requested_model` records, then run the deployed MCP requests

@@ -85,7 +85,12 @@ Existing authenticated council profile operations persist these fields. Supply
 the complete intended profile when replacing it. The existing registry
 fingerprint/reload mechanism rebuilds services for future requests; an in-flight
 request retains its original configuration. Updating A must not mutate B.
-This adds no distributed hot-reload guarantee across replicas.
+A managed replacement writes a separate profile file, then publishes it by
+replacing the catalog index. This keeps the old endpoint overrides paired with
+the old profile until the update succeeds. After a failed or interrupted update,
+read the active `config_file` from the index and verify the effective endpoint and
+screening mode on each replica before retrying. Older files can remain on disk.
+Retain them until you confirm that no catalog or rollback procedure uses them.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

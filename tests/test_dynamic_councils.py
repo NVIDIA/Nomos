@@ -3,6 +3,7 @@
 
 import json
 import secrets
+from pathlib import Path
 
 import pytest
 import yaml
@@ -112,6 +113,40 @@ def test_catalog_store_updates_council_from_profile_mapping(tmp_path, monkeypatc
     assert settings.metadata["source"] == "mcp"
     catalog = load_council_catalog(str(store.catalog_path))
     assert catalog.get("customer-git").enabled is False
+
+
+@pytest.mark.parametrize("force_create", [False, True], ids=["replace", "force-create"])
+def test_catalog_store_keeps_live_profile_if_index_write_fails(tmp_path, monkeypatch, force_create):
+    store = _write_store(tmp_path, monkeypatch)
+    store.create_council("council-b", template="test-template", enabled=True)
+    index_before = store.catalog_path.read_bytes()
+    active_path = store.profile_path("council-b")
+    profile_before = active_path.read_bytes()
+    replace = Path.replace
+
+    def fail_index_replace(path, target):
+        if target == store.catalog_path:
+            raise OSError("simulated index write failure")
+        return replace(path, target)
+
+    def disable_via_replacement():
+        if force_create:
+            store.create_council("council-b", template="test-template", enabled=False, force=True)
+        else:
+            store.update_council_profile("council-b", _minimal_profile(), enabled=False)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_index_replace)
+        with pytest.raises(CouncilCatalogStoreError, match="Could not publish the profile"):
+            disable_via_replacement()
+
+    assert store.catalog_path.read_bytes() == index_before
+    assert active_path.read_bytes() == profile_before
+    assert store.load_catalog().get("council-b").enabled is True
+
+    disable_via_replacement()
+    assert store.load_catalog().get("council-b").enabled is False
+    assert active_path.read_bytes() == profile_before
 
 
 async def _call_registered_tool(server: Server, name: str, arguments: dict) -> dict:
@@ -268,6 +303,11 @@ async def test_guardrails_preflight_preserves_running_council_on_rejected_replac
         password=secrets.token_hex(24), account_integrity_key=secrets.token_hex(24)
     )
     store.update_council_profile("council-a", active, enabled=True)
+    # The current entry supplies a URL while screening is disabled. A new
+    # profile enabling screening must never be read with this old override.
+    index = store.load_raw_catalog()
+    index["councils"]["council-a"]["guardrails"] = {"url": "http://old.test"}
+    store.catalog_path.write_text(yaml.safe_dump(index))
     registry = CouncilRegistry(load_council_catalog(str(store.catalog_path)), store.catalog_path)
     server = Server("test-catalog")
     register_server_handlers(server, config_file=str(store.catalog_path))
@@ -312,7 +352,26 @@ async def test_guardrails_preflight_preserves_running_council_on_rejected_replac
         assert await registry.get("council-a") is previous
 
         monkeypatch.setenv("COUNCIL_GUARDRAILS_TLS_CA_FILE", str(pki / "ca.crt"))
+        replace = Path.replace
+
+        def fail_publication(path, target):
+            if target == store.catalog_path:
+                raise OSError("simulated catalog publication failure")
+            return replace(path, target)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "replace", fail_publication)
+            refused = await put("https://screen.test")
+        assert not refused["success"]
+        assert "Could not publish the profile" in refused["error"]
+        assert store.catalog_path.read_bytes() == prior_catalog
+        assert profile_path.read_bytes() == prior_profile
+        assert not store.load_catalog().get("council-a").guardrails.enabled
+        assert await registry.get("council-a") is previous
+
         assert (await put("https://screen.test"))["success"]
+        current = store.load_catalog().get("council-a").guardrails
+        assert current.enabled and current.url == "https://screen.test"
         assert await registry.get("council-a") is not previous
     finally:
         await registry.aclose()

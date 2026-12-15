@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from monitor.server.ledger_api import _call_tool
+from monitor.server.main import build_app
 
 
 @pytest.mark.asyncio
@@ -36,3 +37,60 @@ async def test_monitor_propagates_rejected_reader_credential(monkeypatch):
         with pytest.raises(httpx.HTTPStatusError) as exc:
             await _call_tool(client, "http://reader", "council_ledger_page", {"limit": 1})
     assert exc.value.response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_monitor_scoped_account_calls_council_over_mcp(monkeypatch):
+    from mcp.server.fastmcp import FastMCP
+
+    monkeypatch.setenv("MONITOR_LEDGER_AGENT_TOKEN", "scoped-monitor")
+    council = FastMCP("fixture", stateless_http=True)
+
+    @council.tool()
+    async def council_ledger_page(limit: int, auth_token: str) -> str:
+        assert (limit, auth_token) == (1, "scoped-monitor")
+        return '{"chain_id":"fixture","head_sequence":1}'
+
+    app = council.streamable_http_app()
+    async with (
+        council.session_manager.run(),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        result = await _call_tool(
+            client, "https://localhost:8000", "council_ledger_page", {"limit": 1}
+        )
+    assert result["chain_id"] == "fixture"
+
+
+def test_monitor_refuses_plaintext_for_scoped_reads(monkeypatch):
+    monkeypatch.setenv("MONITOR_LEDGER_SOURCE", "api")
+    monkeypatch.setenv("MONITOR_LEDGER_AGENT_TOKEN", "scoped-monitor")
+    monkeypatch.setenv("MONITOR_LEDGER_API_URL", "http://council:9901")
+    with pytest.raises(ValueError, match=r"MONITOR_LEDGER_API_URL.*verified HTTPS"):
+        build_app()
+
+
+@pytest.mark.asyncio
+async def test_monitor_distinguishes_unavailable_ledger_from_missing_entry(monkeypatch):
+    monkeypatch.setenv("MONITOR_LEDGER_SOURCE", "api")
+    monkeypatch.delenv("MONITOR_LEDGER_AGENT_TOKEN", raising=False)
+    monkeypatch.delenv("MONITOR_LEDGER_API_TOKEN", raising=False)
+    result = {"error": "private upstream detail"}
+    app = build_app(
+        upstream_transport=httpx.MockTransport(lambda request: httpx.Response(200, json=result))
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://monitor"
+    ) as client:
+        for path in ("/api/ledger", "/api/ledger/test-ledger/0"):
+            response = await client.get(path)
+            assert response.status_code == 503
+            assert response.json() == {"error": "ledger_unavailable"}
+        result.clear()
+        result.update(chain_id="test-ledger", head_sequence=-1, entries=[])
+        empty = await client.get("/api/ledger")
+        assert empty.status_code == 200
+        assert empty.json()["entries"] == []
+        missing = await client.get("/api/ledger/test-ledger/0")
+        assert missing.status_code == 404
+    await app.state.upstream.aclose()

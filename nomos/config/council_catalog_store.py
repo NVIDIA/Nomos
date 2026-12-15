@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import yaml  # type: ignore[import-untyped]
 
@@ -179,6 +180,40 @@ class CouncilCatalogStore:
             tmp_path = Path(tmp.name)
         tmp_path.replace(path)
 
+    def _publish_profile(
+        self, council_id: str, profile: dict[str, Any], raw_catalog: dict[str, Any]
+    ) -> None:
+        """Write the candidate first and make it live by replacing the index."""
+        profile_path = self.profile_path(council_id)
+        councils = raw_catalog["councils"]
+        # A catalog entry may refer to a file that is currently missing.
+        # Keep the old index's view intact even in that case.
+        if profile_path.exists() or any(
+            isinstance(entry, dict)
+            and isinstance(ref := entry.get("config_file"), str)
+            and ref
+            and (self.catalog_dir / ref).resolve() == profile_path
+            for entry in councils.values()
+        ):
+            profile_path = profile_path.with_name(f"profile-{uuid4().hex}.yaml")
+
+        try:
+            self._atomic_write_yaml(profile_path, profile)
+        except OSError as exc:
+            raise CouncilCatalogStoreError(
+                f"Could not write the profile for {council_id!r}"
+            ) from exc
+
+        entry = {"config_file": self._relative_profile_ref(profile_path)}
+        try:
+            self._atomic_write_yaml(
+                self.catalog_path, {**raw_catalog, "councils": {**councils, council_id: entry}}
+            )
+        except OSError as exc:
+            raise CouncilCatalogStoreError(
+                f"Could not publish the profile for {council_id!r} in the Council index"
+            ) from exc
+
     def _dynamic_ledger_path(self, council_id: str) -> str:
         ledger_dir = os.environ.get("COUNCIL_DYNAMIC_LEDGER_DIR", DEFAULT_DYNAMIC_LEDGER_DIR)
         if not ledger_dir:
@@ -251,13 +286,7 @@ class CouncilCatalogStore:
                 raw_catalog=raw_catalog,
                 council_id=council_id,
             )
-            profile_path = self.profile_path(council_id)
-            self._atomic_write_yaml(profile_path, profile)
-
-            raw_catalog["councils"][council_id] = {
-                "config_file": self._relative_profile_ref(profile_path)
-            }
-            self._atomic_write_yaml(self.catalog_path, raw_catalog)
+            self._publish_profile(council_id, profile, raw_catalog)
             return settings
 
     def update_council_from_file(
@@ -312,12 +341,7 @@ class CouncilCatalogStore:
             raw_catalog=raw_catalog,
             council_id=council_id,
         )
-        profile_path = self.profile_path(council_id)
-        self._atomic_write_yaml(profile_path, profile)
-        raw_catalog["councils"][council_id] = {
-            "config_file": self._relative_profile_ref(profile_path)
-        }
-        self._atomic_write_yaml(self.catalog_path, raw_catalog)
+        self._publish_profile(council_id, profile, raw_catalog)
         return settings
 
     def update_council_profile(
