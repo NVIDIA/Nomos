@@ -281,6 +281,7 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
         <li><strong>COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY</strong> — HMACs account records against direct Redis tampering. Required.</li>
         <li><strong>MONITOR_DASHBOARD_PASSWORD</strong> protects the dashboard and its APIs with Basic Auth. Generate a unique password before granting access to Redis telemetry.</li>
         <li><strong>MONITOR_INTERNAL_TOKEN</strong> — Council-→-monitor telemetry channel.</li>
+        <li><strong>Agent Signup</strong> uses two administrator accounts. Give the signup administrator and Council administrator separate passwords.</li>
       </ul>
     </div>
   </div>
@@ -307,6 +308,8 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
 <span class="kw">MONITOR_DASHBOARD_PASSWORD</span>=$(openssl rand -hex 24)
 <span class="kw">REDIS_PASSWORD</span>=$(openssl rand -hex 32)
 <span class="kw">MONITOR_REDIS_PASSWORD</span>=$(openssl rand -hex 32)
+<span class="kw">NOMOS_SIGNUP_ADMIN_PASSWORD</span>=$(openssl rand -hex 32)
+<span class="kw">NOMOS_SIGNUP_COUNCIL_ADMIN_PASSWORD</span>=$(openssl rand -hex 32)
 
 kubectl create namespace nomos --dry-run=client -o yaml | kubectl apply -f -
 
@@ -321,6 +324,10 @@ kubectl -n nomos create secret generic nomos-secrets --dry-run=client -o yaml \
   --from-literal=<span class="var">MONITOR_INTERNAL_TOKEN</span>=<span class="str">"$MONITOR_INTERNAL_TOKEN"</span> \
   --from-literal=<span class="var">MONITOR_DASHBOARD_USER</span>=admin \
   --from-literal=<span class="var">MONITOR_DASHBOARD_PASSWORD</span>=<span class="str">"$MONITOR_DASHBOARD_PASSWORD"</span> \
+  --from-literal=<span class="var">NOMOS_SIGNUP_ADMIN_USER</span>=admin \
+  --from-literal=<span class="var">NOMOS_SIGNUP_ADMIN_PASSWORD</span>=<span class="str">"$NOMOS_SIGNUP_ADMIN_PASSWORD"</span> \
+  --from-literal=<span class="var">NOMOS_SIGNUP_COUNCIL_ADMIN_USER</span>=council-admin \
+  --from-literal=<span class="var">NOMOS_SIGNUP_COUNCIL_ADMIN_PASSWORD</span>=<span class="str">"$NOMOS_SIGNUP_COUNCIL_ADMIN_PASSWORD"</span> \
   | kubectl apply -f -</pre>
     </div>
     <div>

@@ -788,11 +788,12 @@ def test_helm_strict_profile_rejects_plaintext_transport(profile: str) -> None:
 
 def test_documented_strict_helm_install_renders_direct_council_mtls() -> None:
     guide = (ROOT / "docs/guides/01-council-cluster-deployment.html").read_text()
-    snippet = (
-        "helm upgrade --install "
-        + guide.split("helm upgrade --install ", 1)[1].split("</pre>", 1)[0]
-    )
-    command = shlex.split(unescape(re.sub(r"<[^>]+>", "", snippet)).replace("\\\n", ""))
+
+    def documented_command(prefix: str) -> list[str]:
+        snippet = prefix + guide.split(prefix, 1)[1].split("</pre>", 1)[0]
+        return shlex.split(unescape(re.sub(r"<[^>]+>", "", snippet)).replace("\\\n", ""))
+
+    command = documented_command("helm upgrade --install ")
     command[command.index("/absolute/path/mtls-values.yaml")] = (
         "deploy/kubernetes/mtls-values.example.yaml"
     )
@@ -818,6 +819,24 @@ def test_documented_strict_helm_install_renders_direct_council_mtls() -> None:
     )
     assert ("Service", "nomos-council-gateway") not in resources
     assert ("NetworkPolicy", "nomos-council") in resources
+
+    secret_command = documented_command("kubectl -n nomos create secret generic ")
+    secret_name = secret_command[secret_command.index("generic") + 1]
+    supplied_keys = {
+        argument.split("=", 2)[1]
+        for argument in secret_command
+        if argument.startswith("--from-literal=")
+    }
+    signup = resources["Deployment", "nomos-agent-signup"]["spec"]["template"]["spec"]
+    required_keys = set()
+    for container in [*signup.get("initContainers", []), *signup["containers"]]:
+        for entry in container.get("env", []):
+            ref = entry.get("valueFrom", {}).get("secretKeyRef")
+            if ref and ref["name"] == secret_name and not ref.get("optional", False):
+                required_keys.add(ref["key"])
+    assert required_keys
+    missing_keys = required_keys - supplied_keys
+    assert not missing_keys, f"{secret_name} lacks required Signup keys: {sorted(missing_keys)}"
 
 
 @pytest.mark.parametrize("profile", ["alpha", "production", "prod", "Production"])
