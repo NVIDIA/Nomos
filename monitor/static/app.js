@@ -432,7 +432,11 @@ async function pollHealth() {
 
 async function fetchJson(url, timeoutMs = FETCH_TIMEOUT_MS) {
   const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-  if (!r.ok) throw new Error(`${url} → ${r.status}`);
+  if (!r.ok) {
+    const error = new Error(`${url} → ${r.status}`);
+    error.status = r.status;
+    throw error;
+  }
   return r.json();
 }
 
@@ -836,6 +840,11 @@ async function fetchLedgerPage({ cursor, pageIndex }) {
   } catch (err) {
     if (revision !== ledgerRevision) return;
     if (els.ledgerSub) els.ledgerSub.textContent = "ledger unavailable";
+    els.ledgerChainCount.textContent = "—";
+    els.ledgerEntryCount.textContent = "—";
+    els.ledgerIntegrity.textContent = "unavailable";
+    els.ledgerIntegrity.className = "";
+    els.ledgerSignedCount.textContent = "—";
     if (els.ledgerList) {
       els.ledgerList.innerHTML = '<div class="ledger-empty">ledger unavailable</div>';
     }
@@ -1047,7 +1056,8 @@ async function loadLedgerDetail(key) {
   } catch (err) {
     if (revision === ledgerRevision && selectedLedgerKey === key) {
       renderedLedgerDetailKey = "";
-      els.ledgerDetail.innerHTML = '<div class="ledger-empty">entry detail unavailable</div>';
+      const message = err.status === 404 ? "ledger entry not found" : "ledger entry unavailable";
+      els.ledgerDetail.innerHTML = `<div class="ledger-empty">${message}</div>`;
     }
     console.error("ledger detail fetch failed:", err);
   } finally {

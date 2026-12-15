@@ -903,3 +903,44 @@ async def test_file_ledger_council_selection_applies_to_entries_verification_and
             "archive",
         }
         assert (await client.get("/api/ledger/archive/0")).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused_call", [2, 3])
+async def test_api_ledger_verification_surfaces_denied_pages(api_ledger_client, refused_call):
+    head = _ledger_entry(0, {"chain_id": "ledger-test"}, None)
+    calls = 0
+
+    async def upstream(request):
+        nonlocal calls
+        calls += 1
+        if calls == refused_call:
+            return httpx.Response(200, json={"error": "private upstream detail"})
+        return _api_ledger_response([head], json.loads(request.content))
+
+    async with api_ledger_client(upstream) as client:
+        response = await client.get("/api/ledger", params={"validate": "true"})
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "ledger_unavailable"}
+    assert calls == refused_call
+
+
+@pytest.mark.asyncio
+async def test_scoped_ledger_reader_observes_verification_deadline(monkeypatch):
+    from monitor.server import ledger_api
+
+    async def stalled(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setenv("MONITOR_LEDGER_AGENT_TOKEN", "scoped-monitor")
+    monkeypatch.setattr(ledger_api, "_call_mcp_tool", stalled)
+    async with httpx.AsyncClient() as client, asyncio.timeout(2):
+        with pytest.raises(TimeoutError):
+            await ledger_api._call_tool(
+                client,
+                "https://council",
+                "council_ledger_page",
+                {"limit": 1},
+                deadline=asyncio.get_running_loop().time(),
+            )

@@ -4,9 +4,8 @@
 """Council-API ledger source for the monitor.
 
 In PVC-free deployments the monitor holds no database credentials and mounts
-no ledger volume: it reads ledger entries through the council's
-`council_ledger_page` / `council_ledger_get` tools (native MCP or a debug HTTP bridge) and
-renders them through the same view/verification layer as file mode
+no ledger volume. It reads through the Council Service's MCP ledger tools or
+the optional Assurance reader bridge and uses the file-mode verification layer
 (hash re-verification, link checks, redaction).
 """
 
@@ -106,6 +105,10 @@ async def _call_mcp_tool(
     return decoded
 
 
+class LedgerUnavailableError(RuntimeError):
+    """The Council Service or Assurance bridge could not serve the ledger."""
+
+
 async def _call_tool(
     client: httpx.AsyncClient,
     api_url: str,
@@ -116,6 +119,14 @@ async def _call_tool(
 ) -> dict[str, Any]:
     """Invoke a council tool via debug HTTP or Streamable HTTP `/mcp`."""
     base_url = api_url.rstrip("/")
+    agent_token = os.environ.get("MONITOR_LEDGER_AGENT_TOKEN", "")
+    if agent_token:
+        mcp_url = base_url if base_url.endswith("/mcp") else f"{base_url}/mcp"
+        async with asyncio.timeout_at(deadline), asyncio.timeout(_MCP_REQUEST_TIMEOUT):
+            return await _call_mcp_tool(
+                client, mcp_url, tool, {**payload, "auth_token": agent_token}, {}
+            )
+
     # A read-only MCP bridge can provide the /debug HTTP contract while
     # service-mode councils expose /mcp directly. Never reuse management credentials.
     token = os.environ.get("MONITOR_LEDGER_API_TOKEN", "")
@@ -239,10 +250,10 @@ async def _validate_chain(
             )
         except (TimeoutError, httpx.TimeoutException):
             break
-        if not _matches_snapshot_scope(page, council_id, chain):
-            break
         if page.get("error"):
             raise ValueError(str(page["error"]))
+        if not _matches_snapshot_scope(page, council_id, chain):
+            break
         raw_entries = list(page.get("entries") or [])
         if not validated and not _starts_at_snapshot_head(raw_entries, chain):
             break
@@ -381,6 +392,8 @@ async def load_ledger_page_from_api(
                 if not validate:
                     raise
                 page = None
+            if page is not None and page.get("error"):
+                raise ValueError(str(page["error"]))
             if (
                 page is not None
                 and validate
@@ -400,8 +413,6 @@ async def load_ledger_page_from_api(
             if page is None:
                 can_scan = False
             else:
-                if page.get("error"):
-                    raise ValueError(str(page["error"]))
                 views = _views_from_page(raw_entries, council_chain_id)
                 for view in views:
                     if _entry_matches(
@@ -442,16 +453,9 @@ async def load_ledger_page_from_api(
             "page_limit": limit,
             **ledger_validation(chains, entry_count, requested=validate),
         }
-    except TimeoutError:
-        error = (
-            "ledger verification deadline exceeded"
-            if validate
-            else "council ledger API unavailable"
-        )
-        return empty_ledger_page(limit, validate, error=error)
     except Exception as exc:
-        logger.warning("council ledger API unavailable: %s", exc)
-        return empty_ledger_page(limit, validate, error="council ledger API unavailable")
+        logger.warning("council ledger API unavailable (%s)", type(exc).__name__)
+        raise LedgerUnavailableError("council ledger API unavailable") from None
 
 
 async def get_ledger_entry_from_api(
@@ -473,7 +477,9 @@ async def get_ledger_entry_from_api(
                 council_id if council_id in allowed_councils else "", cursor=sequence + 1, limit=2
             ),
         )
-        if page.get("error") or (council_id and page.get("council_id") != council_id):
+        if page.get("error"):
+            raise ValueError(str(page["error"]))
+        if council_id and page.get("council_id") != council_id:
             return None
         council_chain_id = str(page.get("chain_id") or "")
         if chain_id and council_chain_id != chain_id:
@@ -485,5 +491,5 @@ async def get_ledger_entry_from_api(
                 return view.detail()
         return None
     except Exception as exc:
-        logger.warning("council ledger API unavailable: %s", exc)
-        return None
+        logger.warning("council ledger API unavailable (%s)", type(exc).__name__)
+        raise LedgerUnavailableError("council ledger API unavailable") from None
