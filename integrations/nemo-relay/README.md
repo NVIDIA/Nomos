@@ -291,7 +291,7 @@ The legacy `native` table remains supported for dedicated CLI workers.
 | `connection.mcp_url` | `http://127.0.0.1:9900/mcp` | Council MCP endpoint (streamable HTTP) |
 | `connection.executor_url` | `http://127.0.0.1:9907` | Trusted Executor base URL |
 | `connection.agent_id`, `connection.council_id` | required | The agent's Nomos identity; never taken from the model |
-| `connection.auth_token` | `""` | Nomos agent account token for the MCP HTTP bearer header. **Use a file reference.** |
+| `connection.auth_token` | Required in direct mode | Nomos agent account token for the MCP HTTP bearer header. **Use a file reference.** Native workers leave it unset because the broker owns the account credential. |
 | `connection.working_directory` | `/workspace` | Directory the Council authorizes |
 | `connection.timeout_s` | `180` | HTTP/client deadline for a Council or Executor request. Native authorization also has a [separate broker deadline](docs/native-governance-integrator.md#council-authorization-deadline). |
 | `connection.allow_insecure_http` | `false` | Required for `http://` to a non-loopback Council or Executor (tokens and evidence would travel in clear) |

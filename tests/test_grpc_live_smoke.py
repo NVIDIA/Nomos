@@ -4,15 +4,20 @@
 """Optional live smoke tests for a deployed council gRPC proxy.
 
 Set NOMOS_GRPC_SMOKE_ADDR, for example `127.0.0.1:9904`, to enable.
+Remote targets use verified TLS. For mTLS or a private CA, configure
+COUNCIL_GRPC_CLIENT_TLS_ENABLED and its CA, certificate, and key files.
 """
 
 import json
 import os
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 
 import grpc
 import pytest
 
 from nomos.grpc.v1 import council_pb2, council_pb2_grpc
+from nomos_runtime import ClientTLSConfig
 
 SMOKE_ADDR = os.environ.get("NOMOS_GRPC_SMOKE_ADDR", "")
 
@@ -22,9 +27,30 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _smoke_channel(address):
+    tls = ClientTLSConfig.from_env("COUNCIL_GRPC_CLIENT")
+    if tls.enabled:
+        return grpc.secure_channel(
+            address, tls.grpc_channel_credentials(), tls.grpc_channel_options()
+        )
+    target = urlsplit(f"//{address}")
+    host = target.hostname
+    try:
+        loopback = ip_address(host or "").is_loopback
+    except ValueError:
+        loopback = host == "localhost"
+    if (
+        loopback
+        and target.port
+        and not (target.path or target.username or target.query or target.fragment)
+    ):
+        return grpc.insecure_channel(address)
+    return grpc.secure_channel(address, grpc.ssl_channel_credentials())
+
+
 @pytest.fixture
 def live_stub():
-    channel = grpc.insecure_channel(SMOKE_ADDR)
+    channel = _smoke_channel(SMOKE_ADDR)
     try:
         grpc.channel_ready_future(channel).result(timeout=5)
         yield council_pb2_grpc.CouncilProxyStub(channel)

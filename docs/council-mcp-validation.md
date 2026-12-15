@@ -171,6 +171,12 @@ export NOMOS_GRPC_SMOKE_ADDR="${NOMOS_GRPC_SMOKE_ADDR:-127.0.0.1:9904}"
 export NOMOS_EXECUTOR_URL="${NOMOS_EXECUTOR_URL:-http://127.0.0.1:9907}"
 ```
 
+The `mcp-live` catalog checks also need `NOMOS_COUNCIL_MANAGEMENT_TOKEN`.
+If your Compose environment exports `COUNCIL_MANAGEMENT_TOKEN`, the suite runner
+already accepts it from `deploy/.env`. The mutation check also requires that the
+account in `NOMOS_AGENT_ID` and `NOMOS_AUTH_TOKEN` has access to the temporary
+Council named by `NOMOS_MCP_LIVE_SMOKE_COUNCIL_ID`.
+
 For the dedicated validation identity, map its separate protected values after
 sourcing the file:
 

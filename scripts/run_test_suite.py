@@ -185,7 +185,7 @@ SUITES: dict[str, SuiteSpec] = {
         ("MCP", "Dynamic councils", "CouncilRegistry"),
         "Deployed MCP tool discovery, catalog read APIs, and v2 routing validation.",
         deployed=True,
-        needs_env=("NOMOS_MCP_LIVE_URL", "NOMOS_AUTH_TOKEN"),
+        needs_env=("NOMOS_MCP_LIVE_URL", "NOMOS_AUTH_TOKEN", "NOMOS_COUNCIL_MANAGEMENT_TOKEN"),
     ),
     "mcp-live-council": _pytest_suite(
         "mcp-live-council",

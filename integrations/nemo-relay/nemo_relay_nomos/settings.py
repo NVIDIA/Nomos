@@ -787,6 +787,7 @@ def _coerce(value: Any, schema: dict) -> Any:
 def _semantic(cfg: dict) -> list[Diagnostic]:
     out: list[Diagnostic] = []
     native = cfg.get("native", {})
+    auth_token = cfg.get("connection", {}).get("auth_token", "")
     try:
         exclusions = checked_excluded_offers(
             tuple(ExcludedToolOffer(**row) for row in native.get("excluded_offers", []))
@@ -818,7 +819,7 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
         for key, value in native.get("limits", {}).items():
             if not math.isfinite(value):
                 out.append(Diagnostic("native.limits." + key, "must be finite"))
-        if cfg.get("connection", {}).get("auth_token"):
+        if auth_token:
             out.append(
                 Diagnostic(
                     "connection.auth_token", "native worker cannot hold broker-only Council credentials"
@@ -826,6 +827,8 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
             )
         if cfg.get("signing_key"):
             out.append(Diagnostic("signing_key", "native worker cannot hold the broker-only signing key"))
+    elif not auth_token.strip():
+        out.append(Diagnostic("connection.auth_token", "a Council account token is required in direct mode"))
     tools = cfg.get("tools", DIRECT_SHELL_TOOLS)
     guard_cfg = cfg.get("guard", {})
     guard = Guard(tuple(guard_cfg.get("include", ["run_shell"])), tuple(guard_cfg.get("exclude", [])))

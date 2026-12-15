@@ -2505,6 +2505,7 @@ Call `council_authorize` with arguments like:
 def _skill_mcp(agent_id: str, council_id: str, endpoint: str) -> str:
     example = (
         "```python\n"
+        "from ipaddress import ip_address\n"
         "import os\n"
         "import ssl\n"
         "from urllib.parse import urlsplit\n\n"
@@ -2514,12 +2515,19 @@ def _skill_mcp(agent_id: str, council_id: str, endpoint: str) -> str:
         'token = os.environ["NOMOS_AUTH_TOKEN"]\n'
         'headers = {"Authorization": f"Bearer {token}"}\n'
         f"endpoint = {endpoint!r}\n"
+        "url = urlsplit(endpoint)\n"
+        "try:\n"
+        '    loopback = ip_address(url.hostname or "").is_loopback\n'
+        "except ValueError:\n"
+        '    loopback = url.hostname == "localhost"\n'
+        'if url.scheme != "https" and not (url.scheme == "http" and loopback):\n'
+        '    raise ValueError("Remote Council MCP endpoints require verified HTTPS")\n\n'
         'ca_file = os.environ.get("COUNCIL_MCP_TLS_CA_FILE") or None\n'
         'cert_file = os.environ.get("COUNCIL_MCP_TLS_CERT_FILE")\n'
         'key_file = os.environ.get("COUNCIL_MCP_TLS_KEY_FILE")\n'
         "verify = True\n"
         "if ca_file or cert_file or key_file:\n"
-        '    if urlsplit(endpoint).scheme != "https":\n'
+        '    if url.scheme != "https":\n'
         '        raise ValueError("Council TLS files require an HTTPS MCP endpoint")\n'
         "    if bool(cert_file) != bool(key_file):\n"
         '        raise ValueError("Set both the Council MCP client certificate and its key")\n'

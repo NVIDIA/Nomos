@@ -289,9 +289,20 @@ def test_exact_native_exclusion_settings(tmp_path, mutation):
             Settings.from_config(cfg)
 
 
-@pytest.mark.parametrize("field", ["proxy_token", "auth_token_in_header"])
-def test_connection_rejects_previous_mcp_auth_options(field):
+@pytest.mark.parametrize("field,value", [("proxy_token", "fixture-token"), ("auth_token_in_header", True)])
+def test_connection_rejects_previous_mcp_auth_options(field, value):
     config = base_config()
-    config["connection"][field] = True
+    config["connection"][field] = value
     with pytest.raises(SettingsError, match=field):
+        Settings.from_config(config)
+
+
+@pytest.mark.parametrize("token", [None, "", " "])
+def test_direct_worker_requires_account_token(token):
+    config = base_config()
+    if token is None:
+        del config["connection"]["auth_token"]
+    else:
+        config["connection"]["auth_token"] = token
+    with pytest.raises(SettingsError, match=r"connection\.auth_token.*required in direct mode"):
         Settings.from_config(config)

@@ -98,7 +98,12 @@ async def test_agent_header_enforces_native_mcp_permissions(monkeypatch, tmp_pat
     from nomos.auth.authenticator import AgentIdentity
     from nomos.mcp_server.app import create_asgi_app
     from nomos.service import registry as service_registry
-    from nomos.service.schemas import LedgerPageOutput, PendingApprovalsOutput, PublicKeyOutput
+    from nomos.service.schemas import (
+        IntentStatusOutput,
+        LedgerPageOutput,
+        PendingApprovalsOutput,
+        PublicKeyOutput,
+    )
     from tests.test_council_registry import _write_catalog
     from tests.test_stateless_worker import _run_asgi_lifespan
 
@@ -129,9 +134,16 @@ async def test_agent_header_enforces_native_mcp_permissions(monkeypatch, tmp_pat
             council_id=self.council_id, count=1, intents=[{"intent_id": "fixture-intent"}]
         )
 
+    status_reads = []
+
+    async def intent_status(self, request):
+        status_reads.append(self.council_id)
+        return IntentStatusOutput(found=True, intent_id=request.intent_id, state="approved")
+
     monkeypatch.setattr(CouncilService, "init_redis", init_redis)
     monkeypatch.setattr(CouncilService, "get_ledger_page", ledger)
     monkeypatch.setattr(CouncilService, "get_pending_approvals_async", pending)
+    monkeypatch.setattr(CouncilService, "check_intent_status_async", intent_status)
     monkeypatch.setattr(
         CouncilService, "get_public_key", lambda _self: PublicKeyOutput(public_key_hex="ab" * 32)
     )
@@ -187,6 +199,10 @@ async def test_agent_header_enforces_native_mcp_permissions(monkeypatch, tmp_pat
         explicit_member = await call_tool(
             "council_pending_approvals", "other-council-agent", {"council_id": "council-b"}
         )
+        status_args = {"council_id": "council-b", "intent_id": "fixture-intent"}
+        denied_status = await call_tool("council_check_status", "ordinary-agent", status_args)
+        assert status_reads == []
+        allowed_status = await call_tool("council_check_status", "other-council-agent", status_args)
     assert denied["error"] == "Ledger read permission required for this Council"
     assert denied["entries"] == []
     assert allowed["chain_id"] == "fixture-chain"
@@ -195,3 +211,47 @@ async def test_agent_header_enforces_native_mcp_permissions(monkeypatch, tmp_pat
         assert rejected["intents"] == []
     assert pending_reads == ["council-a", "council-b"]
     assert member["intents"] == explicit_member["intents"] == [{"intent_id": "fixture-intent"}]
+    assert denied_status["found"] is False
+    assert denied_status["error"] == "Intent status reads require access to this Council"
+    assert allowed_status["found"] is True
+    assert status_reads == ["council-b"]
+
+
+@pytest.mark.asyncio
+async def test_disabled_default_council_still_authenticates_transport(monkeypatch, tmp_path):
+    import json
+
+    import yaml
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    from nomos.mcp_server.app import create_asgi_app
+    from nomos.service import registry as service_registry
+    from nomos.service.schemas import PublicKeyOutput
+    from tests.fixtures.mcp_account import MCP_ACCOUNT_HEADERS, init_test_account
+    from tests.test_council_registry import _write_catalog
+    from tests.test_stateless_worker import _run_asgi_lifespan
+
+    catalog = _write_catalog(tmp_path)
+    profiles = yaml.safe_load(catalog.read_text())
+    profiles["councils"]["council-a"]["enabled"] = False
+    catalog.write_text(yaml.safe_dump(profiles))
+    monkeypatch.setattr(service_registry, "_registries", {})
+    monkeypatch.setattr(CouncilService, "init_stores", init_test_account)
+    monkeypatch.setattr(
+        CouncilService, "get_public_key", lambda _self: PublicKeyOutput(public_key_hex="ab" * 32)
+    )
+    app = create_asgi_app(str(catalog))
+    async with (
+        _run_asgi_lifespan(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), headers=MCP_ACCOUNT_HEADERS
+        ) as client,
+        streamable_http_client("http://127.0.0.1:9901/mcp", http_client=client) as streams,
+        ClientSession(streams[0], streams[1]) as session,
+    ):
+        await session.initialize()
+        result = await session.call_tool("council_get_public_key", {"council_id": "council-b"})
+        assert json.loads(result.content[0].text)["public_key_hex"] == "ab" * 32
+        disabled = await session.call_tool("council_get_public_key", {"council_id": "council-a"})
+        assert "disabled" in json.loads(disabled.content[0].text)["error"]

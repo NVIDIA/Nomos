@@ -4,7 +4,9 @@
 """Opt-in live tests for the deployed multi-council MCP API.
 
 These tests avoid live LLM review by exercising management tools, v2 routing
-validation, and a temporary no-member/no-auth council profile.
+validation, and a temporary Council profile without reviewers.
+For mutation tests, set NOMOS_AGENT_ID to match NOMOS_AUTH_TOKEN and grant
+that account access to NOMOS_MCP_LIVE_SMOKE_COUNCIL_ID (or its default).
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 LIVE_MCP_URL = os.environ.get("NOMOS_MCP_LIVE_URL", "")
 AUTH_TOKEN = os.environ.get("NOMOS_AUTH_TOKEN", "")
+AGENT_ID = os.environ.get("NOMOS_AGENT_ID", "live-multi-council-smoke")
 MANAGEMENT_TOKEN = os.environ.get("NOMOS_COUNCIL_MANAGEMENT_TOKEN") or os.environ.get(
     "COUNCIL_MANAGEMENT_TOKEN",
     "",
@@ -101,19 +104,21 @@ def _smoke_profile(enabled: bool) -> dict[str, Any]:
         "opa": {"enabled": False},
         "council_key_path": "",
         "ledger_path": "",
-        "redis": {"host": ""},
         "metadata": {"purpose": "live multi-council MCP smoke test"},
     }
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not MANAGEMENT_TOKEN, reason="catalog reads require a management token")
 async def test_live_multi_council_mcp_read_contract():
     async with live_session() as session:
         tools = await session.list_tools()
         names = {tool.name for tool in tools.tools}
         assert EXPECTED_TOOLS <= names
 
-        listed = await _call(session, "council_list_councils", {})
+        listed = await _call(
+            session, "council_list_councils", {"management_token": MANAGEMENT_TOKEN}
+        )
         assert listed["success"] is True
         assert listed["default_council_id"]
         assert listed["councils"]
@@ -121,7 +126,7 @@ async def test_live_multi_council_mcp_read_contract():
         shown = await _call(
             session,
             "council_show_council",
-            {"council_id": listed["default_council_id"]},
+            {"council_id": listed["default_council_id"], "management_token": MANAGEMENT_TOKEN},
         )
         assert shown["success"] is True
         assert shown["council"]["council_id"] == listed["default_council_id"]
@@ -129,12 +134,14 @@ async def test_live_multi_council_mcp_read_contract():
         unknown = await _call(
             session,
             "council_show_council",
-            {"council_id": "missing-live-council"},
+            {"council_id": "missing-live-council", "management_token": MANAGEMENT_TOKEN},
         )
         assert unknown["success"] is False
         assert "unknown council" in unknown["error"]
 
-        validated = await _call(session, "council_validate_catalog", {})
+        validated = await _call(
+            session, "council_validate_catalog", {"management_token": MANAGEMENT_TOKEN}
+        )
         assert validated["success"] is True
 
         missing_v2 = await _call(
@@ -213,7 +220,9 @@ async def test_live_multi_council_mcp_mutation_and_hot_reload():
         assert put_disabled["success"] is True
         assert put_disabled["council"]["enabled"] is False
 
-        listed_after_put = await _call(session, "council_list_councils", {})
+        listed_after_put = await _call(
+            session, "council_list_councils", {"management_token": MANAGEMENT_TOKEN}
+        )
         by_id = {item["council_id"]: item for item in listed_after_put["councils"]}
         assert by_id[SMOKE_COUNCIL_ID]["enabled"] is False
 
@@ -243,28 +252,29 @@ async def test_live_multi_council_mcp_mutation_and_hot_reload():
         assert enabled["success"] is True
         assert enabled["council"]["enabled"] is True
 
-        routed = await _call(
-            session,
-            "council_v2_propose_intent",
-            {
-                "agent_id": "live-multi-council-smoke",
-                "council_id": SMOKE_COUNCIL_ID,
-                "description": "Route to the enabled dynamic smoke council.",
-                "target_resource": "/workspace",
-                "justification": "Validate registry hot reload after MCP profile update.",
-            },
-        )
-        assert routed["success"] is True
-        assert routed["council_id"] == SMOKE_COUNCIL_ID
-
-        disabled = await _call(
-            session,
-            "council_set_council_enabled",
-            {
-                "council_id": SMOKE_COUNCIL_ID,
-                "management_token": MANAGEMENT_TOKEN,
-                "enabled": False,
-            },
-        )
-        assert disabled["success"] is True
-        assert disabled["council"]["enabled"] is False
+        try:
+            routed = await _call(
+                session,
+                "council_v2_propose_intent",
+                {
+                    "agent_id": AGENT_ID,
+                    "council_id": SMOKE_COUNCIL_ID,
+                    "description": "Route to the enabled dynamic smoke council.",
+                    "target_resource": "/workspace",
+                    "justification": "Validate registry hot reload after MCP profile update.",
+                },
+            )
+            assert routed["success"] is True
+            assert routed["council_id"] == SMOKE_COUNCIL_ID
+        finally:
+            disabled = await _call(
+                session,
+                "council_set_council_enabled",
+                {
+                    "council_id": SMOKE_COUNCIL_ID,
+                    "management_token": MANAGEMENT_TOKEN,
+                    "enabled": False,
+                },
+            )
+            assert disabled["success"] is True
+            assert disabled["council"]["enabled"] is False

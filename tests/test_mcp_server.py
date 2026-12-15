@@ -522,6 +522,11 @@ async def test_mcp_server_routes_stateless_wire_and_error_parity(
                 # Management tool works cleanly.
                 councils = await session.call_tool("council_list_councils", {})
                 assert not councils.isError
+                assert json.loads(councils.content[0].text)["success"] is False
+                monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", "fixture-management")
+                councils = await session.call_tool(
+                    "council_list_councils", {"management_token": "fixture-management"}
+                )
                 councils_data = json.loads(councils.content[0].text)
                 assert councils_data["success"] is True
                 assert councils_data["default_council_id"] == "council-a"

@@ -9,7 +9,7 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
-from functools import partial
+from functools import partialmethod
 from pathlib import Path
 from unittest.mock import patch
 
@@ -154,7 +154,7 @@ async def main() -> None:
         patch.object(
             CouncilService,
             "init_stores",
-            partial(init_test_account, expected_token="CANARY_HEADER_SECRET"),
+            partialmethod(init_test_account, expected_token="CANARY_HEADER_SECRET"),
         ),
     ):
         app = mcp_app.create_asgi_app(

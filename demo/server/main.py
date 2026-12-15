@@ -100,10 +100,7 @@ _validate_demo_deployment_preflight(auth_password=DEMO_AUTH_PASSWORD)
 
 # Validate deployment-wide secrets before constructing downstream clients. This
 # keeps startup errors deterministic when more than one strict setting is absent.
-council = CouncilClient(
-    COUNCIL_URL,
-    health_agent_token=next((token for token in AGENT_TOKENS.values() if token), ""),
-)
+council = CouncilClient(COUNCIL_URL)
 executor = ExecutorClient(EXECUTOR_URL)
 
 
@@ -374,8 +371,8 @@ async def health() -> dict[str, Any]:
     """Best-effort liveness check for council + executor."""
     out: dict[str, Any] = {"council": {"ok": False}, "executor": {"ok": False}}
     try:
-        pk = await council.get_public_key()
-        out["council"] = {"ok": True, "public_key_prefix": (pk.get("public_key") or "")[:16]}
+        await council.check_connectivity()
+        out["council"] = {"ok": True}
     except Exception as exc:
         out["council"] = {"ok": False, "error": str(exc)}
     try:

@@ -429,7 +429,7 @@ Optional values commonly added to `deploy/.env`:
 | `OPA_PORT` | `8181` | Compose OPA | Host OPA port. |
 | `AGENT_SIGNUP_BIND_ADDR` | `0.0.0.0` | Compose signup | Host bind address. |
 | `AGENT_SIGNUP_PORT` | `9905` | Compose signup | Host signup port. |
-| `COUNCIL_GRPC_BIND_ADDR` | `0.0.0.0` | Compose gRPC | Host bind address. |
+| `COUNCIL_GRPC_BIND_ADDR` | `127.0.0.1` | Compose gRPC | Host bind address. Use verified TLS on both bridge hops before sharing the listener. |
 | `COUNCIL_GRPC_PORT` | `9904` | Compose gRPC | Host gRPC port. |
 | `DEMO_PORT` | `8000` | Compose demo | Host demo port. |
 | `EXECUTOR_DEFAULT_PORT` | `9902` | Compose executor-default | Host default executor port. |
@@ -737,11 +737,21 @@ sequenceDiagram
 | Helm overrides | `councilGateway.authMode` and the `monitorMcpProxyToken` secret entries |
 | Relay worker connection | `proxy_token` and `auth_token_in_header`. Retain `auth_token` with the existing agent account token. |
 
-The Compose demo, Monitor and Assurance use their own configured accounts.
+The Compose demo, Monitor and Assurance use their own configured accounts for MCP calls.
+The demo health check uses the credential-free `/health` route to check Council
+Service reachability. Validate account authentication with a separate MCP call.
 The gRPC bridge accepts the account token in authorization metadata or the
 existing gRPC tool argument; it forwards the token as the upstream HTTP
 bearer. Relay workers use `connection.auth_token`. See the
 [Relay worker example](../integrations/nemo-relay/docs/architecture/01-deployment-and-configuration.md#connect-to-a-council-gateway-that-requires-an-agent-bearer-token).
+
+For shared gRPC deployments, use verified TLS from the client to the bridge
+and from the bridge to the Council Gateway. The existing Compose mTLS overlay
+configures both hops. The base Compose bridge binds its published port to loopback
+and uses HTTP on the private development network. The live gRPC smoke suite uses
+TLS for remote targets and accepts configured CA and client credentials via
+`COUNCIL_GRPC_CLIENT_TLS_*`. Its health RPC checks connectivity; the authenticated
+tool RPCs verify the credential cutover.
 
 The bundled executor reads the Council verification key from a mounted file
 or the Council Service's internal `GET /internal/council-public-key` endpoint
@@ -812,7 +822,7 @@ inside the Council pod and supplies its reader token over kubectl's stdin.
 
 Compose service: `council-grpc`
 
-- Publishes `${COUNCIL_GRPC_BIND_ADDR:-0.0.0.0}:${COUNCIL_GRPC_PORT:-9904}:9904`.
+- Publishes `${COUNCIL_GRPC_BIND_ADDR:-127.0.0.1}:${COUNCIL_GRPC_PORT:-9904}:9904`.
 - Uses `COUNCIL_MCP_URL=http://council-gateway:8080/mcp`.
 - Sends tool calls through the Council Gateway. Completed reviews appear in Monitor's Council Service telemetry.
 - Returns `UNAUTHENTICATED` for missing or rejected credentials. An upstream

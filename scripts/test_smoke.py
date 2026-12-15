@@ -58,7 +58,7 @@ ACCOUNT_INTEGRITY_KEY = os.environ.get("COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY") or
     "NOMOS_ACCOUNT_INTEGRITY_KEY",
     "",
 )
-SMOKE_AGENT_ID = "agent-integration-test"
+SMOKE_AGENT_ID = f"agent-integration-test-{os.urandom(8).hex()}"
 SMOKE_AUTH_TOKEN = ""
 SMOKE_TOKEN_HASH = ""
 SMOKE_PERMISSIONS = (
@@ -279,6 +279,7 @@ async def provision_smoke_account():
     test_token = "integration-test-token-" + os.urandom(16).hex()
     token_hash = hashlib.sha256(test_token.encode()).hexdigest()
     agent_id = SMOKE_AGENT_ID
+    SMOKE_TOKEN_HASH = token_hash
 
     client = aioredis.Redis(
         host="127.0.0.1",
@@ -319,7 +320,6 @@ async def provision_smoke_account():
                 mapping={ACCOUNT_INTEGRITY_FIELD: signature},
             )
         SMOKE_AUTH_TOKEN = test_token
-        SMOKE_TOKEN_HASH = token_hash
 
     finally:
         await client.aclose()
@@ -795,14 +795,13 @@ async def main():
                     test_wrong_agent_header(writ_blob)
 
     except Exception as e:
-        await cleanup_smoke_account()
         print(f"\n  {RED}Connection error: {e}{RESET}")
         import traceback
 
         traceback.print_exc()
         sys.exit(1)
-
-    await cleanup_smoke_account()
+    finally:
+        await cleanup_smoke_account()
 
     # ── Summary ───────────────────────────────────────────────────────
     print(f"\n{BOLD}{'=' * 72}{RESET}")

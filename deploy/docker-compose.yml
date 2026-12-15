@@ -292,7 +292,7 @@ services:
       council-gateway:
         condition: service_healthy
     ports:
-      - "${COUNCIL_GRPC_BIND_ADDR:-0.0.0.0}:${COUNCIL_GRPC_PORT:-9904}:9904"
+      - "${COUNCIL_GRPC_BIND_ADDR:-127.0.0.1}:${COUNCIL_GRPC_PORT:-9904}:9904"
     environment:
       - COUNCIL_MCP_URL=http://council-gateway:8080/mcp
       - COUNCIL_GRPC_HOST=0.0.0.0
@@ -335,7 +335,7 @@ services:
       - NOMOS_SIGNUP_ALLOWED_COUNCILS=${NOMOS_SIGNUP_ALLOWED_COUNCILS:-council-prod}
       - NOMOS_SIGNUP_DEFAULT_ROLE=${NOMOS_SIGNUP_DEFAULT_ROLE:-developer}
       - NOMOS_SIGNUP_ALLOWED_ROLES=${NOMOS_SIGNUP_ALLOWED_ROLES:-readonly,developer}
-      - NOMOS_SIGNUP_COUNCIL_ENDPOINT=http://${NOMOS_PUBLIC_HOST:-localhost}:${COUNCIL_GATEWAY_PORT:-9900}/mcp
+      - NOMOS_SIGNUP_COUNCIL_ENDPOINT=${NOMOS_SIGNUP_COUNCIL_ENDPOINT:-http://${NOMOS_PUBLIC_HOST:-localhost}:${COUNCIL_GATEWAY_PORT:-9900}/mcp}
       - NOMOS_SIGNUP_ADMIN_USER=${NOMOS_SIGNUP_ADMIN_USER:-admin}
       - NOMOS_SIGNUP_ADMIN_PASSWORD=${NOMOS_SIGNUP_ADMIN_PASSWORD:-}
     networks:

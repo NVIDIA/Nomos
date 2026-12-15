@@ -41,6 +41,7 @@ from nomos.mcp_server.security import (
 )
 from nomos.mcp_server.tools import register_server_handlers
 from nomos.service.errors import DependencyUnavailableError
+from nomos.service.management import resolve_allow_unauthenticated_read
 from nomos.service.registry import get_registry
 from nomos.service.telemetry import request_source
 
@@ -182,7 +183,9 @@ def create_asgi_app(
             allowed_hosts=allowed_hosts,
             allowed_origins=allowed_origins,
             delivery_sink=active_sink,
-            allow_unauthenticated_read=allow_unauthenticated_read,
+            allow_unauthenticated_read=resolve_allow_unauthenticated_read(
+                allow_unauthenticated_read, default=False
+            ),
         )
         security_settings = build_transport_security_settings(
             host,
@@ -219,7 +222,7 @@ def create_asgi_app(
                 on_authorize_output=observe_authorize_output if active_sink is not None else None,
             )
             async with registry.request_scope():
-                service = await registry.get()
+                service = await registry.get_transport_auth_service()
                 if not service.auth_available:
                     raise DependencyUnavailableError("Authentication")
                 return await service.authenticate_agent(token) is not None

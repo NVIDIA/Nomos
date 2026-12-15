@@ -152,7 +152,7 @@ async def _handle_check_status(
 ) -> str:
     assert registry is not None
     service = await registry.get(input_data.council_id)
-    result = await service.check_intent_status_async(input_data)
+    result = await service.read_intent_status(input_data)
     return result.model_dump_json()
 
 

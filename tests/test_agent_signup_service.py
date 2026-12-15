@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -281,6 +282,20 @@ def test_generated_signup_example_initializes_through_an_authenticated_gateway(t
     assert all(authorization == f"Bearer {agent_credential}" for _, authorization in calls)
     (tool_call,) = [body for body, _ in calls if body["method"] == "tools/call"]
     assert "auth_token" not in tool_call["params"]["arguments"]
+
+
+def test_signup_example_rejects_remote_http_before_connecting(monkeypatch):
+    monkeypatch.setenv("NOMOS_AUTH_TOKEN", "fixture-agent")
+    (script,) = re.findall(
+        r"```python\n(.*?)```",
+        server._skill_mcp("reader", "council-a", "http://council.example.invalid/mcp"),
+        re.S,
+    )
+    namespace = {}
+    exec("async def example():\n" + indent(script, "    "), namespace)  # noqa: S102
+
+    with pytest.raises(ValueError, match="Remote Council MCP endpoints require verified HTTPS"):
+        asyncio.run(namespace["example"]())
 
 
 def admin_auth() -> dict[str, str]:

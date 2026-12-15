@@ -44,7 +44,7 @@ async with streamablehttp_client(
 | `council_propose_intent` | Submit intent for evaluation (without minting writ) | `agent_id`, `command`, `description`, `target_resource`, `justification` |
 | `council_v1_authorize` / `council_v1_propose_intent` | Explicit v1 aliases | Same as `council_authorize` / `council_propose_intent` |
 | `council_v2_authorize` / `council_v2_propose_intent` | Explicit multi-council tools | Same as above, with required `council_id` |
-| `council_check_status` | Check intent/workflow status | `intent_id`, optional `council_id` (pass the council the intent was submitted to; the default council is assumed otherwise) |
+| `council_check_status` | Check intent status in a Council the account can access | `intent_id`, optional `council_id` (omit to use the default Council) |
 | `council_get_public_key` | Get council's Ed25519 public key | optional `council_id` |
 | `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, optional `council_id` |
 | `council_pending_approvals` | List intents awaiting approval in a Council the account can access | optional `council_id` (omit to use the default Council) |
@@ -137,13 +137,13 @@ A council that declares a `tools` catalog also requires `tool_name` to match a
 catalog entry exactly and `arguments` to satisfy its JSON Schema before OPA or
 review; see [Trusted council tools](../guides/trusted-council-tools.md).
 
-Mutating dynamic-council tools are fail-closed unless the service environment
-sets `COUNCIL_MANAGEMENT_TOKEN` or `NOMOS_COUNCIL_MANAGEMENT_TOKEN`. To require
-that token for `council_list_councils`, `council_show_council`, and
-`council_validate_catalog`, set `COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ=false`
-in the service environment or `server.allow_unauthenticated_management_read: false`
-in the council catalog. In PostgreSQL storage mode the mutating tools
-are refused whatever the token: manage the static catalog instead.
+Catalog management tools require a `management_token` in addition to the MCP
+account bearer. Configure it on the Council Service with `COUNCIL_MANAGEMENT_TOKEN`
+or `NOMOS_COUNCIL_MANAGEMENT_TOKEN`. Operators can explicitly allow account-only
+reads (`council_list_councils`, `council_show_council`, and `council_validate_catalog`)
+with `COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ=true` or
+`server.allow_unauthenticated_management_read: true` in the Council catalog.
+PostgreSQL deployments use a static catalog and reject MCP catalog mutations.
 
 ### Per-agent HTTP authentication
 

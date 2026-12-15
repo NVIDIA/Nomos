@@ -10,7 +10,6 @@ the published MCP tools and returns whatever the council says.
 Tools used (all from `nomos/mcp_server/tools.py`):
   - council_authorize         → full pipeline, returns a writ if approved
   - council_check_writ_status → lifecycle state of an issued writ
-  - council_get_public_key    → for the banner, proves live connection
 """
 
 from __future__ import annotations
@@ -44,7 +43,7 @@ class CouncilClient:
     # The Council Service records this label for Monitor dashboard attribution.
     _SOURCE_HEADERS: ClassVar[dict[str, str]] = {"X-Council-Source": "demo"}
 
-    def __init__(self, council_url: str, *, health_agent_token: str = ""):
+    def __init__(self, council_url: str):
         self.council_url = council_url
         self.tls = ClientTLSConfig.from_env("NOMOS_COUNCIL")
         require_secure_url(
@@ -53,7 +52,6 @@ class CouncilClient:
             label="NOMOS_COUNCIL_URL",
             strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
         )
-        self.health_agent_token = health_agent_token
         self._http_client: httpx.AsyncClient | None = None
         self._http_client_loop: asyncio.AbstractEventLoop | None = None
 
@@ -112,12 +110,14 @@ class CouncilClient:
         result = await self._call_tool("council_check_writ_status", args, agent_token=auth_token)
         return _parse_tool_text(result)
 
-    async def get_public_key(self) -> dict[str, Any]:
-        """Call `council_get_public_key` — used to confirm the link is live."""
-        result = await self._call_tool(
-            "council_get_public_key", {}, agent_token=self.health_agent_token
+    async def check_connectivity(self) -> None:
+        """Check the Council Service through its credential-free health route."""
+        url = httpx.URL(self.council_url)
+        base = url.path.rstrip("/").removesuffix("/mcp")
+        response = await self._get_or_create_http_client().get(
+            url.copy_with(path=f"{base}/health", query=None, fragment=None), timeout=3.0
         )
-        return _parse_tool_text(result)
+        response.raise_for_status()
 
     async def _call_tool(
         self, tool_name: str, arguments: dict[str, Any], *, agent_token: str

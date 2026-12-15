@@ -3666,23 +3666,30 @@ class CouncilService:
             ),
         )
 
-    async def read_pending_approvals(self) -> PendingApprovalsOutput:
-        """Require the MCP account to belong to this Council before reading its queue."""
+    async def _council_read_error(self, operation: str) -> str:
+        """Require an authenticated MCP account with access to this Council."""
         try:
             identity = await self.authenticate_agent(request_agent_token.get())
         except DEPENDENCY_TRANSPORT_ERRORS:
-            return PendingApprovalsOutput(
-                council_id=self.council_id,
-                error="Pending approvals authentication service unavailable",
-            )
+            return f"{operation} authentication service unavailable"
         if identity is None:
-            return PendingApprovalsOutput(
-                council_id=self.council_id, error="Pending approvals authentication required"
-            )
+            return f"{operation} authentication required"
         if not AgentAuthenticator.can_petition_council(identity, self.council_id):
-            return PendingApprovalsOutput(
-                council_id=self.council_id, error="Pending approvals require access to this Council"
-            )
+            return f"{operation} require access to this Council"
+        return ""
+
+    async def read_intent_status(self, input_data: IntentStatusInput) -> IntentStatusOutput:
+        """Authorize an MCP status read before looking up the intent."""
+        error = await self._council_read_error("Intent status reads")
+        if error:
+            return IntentStatusOutput(found=False, intent_id=input_data.intent_id, error=error)
+        return await self.check_intent_status_async(input_data)
+
+    async def read_pending_approvals(self) -> PendingApprovalsOutput:
+        """Require the MCP account to belong to this Council before reading its queue."""
+        error = await self._council_read_error("Pending approvals")
+        if error:
+            return PendingApprovalsOutput(council_id=self.council_id, error=error)
         return await self.get_pending_approvals_async()
 
     async def get_pending_approvals_async(self) -> PendingApprovalsOutput:

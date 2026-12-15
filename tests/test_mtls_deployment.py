@@ -1504,6 +1504,59 @@ def test_assurance_reader_ledger_read_over_mutual_tls(
 
 
 @pytest.mark.asyncio
+async def test_grpc_bridge_forwards_account_bearer_over_mutual_tls(council_mtls_listener):
+    import grpc
+
+    from nomos.grpc.mcp_client import StreamableHttpMCPClient
+    from nomos.grpc.server import CouncilGrpcProxy
+    from nomos.grpc.v1 import council_pb2, council_pb2_grpc
+    from nomos_runtime import ClientTLSConfig, ServerTLSConfig
+
+    origin, pki, requests = council_mtls_listener
+
+    def client_tls(identity: str) -> ClientTLSConfig:
+        return ClientTLSConfig(
+            enabled=True,
+            ca_file=str(pki / "ca.crt"),
+            cert_file=str(pki / f"{identity}.crt"),
+            key_file=str(pki / f"{identity}.key"),
+        )
+
+    listener_tls = ServerTLSConfig(
+        enabled=True,
+        cert_file=str(pki / "council-grpc.crt"),
+        key_file=str(pki / "council-grpc.key"),
+        client_ca_file=str(pki / "ca.crt"),
+    )
+    url = f"{origin}/mcp"
+    server = grpc.aio.server()
+    async with StreamableHttpMCPClient(url, tls=client_tls("council-grpc")) as upstream:
+        council_pb2_grpc.add_CouncilProxyServicer_to_server(
+            CouncilGrpcProxy(upstream, mcp_url=url), server
+        )
+        port = server.add_secure_port("127.0.0.1:0", listener_tls.grpc_server_credentials())
+        await server.start()
+        try:
+            async with grpc.aio.secure_channel(
+                f"localhost:{port}", client_tls("admin").grpc_channel_credentials()
+            ) as channel:
+                stub = council_pb2_grpc.CouncilProxyStub(channel)
+                result = await stub.GetPublicKey(
+                    council_pb2.CouncilToolRequest(),
+                    metadata=(("authorization", "Bearer fixture-bridge-account"),),
+                    timeout=10,
+                )
+        finally:
+            await server.stop(0)
+
+    assert result.tool_name == "council_get_public_key"
+    assert all(bearer == "Bearer fixture-bridge-account" for _, bearer, _ in requests)
+    assert all(peer for _, _, peer in requests)
+    (call,) = [body for body, _, _ in requests if body["method"] == "tools/call"]
+    assert call["params"] == {"name": "council_get_public_key", "arguments": {}}
+
+
+@pytest.mark.asyncio
 async def test_ladder_opens_real_mcp_session_over_mutual_tls(monkeypatch, council_mtls_listener):
     from mcp import ClientSession
 

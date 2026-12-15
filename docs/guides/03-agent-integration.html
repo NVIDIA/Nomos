@@ -587,7 +587,7 @@ curl -s https://my-exec.example.com\
   <div class="checkrow">
     <div class="dot"></div>
     <div><h5>1. Authentication works</h5>
-      <p><code>curl -s $COUNCIL/debug/tools/list</code> returns the tool catalog. This endpoint is unauthenticated — it checks Council Service reachability. A wrong token shows up as a <code>401</code> on the first <code>/mcp</code> call in step 2.</p></div>
+      <p>Set <code>COUNCIL</code> to the Council Gateway base URL and run <code>curl -fsS "$COUNCIL/health"</code> to check reachability. To verify authentication and tool discovery, initialize MCP with the account bearer as shown in step 2 and call <code>tools/list</code>.</p></div>
   </div>
   <div class="checkrow">
     <div class="dot"></div>

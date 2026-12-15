@@ -404,6 +404,15 @@ async def test_streamable_http_mcp_client_reuses_single_tcp_connection_over_8_ca
     assert len(set(loopback_mcp.client_addresses[:24])) == 1
     assert loopback_mcp.deletes == []
     assert all(req[2].get("x-council-source") == "grpc" for req in loopback_mcp.requests)
+    assert {
+        body["params"]["arguments"]["seq"]: headers.get("authorization")
+        for _, _, headers, body in loopback_mcp.requests
+        if body["method"] == "tools/call"
+    } == {
+        **dict.fromkeys(range(8), "Bearer fixture-series"),
+        8: "Bearer fixture-first",
+        9: "Bearer fixture-second",
+    }
 
 
 @pytest.mark.asyncio
@@ -425,10 +434,10 @@ async def test_demo_council_client_reuses_single_tcp_connection_over_8_calls(
         return make
 
     monkeypatch.setattr(ClientTLSConfig, "mcp_http_client_factory", tracked_factory)
-    async with CouncilClient(loopback_mcp.url, health_agent_token="fixture-health") as client:
-        for _ in range(8):
-            res = await client.get_public_key()
-            assert res["tool"] == "council_get_public_key"
+    async with CouncilClient(loopback_mcp.url) as client:
+        for seq in range(8):
+            res = await client.authorize("agent-dev", "fixture-series", {"seq": seq})
+            assert res["tool"] == "council_authorize"
         pooled = client._http_client
         assert pooled is not None
         assert len(created_clients) == 1
@@ -436,7 +445,7 @@ async def test_demo_council_client_reuses_single_tcp_connection_over_8_calls(
         assert not pooled.is_closed
 
         auth_res, writ_res = await asyncio.gather(
-            client.authorize("agent-dev", "fixture-first", {"command": "/bin/ls"}),
+            client.authorize("agent-dev", "fixture-first", {"seq": 8}),
             client.check_writ_status("agent-dev", "fixture-second", "writ-1"),
         )
         assert client._http_client is pooled
@@ -453,9 +462,20 @@ async def test_demo_council_client_reuses_single_tcp_connection_over_8_calls(
     assert all(req[2].get("x-council-source") == "demo" for req in loopback_mcp.requests)
     tokens = Counter(req[2].get("authorization") for req in loopback_mcp.requests)
     assert tokens == {
-        "Bearer fixture-health": 24,
+        "Bearer fixture-series": 24,
         "Bearer fixture-first": 3,
         "Bearer fixture-second": 3,
+    }
+    assert {
+        (body["params"]["name"], body["params"]["arguments"].get("seq")): headers.get(
+            "authorization"
+        )
+        for _, _, headers, body in loopback_mcp.requests
+        if body["method"] == "tools/call"
+    } == {
+        **dict.fromkeys((("council_authorize", seq) for seq in range(8)), "Bearer fixture-series"),
+        ("council_authorize", 8): "Bearer fixture-first",
+        ("council_check_writ_status", None): "Bearer fixture-second",
     }
 
 
@@ -467,16 +487,32 @@ async def test_mcp_clients_support_sse_and_stateful_session_delete(clear_proxies
             res = await grpc_client.call_tool(
                 "council_get_public_key", {"x": 1, "auth_token": "fixture-agent"}
             )
-        async with CouncilClient(srv.url, health_agent_token="fixture-agent") as demo_client:
-            demo_res = await demo_client.get_public_key()
+        async with CouncilClient(srv.url) as demo_client:
+            demo_res = await demo_client.check_writ_status("agent", "fixture-agent", "writ-1")
     finally:
         srv.close()
 
     assert res.data["echo"] == {"x": 1}
-    assert demo_res["tool"] == "council_get_public_key"
+    assert demo_res["tool"] == "council_check_writ_status"
     assert len(srv.deletes) == 2
     assert all(headers.get("mcp-session-id") == "sess-42" for _, headers in srv.deletes)
     assert len(set(srv.client_addresses)) == 2  # 1 socket per client instance
+
+
+@pytest.mark.asyncio
+async def test_demo_health_requests_council_connectivity_without_credentials(monkeypatch):
+    monkeypatch.delenv("NOMOS_DEPLOY_PROFILE", raising=False)
+
+    def health_response(request: httpx.Request) -> httpx.Response:
+        assert request.url == httpx.URL("http://council-gateway:8080/health")
+        assert request.method == "GET"
+        assert "authorization" not in request.headers
+        return httpx.Response(204)
+
+    async with CouncilClient("http://council-gateway:8080/mcp") as client:
+        client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(health_response))
+        client._http_client_loop = asyncio.get_running_loop()
+        await client.check_connectivity()
 
 
 @pytest.mark.asyncio
@@ -509,15 +545,13 @@ async def test_mcp_clients_fail_closed_on_jsonrpc_and_http_errors(monkeypatch):
         with pytest.raises(MCPResponseError, match="MCP JSON-RPC error"):
             await grpc_client.call_tool("council_authorize", {"auth_token": "fixture-agent"})
 
-    async with CouncilClient(
-        "http://council:9901/mcp", health_agent_token="fixture-agent"
-    ) as demo_client:
+    async with CouncilClient("http://council:9901/mcp") as demo_client:
         demo_client._http_client = httpx.AsyncClient(
             transport=httpx.MockTransport(lambda _req: httpx.Response(502))
         )
         demo_client._http_client_loop = asyncio.get_running_loop()
-        with pytest.raises(RuntimeError, match="MCP council_get_public_key failed"):
-            await demo_client.get_public_key()
+        with pytest.raises(RuntimeError, match="MCP council_check_writ_status failed"):
+            await demo_client.check_writ_status("agent", "fixture-agent", "writ-1")
 
 
 @pytest.mark.asyncio
