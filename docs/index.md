@@ -61,6 +61,7 @@ signed receipt. Start with the [README](../README.md) for the one-page overview.
 | [Structured tool policy](guides/structured-tool-policy.md) | Actual tool arguments in OPA, shell analysis, hard-denial rules and policy explanations |
 | [Tool runtime context](guides/tool-runtime-context.md) | Admit host-reported runtime facts and bind their execution conditions into structured Writs |
 | [OPA human approval](guides/opa-human-approval.md) | Explicit human-required policy outcomes and policy-only inspection after host approval |
+| [Host-approved Writs](guides/host-approved-writ.md) | Permission-gated worker attestations and signed execution authorization after human approval |
 | [Council protocol skill](../skills/council-protocol/SKILL.md) | Loadable instructions for agents that write council requests |
 | [Development](development.md) | Repository layout, tests, the in-process kernel example |
 
@@ -71,7 +72,7 @@ they show as source. Each topic is also covered by the Markdown pages above.
 
 | Page | Best for |
 |---|---|
-| [Workflow walkthrough](interactive/workflow.html) | Watching a request move through the monitor, OPA, the council, Writ signing, executor verification and the ledger |
+| [Workflow walkthrough](interactive/workflow.html) | Follow a request through the Council Gateway, the Council Service's policy and review stages, Writ signing, and executor verification |
 | [Getting started walkthrough](interactive/getting-started.html) | Stepping through Kind or Compose setup |
 | [Deployment planner](interactive/deployment.html) | Choosing OPA mode, executor profiles, demo UI and exposure on Compose |
 | [Writ executor walkthrough](interactive/writ-executor.html) | Why an executor can still reject a council-approved Writ |

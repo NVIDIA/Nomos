@@ -270,12 +270,13 @@ jobs:
               alpine/helm:3.19.0@sha256:aef9b56f64e866207d9591d0abd8f6d767b36aadd12edf68f8a719716d9d29c9 \
               "$@"
           }
-          run_helm lint deploy/kubernetes/nomos
-          run_helm template nomos deploy/kubernetes/nomos > /dev/null
-          run_helm lint deploy/kubernetes/nomos -f deploy/assurance/helm-values.yaml
-          run_helm template nomos deploy/kubernetes/nomos -f deploy/assurance/helm-values.yaml > /dev/null
-          run_helm lint deploy/kubernetes/nomos -f deploy/assurance/helm-values.yaml -f deploy/assurance/helm-ethos-values.yaml
-          run_helm template nomos deploy/kubernetes/nomos -f deploy/assurance/helm-values.yaml -f deploy/assurance/helm-ethos-values.yaml > /dev/null
+          reader_fixture=(-f tests/fixtures/helm-render-values.yaml)
+          run_helm lint deploy/kubernetes/nomos "${reader_fixture[@]}"
+          run_helm template nomos deploy/kubernetes/nomos "${reader_fixture[@]}" > /dev/null
+          run_helm lint deploy/kubernetes/nomos "${reader_fixture[@]}" -f deploy/assurance/helm-values.yaml
+          run_helm template nomos deploy/kubernetes/nomos "${reader_fixture[@]}" -f deploy/assurance/helm-values.yaml > /dev/null
+          run_helm lint deploy/kubernetes/nomos "${reader_fixture[@]}" -f deploy/assurance/helm-values.yaml -f deploy/assurance/helm-ethos-values.yaml
+          run_helm template nomos deploy/kubernetes/nomos "${reader_fixture[@]}" -f deploy/assurance/helm-values.yaml -f deploy/assurance/helm-ethos-values.yaml > /dev/null
 
       - name: Upload assurance results
         if: always()
@@ -416,10 +417,21 @@ jobs:
               alpine/helm:3.19.0@sha256:aef9b56f64e866207d9591d0abd8f6d767b36aadd12edf68f8a719716d9d29c9 \
               "$@"
           }
-          run_helm lint deploy/kubernetes/nomos
-          run_helm lint deploy/kubernetes/nomos --values deploy/kubernetes/kind-values.yaml
-          run_helm template nomos deploy/kubernetes/nomos > /dev/null
-          run_helm template nomos deploy/kubernetes/nomos --values deploy/kubernetes/kind-values.yaml > /dev/null
+          reader_fixture=(-f tests/fixtures/helm-render-values.yaml)
+          run_helm lint deploy/kubernetes/nomos "${reader_fixture[@]}"
+          run_helm lint deploy/kubernetes/nomos "${reader_fixture[@]}" --values deploy/kubernetes/kind-values.yaml
+          run_helm template nomos deploy/kubernetes/nomos "${reader_fixture[@]}" > /dev/null
+          run_helm template nomos deploy/kubernetes/nomos "${reader_fixture[@]}" --values deploy/kubernetes/kind-values.yaml > /dev/null
+
+          check_reader_password_rejected() {
+            local output
+            if output=$(run_helm template nomos deploy/kubernetes/nomos "$@" 2>&1); then
+              echo 'Expected Helm to reject the Monitor Redis reader password' >&2
+              return 1
+            fi
+            printf '%s\n' "$output" | grep -Fq 'Set a deployment-specific secrets.stringData.monitorRedisPassword'
+          }
+          check_reader_password_rejected
 
   compose_config:
     name: Compose config
@@ -435,6 +447,10 @@ jobs:
           persist-credentials: false
 
       - name: Render Compose configuration
+        env:
+          MONITOR_MCP_PROXY_TOKEN: fixture-gateway-value
+          MONITOR_REDIS_PASSWORD: fixture-monitor-reader-value # pragma: allowlist secret
+          MONITOR_DASHBOARD_PASSWORD: fixture-dashboard-value # pragma: allowlist secret
         run: docker compose -f deploy/docker-compose.yml config > compose.rendered.yml
 
       - name: Upload rendered Compose configuration

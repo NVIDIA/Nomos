@@ -277,9 +277,6 @@ async function tick() {
     safely("council latency", () => renderCouncilLatency(metrics));
     safely("decision insights", () => renderDecisionInsights(metrics));
     if (globalThis.nomosPipeline) globalThis.nomosPipeline.update(metrics);
-    if (activeTab === "ledger" && ledgerEntries.length === 0 && !ledgerLoading) {
-      resetAndLoadLedger();
-    }
     safely("history", () => pushHistory(metrics));
     safely("charts", drawCharts);
     const ms = Math.round(performance.now() - t0);
@@ -290,7 +287,7 @@ async function tick() {
     els.lastPollPill.classList.remove("pill-bad");
     els.lastPollPill.classList.add("pill-meta");
   } catch (err) {
-    els.lastPollPill.textContent = "last poll: failed";
+    els.lastPollPill.textContent = err.status === 503 ? "telemetry unavailable" : "last poll: failed";
     els.lastPollPill.classList.remove("pill-meta", "pill-ok");
     els.lastPollPill.classList.add("pill-bad");
     console.error("poll failed:", err);
@@ -299,6 +296,9 @@ async function tick() {
   }
   // Side channels never gate the metrics render above.
   if (activeTab === "requests") pollRecent();
+  if (activeTab === "ledger" && ledgerEntries.length === 0 && !ledgerLoading) {
+    resetAndLoadLedger();
+  }
 }
 
 function safely(name, fn) {

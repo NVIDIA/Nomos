@@ -13,7 +13,7 @@ import logging
 import math
 import os
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from enum import StrEnum
 from itertools import pairwise
 from pathlib import Path
@@ -34,6 +34,11 @@ from nomos.level_0.types.tool_definition import TrustedToolDefinition
 from nomos_runtime import BindCheck, SecretCheck, validate_deployment_preflight
 
 logger = logging.getLogger(__name__)
+
+
+class ScreeningConfigurationError(ValueError):
+    """An enabled Council cannot apply its configured screening policy."""
+
 
 # Security-relevant keys that earlier revisions accepted but never enforced. They
 # have been removed from the models, so Pydantic's default extra="ignore" would
@@ -321,7 +326,7 @@ class MCPServerConfig(BaseModel):
     allow_unauthenticated_management_read: bool | None = Field(
         default=None,
         description=(
-            "Allow unauthenticated council_list_councils/show_council/validate_catalog reads "
+            "Allow unauthenticated council_list_councils and council_show_council calls "
             "(None falls back to COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ, default true)"
         ),
     )
@@ -499,6 +504,14 @@ class StorageConfig(BaseModel):
         validate_default=True,
         description="Durable storage backend: redis or postgres",
     )
+    host_approval_claims: Literal["disabled", "enabled"] = Field(
+        default="disabled",
+        description=(
+            "Enable PostgreSQL approval claims before issuing host-approved Writs. "
+            "Claims use synchronous_commit=on; the database deployment must preserve "
+            "acknowledged commits across recovery and any failover."
+        ),
+    )
     dsn: str = Field(
         default="${COUNCIL_DATABASE_URL:-}",
         validate_default=True,
@@ -537,6 +550,11 @@ class StorageConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_postgres_requirements(self) -> "StorageConfig":
+        if self.host_approval_claims != "disabled" and self.mode != "postgres":
+            raise ValueError(
+                "storage.host_approval_claims=enabled requires storage.mode=postgres; "
+                f"received {self.mode}"
+            )
         if self.mode == "postgres" and not self.dsn:
             raise ValueError(
                 "storage.dsn (or COUNCIL_DATABASE_URL) is required when storage.mode=postgres"
@@ -1022,6 +1040,64 @@ _SYSTEM_ONE_PROVIDER_DEFAULTS: dict[SystemOneProvider, dict[str, str]] = {
 }
 
 
+class SystemOneScreeningRule(BaseModel):
+    """One selected yes/no question and the probability that triggers its policy.
+
+    ``action`` inherits ``screening.default_action`` when omitted. Thresholds
+    are deployment decisions, so none is invented by the runtime. Only a match
+    activates an action; merely listing a question never denies a request.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    threshold: Annotated[float, Field(strict=True, ge=0.0, le=1.0, allow_inf_nan=False)]
+    action: Literal["deny", "requires_human_approval"] | None = None
+
+
+class SystemOneScreeningConfig(BaseModel):
+    """Opt-in policy screening, separate from informational attestations.
+
+    Shadow mode records the proposed result without changing authorization.
+    Enforce mode applies matching rules before Council or an approval fast
+    path. Both omitted actions default to deny; missing answers are errors,
+    never evidence that a question did not match.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    enabled: bool = False
+    mode: Literal["shadow", "enforce"] = "shadow"
+    default_action: Literal["deny", "requires_human_approval"] = "deny"
+    rules: dict[str, SystemOneScreeningRule] = Field(default_factory=dict)
+
+    @field_validator("rules")
+    @classmethod
+    def validate_question_ids(
+        cls, rules: dict[str, SystemOneScreeningRule]
+    ) -> dict[str, SystemOneScreeningRule]:
+        """Reject ambiguous or unbounded policy keys before catalog lookup."""
+        import re
+
+        if any(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", key) is None for key in rules):
+            raise ValueError(
+                "screening question IDs must be 1-128 ASCII letters, digits, _, . or -"
+            )
+        return rules
+
+    @model_validator(mode="after")
+    def require_selected_rules(self) -> "SystemOneScreeningConfig":
+        """An enabled but empty policy is probably an incomplete deployment."""
+        if self.enabled and not self.rules:
+            raise ValueError("system_one.screening.enabled requires at least one rule")
+        return self
+
+    def action_for(
+        self, rule: SystemOneScreeningRule
+    ) -> Literal["deny", "requires_human_approval"]:
+        """Use the profile default when a screening rule omits its action."""
+        return rule.action if rule.action is not None else self.default_action
+
+
 class SystemOneFastPathConfig(BaseModel):
     """Thresholds for the opt-in read-only fast path (``nomos.system_one.router``).
 
@@ -1160,8 +1236,9 @@ class SystemOneConfig(BaseModel):
     attestation vector is attached to the intent, shown to the council, and
     recorded in the ledger. ``chairman.provider: system_one`` derives the chairman's
     risk level and threshold from the same vector, and ``fast_path`` optionally
-    mints read-only writs without the council. A system one failure never blocks: the
-    intent goes to the council, with the chairman (if system one) at unanimous/high.
+    mints read-only writs without the council. Informational failures fall back to
+    the council, with a system one chairman at unanimous/high. Enforced screening
+    instead stops on unavailable or invalid answers; it cannot silently disappear.
 
     ``provider`` selects the backend and is the single field that drives every
     difference between them: base_url, model_version, which environment variable
@@ -1230,7 +1307,8 @@ class SystemOneConfig(BaseModel):
         le=200000,
         description=(
             "Upper bound on the (redacted) intent state sent to system one. Larger state is not "
-            "sent (never truncated); the intent goes to the council without a vector"
+            "sent or truncated. Informational evaluation can continue without a vector; "
+            "enforced screening returns an error when a required answer is unavailable."
         ),
     )
     include_evidence: bool = Field(
@@ -1241,6 +1319,10 @@ class SystemOneConfig(BaseModel):
             "default: in testing it added little and pushed a few certified requests over "
             "unrelated limits. The council always sees the evidence."
         ),
+    )
+    screening: SystemOneScreeningConfig = Field(
+        default_factory=SystemOneScreeningConfig,
+        description="Opt-in question policy: shadow outcomes or enforce deny/human approval",
     )
     fast_path: SystemOneFastPathConfig = Field(
         default_factory=SystemOneFastPathConfig,
@@ -1284,6 +1366,8 @@ class SystemOneConfig(BaseModel):
         convenes the council, so both are configuration errors, not silent
         no-ops. A reserved level cannot be enabled at all.
         """
+        if self.screening.enabled and not self.enabled:
+            raise ValueError("system_one.screening.enabled requires system_one.enabled")
         for name in SYSTEM_ONE_RESERVED_FAST_PATHS:
             if getattr(self, name).enabled:
                 raise ValueError(
@@ -1310,11 +1394,13 @@ class SystemOneConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def require_https_in_strict_profile(self) -> "SystemOneConfig":
-        """Every request carries the provider key, so a strict profile refuses plaintext."""
+    def require_https_for_screening_and_strict_profiles(self) -> "SystemOneConfig":
+        """Require encrypted transport for screening and strict deployments."""
         if self.enabled and not self.base_url.startswith("https://"):
             from nomos_runtime import strict_transport_profile
 
+            if self.screening.enabled:
+                raise ValueError("system_one.base_url must use https:// when screening is enabled")
             if strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")):
                 raise ValueError("system_one.base_url must use https:// in this deployment profile")
         return self
@@ -1750,6 +1836,30 @@ class CouncilSettings(BaseModel):
             raise ValueError("chairman.provider 'system_one' requires system_one.enabled")
         return self
 
+    def validate_screening_readiness(self) -> None:
+        """Check prerequisites when a Council activates its screening policy."""
+        model = self.system_one
+        screening = model.screening
+        if not self.enabled or not screening.enabled:
+            return
+        if (
+            not self.opa.enabled
+            and screening.mode == "enforce"
+            and any(
+                screening.action_for(rule) == "requires_human_approval"
+                for rule in screening.rules.values()
+            )
+        ):
+            raise ScreeningConfigurationError(
+                f"Council {self.council_id!r}: opa.enabled must be true when enforced screening "
+                "can require human approval"
+            )
+        if not model.api_key.strip():
+            raise ScreeningConfigurationError(
+                f"Council {self.council_id!r}: decision-model screening requires "
+                f"system_one.api_key (provider default: {model.api_key_env})"
+            )
+
 
 class CouncilCatalogSettings(BaseModel):
     """Resolved deployment catalog for one or more councils."""
@@ -1774,8 +1884,8 @@ def validate_council_deployment_preflight(
 ) -> None:
     """Run deployment-profile checks for council settings.
 
-    The default profile is development, so this is non-breaking unless operators
-    explicitly opt into Alpha behavior with NOMOS_DEPLOY_PROFILE=alpha.
+    The default profile is development. Operators can opt in to stricter
+    checks with NOMOS_DEPLOY_PROFILE=alpha.
     """
 
     selected_profile = profile if profile is not None else os.environ.get("NOMOS_DEPLOY_PROFILE")
@@ -1886,13 +1996,18 @@ def _override_members_by_id(council_id: str, members: Any, overrides: Any) -> li
     ]
 
 
-def _load_raw_config(path: str | Path) -> dict[str, Any]:
+def load_council_yaml_mapping(path: str | Path) -> dict[str, Any]:
+    """Read a Council YAML document without dropping duplicate keys."""
     config_path = Path(path)
     if not config_path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
 
-    with open(config_path) as f:
-        raw = strict_safe_load(f)
+    with config_path.open() as stream:
+        try:
+            raw = strict_safe_load(stream)
+        except ValueError as exc:
+            # Keep the parser's exception type while identifying the Council file.
+            raise type(exc)(f"{config_path}: {exc}") from None
     if not isinstance(raw, dict):
         raise ValueError(f"Config file {path} must contain a YAML mapping")
     return raw
@@ -2040,7 +2155,7 @@ def load_council_catalog(path: str) -> CouncilCatalogSettings:
               task_support: "..."
     ```
     """
-    return resolve_council_catalog(_load_raw_config(path), Path(path).resolve().parent)
+    return resolve_council_catalog(load_council_yaml_mapping(path), Path(path).resolve().parent)
 
 
 def resolve_council_catalog(
@@ -2048,7 +2163,6 @@ def resolve_council_catalog(
     base_dir: Path,
     *,
     run_preflight: bool = True,
-    load_profile: Callable[[Path], dict[str, Any]] = _load_raw_config,
 ) -> CouncilCatalogSettings:
     """Validate and resolve catalog data and its relative profile references."""
     if "councils" not in raw:
@@ -2090,7 +2204,7 @@ def resolve_council_catalog(
             ref_path = Path(config_ref)
             if not ref_path.is_absolute():
                 ref_path = base_dir / ref_path
-            referenced = load_profile(ref_path)
+            referenced = load_council_yaml_mapping(ref_path)
             validate_referenced_profile(council_id, config_ref, referenced)
             overrides = {key: value for key, value in council_raw.items() if key != "config_file"}
             if "member_overrides" in overrides:

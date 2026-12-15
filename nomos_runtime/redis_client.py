@@ -33,12 +33,16 @@ class RedisConnectionConfig:
     sentinel_password: str = ""
     connect_timeout_ms: int = 1000
     command_timeout_ms: int = 1000
+    username: str = ""
+    sentinel_username: str = ""
 
 
 def create_redis_client(config: RedisConnectionConfig) -> aioredis.Redis[str]:
     """Create an async Redis client for the configured topology."""
     mode = config.mode.strip().lower()
     kwargs = _connection_kwargs(config)
+    if config.username:
+        kwargs["username"] = config.username
     tls_kwargs = _tls_kwargs(config)
     url = _tls_url(config.url, config.tls) if config.url else ""
     if config.tls and url:
@@ -79,11 +83,13 @@ def create_redis_client(config: RedisConnectionConfig) -> aioredis.Redis[str]:
         redis_password = config.password or _password_from_url(url)
         sentinel_kwargs: dict[str, Any] = {
             "decode_responses": True,
-            **kwargs,
+            **_connection_kwargs(config),
         }
         sentinel_password = config.sentinel_password or redis_password
         if sentinel_password:
             sentinel_kwargs["password"] = sentinel_password
+        if config.sentinel_username:
+            sentinel_kwargs["username"] = config.sentinel_username
         if config.tls:
             sentinel_kwargs["ssl"] = True
             sentinel_kwargs.update(tls_kwargs)
