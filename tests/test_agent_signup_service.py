@@ -5,14 +5,23 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import os
 import re
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from textwrap import indent
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from agent_signup import server
-from nomos_runtime import DeploymentPreflightError
+from nomos_runtime import DeploymentPreflightError, ServerTLSConfig
+from scripts.generate_dev_mtls_pki import generate
 
 
 class FakePipeline:
@@ -143,6 +152,136 @@ def test_settings_from_env_reads_sentinel_topology(monkeypatch: pytest.MonkeyPat
     assert settings.redis_sentinel_service_name == "nomos-master"
     assert settings.redis_sentinel_nodes == ("sentinel-a:26379", "sentinel-b:26379")
     assert settings.redis_password == "redis-test"  # pragma: allowlist secret
+
+
+def test_standalone_signup_advertises_the_council_gateway(monkeypatch):
+    monkeypatch.delenv("NOMOS_SIGNUP_COUNCIL_ENDPOINT", raising=False)
+    assert server.settings_from_env().council_endpoint == "http://localhost:9900/mcp"
+
+
+@pytest.mark.parametrize(
+    "transport", ["http", "slow-http", "mtls", "missing-client", "wrong-server-ca"]
+)
+def test_generated_signup_example_initializes_through_an_authenticated_gateway(tmp_path, transport):
+    tls_env: dict[str, str] = {}
+    context = None
+    if transport in {"mtls", "missing-client", "wrong-server-ca"}:
+        pki = tmp_path / "pki"
+        generate(pki)
+        context = ServerTLSConfig(
+            enabled=True,
+            cert_file=str(pki / "council-gateway.crt"),
+            key_file=str(pki / "council-gateway.key"),
+            client_ca_file=str(pki / "ca.crt"),
+        ).ssl_context()
+        tls_env["COUNCIL_MCP_TLS_CA_FILE"] = str(pki / "ca.crt")
+        if transport != "missing-client":
+            tls_env["COUNCIL_MCP_TLS_CERT_FILE"] = str(pki / "admin.crt")
+            tls_env["COUNCIL_MCP_TLS_KEY_FILE"] = str(pki / "admin.key")
+        if transport == "wrong-server-ca":
+            other_pki = tmp_path / "other-pki"
+            generate(other_pki)
+            tls_env["COUNCIL_MCP_TLS_CA_FILE"] = str(other_pki / "ca.crt")
+
+    peer_certificates = []
+
+    gateway_credential = "fixture-gateway-credential"
+    agent_credential = "fixture-agent-credential"
+    calls = []
+
+    class Gateway(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            authorization = self.headers.get("Authorization")
+            calls.append((body, authorization))
+            if context is not None:
+                peer_certificates.append(self.connection.getpeercert())
+            if authorization != f"Bearer {gateway_credential}":
+                self.send_error(401)
+                return
+            if body["method"] == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            if body["method"] == "initialize":
+                result = {
+                    "protocolVersion": body["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fixture-gateway", "version": "1"},
+                }
+            elif body["method"] == "tools/list":
+                result = {
+                    "tools": [{"name": "council_authorize", "inputSchema": {"type": "object"}}]
+                }
+            else:
+                assert body["method"] == "tools/call"
+                if transport == "slow-http":
+                    # Exceed HTTPX's default read timeout before the verdict is sent.
+                    time.sleep(5.2)
+                result = {"content": [{"type": "text", "text": '{"status":"denied"}'}]}
+            response = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        def log_message(self, *_args):
+            pass
+
+    gateway = HTTPServer(("127.0.0.1", 0), Gateway)
+    if context is not None:
+        gateway.socket = context.wrap_socket(gateway.socket, server_side=True)
+    scheme = "https" if context is not None else "http"
+    thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    thread.start()
+    try:
+        settings = make_settings(council_endpoint=f"{scheme}://127.0.0.1:{gateway.server_port}/mcp")
+        result = TestClient(server.create_app(settings)).post(
+            "/api/skill", json={"agent_id": "reader", "mode": "mcp"}, headers=admin_auth()
+        )
+        assert result.status_code == 200
+        assert gateway_credential not in result.text and agent_credential not in result.text
+        code = re.search(r"```python\n(.*?)```", result.text, re.S)
+        assert code is not None
+        process = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import asyncio\nasync def run():\n"
+                + indent(code[1], "    ")
+                + "\nasyncio.run(run())\n",
+            ],
+            env={
+                **{
+                    key: value
+                    for key, value in os.environ.items()
+                    if not key.startswith("COUNCIL_MCP_TLS_")
+                },
+                **tls_env,
+                "MONITOR_MCP_PROXY_TOKEN": gateway_credential,
+                "NOMOS_AUTH_TOKEN": agent_credential,
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        thread.join(timeout=5)
+    if transport in {"missing-client", "wrong-server-ca"}:
+        assert process.returncode != 0
+        assert not calls
+        return
+    assert process.returncode == 0, process.stderr
+    if transport == "mtls":
+        assert len(peer_certificates) == len(calls)
+        assert all(cert["subject"] == ((("commonName", "admin"),),) for cert in peer_certificates)
+    assert calls[0][0]["method"] == "initialize"
+    assert all(authorization == f"Bearer {gateway_credential}" for _, authorization in calls)
+    (tool_call,) = [body for body, _ in calls if body["method"] == "tools/call"]
+    assert tool_call["params"]["arguments"]["auth_token"] == agent_credential
 
 
 def admin_auth() -> dict[str, str]:

@@ -64,8 +64,9 @@ the same path.
 
 | Component | Role | Notes |
 |---|---|---|
-| **Monitor** | Public `/mcp` reverse proxy (Bearer token), dashboard and metrics | Port `9901` on both local targets |
-| **Council** | MCP server: authentication, OPA call, chairman, members, Writ signing | Internal only; reached through the monitor or, in service mode, the gateway |
+| **Council Gateway** | NGINX entry point for MCP | Port `9900` in Compose. In Helm, enable the gateway and route external MCP traffic to it |
+| **Monitor** | Dashboard, review telemetry, and audit views | Port `9901` on both local targets |
+| **Council Service** | MCP tools for authentication, policy and review, Writ signing, and audit reads | Internal service. The Council Gateway forwards external MCP requests here |
 | **OPA** | Deterministic policy prefilter | `policies/`, profile set in `configs/council.yaml` |
 | **Executor** | Verifies Writs, enforces local policy, runs commands, signs receipts | `executor-openshell` by default (`9907`); any service implementing the [executor contract](reference/mcp-api.md#trusted-executor-api) can replace it |
 | **Durable store** | Accounts, Writ and intent history, trusted executor keys | Redis by default; PostgreSQL in service mode (Compose or Kind) |

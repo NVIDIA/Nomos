@@ -45,30 +45,6 @@ services:
       timeout: 3s
       retries: 20
 
-  # ── nginx /mcp gateway (token-gated entrypoint, mirrors Kind) ─────────
-  council-gateway:
-    image: ${GATEWAY_IMAGE:-nginxinc/nginx-unprivileged:1.27-alpine}
-    restart: unless-stopped
-    depends_on:
-      council:
-        condition: service_healthy
-    ports:
-      - "${COUNCIL_GATEWAY_PORT:-9900}:8080"
-    environment:
-      MCP_PROXY_TOKEN: ${MONITOR_MCP_PROXY_TOKEN:-}
-      NGINX_ENVSUBST_FILTER: MCP_PROXY_TOKEN
-    volumes:
-      - ./nginx/council-gateway.conf.template:/etc/nginx/templates/default.conf.template:ro
-    networks:
-      - nomos-net
-    healthcheck:
-      # nginx-unprivileged:alpine ships busybox wget, not curl. Use 127.0.0.1
-      # (not localhost) — localhost resolves to ::1 first and nginx listens on IPv4.
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-
   # ── service-mode env overrides (merged onto the base service blocks) ──
   council:
     depends_on:
@@ -113,7 +89,7 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      monitor:
+      council-gateway:
         condition: service_healthy
     environment:
       COUNCIL_STORAGE_MODE: postgres
