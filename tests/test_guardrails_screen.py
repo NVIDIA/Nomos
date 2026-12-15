@@ -700,6 +700,12 @@ async def test_reload_preserves_screen_until_pending_proposal_expires(tmp_path, 
         assert result.state == WorkflowState.AWAITING_APPROVAL.value
         key = result.intent_id
         assert svc._undecided_reviews[key].payload is None
+        # Only the original service has destructive shared cleanup enabled.
+        # It must still read this proposal's status but stop issuing bulk work.
+        svc._settings.workflow_durable_cleanup_enabled = True
+        monkeypatch.setattr(svc, "_workflow_store", object())
+        store_read = AsyncMock(return_value=None)
+        monkeypatch.setattr(svc._workflow_runtime, "read", store_read)
 
         catalog = yaml.safe_load(path.read_text())
         catalog["councils"]["council-b"]["enabled"] = False
@@ -711,8 +717,10 @@ async def test_reload_preserves_screen_until_pending_proposal_expires(tmp_path, 
         assert svc._close_task is None
         assert svc.council.ledger.get_review_by_intent(key) is None
 
+        store_read.reset_mock()
         clock.advance(seconds=2)
         await asyncio.wait_for(asyncio.shield(retirement), 5)
+        store_read.assert_awaited_once_with("get_workflow", key)
         audit = svc.council.ledger.get_review_by_intent(key)
         assert audit.payload["final"]["state"] == "expired"
         assert audit.payload["guardrails"]["blocked"] is True

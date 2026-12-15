@@ -391,6 +391,7 @@ class CouncilService:
         self._council._snapshot_pending = self._workflow_runtime.pending
         self._council._snapshot_forget = self._workflow_runtime.forget
         self._workflow_janitor: asyncio.Task | None = None
+        self._retiring = False
         # Reviews left awaiting approval and aborted audits that still owe a record.
         self._undecided_reviews: dict[str, PendingReviewAudit] = {}
         self._init_agents()
@@ -1595,11 +1596,19 @@ class CouncilService:
             finally:
                 _workflow_request.reset(token)
 
+    def retire_workflow_maintenance(self) -> None:
+        """Keep per-review audit work but stop applying this generation's cleanup policy."""
+        self._retiring = True
+
     async def _maintain_workflows(self) -> None:
         while True:
             await asyncio.sleep(1)
-            self._council.maintain_local_workflows()
+            if not self._retiring:
+                self._council.maintain_local_workflows()
             await self._record_expired_reviews()
+            # A reload can occur during an individual status read or append.
+            if self._retiring:
+                continue
             self._council._reap_expired_preflights()
             if self._workflow_store is not None:
                 try:

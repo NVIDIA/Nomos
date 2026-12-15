@@ -145,7 +145,9 @@ chairman evaluation after screening waits for the consolidated append.
 Cancellation propagates after the append attempt. If storage fails, the request returns an
 error and this pre-workflow path has no pending workflow to retry the append.
 
-On reload the replacement handles new requests. A retired service retains
+On reload the replacement handles new requests and shared workflow cleanup.
+The retiring service stops scheduling store-wide maintenance. A cleanup already
+submitted can finish under the old settings. The retiring service retains
 screened proposals awaiting approval until their deadline and checks for a
 recorded decision before recording expiry. It also retries unconfirmed terminal
 writes against the original ledger. Long deadlines or an unresolved outage

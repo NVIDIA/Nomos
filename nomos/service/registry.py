@@ -294,6 +294,9 @@ class CouncilRegistry:
             await self.aclose()
 
     def _retire(self, service: CouncilService) -> None:
+        retire_maintenance = getattr(service, "retire_workflow_maintenance", None)
+        if retire_maintenance is not None:
+            retire_maintenance()
         self._retired.add(service)
         if not self._lease_counts.get(service) and service not in self._initializing:
             self._schedule_close(service)
