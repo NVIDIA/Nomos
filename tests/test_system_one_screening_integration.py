@@ -1071,7 +1071,7 @@ async def test_shadow_preserves_legacy_vector_but_marks_invalid_screening(monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["shadow", "enforce"])
-async def test_shadow_preserves_fast_path_input_for_legacy_advisory_choice(
+async def test_screening_preserves_fast_path_input_for_legacy_advisory_choice(
     tmp_path, monkeypatch, mode
 ):
     service, _ = _service(tmp_path, mode=mode)
@@ -1092,10 +1092,7 @@ async def test_shadow_preserves_fast_path_input_for_legacy_advisory_choice(
 
     async def reached(intent):
         assert intent.metadata["attestation"]["screening"]["decision"] == "continue"
-        if mode == "shadow":
-            assert intent._attestation.by_id("advisory").value == ""
-        else:
-            assert intent._attestation is None
+        assert intent._attestation.by_id("advisory").value == ""
         raise CouncilReachedError
 
     fast_path = AsyncMock(return_value=(FastPathResult(False, False), FastPathResult(False, False)))
@@ -1105,7 +1102,7 @@ async def test_shadow_preserves_fast_path_input_for_legacy_advisory_choice(
     try:
         with pytest.raises(CouncilReachedError):
             await service.authorize(_request())
-        assert fast_path.await_count == (1 if mode == "shadow" else 0)
+        fast_path.assert_awaited_once()
     finally:
         await service.aclose()
 

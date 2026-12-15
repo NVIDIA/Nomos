@@ -505,19 +505,11 @@ def _extract_confidence(
     return 0.0, CONFIDENCE_UNAVAILABLE
 
 
-def _parse_answer(question: CatalogQuestion, answer: Any, *, strict_advisory: bool) -> Attestation:
+def _parse_answer(question: CatalogQuestion, answer: Any) -> Attestation:
     if not isinstance(answer, dict):
         raise SystemOneEvaluationError(
             f"system one response missing answer for question {question.id!r}"
         )
-    if strict_advisory:
-        raw = answer.get(question.qtype)
-        if question.qtype == QuestionType.CHOICE.value:
-            invalid_value = not isinstance(raw, str) or not raw.strip()
-        else:
-            invalid_value = isinstance(raw if raw is not None else answer.get("value"), bool)
-        if invalid_value or answer.get("type", question.qtype) != question.qtype:
-            raise SystemOneEvaluationError(f"Invalid advisory answer for {question.id!r}")
     if _has_non_finite(answer.get("probabilities")):
         raise SystemOneEvaluationError(
             f"system one answer for {question.id!r} has non-finite probabilities"
@@ -557,14 +549,13 @@ def parse_response(
     requested_version: str,
     latency_ms: float,
     required_question_ids: set[str] | None = None,
-    strict_advisory_answers: bool = True,
 ) -> AttestationVector:
     """Normalize answers and optionally record missing or unusable advisory questions.
 
-    By default every catalog question is required. Ordinary screening
-    supplies its configured IDs, so other questions contribute only if usable.
-    Shadow uses legacy parsing for advisory values so valid legacy vectors
-    remain available to the existing authorization path.
+    By default every catalog question is required. Ordinary screening supplies
+    its configured IDs, allowing a missing advisory answer to leave a partial
+    vector. All values use the same attestation parser so screening preserves
+    previously usable vectors for authorization.
     """
     model_version = str(payload.get("model") or requested_version)
     answers = _answers_map(payload, catalog)
@@ -574,13 +565,7 @@ def parse_response(
     for question in catalog.questions:
         advisory = required_question_ids is not None and question.id not in required_question_ids
         try:
-            attestations.append(
-                _parse_answer(
-                    question,
-                    answers.get(question.id),
-                    strict_advisory=advisory and strict_advisory_answers,
-                )
-            )
+            attestations.append(_parse_answer(question, answers.get(question.id)))
         except SystemOneEvaluationError:
             if not advisory:
                 raise
@@ -787,7 +772,6 @@ class SystemOneClient:
             requested_version=self._config.model_version,
             latency_ms=latency_ms,
             required_question_ids=required_question_ids,
-            strict_advisory_answers=screening.mode == "enforce",
         )
         # Shadow observes strict screening errors without discarding a response
         # accepted by the pre-existing attestation parser. Keep its vector for

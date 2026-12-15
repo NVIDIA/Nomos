@@ -843,9 +843,9 @@ def test_parse_response_rejects_a_missing_answer(fixture_catalog):
 @pytest.mark.parametrize(
     ("question_id", "answer"),
     [
-        ("activity", {"type": "score", "score": True}),
-        ("activity", {"type": "noul", "score": 1}),
-        ("animal", {"type": "choice", "choice": None}),
+        ("activity", {"type": "score", "score": "unknown"}),
+        ("activity", {"type": "score", "score": None}),
+        ("animal", {"type": "choice", "choice": "dog", "probabilities": {"dog": float("nan")}}),
     ],
 )
 def test_parse_response_marks_unusable_advisory_values_incomplete(

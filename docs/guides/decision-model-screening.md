@@ -331,11 +331,12 @@ an existing OPA ask or a triggered model-HITL rule requires human approval befor
 the application may execute the action.
 
 In `shadow` mode, these are recorded as hypothetical screening outcomes; the
-ordinary OPA/Council behavior remains in force. Shadow mode preserves legacy
-parsing for advisory answers used by existing authorization controls. An
-advisory choice that previously accepted an empty string still has that value
-in shadow. The answers selected for screening are checked separately against
-the screening rules.
+ordinary OPA/Council behavior remains in force. Both screening modes use the
+existing attestation parser for advisory answers and validate the answers
+selected for screening separately. If an advisory choice was already usable,
+it stays available to the fast paths and Council. In enforce mode, when
+screening clears the request and an existing System One refusal applies with
+`mutation_fast_path.escalate_to_council: false`, that refusal remains final.
 
 ## Recheck only hard-denial questions after human approval
 

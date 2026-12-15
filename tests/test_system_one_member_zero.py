@@ -30,6 +30,7 @@ from nomos.config.settings import (
     SystemOneConfig,
     SystemOneFastPathConfig,
     SystemOneMutationFastPathConfig,
+    SystemOneScreeningConfig,
     validate_council_deployment_preflight,
 )
 from nomos.level_0.types import Attestation, AttestationVector, CouncilMember, Intent
@@ -48,6 +49,8 @@ from nomos.system_one import (
     evaluate_fast_path,
     evaluate_mutation_fast_path,
 )
+from nomos.system_one.client import AttestationCatalog, CatalogQuestion, load_catalog
+from tests.test_system_one_attestation import _synthetic_response
 
 # The external provider has no built-in endpoint or model; tests name both.
 _EXTERNAL: dict[str, str] = {
@@ -747,6 +750,9 @@ class _AllowOPA:
     async def evaluate(self, _input_doc):
         return OPAPolicyDecision(allow=True)
 
+    async def aclose(self):
+        pass
+
 
 class _DownOPA:
     async def evaluate(self, _input_doc):
@@ -762,6 +768,7 @@ def _service(
     system_one_chairman: bool = False,
     mutation_fast_path: bool = False,
     escalate_to_council: bool = True,
+    screening: SystemOneScreeningConfig | None = None,
 ) -> tuple[CouncilService, list[Intent]]:
     chairman = (
         ChairmanConfig(enabled=True, provider="system_one", allow_quorum=True)
@@ -784,6 +791,7 @@ def _service(
                     question_limits=_MUTATION_LIMITS,
                     escalate_to_council=escalate_to_council,
                 ),
+                screening=screening or SystemOneScreeningConfig(),
             ),
             chairman=chairman,
             council_key_path=str(tmp_path / "keys"),
@@ -1134,6 +1142,49 @@ class TestServiceEscalation:
         payload = _review_record(service)
         assert payload["final"]["decision"] == "deny"
         assert payload["attestation"]["mutation_fast_path"]["council_required"] is False
+
+    @pytest.mark.asyncio
+    async def test_enforced_screening_preserves_final_mutation_refusal(self, tmp_path, monkeypatch):
+        screening = SystemOneScreeningConfig(
+            enabled=True, mode="enforce", rules={"credential_exfiltration": {"threshold": 0.8}}
+        )
+        service, reviewed = _service(
+            tmp_path,
+            monkeypatch,
+            vector=_mutation_vector(),
+            fast_path=True,
+            mutation_fast_path=True,
+            escalate_to_council=False,
+            screening=screening,
+        )
+        config = service._settings.system_one
+        catalog = load_catalog(config.catalog_path)
+        advisory = CatalogQuestion(id="advisory_choice", category="context", qtype="choice")
+        client = SystemOneClient(
+            config, AttestationCatalog(catalog.version, [*catalog.questions, advisory])
+        )
+        service._system_one_client = client
+
+        async def respond(request):
+            reply = _synthetic_response(request)
+            reply["answers"]["risk_level"].update(choice="high")
+            reply["answers"]["advisory_choice"].update(choice="")
+            return reply
+
+        monkeypatch.setattr(client, "_post", respond)
+        try:
+            result = await service.authorize(_request(command="/usr/bin/mkdir /workspace/out"))
+
+            assert result.status == "denied"
+            assert result.writ is None
+            assert result.chairman.threshold == "system_one_refusal"
+            assert "risk_level is high" in result.error
+            assert reviewed == []
+            payload = _review_record(service)
+            assert payload["attestation"]["screening"]["decision"] == "continue"
+            assert payload["attestation"]["mutation_fast_path"]["council_required"] is False
+        finally:
+            await service.aclose()
 
     @pytest.mark.asyncio
     async def test_policy_rule_still_reaches_the_council_when_escalation_is_off(
