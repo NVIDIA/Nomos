@@ -84,6 +84,13 @@ def test_explicit_fallback_requires_linux(monkeypatch, platform):
         (CONDITIONAL, ["printf", "rm"]),
         ("(echo one; printf two)", ["echo", "printf"]),
         ("printf '%s' 'rm example'", ["printf"]),
+        ("bash -c 'printf sample'", ["bash", "printf"]),
+        ('/bin/bash -lc "printf sample"', ["bash", "printf"]),
+        ("bash -cl 'printf sample'", ["bash", "printf"]),
+        ("bash -c -- 'printf sample'", ["bash"]),
+        ("bash -c 'if true; then'", ["bash"]),
+        ('bash -c "$SCRIPT"', []),
+        ("""bash -c 'bash -c "printf sample"'""", ["bash", "bash"]),
         ("sample() { printf example; }; echo finished", ["echo"]),
         ("if [ -n sample ]; then printf", []),
     ],
@@ -94,11 +101,15 @@ def test_fallback_extracts_only_supported_literal_command_nodes(text, expected):
     assert not result.limit_exceeded
 
 
-def test_command_limit_preserves_collected_facts(monkeypatch):
+@pytest.mark.parametrize(
+    ("command", "retained"),
+    [("(first_fixture; second_fixture)", "first_fixture"), ("bash -c 'printf sample'", "bash")],
+)
+def test_command_limit_preserves_collected_facts(monkeypatch, command, retained):
     monkeypatch.setattr(shell_parser_worker, "MAX_COMMANDS", 1)
-    result = parse_literal_commands(make_parser(), "(first_fixture; second_fixture)")
+    result = parse_literal_commands(make_parser(), command)
     assert result.limit_exceeded
-    assert [command["name"] for command in result.commands] == ["first_fixture"]
+    assert [item["name"] for item in result.commands] == [retained]
 
 
 def test_node_limit_is_distinct_from_unsupported_syntax(monkeypatch):
@@ -127,8 +138,10 @@ async def test_fallback_reuses_restricted_subprocess(monkeypatch):
         process = parser._process
         first = await parser.analyze(CONDITIONAL)
         second = await parser.analyze("(echo finished)")
+        inline = await parser.analyze("bash -c 'printf sample'")
         limited = await parser.analyze("(" + ";".join(["echo"] * (MAX_COMMANDS + 1)) + ")")
-        assert first.outcome == second.outcome == "parsed"
+        assert first.outcome == second.outcome == inline.outcome == "parsed"
+        assert [item["name"] for item in inline.commands] == ["bash", "printf"]
         assert limited.outcome == "limit_exceeded"
         assert len(limited.commands) == MAX_COMMANDS
         assert first.commands[-1]["argv"] == ["--", "fixture.txt"]
@@ -141,8 +154,17 @@ async def test_fallback_reuses_restricted_subprocess(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback", ["parsed", "limit_exceeded", "timeout", "disabled"])
-@pytest.mark.parametrize("command", [CONDITIONAL, "rm -- fixture.txt"])
-async def test_policy_receives_fallback_facts_and_timings(tmp_path, monkeypatch, fallback, command):
+@pytest.mark.parametrize(
+    ("command", "simple", "expected_name"),
+    [
+        (CONDITIONAL, False, "rm"),
+        ("rm -- fixture.txt", True, "rm"),
+        ("bash -c 'printf inline_marker'", False, "printf"),
+    ],
+)
+async def test_policy_receives_fallback_facts_and_timings(
+    tmp_path, monkeypatch, fallback, command, simple, expected_name
+):
     monkeypatch.setattr(settings, "sys", SimpleNamespace(platform="linux"))
     svc = make_opa_service(tmp_path)
     svc._settings.opa = OPAConfig(
@@ -151,6 +173,7 @@ async def test_policy_receives_fallback_facts_and_timings(tmp_path, monkeypatch,
         forward_tool_arguments=True,
         shell_command_arguments={"shell.run": "command"},
         shell_parser_fallback=fallback != "disabled",
+        denied_shell_commands=["printf"] if expected_name == "printf" else [],
     )
     svc._opa_client = RecordingOPAClient()
     got_facts = fallback in {"parsed", "limit_exceeded"}
@@ -185,7 +208,6 @@ async def test_policy_receives_fallback_facts_and_timings(tmp_path, monkeypatch,
     )
     document = svc._opa_client.calls[0]
     analysis = document["intent"]["shell_analysis"]
-    simple = command != CONDITIONAL
     attempted = not simple and fallback != "disabled"
     assert parser.analyze.await_count == int(attempted)
     assert stages["shell_analysis"] >= 0
@@ -194,10 +216,13 @@ async def test_policy_receives_fallback_facts_and_timings(tmp_path, monkeypatch,
     assert ("shell_parser_parse" in stages) is (attempted and got_facts)
     assert intent._opa_shell_analysis_complete is simple
     assert analysis["fully_parsed"] is simple
-    expected_review = simple or got_facts
-    assert any(item["name"] == "rm" for item in analysis["commands"]) is expected_review
-    if expected_review and os.environ.get("NOMOS_TEST_OPA_BINARY"):
-        assert evaluate_policy_input(document)["decision"] == "requires_human_approval"
+    expected_fact = simple or got_facts
+    assert any(item["name"] == expected_name for item in analysis["commands"]) is expected_fact
+    if os.environ.get("NOMOS_TEST_OPA_BINARY"):
+        expected_outcome = {"rm": "requires_human_approval", "printf": "deny"}[expected_name]
+        assert evaluate_policy_input(document)["decision"] == (
+            expected_outcome if expected_fact else "allow"
+        )
 
 
 @pytest.mark.asyncio

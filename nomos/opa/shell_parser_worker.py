@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import errno
 import json
 import re
@@ -41,6 +40,11 @@ _EXECUTABLE = re.compile(r"[a-zA-Z0-9_./+-]+\Z")
 _BARE_WORD = re.compile(r"[a-zA-Z0-9_./:=,+@%!-]+\Z")
 
 
+def is_bash_inline_invocation(name: str, argv: list[str]) -> bool:
+    """Recognize Bash's direct inline-script forms by their first option."""
+    return name == "bash" and bool(argv) and argv[0] in {"-c", "-lc", "-cl"}
+
+
 def make_parser() -> Parser:
     """Load native code in the child only, before restricting its syscalls."""
     from tree_sitter import Language, Parser
@@ -58,7 +62,9 @@ def _literal_argument(node: Node, raw: bytes) -> str | None:
     if node.type == "raw_string" and value.startswith("'") and value.endswith("'"):
         if "'" not in value[1:-1]:
             return value[1:-1]
-    if node.type == "string" and not node.named_children:
+    if node.type == "string" and all(
+        child.type == "string_content" for child in node.named_children
+    ):
         if (
             value.startswith('"')
             and value.endswith('"')
@@ -106,10 +112,10 @@ def parse_literal_commands(parser: Parser, command: str) -> LiteralParse:
     if root.has_error:
         return LiteralParse([])
     commands: list[ShellCommand] = []
-    pending = [root]
+    pending = [(root, raw, True)]
     remaining = MAX_NODES
     while pending:
-        node = pending.pop()
+        node, source, inspect_inline = pending.pop()
         remaining -= 1
         if remaining < 0:
             return LiteralParse(commands, limit_exceeded=True)
@@ -118,18 +124,34 @@ def parse_literal_commands(parser: Parser, command: str) -> LiteralParse:
         if node.type in _STATEMENT_CONTAINERS:
             if len(pending) + node.named_child_count > remaining:
                 return LiteralParse(commands, limit_exceeded=True)
-            pending.extend(reversed(node.named_children))
+            pending.extend(
+                (child, source, inspect_inline) for child in reversed(node.named_children)
+            )
         elif node.type == "command":
             if node.named_child_count > remaining:
                 return LiteralParse(commands, limit_exceeded=True)
             remaining -= node.named_child_count
-            command_fact = _command(node, raw)
-            if command_fact is not None:
-                if len(commands) >= MAX_COMMANDS:
+            command_fact = _command(node, source)
+            if command_fact is None:
+                continue
+            if len(commands) >= MAX_COMMANDS:
+                return LiteralParse(commands, limit_exceeded=True)
+            commands.append(command_fact)
+            argv = command_fact["argv"]
+            if (
+                inspect_inline
+                and is_bash_inline_invocation(command_fact["name"], argv)
+                and len(argv) >= 2
+                and not argv[1].startswith(("-", "+"))
+            ):
+                # Inspect one literal script level using the same node and
+                # command budgets. Further nesting remains for normal review.
+                if len(pending) >= remaining:
                     return LiteralParse(commands, limit_exceeded=True)
-                commands.append(command_fact)
-        # In particular, a function definition, a redirection, and a string
-        # containing shell code do not establish accessible executable facts.
+                script = argv[1].encode()
+                inner = parser.parse(script).root_node
+                if not inner.has_error:
+                    pending.append((inner, script, False))
     return LiteralParse(commands)
 
 
@@ -137,6 +159,7 @@ def _restrict_process() -> None:
     """With only stdio inherited, deny filesystem, network and process syscalls."""
     if sys.platform != "linux":
         raise RuntimeError("The Bash parser helper requires Linux seccomp")
+    import ctypes
     import resource
 
     memory_limit = 256 * 1024 * 1024

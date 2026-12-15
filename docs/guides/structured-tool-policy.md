@@ -715,16 +715,15 @@ same text; they do not enable legacy projection for a structured request.
 | `cat "$TARGET"; sudo id` | `cat`, `sudo` | Only the literal `cat` prefix; incomplete at expansion. No later command is inferred. |
 | `MODE=test sudo id` | `sudo` | No command facts; assignment prefixes remain incomplete. |
 | `echo '\|' sudo id` | `echo`, `sudo` | Only `echo`, with literal arguments `\|`, `sudo`, `id`; complete. The quoted pipe does not invoke `sudo`. |
-| `bash -lc 'sudo id'` | Only `bash` | Only `bash` and its literal arguments; complete. Neither helper inspects the script body. |
+| `bash -lc 'printf sample'` | Only `bash` | The primary analyzer records `bash` and marks the script for fallback analysis. The fallback can add `printf`. |
 
 Here, **complete** means `fully_parsed: true` within the bounded grammar, not
 permission to execute. The structured analyzer intentionally stops at dynamic
 or unsupported syntax instead of guessing about later commands. A retained
 prefix can still trigger an explicit denial. Otherwise, incomplete analysis
 for a bound tool rules out both model approval fast paths and leaves the full
-proposal to Council review. Literal script arguments and script filenames can
-be complete without revealing what the script does; they still require every
-other authorization check. This PR leaves the legacy helper unchanged.
+proposal to Council review. A script filename supplies an argument while the
+contents of the file remain unknown to the analyzer.
 
 The supplied Rego rules make the command-policy decisions. They match the
 parsed basename, so `/workspace/project/build/rm -rf output` is subject to the
@@ -740,11 +739,10 @@ Completed words survive a later parse error or analysis limit; unfinished words
 are not treated as executable names or options. A retained prefix is never
 sufficient to authorize execution.
 
-For wrappers and shell inline-code invocations, the analyzer identifies only
-the outer command. For example, `env sudo id` has outer executable `env`, while
-`bash -lc 'rm -rf output'` has outer executable `bash`. It does not recursively
-analyze the nested operation, so recognizing the outer command does not mean
-the inner command passed the deny or human-review rules.
+The primary analyzer records the outer executable and its arguments. For a
+direct Bash inline script, the fallback can inspect one level of literal script
+text and add the inner commands. Other wrapper arguments are recorded as
+arguments to the outer executable.
 
 A matching hard-denial rule blocks the call. A matching human-approval rule
 requires a person before execution. Otherwise, OPA allows normal authorization
@@ -808,9 +806,11 @@ original `fully_parsed: false` and keeps both approval fast paths unavailable
 for that request. No Rego change or new OPA input fields are needed.
 
 The helper inspects the submitted text. It can recognize literal commands in
-supported conditionals, subshells, and command lists. It skips unresolved
-command names or arguments, function definitions, and inline script bodies.
-An invocation naming a script does not reveal the contents of that file.
+supported conditionals, subshells, and command lists. For direct Bash `-c`,
+`-lc`, and `-cl` invocations with a literal script directly after the option,
+it also inspects one level of inline script text within the same node and
+command limits. Unresolved script arguments, deeper nesting, function bodies,
+and script files remain for normal review.
 Syntax recovery, resource limits, a crash, or an unavailable helper can leave
 analysis incomplete. OPA still evaluates any command facts the original
 analyzer established, and eligible requests continue through normal review.
