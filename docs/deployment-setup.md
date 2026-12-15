@@ -1136,6 +1136,29 @@ Those placeholders are resolved by `CouncilSettings` and `RedisConfig` inside
 the container. In Sentinel mode, validation requires both a master name and
 sentinel nodes.
 
+### Validate Council YAML before upgrading
+
+Nomos rejects duplicate keys within the same YAML mapping in the Council
+configuration, including the multi-Council index and its referenced profiles.
+This applies even when screening is disabled. A duplicate in one profile can
+prevent the entire catalog from loading.
+
+Before upgrading, run the validator from the target release against the index
+and profile files the deployment will use. Keep their relative paths and
+validate with the deployment's configuration environment.
+
+```bash
+uv run scripts/councils.py --catalog /path/to/local_council_catalog.yaml validate
+```
+
+If validation reports a duplicate key, use the reported file and line to find
+it. Confirm the intended value and write the key once. Older releases kept
+the last value when the same key appeared twice. For example, if a profile
+contains `enabled: false` and then `enabled: true` in the same mapping, keep
+only `enabled: true` if you intend to preserve the previous behavior. Run
+validation again after correcting the files. Settings inherited or overridden
+through the catalog still follow the usual precedence.
+
 ### Changing the Council Model Configuration
 
 For a step-by-step self-hosted endpoint setup, see

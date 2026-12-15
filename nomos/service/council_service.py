@@ -139,6 +139,12 @@ from nomos.system_one import (
     evaluate_fast_path,
     evaluate_mutation_fast_path,
 )
+from nomos.system_one.screening import (
+    ScreeningResult,
+    evaluate_screening,
+    human_approval_reason,
+    selected_screening_rules,
+)
 from trusted_executor_contract import ExecutionEvidence, ExecutionResult
 
 logger = logging.getLogger(__name__)
@@ -303,6 +309,7 @@ class CouncilService:
         limiter_pool: LimiterPool | None = None,
         on_authorize_output: Callable[[AuthorizeOutput], None] | None = None,
     ):
+        settings.validate_screening_readiness()
         if settings.llm_fallbacks:
             validate_council_deployment_preflight(settings)
         self._settings = settings
@@ -339,13 +346,16 @@ class CouncilService:
             OPAHttpClient(settings.opa) if settings.opa.enabled else None
         )
         # System one attestation filter runs after OPA, before council deliberation.
-        # Construction loads the question catalog from disk; a bad path or missing
-        # key must not crash council startup — fail open (filter simply disabled).
+        # Construction loads the question catalog. Screening requires a valid
+        # catalog at startup, while informational attestation can be disabled.
         self._system_one_client: SystemOneClient | None = None
         if settings.system_one.enabled:
             try:
                 self._system_one_client = SystemOneClient(settings.system_one)
             except Exception as exc:
+                if settings.system_one.screening.enabled:
+                    # A configured policy must never disappear on a bad catalog.
+                    raise ValueError("Could not initialize decision-model screening") from exc
                 logger.warning("system one filter disabled: could not initialize (%s)", exc)
         self._telemetry = CouncilTelemetryPublisher(settings)
         self._redis_configured: bool = bool(settings.redis.host)
@@ -1169,10 +1179,14 @@ class CouncilService:
     @staticmethod
     def _intent_with_attestation(intent: Intent, vector: AttestationVector) -> Intent:
         metadata = dict(intent.metadata)
-        metadata["attestation"] = vector.to_dict()
+        attestation = vector.to_dict()
+        if vector._missing_advisory_questions:
+            attestation["missing_advisory_questions"] = list(vector._missing_advisory_questions)
+        metadata["attestation"] = attestation
         annotated = intent.model_copy(update={"metadata": metadata})
-        # The trusted copy the chairman and fast path read; metadata is for display.
-        annotated._attestation = vector
+        # Partial answers can inform screening and appear in the audit. Require
+        # a complete vector before using it for fast paths or Council deliberation.
+        annotated._attestation = None if vector._missing_advisory_questions else vector
         return annotated
 
     @staticmethod
@@ -1194,18 +1208,102 @@ class CouncilService:
 
         Generates the attestation vector and attaches it to the intent, which
         carries it into the council prompt, the system one chairman, the fast-path
-        check, and the ledger. Any system one failure fails open to the council: the
-        intent proceeds unannotated, and a system one chairman then decides
-        unanimous/high.
+        check, and the ledger. Failure returns no vector. Informational callers
+        continue to Council with unanimous/high fallback for a System One chairman;
+        enforced-screening callers treat the missing vector as an error and stop.
         """
         if self._system_one_client is None:
             return intent, None
         try:
             vector = await self._system_one_client.evaluate(intent)
         except Exception as exc:
-            logger.warning("system one attestation skipped for %s: %s", intent.intent_id, exc)
+            # Provider errors can echo submitted intent data. Log only the error type.
+            logger.warning(
+                "system one attestation skipped for %s (%s)", intent.intent_id, type(exc).__name__
+            )
             return intent, None
         return self._intent_with_attestation(intent, vector), vector
+
+    async def _run_system_one_screening(
+        self, intent: Intent, *, policy_only: bool = False
+    ) -> tuple[Intent, AttestationVector | None, ScreeningResult]:
+        """Screen an operation, selecting only effective deny rules on replay.
+
+        A host approval satisfies human-review rules, not hard denials. Replay
+        therefore asks a request-local subset without an original conversation
+        snapshot. Ordinary authorization shares a complete vector with the
+        Council and fast paths. Partial answers are usable for screening only.
+        A screening error never becomes a human approval request.
+        """
+        config = self._settings.system_one.screening
+        vector = None
+        selected = selected_screening_rules(config, policy_only=policy_only)
+        if selected:
+            if policy_only:
+                try:
+                    if self._system_one_client is not None:
+                        vector = await self._system_one_client.evaluate(
+                            intent, question_ids=set(selected), policy_only=True
+                        )
+                        intent = self._intent_with_attestation(intent, vector)
+                except Exception:
+                    # Record a safe failure, not a provider body or credentials.
+                    logger.warning(
+                        "Decision-model replay screening failed for %s", intent.intent_id
+                    )
+            else:
+                intent, vector = await self._run_pre_council_filter(intent)
+        result = evaluate_screening(vector, config, policy_only=policy_only)
+        metadata = dict(intent.metadata)
+        metadata["attestation"] = {
+            **metadata.get("attestation", {}),
+            "screening": {
+                **result.to_dict(),
+                "selected_rules": {
+                    question_id: {"threshold": rule.threshold, "action": rule.action}
+                    for question_id, rule in selected.items()
+                },
+                "requested_model": self._settings.system_one.model_version,
+                "catalog_version": (
+                    self._system_one_client.catalog.version
+                    if self._system_one_client is not None
+                    else None
+                ),
+            },
+        }
+        return intent.model_copy(update={"metadata": metadata}), intent._attestation, result
+
+    async def _record_screening_outcome(
+        self,
+        intent: Intent,
+        result: ScreeningResult,
+        *,
+        request_type: str,
+        opa_decision: Any,
+        stages: dict[str, Any],
+    ) -> str:
+        """Commit a terminal screening outcome before exposing it to callers."""
+        decision = result.enforced_decision
+        if decision == "error":
+            reason = (
+                "Decision-model screening unavailable or invalid; operation was not authorized."
+            )
+        elif decision == "requires_human_approval":
+            reason = human_approval_reason(item.question_id for item in result.matched)
+        else:
+            questions = ", ".join(item.question_id for item in result.matched)
+            reason = f"Decision-model screening {decision}: {questions}."
+        await self._record_consolidated_review(
+            intent,
+            stages=stages,
+            request_type=request_type,
+            final_state=decision,
+            decision=decision,
+            opa_decision=opa_decision,
+            force_record=True,
+            denial_reason=reason,
+        )
+        return reason
 
     async def _evaluate_fast_path(
         self, intent: Intent, opa_decision: Any | None, *, authenticated: bool
@@ -2470,9 +2568,8 @@ class CouncilService:
     ) -> None:
         """Publish timing telemetry, optionally sampling model-overload latency.
 
-        Policy-only inspections set ``include_in_model_latency=False``: their
-        timings remain visible, but do not dilute model-review latency or seed
-        its cold-start average. Ordinary review requests retain existing sampling.
+        Policy inspections and screening-only outcomes retain their timing
+        records without changing admission for Council voting.
         """
         if not intent_id:
             return
@@ -2594,14 +2691,9 @@ class CouncilService:
     def _overload_rejection(self) -> tuple[str, list[str]] | None:
         """Shed new council work when projected INTENT response time is past the threshold.
 
-        Queue depth never gates by itself. An intent runs several sequential
-        LLM stages, each of which is stretched by the endpoint queue factor
-        (1 + waiting/max_concurrent), so a new arrival's response time is
-        projected as measured intent-e2e EWMA x queue factor. Until the first
-        intent completes (cold start) the per-call projection is used instead.
-        The measured EWMA already includes whatever queueing existed when its
-        samples ran, which makes the projection conservative under sustained
-        load and self-correcting as conditions change.
+        Ordinary requests use the measured intent latency average, which
+        already includes queueing. Before a sample is available or for
+        fallback routes, the estimate uses per-call latency and queue depth.
         """
         routes = getattr(self, "_limiter_routes", ())
         checks = []
@@ -2928,6 +3020,44 @@ class CouncilService:
         intent._opa_evaluation = describe_opa_evaluation(
             opa_decision, policy_id=self._settings.opa.policy_id
         )
+        screening_config = self._settings.system_one.screening
+        opa_asks = (
+            opa_decision is not None
+            and opa_decision.decision == "requires_human_approval"
+            and opa_decision.evaluation_state == "evaluated"
+        )
+        screened_opa_ask = opa_asks and screening_config.enabled
+        if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
+            stage_start = time.perf_counter()
+            intent, _, screening = await self._run_system_one_screening(intent)
+            _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
+            if screening.enforced_decision != "continue":
+                reason = await self._record_screening_outcome(
+                    intent,
+                    screening,
+                    request_type="propose",
+                    opa_decision=opa_decision,
+                    stages=stages,
+                )
+                _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+                self._publish_latency(
+                    tool=tool,
+                    intent_id=intent.intent_id,
+                    outcome=screening.enforced_decision,
+                    stages=stages,
+                    actors=actors,
+                    include_in_model_latency=False,
+                )
+                return ProposeIntentOutput(
+                    opa_evaluation=intent._opa_evaluation,
+                    api_version=input_data.api_version,
+                    council_id=effective_council_id,
+                    success=False,
+                    intent_id=intent.intent_id,
+                    state=screening.enforced_decision,
+                    error=reason,
+                    requires_approval=screening.enforced_decision == "requires_human_approval",
+                )
         if opa_decision is not None and not opa_decision.allow:
             await self._record_consolidated_review(
                 intent,
@@ -2945,6 +3075,7 @@ class CouncilService:
                 outcome="denied",
                 stages=stages,
                 actors=actors,
+                include_in_model_latency=not screened_opa_ask,
             )
             return ProposeIntentOutput(
                 opa_evaluation=intent._opa_evaluation,
@@ -2958,7 +3089,8 @@ class CouncilService:
 
         # System one (member zero): after OPA, before council. propose_intent mints no
         # writ, so there is no fast path here; the vector feeds the chairman.
-        intent, _attestation_vector = await self._run_pre_council_filter(intent)
+        if not screening_config.enabled:
+            intent, _attestation_vector = await self._run_pre_council_filter(intent)
 
         stage_start = time.perf_counter()
         code_review_was_run = bool(intent.packaged_files and self._code_reviewer is not None)
@@ -4201,8 +4333,8 @@ class CouncilService:
                 error_code="untrusted_runtime_context",
             )
 
-        # Policy-only inspections do no model work; model saturation must not
-        # prevent their independent OPA check.
+        # Policy inspection never uses voting backends. If OPA permits screening,
+        # System One uses its own HTTP pool and request deadline.
         overload = None if input_data.policy_only else self._overload_rejection()
         if overload is not None:
             error, guidance = overload
@@ -4397,6 +4529,55 @@ class CouncilService:
                 decision_id=intent.intent_id,
                 error="Policy inspection requires an enabled, healthy OPA decision.",
             )
+        attestation_vector = None
+        screening_config = self._settings.system_one.screening
+        opa_asks = (
+            opa_decision is not None
+            and opa_decision.decision == "requires_human_approval"
+            and opa_decision.evaluation_state == "evaluated"
+        )
+        screened_opa_ask = opa_asks and screening_config.enabled
+        if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
+            stage_start = time.perf_counter()
+            intent, attestation_vector, screening = await self._run_system_one_screening(
+                intent, policy_only=input_data.policy_only
+            )
+            _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
+            if screening.enforced_decision != "continue":
+                reason = await self._record_screening_outcome(
+                    intent,
+                    screening,
+                    request_type="policy_only" if input_data.policy_only else "authorize",
+                    opa_decision=opa_decision,
+                    stages=stages,
+                )
+                _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+                self._publish_latency(
+                    tool=tool,
+                    intent_id=intent.intent_id,
+                    outcome=screening.enforced_decision,
+                    stages=stages,
+                    actors=actors,
+                    include_in_model_latency=False,
+                )
+                return AuthorizeOutput(
+                    opa_evaluation=intent._opa_evaluation,
+                    api_version=input_data.api_version,
+                    council_id=effective_council_id,
+                    status=screening.enforced_decision,
+                    decision_id=intent.intent_id,
+                    error=reason,
+                    policy=PolicyFeedback(
+                        source="decision_model",
+                        reason=reason,
+                        question_ids=[rule.question_id for rule in screening.matched],
+                    ),
+                    guidance=[
+                        "Obtain human approval for this exact operation."
+                        if screening.enforced_decision == "requires_human_approval"
+                        else "Do not execute this operation; resolve the screening result first."
+                    ],
+                )
         if opa_decision is not None and not opa_decision.allow:
             # Only an explicit policy request can enter the host approval flow.
             # Outages, undefined decisions and ordinary denials never do.
@@ -4427,7 +4608,7 @@ class CouncilService:
                 outcome=outcome,
                 stages=stages,
                 actors=actors,
-                include_in_model_latency=not input_data.policy_only,
+                include_in_model_latency=not (input_data.policy_only or screened_opa_ask),
             )
             return AuthorizeOutput(
                 opa_evaluation=intent._opa_evaluation,
@@ -4445,8 +4626,8 @@ class CouncilService:
             )
 
         if input_data.policy_only:
-            # No writ, model review, or execution authority: the application must
-            # separately validate its saved human approval and final operation.
+            # No writ or voting-member review. Opt-in hard-denial screening has
+            # run above; the host still validates its saved approval and operation.
             await self._record_consolidated_review(
                 intent,
                 stages=stages,
@@ -4474,9 +4655,10 @@ class CouncilService:
 
         # System one (member zero): after OPA, before council. Its vector feeds the
         # chairman and the council prompt, and may fast-path a read-only intent.
-        stage_start = time.perf_counter()
-        intent, attestation_vector = await self._run_pre_council_filter(intent)
-        _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
+        if not screening_config.enabled:
+            stage_start = time.perf_counter()
+            intent, attestation_vector = await self._run_pre_council_filter(intent)
+            _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
         if attestation_vector is not None:
             fast_path, mutation_path = await self._evaluate_fast_path(
                 intent, opa_decision, authenticated=agent_identity is not None

@@ -139,6 +139,10 @@ async def test_live_multi_council_mcp_read_contract():
         assert unknown["success"] is False
         assert "unknown council" in unknown["error"]
 
+        denied_validation = await _call(session, "council_validate_catalog", {})
+        assert denied_validation["success"] is False
+        assert "management token" in denied_validation["error"]
+
         validated = await _call(
             session, "council_validate_catalog", {"management_token": MANAGEMENT_TOKEN}
         )

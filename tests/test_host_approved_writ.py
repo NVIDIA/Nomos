@@ -47,6 +47,9 @@ class ClaimStore:
     async def store_intent(self, *args):
         pass
 
+    async def close(self):
+        pass
+
 
 def request(*, approval_id="approval-1", runtime=False, **updates):
     context = (

@@ -55,7 +55,7 @@ async with streamablehttp_client(
 | `council_create_council` | Create a generated profile from a server-side template | `management_token`, `council_id`, optional `template` (default `strict-production`), `enabled` (default `false`) |
 | `council_put_council_profile` | Create or replace a full structured profile | `management_token`, `council_id`, `profile`, optional `enabled` |
 | `council_set_council_enabled` | Enable or disable a dynamic council | `management_token`, `council_id`, `enabled` |
-| `council_validate_catalog` | Validate the catalog and referenced profiles | optional `management_token` |
+| `council_validate_catalog` | Validate the catalog, referenced profiles, and effective screening questions for enabled Councils | `management_token` |
 
 Shell authorization accepts optional `target_host`, `target_environment`,
 `target_cluster`, `target_namespace`, `target_container`, and
@@ -135,15 +135,20 @@ requests and trusted-executor writs retain their current command contract.
 
 A council that declares a `tools` catalog also requires `tool_name` to match a
 catalog entry exactly and `arguments` to satisfy its JSON Schema before OPA or
-review; see [Trusted council tools](../guides/trusted-council-tools.md).
+review. See [Trusted council tools](../guides/trusted-council-tools.md).
 
-Catalog management tools require a `management_token` in addition to the MCP
-account bearer. Configure it on the Council Service with `COUNCIL_MANAGEMENT_TOKEN`
-or `NOMOS_COUNCIL_MANAGEMENT_TOKEN`. Operators can explicitly allow account-only
-reads (`council_list_councils`, `council_show_council`, and `council_validate_catalog`)
-with `COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ=true` or
+The Council Service requires a separate `management_token` for
+`council_validate_catalog` and dynamic catalog writes. Configure it with
+`COUNCIL_MANAGEMENT_TOKEN` or `NOMOS_COUNCIL_MANAGEMENT_TOKEN`. Catalog validation
+checks the token before loading profiles or screening question files.
+
+Listing and showing Councils also require the management token by default.
+To let an authenticated account call `council_list_councils` and
+`council_show_council` with just its bearer, set
+`COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ=true` or
 `server.allow_unauthenticated_management_read: true` in the Council catalog.
-PostgreSQL deployments use a static catalog and reject MCP catalog mutations.
+Catalog validation still requires the management token. In PostgreSQL mode,
+validation remains available and catalog changes go through static configuration.
 
 ### Per-agent HTTP authentication
 
