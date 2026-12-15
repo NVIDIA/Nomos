@@ -812,6 +812,13 @@ class SecurityCouncil:
                 error=f"Intent is not awaiting approval (state: {workflow.state.value})",
             )
 
+        if vote_type == VoteType.REQUIRES_HUMAN_APPROVAL and workflow.intent.operation is None:
+            return SubmitResult(
+                success=False,
+                workflow=workflow,
+                error="Human-approval votes require a structured tool call",
+            )
+
         result = self._quorum_manager.cast_vote(
             intent_id=intent_id,
             voter_id=voter_id,
@@ -859,6 +866,13 @@ class SecurityCouncil:
             vote_type = VoteType(vote_type_str)
         except ValueError:
             return SubmitResult(success=False, workflow=workflow, error="Invalid vote type")
+        if vote_type == VoteType.REQUIRES_HUMAN_APPROVAL and workflow.intent.operation is None:
+            return SubmitResult(
+                success=False,
+                workflow=workflow,
+                error="Human-approval votes require a structured tool call",
+            )
+
         result = self._quorum_manager.revise_vote(
             intent_id=intent_id,
             voter_id=voter_id,

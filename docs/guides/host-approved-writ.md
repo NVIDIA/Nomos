@@ -136,6 +136,8 @@ in this guide. Signed replay also requires an evaluated OPA result, a worker
 account with `host_approval:attest`, and PostgreSQL approval claims. Upgrade
 Council replicas that share workflow storage together before serving reviews
 that can produce the new `requires_human_approval` workflow state.
+For an older-image rollback with shared PostgreSQL workflow storage, follow the
+[rollback steps for retained status](../workflow-state-retention.md#roll-back-after-council-human-approval-votes).
 
 ## Request: assert approval for the exact structured operation
 
