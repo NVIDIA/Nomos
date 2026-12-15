@@ -29,14 +29,18 @@ class _ReviewRecordedDifferentlyError(LedgerAppendError):
 
 def _is_duplicate_review_violation(exc: BaseException) -> bool:
     """Recognize only the review idempotency constraint, including wrapped errors."""
+    return _is_unique_constraint_violation(exc, "ledger_entries_review_idem_idx")
+
+
+def _is_unique_constraint_violation(exc: BaseException, constraint: str) -> bool:
+    """Match the named PostgreSQL uniqueness violation through exception wrappers."""
     seen: set[int] = set()
     cur: BaseException | None = exc
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
         if (
             getattr(cur, "sqlstate", None) == "23505"
-            and getattr(getattr(cur, "diag", None), "constraint_name", None)
-            == "ledger_entries_review_idem_idx"
+            and getattr(getattr(cur, "diag", None), "constraint_name", None) == constraint
         ):
             return True
         cur = cur.__cause__ or cur.__context__
