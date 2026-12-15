@@ -17,16 +17,20 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import yaml  # type: ignore[import-untyped]
 
 from nomos.config.settings import (
     CouncilCatalogSettings,
     CouncilSettings,
+    ScreeningConfigurationError,
     load_council_catalog,
+    load_council_yaml_mapping,
     resolve_catalog_council_settings,
     validate_council_deployment_preflight,
 )
+from nomos.system_one.client import SystemOneEvaluationError, load_effective_catalog
 from nomos_runtime import DeploymentPreflightError
 
 COUNCIL_ID_RE = re.compile(r"^[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.(?=[A-Za-z0-9_-]))*$")
@@ -56,6 +60,44 @@ TEMPLATE_CONFIGS: dict[str, str] = {
 
 class CouncilCatalogStoreError(Exception):
     """Expected operator-facing catalog management failure."""
+
+
+def _read_council_mapping(path: Path) -> dict[str, Any]:
+    try:
+        return load_council_yaml_mapping(path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise CouncilCatalogStoreError(str(exc)) from exc
+
+
+def _validate_screening_profile(settings: CouncilSettings) -> None:
+    """Check screening readiness without initializing a model client."""
+    if not settings.system_one.screening.enabled:
+        return
+    try:
+        load_effective_catalog(settings.system_one)
+        settings.validate_screening_readiness()
+    except ScreeningConfigurationError as exc:
+        raise CouncilCatalogStoreError(str(exc)) from exc
+    except (OSError, SystemOneEvaluationError, yaml.YAMLError) as exc:
+        raise CouncilCatalogStoreError(
+            f"Council {settings.council_id!r}: "
+            "Could not load the decision-model screening question catalog"
+        ) from exc
+    except ValueError as exc:
+        raise CouncilCatalogStoreError(f"Council {settings.council_id!r}: {exc}") from exc
+
+
+def _profile_ref_uses_entry(ref: Path, entry: Path) -> bool:
+    """Check whether reading a profile uses the directory entry replaced by a write."""
+    visited: set[Path] = set()
+    while True:
+        ref = ref.parent.resolve() / ref.name
+        if ref == entry:
+            return True
+        if ref in visited or not ref.is_symlink():
+            return False
+        visited.add(ref)
+        ref = ref.parent / ref.readlink()
 
 
 @dataclass(frozen=True)
@@ -132,9 +174,7 @@ class CouncilCatalogStore:
     def load_raw_catalog(self) -> dict[str, Any]:
         if not self.catalog_path.exists():
             raise CouncilCatalogStoreError(f"catalog file not found: {self.catalog_path}")
-        raw = yaml.safe_load(self.catalog_path.read_text())
-        if not isinstance(raw, dict):
-            raise CouncilCatalogStoreError("catalog file must contain a YAML mapping")
+        raw = _read_council_mapping(self.catalog_path)
         if "councils" not in raw or not isinstance(raw["councils"], dict):
             raise CouncilCatalogStoreError("catalog file must contain a councils mapping")
         return raw
@@ -154,11 +194,7 @@ class CouncilCatalogStore:
             path = candidate if candidate.exists() else Path.cwd() / path
         if not path.exists():
             raise CouncilCatalogStoreError(f"template config not found: {template_path}")
-
-        raw = yaml.safe_load(path.read_text())
-        if not isinstance(raw, dict):
-            raise CouncilCatalogStoreError(f"template config {path} must contain a mapping")
-        return raw
+        return _read_council_mapping(path)
 
     def _relative_profile_ref(self, path: Path) -> str:
         try:
@@ -179,6 +215,40 @@ class CouncilCatalogStore:
             tmp_path = Path(tmp.name)
         tmp_path.replace(path)
 
+    def _publish_profile(
+        self, council_id: str, profile: dict[str, Any], raw_catalog: dict[str, Any]
+    ) -> None:
+        """Write the candidate first and make it live by replacing the index."""
+        profile_path = self.profile_path(council_id)
+        councils = raw_catalog["councils"]
+        # A catalog entry may refer to a file that is currently missing.
+        # Keep the old index's view intact even in that case.
+        if profile_path.exists() or any(
+            isinstance(entry, dict)
+            and isinstance(ref := entry.get("config_file"), str)
+            and ref
+            and (self.catalog_dir / ref).resolve() == profile_path
+            for entry in councils.values()
+        ):
+            profile_path = profile_path.with_name(f"profile-{uuid4().hex}.yaml")
+
+        try:
+            self._atomic_write_yaml(profile_path, profile)
+        except OSError as exc:
+            raise CouncilCatalogStoreError(
+                f"Could not write the profile for {council_id!r}"
+            ) from exc
+
+        entry = {"config_file": self._relative_profile_ref(profile_path)}
+        try:
+            self._atomic_write_yaml(
+                self.catalog_path, {**raw_catalog, "councils": {**councils, council_id: entry}}
+            )
+        except OSError as exc:
+            raise CouncilCatalogStoreError(
+                f"Could not publish the profile for {council_id!r} in the Council index"
+            ) from exc
+
     def _dynamic_ledger_path(self, council_id: str) -> str:
         ledger_dir = os.environ.get("COUNCIL_DYNAMIC_LEDGER_DIR", DEFAULT_DYNAMIC_LEDGER_DIR)
         if not ledger_dir:
@@ -197,19 +267,22 @@ class CouncilCatalogStore:
         try:
             if raw_catalog is not None:
                 effective_id = council_id or str(profile.get("council_id") or "")
-                return resolve_catalog_council_settings(
+                settings = resolve_catalog_council_settings(
                     raw_catalog,
                     effective_id,
                     profile,
                     entry_overrides=entry_overrides,
                     run_preflight=run_preflight,
                 )
-            settings = CouncilSettings.model_validate(profile)
-            if run_preflight:
-                validate_council_deployment_preflight(settings)
-            return settings
+            else:
+                settings = CouncilSettings.model_validate(profile)
+                if run_preflight:
+                    validate_council_deployment_preflight(settings)
         except DeploymentPreflightError as exc:
             raise CouncilCatalogStoreError(str(exc)) from exc
+        if run_preflight:
+            _validate_screening_profile(settings)
+        return settings
 
     def create_council(
         self,
@@ -251,13 +324,7 @@ class CouncilCatalogStore:
                 raw_catalog=raw_catalog,
                 council_id=council_id,
             )
-            profile_path = self.profile_path(council_id)
-            self._atomic_write_yaml(profile_path, profile)
-
-            raw_catalog["councils"][council_id] = {
-                "config_file": self._relative_profile_ref(profile_path)
-            }
-            self._atomic_write_yaml(self.catalog_path, raw_catalog)
+            self._publish_profile(council_id, profile, raw_catalog)
             return settings
 
     def update_council_from_file(
@@ -273,10 +340,7 @@ class CouncilCatalogStore:
             raw_catalog = self.load_raw_catalog()
             if not source_path.exists():
                 raise CouncilCatalogStoreError(f"profile file not found: {source_path}")
-
-            profile = yaml.safe_load(source_path.read_text())
-            if not isinstance(profile, dict):
-                raise CouncilCatalogStoreError(f"profile {source_path} must contain a mapping")
+            profile = _read_council_mapping(source_path)
             return self._update_council_profile_locked(
                 council_id,
                 profile,
@@ -312,12 +376,7 @@ class CouncilCatalogStore:
             raw_catalog=raw_catalog,
             council_id=council_id,
         )
-        profile_path = self.profile_path(council_id)
-        self._atomic_write_yaml(profile_path, profile)
-        raw_catalog["councils"][council_id] = {
-            "config_file": self._relative_profile_ref(profile_path)
-        }
-        self._atomic_write_yaml(self.catalog_path, raw_catalog)
+        self._publish_profile(council_id, profile, raw_catalog)
         return settings
 
     def update_council_profile(
@@ -356,9 +415,10 @@ class CouncilCatalogStore:
             profile_ref = Path(str(entry["config_file"]))
             if not profile_ref.is_absolute():
                 profile_ref = self.catalog_dir / profile_ref
-            profile = yaml.safe_load(profile_ref.read_text())
-            if not isinstance(profile, dict):
-                raise CouncilCatalogStoreError(f"profile {profile_ref} must contain a mapping")
+            # Atomic replacement follows directory symlinks and replaces the
+            # final entry itself, including a symlink at that position.
+            profile_entry = profile_ref.parent.resolve() / profile_ref.name
+            profile = _read_council_mapping(profile_entry)
             profile["enabled"] = enabled
             entry_overrides = {k: v for k, v in entry.items() if k != "config_file"}
             settings = self._validate_profile_before_write(
@@ -374,12 +434,33 @@ class CouncilCatalogStore:
                     f"catalog entry in {self.catalog_path} overrides enabled={settings.enabled!r}; "
                     "update the catalog entry directly"
                 )
-            self._atomic_write_yaml(profile_ref, profile)
+            if enabled:
+                # A shared profile's flag also enables entries that inherit it.
+                # Check those entries with their own overrides before publication.
+                for other_id, other in raw_catalog["councils"].items():
+                    if other_id == council_id or not isinstance(other, dict) or "enabled" in other:
+                        continue
+                    other_ref = other.get("config_file")
+                    if not isinstance(other_ref, str) or not other_ref:
+                        continue
+                    if not _profile_ref_uses_entry(self.catalog_dir / other_ref, profile_entry):
+                        continue
+                    self._validate_profile_before_write(
+                        profile,
+                        raw_catalog=raw_catalog,
+                        council_id=other_id,
+                        entry_overrides={k: v for k, v in other.items() if k != "config_file"},
+                    )
+            self._atomic_write_yaml(profile_entry, profile)
             return settings
 
     def validate(self) -> CouncilCatalogSettings:
-        """Validate the catalog and all referenced council profiles."""
-        return self.load_catalog()
+        """Check profiles and screening readiness for enabled Councils."""
+        catalog = self.load_catalog()
+        for settings in catalog.councils.values():
+            if settings.enabled:
+                _validate_screening_profile(settings)
+        return catalog
 
     def list_councils(
         self, *, catalog: CouncilCatalogSettings | None = None
@@ -408,6 +489,11 @@ class CouncilCatalogStore:
         except KeyError as exc:
             raise CouncilCatalogStoreError(f"unknown council {council_id!r}") from exc
         return {
+            **(
+                {"tools": [tool.to_public_dict() for tool in settings.tools]}
+                if settings.tools is not None
+                else {}
+            ),
             "council_id": council_id,
             "default": council_id == loaded.default_council_id,
             "enabled": settings.enabled,

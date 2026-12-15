@@ -11,7 +11,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    SecretStr,
     SerializerFunctionWrapHandler,
     field_validator,
     model_serializer,
@@ -19,6 +18,7 @@ from pydantic import (
 )
 
 from nomos.level_0.types import ToolCallRequest
+from nomos.level_0.types.host_approval import HostApprovalAttestation
 from nomos.level_0.types.intent import (
     INTENT_BLAST_RADIUS_MAX_LENGTH,
     INTENT_CONTEXT_MAX_LENGTH,
@@ -202,7 +202,6 @@ class IntentStatusInput(BaseModel):
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council that owns the intent")
     intent_id: str = Field(..., description="ID of the intent to check")
-    auth_token: SecretStr = Field(default=SecretStr(""), description="Agent authentication token")
 
 
 class IntentStatusOutput(BaseModel):
@@ -230,7 +229,6 @@ class PendingApprovalsInput(BaseModel):
 
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council whose pending queue to inspect")
-    auth_token: SecretStr = Field(default=SecretStr(""), description="Agent authentication token")
 
 
 class LedgerPageInput(BaseModel):
@@ -347,11 +345,16 @@ class AuthorizeInput(DuplicateSafeJsonModel):
             "Council to petition. Optional on v1 compatibility tools; required on v2 tools."
         ),
     )
+    host_approval: HostApprovalAttestation | None = Field(
+        default=None,
+        description="Permission-gated assertion requesting a host-approved execution Writ",
+    )
     policy_only: bool = Field(
         default=False,
         strict=True,
         description=(
-            "Evaluate authenticated policy only, without model review or a writ. "
+            "Inspect authenticated policy without voting-member review or a writ. "
+            "Enabled screening rechecks only hard-denial questions. "
             "A policy_allowed result is not execution authorization."
         ),
     )
@@ -434,6 +437,10 @@ class AuthorizeInput(DuplicateSafeJsonModel):
     @model_validator(mode="after")
     def validate_operation_shape(self) -> AuthorizeInput:
         """Require exactly one of the shell and structured operation shapes."""
+        if self.host_approval is not None and (self.policy_only or self.tool_call is None):
+            raise ValueError(
+                "host approval requires a structured authorization, not policy inspection"
+            )
         if self.tool_call is None:
             if not self.command or not self.working_directory:
                 raise ValueError("shell authorization requires command and working_directory")
@@ -467,15 +474,16 @@ _DENIAL_RETRY_GUIDANCE = (
 
 
 class PolicyFeedback(BaseModel):
-    """Service-owned OPA attribution, never execution authority.
+    """Service-owned explanation for a policy outcome, never execution authority.
 
-    The configured policy identifier and reason let clients explain the outcome
-    without guessing its source from prose.
+    OPA names its configured policy; decision-model screening names the matched
+    questions. Consumers must not infer either source by parsing reason text.
     """
 
-    source: Literal["opa"]
+    source: Literal["opa", "decision_model"]
     reason: str
     policy_id: str | None = None
+    question_ids: list[str] = Field(default_factory=list)
 
 
 class AuthorizeOutput(_LoadSheddingOutput):
@@ -620,7 +628,7 @@ class CouncilCatalogValidateInput(BaseModel):
     """Input for validating the dynamic council catalog."""
 
     management_token: str = Field(
-        default="", description="Optional management token for deployments that require read auth"
+        default="", description="Management token required to validate the Council catalog"
     )
 
 

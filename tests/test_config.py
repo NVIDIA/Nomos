@@ -13,6 +13,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from nomos.config.council_catalog_store import CouncilCatalogStore, CouncilCatalogStoreError
 from nomos.config.settings import (
     ChairmanConfig,
     CouncilMemberConfig,
@@ -21,7 +22,9 @@ from nomos.config.settings import (
     LLMProvider,
     OPAConfig,
     RedisConfig,
+    ScreeningConfigurationError,
     StorageConfig,
+    SystemOneConfig,
     load_config,
     load_council_catalog,
 )
@@ -454,6 +457,90 @@ class TestRedisConfig:
 
 class TestLoadConfig:
     """Tests for YAML config loading."""
+
+    @pytest.mark.parametrize("load_path", ["standalone", "referenced", "managed"])
+    def test_duplicate_screening_rules_rejected_before_overlay(self, tmp_path, load_path):
+        profile = tmp_path / "council.yaml"
+        profile.write_text(
+            "system_one:\n"
+            "  enabled: true\n"
+            "  screening:\n"
+            "    enabled: true\n"
+            "    rules: {disclosure: {threshold: 0.9}}\n"
+            "    rules: {installation: {threshold: 0.8}}\n"
+        )
+        catalog = tmp_path / "catalog.yaml"
+        catalog.write_text("councils: {example: {config_file: council.yaml}}\n")
+        duplicate_error = r"council\.yaml: duplicate YAML mapping key at line 6, column 5"
+        if load_path == "managed":
+            store = CouncilCatalogStore(catalog, tmp_path / "profiles")
+            with pytest.raises(CouncilCatalogStoreError, match=duplicate_error):
+                store.update_council_from_file("example", profile)
+        else:
+            with pytest.raises(ValueError, match=duplicate_error):
+                load_council_catalog(str(catalog if load_path == "referenced" else profile))
+
+    def test_council_yaml_keeps_explicit_overrides_of_merged_values(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+        monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+        settings_file = tmp_path / "council.yaml"
+        settings_file.write_text(
+            "defaults: &defaults {package_installation: {threshold: 0.7}}\n"
+            "system_one:\n"
+            "  enabled: true\n"
+            "  screening:\n"
+            "    enabled: true\n"
+            "    rules:\n"
+            "      <<: *defaults\n"
+            "      package_installation: {threshold: 0.9}\n"
+        )
+        settings = load_config(str(settings_file))
+        assert settings.system_one.screening.rules["package_installation"].threshold == 0.9
+
+    @pytest.mark.parametrize("mode", ["shadow", "enforce"])
+    def test_screening_rejects_plaintext_in_development(self, monkeypatch, mode):
+        monkeypatch.delenv("NOMOS_DEPLOY_PROFILE", raising=False)
+        with pytest.raises(ValidationError, match="must use https:// when screening is enabled"):
+            SystemOneConfig(
+                enabled=True,
+                base_url="http://provider.example",
+                screening={"enabled": True, "mode": mode, "rules": {"q": {"threshold": 0.8}}},
+            )
+
+    @pytest.mark.parametrize(
+        ("enabled", "mode", "opa_enabled", "default_action", "action", "expect_error"),
+        [
+            (True, "enforce", False, "deny", "requires_human_approval", True),
+            (True, "enforce", False, "requires_human_approval", None, True),
+            (True, "enforce", False, "requires_human_approval", "deny", False),
+            (True, "enforce", False, "deny", None, False),
+            (True, "enforce", True, "deny", "requires_human_approval", False),
+            (True, "shadow", False, "deny", "requires_human_approval", False),
+            (False, "enforce", False, "deny", "requires_human_approval", False),
+        ],
+    )
+    def test_enforced_human_approval_screening_requires_opa(
+        self, enabled, mode, opa_enabled, default_action, action, expect_error
+    ):
+        config = {
+            "opa": {"enabled": opa_enabled},
+            "system_one": {
+                "enabled": True,
+                "api_key": "fixture-model-key",  # pragma: allowlist secret
+                "screening": {
+                    "enabled": enabled,
+                    "mode": mode,
+                    "default_action": default_action,
+                    "rules": {"package_installation": {"threshold": 0.8, "action": action}},
+                },
+            },
+        }
+        settings = CouncilSettings.model_validate(config)
+        if expect_error:
+            with pytest.raises(ScreeningConfigurationError, match=r"opa\.enabled must be true"):
+                settings.validate_screening_readiness()
+        else:
+            settings.validate_screening_readiness()
 
     def test_load_valid_yaml(self):
         config_data = {

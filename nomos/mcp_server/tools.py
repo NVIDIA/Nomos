@@ -170,7 +170,7 @@ async def _handle_pending_approvals(
             council_id=input_data.council_id,
             error=str(exc),
         ).model_dump_json()
-    result = await service.read_pending_approvals(input_data)
+    result = await service.read_pending_approvals()
     return result.model_dump_json()
 
 
@@ -354,7 +354,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="council_validate_catalog",
-        description="Validate the dynamic council catalog and referenced profiles.",
+        description="Validate the Council catalog and profiles. Requires a management token.",
         input_model=CouncilCatalogValidateInput,
         handler=_make_management_handler("validate_catalog"),
         uses_runtime=False,

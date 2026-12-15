@@ -19,7 +19,7 @@ from nomos.config.settings import CouncilSettings, OPAConfig, load_council_catal
 from nomos.level_0.types import Intent
 from nomos.level_4.council.workflow import IntentWorkflow, WorkflowState
 from nomos.mcp_server import tools as mcp_tools
-from nomos.service.council_service import CouncilService
+from nomos.service.council_service import CouncilService, request_agent_token
 from nomos.service.registry import CouncilRegistry
 from tests.test_council_registry import _write_catalog
 
@@ -59,7 +59,14 @@ async def registered_reads(tmp_path, monkeypatch):
     server = Server("council-read-test")
     mcp_tools.register_server_handlers(server, config_file=catalog_path)
 
-    async def call(name: str, arguments: dict[str, Any]) -> str:
+    async def call(name: str, arguments: dict[str, Any], *, bearer: str = "") -> str:
+        binding = request_agent_token.set(bearer)
+        try:
+            return await dispatch(name, arguments)
+        finally:
+            request_agent_token.reset(binding)
+
+    async def dispatch(name: str, arguments: dict[str, Any]) -> str:
         handler = server.request_handlers[types.CallToolRequest]
         response = await handler(
             types.CallToolRequest(
@@ -105,10 +112,11 @@ async def test_registered_scoped_reads_require_authentication_and_membership(
     else:
         tool = "council_pending_approvals"
         request_fields = {}
-    if token is not None:
-        request_fields["auth_token"] = token
+    request_fields["auth_token"] = AGENT_TOKEN  # Body credentials cannot grant access.
 
-    result = json.loads(await call(tool, {"council_id": COUNCIL_ID, **request_fields}))
+    result = json.loads(
+        await call(tool, {"council_id": COUNCIL_ID, **request_fields}, bearer=token or "")
+    )
 
     assert result["error"], f"{operation} accepted credential {token!r}"
     if operation == "status":
@@ -132,10 +140,11 @@ async def test_registered_status_uses_authenticated_owner_and_hides_foreign_exis
                 "council_check_status",
                 {
                     "council_id": COUNCIL_ID,
-                    "auth_token": AGENT_TOKEN,
+                    "auth_token": OUTSIDER_TOKEN,
                     "agent_id": OTHER_OWNER,
                     "intent_id": intent_id,
                 },
+                bearer=AGENT_TOKEN,
             )
         )
 
@@ -156,12 +165,12 @@ async def test_petition_only_owner_can_poll_existing_intent_after_enrollment(reg
     service.council._workflows[intent.intent_id] = intent
     owner, error = await service._resolve_request_agent(OTHER_OWNER, OUTSIDER_TOKEN)
     assert owner is not None and error is None
-    query = {"council_id": COUNCIL_ID, "intent_id": intent.intent_id, "auth_token": OUTSIDER_TOKEN}
+    query = {"council_id": COUNCIL_ID, "intent_id": intent.intent_id}
 
-    before = json.loads(await call("council_check_status", query))
+    before = json.loads(await call("council_check_status", query, bearer=OUTSIDER_TOKEN))
     assert not before["found"] and before["error"]
     owner.councils.add(COUNCIL_ID)
-    after = json.loads(await call("council_check_status", query))
+    after = json.loads(await call("council_check_status", query, bearer=OUTSIDER_TOKEN))
     assert after["found"] and after["intent_id"] == intent.intent_id
 
 
@@ -196,10 +205,12 @@ async def test_registered_pending_filters_durable_before_limit_and_scopes_local_
     service._workflow_runtime.read = read
     response = await call(
         "council_pending_approvals",
-        {"council_id": COUNCIL_ID, "auth_token": AGENT_TOKEN, "agent_id": OTHER_OWNER},
+        {"council_id": COUNCIL_ID, "auth_token": OUTSIDER_TOKEN, "agent_id": OTHER_OWNER},
+        bearer=AGENT_TOKEN,
     )
 
     assert json.loads(response)["count"] == 2, response
+    assert json.loads(response)["has_more"] is False
     assert remote_owned.intent_id in response
     assert local_owned.intent_id in response
     assert all(row.intent_id not in response for row in [*foreign_rows, local_foreign])

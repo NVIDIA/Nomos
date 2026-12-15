@@ -36,6 +36,10 @@ logger = logging.getLogger(__name__)
 REPLAY_TTL_SECONDS = 1.0
 
 
+class RedisStatsUnavailableError(RuntimeError):
+    """Monitor could not initialize the Redis reader or read its telemetry stream."""
+
+
 def _entry_ts_seconds(entry_id: str) -> float:
     """Redis stream IDs are '<ms>-<seq>'; return the millisecond part as seconds."""
     try:
@@ -60,7 +64,7 @@ class RedisStatsReader:
         self._window_seconds = window_seconds
         self._history_limit = history_limit
         self._cached: MetricsRegistry | None = None
-        self._cached_at = 0.0
+        self._cached_at: float | None = None
         self._replay_lock = asyncio.Lock()
 
     async def snapshot(self) -> Any:
@@ -71,30 +75,31 @@ class RedisStatsReader:
         """Replay the most-recent stream entries into a fresh registry.
 
         Every dashboard endpoint (metrics, recent requests, CSV export) reads this
-        one registry so they agree with each other. Replays are shared for
-        REPLAY_TTL_SECONDS. Best-effort: on any redis/parse error returns an empty
-        registry rather than raising, so the dashboard degrades to zeros instead
-        of 500-ing.
+        one registry so they agree with each other. Cache both successful reads
+        and connection failures for REPLAY_TTL_SECONDS. A failed read cannot
+        establish that the stream is empty.
         """
         async with self._replay_lock:
-            if self._cached is None or time.monotonic() - self._cached_at >= REPLAY_TTL_SECONDS:
+            if self._cached_at is None or time.monotonic() - self._cached_at >= REPLAY_TTL_SECONDS:
                 self._cached = await self._replay()
                 self._cached_at = time.monotonic()
+            if self._cached is None:
+                raise RedisStatsUnavailableError("Redis telemetry is unavailable")
             return self._cached
 
-    async def _replay(self) -> MetricsRegistry:
+    async def _replay(self) -> MetricsRegistry | None:
+        try:
+            # Newest first, capped at history_limit; "totals" ≈ last N entries.
+            entries = await self._client.xrevrange(self._stream, count=self._history_limit)
+        except Exception as exc:
+            logger.warning("redis stats read failed (%s)", type(exc).__name__)
+            return None
+
         registry = MetricsRegistry(
             window_seconds=self._window_seconds,
             history_limit=self._history_limit,
             stats_source="redis",
         )
-        try:
-            # Newest first, capped at history_limit; "totals" ≈ last N entries.
-            entries = await self._client.xrevrange(self._stream, count=self._history_limit)
-        except Exception as exc:  # degrade, never 500 the dashboard
-            logger.warning("redis stats read failed: %s", exc)
-            return registry
-
         # Replay oldest→newest so history/last-seen ordering matches real time.
         for entry_id, fields in reversed(entries):
             record = _decode_record(fields)

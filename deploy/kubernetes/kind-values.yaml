@@ -10,7 +10,8 @@
 # Build/load local images with deploy/kubernetes/scripts/build-kind-images.sh,
 # then (scripts/deploy_stack.sh does this for you):
 #   helm upgrade --install nomos deploy/kubernetes/nomos \
-#     -n nomos --create-namespace -f deploy/kubernetes/kind-values.yaml
+#     -n nomos --create-namespace -f deploy/kubernetes/kind-values.yaml \
+#     -f /absolute/path/private-deployment-values.yaml
 #
 # Pin all object names to `nomos-*` so the in-cluster service addresses below are
 # stable regardless of the Helm release name.

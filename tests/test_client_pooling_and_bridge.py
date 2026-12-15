@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for MCP client pooling, proxy structuredContent unwrapping, and ledger /mcp bridge."""
+"""Tests for pooled MCP clients and the ledger bridge."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import threading
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -22,9 +23,8 @@ from monitor.server.ledger_api import (
     get_ledger_entry_from_api,
     load_ledger_page_from_api,
 )
-from monitor.server.proxy import _extract_tool_payload_from_json, extract_decision_summary
 from nomos.grpc.mcp_client import MCPResponseError, StreamableHttpMCPClient
-from nomos_runtime import ClientTLSConfig
+from nomos_runtime import ClientTLSConfig, TLSConfigurationError
 
 
 class _LoopbackMCPServer:
@@ -151,180 +151,6 @@ def loopback_mcp(clear_proxies: None):
         yield srv
     finally:
         srv.close()
-
-
-def _mcp_rpc_result(result: dict[str, Any]) -> bytes:
-    return json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode("utf-8")
-
-
-# ── proxy.py structuredContent / payload unwrapping tests ────────────────────
-
-
-def test_proxy_extracts_wrapped_structured_content_json_string():
-    inner = {
-        "status": "approved",
-        "writ": "opaque-writ",
-        "writ_id": "writ-wrapped",
-        "decision_id": "dec-wrapped",
-        "chairman": {"threshold": "quorum", "risk_level": "medium"},
-        "council_members": [
-            {"member_id": "m1", "decision": "approve", "changed_vote": True},
-            {"member_id": "m2", "decision": "deny"},
-        ],
-    }
-    response = _mcp_rpc_result(
-        {
-            "content": [{"type": "text", "text": json.dumps(inner)}],
-            "structuredContent": {"result": json.dumps(inner)},
-            "isError": False,
-        }
-    )
-
-    summary = extract_decision_summary(
-        tool="council_authorize",
-        request_summary=None,
-        response_body=response,
-    )
-    assert summary is not None
-    assert summary.outcome == "approved"
-    assert summary.risk_level == "medium"
-    assert summary.threshold == "quorum"
-    assert summary.approval_votes == 1
-    assert summary.denial_votes == 1
-    assert summary.changed_votes == 1
-    assert summary.writ_issued is True
-    assert summary.writ_id == "writ-wrapped"
-    assert summary.decision_id == "dec-wrapped"
-
-
-def test_proxy_extracts_wrapped_structured_content_dict_and_sse():
-    inner = {"status": "denied", "error": "policy denied", "chairman": {"risk_level": "high"}}
-    rpc_msg = json.dumps(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": {"structuredContent": {"result": inner}, "isError": False},
-        }
-    )
-    sse_payload = f"event: message\ndata: {rpc_msg}\n\n".encode()
-
-    summary = extract_decision_summary(
-        tool="council_authorize",
-        request_summary=None,
-        response_body=sse_payload,
-    )
-    assert summary is not None
-    assert summary.outcome == "denied"
-    assert summary.risk_level == "high"
-    assert summary.error_class == "opa"
-
-
-def test_proxy_extracts_direct_structured_content_dict():
-    response = _mcp_rpc_result(
-        {
-            "structuredContent": {
-                "status": "approved",
-                "council_members": [{"member_id": "m1", "decision": "approve"}],
-            },
-            "isError": False,
-        }
-    )
-
-    summary = extract_decision_summary(
-        tool="council_authorize",
-        request_summary=None,
-        response_body=response,
-    )
-    assert summary is not None
-    assert summary.outcome == "approved"
-    assert summary.approval_votes == 1
-
-
-def test_proxy_falls_back_to_content_text_when_wrapped_result_not_json():
-    response = _mcp_rpc_result(
-        {
-            "structuredContent": {"result": "not-json"},
-            "content": [{"type": "text", "text": json.dumps({"status": "approved"})}],
-            "isError": False,
-        }
-    )
-
-    summary = extract_decision_summary(
-        tool="council_authorize",
-        request_summary=None,
-        response_body=response,
-    )
-    assert summary is not None
-    assert summary.outcome == "approved"
-
-
-def test_proxy_extracts_raw_direct_payload_fallback():
-    response = json.dumps({"state": "accepted", "success": True}).encode("utf-8")
-    summary = extract_decision_summary(
-        tool="council_propose_intent",
-        request_summary=None,
-        response_body=response,
-    )
-    assert summary is not None
-    assert summary.outcome == "accepted"
-
-
-@pytest.mark.parametrize(
-    "response_body",
-    [
-        b"",
-        b"not json",
-        b"[1, 2, 3]",
-        json.dumps(
-            {"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "bad"}}
-        ).encode(),
-        _mcp_rpc_result(
-            {
-                "isError": True,
-                "content": [
-                    {"type": "text", "text": "Error executing tool council_authorize: boom"}
-                ],
-            }
-        ),
-        _mcp_rpc_result(
-            {
-                "isError": True,
-                "structuredContent": {"result": "Error executing tool council_authorize: boom"},
-                "content": [
-                    {"type": "text", "text": "Error executing tool council_authorize: boom"}
-                ],
-            }
-        ),
-        _mcp_rpc_result(
-            {
-                "structuredContent": {"result": '["not", "a", "dict"]'},
-                "content": [{"type": "text", "text": "plain text"}],
-                "isError": False,
-            }
-        ),
-    ],
-)
-def test_proxy_returns_none_for_malformed_and_is_error_strings(response_body: bytes):
-    assert (
-        extract_decision_summary(
-            tool="council_authorize",
-            request_summary=None,
-            response_body=response_body,
-        )
-        is None
-    )
-
-
-def test_extract_tool_payload_from_json_ignores_empty_structured_content():
-    parsed = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "result": {
-            "structuredContent": {},
-            "content": [{"type": "text", "text": '{"status": "approved"}'}],
-        },
-    }
-    assert _extract_tool_payload_from_json(parsed) == {"status": "approved"}
 
 
 # ── ledger_api.py /mcp & fallback bridge tests ───────────────────────────────
@@ -547,7 +373,11 @@ async def test_streamable_http_mcp_client_reuses_single_tcp_connection_over_8_ca
     try:
         results = []
         for i in range(8):
-            results.append(await client.call_tool("council_authorize", {"seq": i}))
+            results.append(
+                await client.call_tool(
+                    "council_authorize", {"seq": i, "auth_token": "fixture-series"}
+                )
+            )
         pooled = client._http_client
         assert pooled is not None
         assert len(created_clients) == 1
@@ -556,8 +386,8 @@ async def test_streamable_http_mcp_client_reuses_single_tcp_connection_over_8_ca
 
         # Concurrent calls also share the same pooled AsyncClient without closing it.
         r_a, r_b = await asyncio.gather(
-            client.call_tool("council_check_status", {"seq": 8}),
-            client.call_tool("council_get_public_key", {"seq": 9}),
+            client.call_tool("council_check_status", {"seq": 8, "auth_token": "fixture-first"}),
+            client.call_tool("council_get_public_key", {"seq": 9, "auth_token": "fixture-second"}),
         )
         assert client._http_client is pooled
         assert len(created_clients) == 1
@@ -574,6 +404,15 @@ async def test_streamable_http_mcp_client_reuses_single_tcp_connection_over_8_ca
     assert len(set(loopback_mcp.client_addresses[:24])) == 1
     assert loopback_mcp.deletes == []
     assert all(req[2].get("x-council-source") == "grpc" for req in loopback_mcp.requests)
+    assert {
+        body["params"]["arguments"]["seq"]: headers.get("authorization")
+        for _, _, headers, body in loopback_mcp.requests
+        if body["method"] == "tools/call"
+    } == {
+        **dict.fromkeys(range(8), "Bearer fixture-series"),
+        8: "Bearer fixture-first",
+        9: "Bearer fixture-second",
+    }
 
 
 @pytest.mark.asyncio
@@ -581,11 +420,13 @@ async def test_demo_council_client_reuses_single_tcp_connection_over_8_calls(
     loopback_mcp, monkeypatch
 ):
     monkeypatch.delenv("NOMOS_DEPLOY_PROFILE", raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
     created_clients: list[httpx.AsyncClient] = []
     real_factory = ClientTLSConfig.mcp_http_client_factory
 
-    def tracked_factory(self: ClientTLSConfig):
-        inner = real_factory(self)
+    def tracked_factory(self: ClientTLSConfig, *, trust_env=True):
+        assert trust_env is False
+        inner = real_factory(self, trust_env=trust_env)
 
         def make(headers=None, timeout=None, auth=None):
             created = inner(headers=headers, timeout=timeout, auth=auth)
@@ -595,10 +436,10 @@ async def test_demo_council_client_reuses_single_tcp_connection_over_8_calls(
         return make
 
     monkeypatch.setattr(ClientTLSConfig, "mcp_http_client_factory", tracked_factory)
-    async with CouncilClient(loopback_mcp.url, proxy_token="demo-secret") as client:
-        for _ in range(8):
-            res = await client.get_public_key()
-            assert res["tool"] == "council_get_public_key"
+    async with CouncilClient(loopback_mcp.url) as client:
+        for seq in range(8):
+            res = await client.authorize("agent-dev", "fixture-series", {"seq": seq})
+            assert res["tool"] == "council_authorize"
         pooled = client._http_client
         assert pooled is not None
         assert len(created_clients) == 1
@@ -606,8 +447,8 @@ async def test_demo_council_client_reuses_single_tcp_connection_over_8_calls(
         assert not pooled.is_closed
 
         auth_res, writ_res = await asyncio.gather(
-            client.authorize("agent-dev", "tok", {"command": "/bin/ls"}),
-            client.check_writ_status("agent-dev", "tok", "writ-1"),
+            client.authorize("agent-dev", "fixture-first", {"seq": 8}),
+            client.check_writ_status("agent-dev", "fixture-second", "writ-1"),
         )
         assert client._http_client is pooled
         assert len(created_clients) == 1
@@ -621,7 +462,23 @@ async def test_demo_council_client_reuses_single_tcp_connection_over_8_calls(
     assert len(set(loopback_mcp.client_addresses[:24])) == 1
     assert loopback_mcp.deletes == []
     assert all(req[2].get("x-council-source") == "demo" for req in loopback_mcp.requests)
-    assert all(req[2].get("authorization") == "Bearer demo-secret" for req in loopback_mcp.requests)
+    tokens = Counter(req[2].get("authorization") for req in loopback_mcp.requests)
+    assert tokens == {
+        "Bearer fixture-series": 24,
+        "Bearer fixture-first": 3,
+        "Bearer fixture-second": 3,
+    }
+    assert {
+        (body["params"]["name"], body["params"]["arguments"].get("seq")): headers.get(
+            "authorization"
+        )
+        for _, _, headers, body in loopback_mcp.requests
+        if body["method"] == "tools/call"
+    } == {
+        **dict.fromkeys((("council_authorize", seq) for seq in range(8)), "Bearer fixture-series"),
+        ("council_authorize", 8): "Bearer fixture-first",
+        ("council_check_writ_status", None): "Bearer fixture-second",
+    }
 
 
 @pytest.mark.asyncio
@@ -629,17 +486,47 @@ async def test_mcp_clients_support_sse_and_stateful_session_delete(clear_proxies
     srv = _LoopbackMCPServer(sse=True, session_id="sess-42")
     try:
         async with StreamableHttpMCPClient(srv.url) as grpc_client:
-            res = await grpc_client.call_tool("council_get_public_key", {"x": 1})
+            res = await grpc_client.call_tool(
+                "council_get_public_key", {"x": 1, "auth_token": "fixture-agent"}
+            )
         async with CouncilClient(srv.url) as demo_client:
-            demo_res = await demo_client.get_public_key()
+            demo_res = await demo_client.check_writ_status("agent", "fixture-agent", "writ-1")
     finally:
         srv.close()
 
     assert res.data["echo"] == {"x": 1}
-    assert demo_res["tool"] == "council_get_public_key"
+    assert demo_res["tool"] == "council_check_writ_status"
     assert len(srv.deletes) == 2
     assert all(headers.get("mcp-session-id") == "sess-42" for _, headers in srv.deletes)
     assert len(set(srv.client_addresses)) == 2  # 1 socket per client instance
+
+
+@pytest.mark.asyncio
+async def test_demo_health_requests_council_connectivity_without_credentials(monkeypatch):
+    monkeypatch.delenv("NOMOS_DEPLOY_PROFILE", raising=False)
+
+    def health_response(request: httpx.Request) -> httpx.Response:
+        assert request.url == httpx.URL("http://council-gateway:8080/health")
+        assert request.method == "GET"
+        assert "authorization" not in request.headers
+        return httpx.Response(204)
+
+    async with CouncilClient("http://council-gateway:8080/mcp") as client:
+        client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(health_response))
+        client._http_client_loop = asyncio.get_running_loop()
+        await client.check_connectivity()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["http://council-gateway:8080/mcp", "http://localhost.invalid/mcp"])
+async def test_demo_refuses_non_loopback_http_before_constructing_a_client(monkeypatch, url):
+    monkeypatch.delenv("NOMOS_DEPLOY_PROFILE", raising=False)
+    async with CouncilClient(url) as client:
+        with pytest.raises(
+            TLSConfigurationError, match="NOMOS_COUNCIL_URL must use verified HTTPS"
+        ):
+            await client.authorize("agent", "fixture-agent", {"command": "echo demo"})
+        assert client._http_client is None
 
 
 @pytest.mark.asyncio
@@ -670,15 +557,15 @@ async def test_mcp_clients_fail_closed_on_jsonrpc_and_http_errors(monkeypatch):
         )
         grpc_client._http_client_loop = asyncio.get_running_loop()
         with pytest.raises(MCPResponseError, match="MCP JSON-RPC error"):
-            await grpc_client.call_tool("council_authorize", {})
+            await grpc_client.call_tool("council_authorize", {"auth_token": "fixture-agent"})
 
-    async with CouncilClient("http://council:9901/mcp") as demo_client:
+    async with CouncilClient("https://council:9901/mcp") as demo_client:
         demo_client._http_client = httpx.AsyncClient(
             transport=httpx.MockTransport(lambda _req: httpx.Response(502))
         )
         demo_client._http_client_loop = asyncio.get_running_loop()
-        with pytest.raises(RuntimeError, match="MCP council_get_public_key failed"):
-            await demo_client.get_public_key()
+        with pytest.raises(RuntimeError, match="MCP council_check_writ_status failed"):
+            await demo_client.check_writ_status("agent", "fixture-agent", "writ-1")
 
 
 @pytest.mark.asyncio

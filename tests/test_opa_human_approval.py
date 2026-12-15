@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from nomos.auth.authenticator import AgentIdentity
 from nomos.auth.permissions import ALL_PERMISSIONS
+from nomos.config import settings
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import ToolCallRequest
 from nomos.level_1.ledger.entry import LedgerEntryType
@@ -24,6 +25,7 @@ from nomos.opa import (
     OPAPolicyDecision,
     parse_opa_decision,
 )
+from nomos.opa.shell_parser import ShellParserResult
 from nomos.service.schemas import AuthorizeInput
 from tests.opa_test_support import RecordingOPAClient, evaluate_shell_policy, make_opa_service
 
@@ -223,6 +225,7 @@ async def test_policy_blocks_before_models_and_never_mints_writ(
         "source": "opa",
         "policy_id": service._settings.opa.policy_id,
         "reason": result.error,
+        "question_ids": [],
     }
     if decision == "requires_human_approval":
         assert result.error.startswith("Human approval required by OPA policy:")
@@ -618,6 +621,79 @@ async def test_policy_only_authorization_receives_workspace_without_minting_a_wr
     assert len(opa.calls) == 1
     assert opa.calls[0]["intent"]["workspace"] == "/projects/demo"
     assert opa.calls[0]["request"]["type"] == "policy_only"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parser_outcome", "decision", "status"),
+    [
+        ("busy", "allow", "error"),
+        ("timeout", "requires_human_approval", "error"),
+        ("unavailable", "allow", "error"),
+        ("error", "allow", "error"),
+        ("timeout", "deny", "denied"),
+        ("limit_exceeded", "allow", "error"),
+        ("limit_exceeded", "requires_human_approval", "error"),
+        ("limit_exceeded", "deny", "denied"),
+        ("parsed", "requires_human_approval", "requires_human_approval"),
+        ("unresolved", "allow", "policy_allowed"),
+    ],
+)
+async def test_policy_inspection_distinguishes_lost_parser_facts_from_opa_verdicts(
+    tmp_path, monkeypatch, parser_outcome, decision, status
+):
+    monkeypatch.setattr(settings, "sys", SimpleNamespace(platform="linux"))
+    service = _authenticated_opa_service(tmp_path, fail_closed=False)
+    service._settings.opa = OPAConfig(
+        url="https://opa.example",
+        policy_id="local-bash",
+        forward_tool_arguments=True,
+        shell_command_arguments={"shell.run": "command"},
+        fail_closed=False,
+    )
+    service._shell_parser = AsyncMock()
+    facts = [{"executable": "printf", "name": "printf", "argv": ["hello"]}]
+    service._shell_parser.analyze.return_value = ShellParserResult(parser_outcome, facts)
+    opa = RecordingOPAClient(OPAPolicyDecision(allow=decision == "allow", decision=decision))
+    service._opa_client = opa
+    result = await service.authorize(
+        AuthorizeInput(
+            agent_id="agent-1",
+            auth_token="test-token",
+            council_id=service.council_id,
+            description="Inspect a command for a local development fixture",
+            justification="Check the policy before continuing",
+            policy_only=True,
+            tool_call=ToolCallRequest(
+                tool_name="shell.run",
+                subject="user-1",
+                arguments={"command": "if true; then printf hello; fi"},
+            ),
+        )
+    )
+
+    service._shell_parser.analyze.assert_awaited_once()
+    assert len(opa.calls) == 1
+    assert facts[0] in opa.calls[0]["intent"]["shell_analysis"]["commands"]
+    assert result.status == status
+    assert result.writ is None
+    assert result.opa_evaluation.decision == decision
+    assert result.retryable is (status == "error" and parser_outcome != "limit_exceeded")
+    if status == "error":
+        expected_code = (
+            "shell_parser_limit_exceeded"
+            if parser_outcome == "limit_exceeded"
+            else "shell_parser_unavailable"
+        )
+        assert result.error_code == expected_code
+        assert "Bash parser fallback" in result.error
+        ledger = service.council.ledger
+        record = next(
+            ledger.get(i).payload
+            for i in range(ledger.length())
+            if ledger.get(i).entry_type == LedgerEntryType.INTENT_REVIEW_RECORDED
+        )
+        assert record["final"]["state"] == "policy_error"
 
 
 @pytest.mark.asyncio

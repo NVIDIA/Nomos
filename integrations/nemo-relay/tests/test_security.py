@@ -76,9 +76,8 @@ def test_f2_diagnostics_never_quote_a_resolved_secret(tmp_path, secret):
 
 def test_f15_settings_repr_holds_no_secret(tmp_path):
     cfg = base_config(signing_key="ab" * 32)
-    cfg["connection"]["proxy_token"] = "proxy-secret"
     text = repr(Settings.from_config(cfg))
-    assert all(s not in text for s in ("test-secret", "proxy-secret", "ab" * 32)), text
+    assert all(s not in text for s in ("test-secret", "ab" * 32)), text
 
 
 def test_f17_inline_secrets_draw_a_warning_not_an_error(tmp_path):
