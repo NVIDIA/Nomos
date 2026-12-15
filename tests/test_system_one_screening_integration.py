@@ -17,7 +17,7 @@ import pytest
 from nomos.auth.authenticator import AgentIdentity
 from nomos.auth.permissions import ALL_PERMISSIONS
 from nomos.config.settings import CouncilSettings, OPAConfig, SystemOneConfig
-from nomos.level_0.types import Attestation, AttestationVector, Intent
+from nomos.level_0.types import Attestation, AttestationVector, Intent, ToolCallRequest
 from nomos.llm.limiter import EndpointLimiter
 from nomos.opa import OPAPolicyDecision
 from nomos.service import council_service
@@ -1239,6 +1239,118 @@ async def test_screening_outcome_keeps_prior_opa_verdict(tmp_path, api, opa_asks
         if api == "authorize":
             assert result.policy.source == "decision_model"
             assert result.writ is None
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "score", "opa_decision", "mode", "expected"),
+    [
+        ("ls *.bak | xargs rm", 0.95, "allow", "enforce", "decision_model"),
+        ("remove=rm; $remove note.txt", 0.95, "allow", "enforce", "decision_model"),
+        ("find . -name '*.bak' -delete", 0.95, "allow", "enforce", "decision_model"),
+        ("printf '%s\\n' 'rm note.txt'", 0.05, "allow", "enforce", "continue"),
+        ("find . -name '*.bak' -print", 0.05, "allow", "enforce", "continue"),
+        ('remove=rm; printf "%s" "$remove"', 0.05, "allow", "enforce", "continue"),
+        ("ls *.bak | xargs rm", 0.95, "allow", "shadow", "continue"),
+        ("rm note.txt", 0.05, "requires_human_approval", "enforce", "opa"),
+        ("rm note.txt", 0.95, "requires_human_approval", "enforce", "decision_model"),
+        ("rm -rf scratch", 0.95, "deny", "enforce", "denied"),
+    ],
+)
+async def test_file_removal_question_uses_structured_command_and_preserves_opa(
+    tmp_path, monkeypatch, command, score, opa_decision, mode, expected
+):
+    question = "file_removal"
+    catalog_path = str(Path(CATALOG).with_name("screening_questions.yaml"))
+    rules = {question: {"threshold": 0.8, "action": "requires_human_approval"}}
+    service, _ = _service(
+        tmp_path,
+        mode=mode,
+        rules=rules,
+        catalog_path=catalog_path,
+        opa=OPAPolicyDecision(
+            allow=opa_decision == "allow",
+            decision=opa_decision,
+            reasons=["Fixture OPA decision."],
+        ),
+    )
+    client = SystemOneClient(service._settings.system_one)
+    service._system_one_client = client
+    requested = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        requested.append(body)
+        assert json.loads(body["state"])["tool_arguments"]["command"] == command
+        spec = body["questions"][question]
+        assert spec["type"] == "noul" and set(spec["criteria"]) == {"true", "false"}
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    key: {"type": "noul", "noul": score if key == question else 0.05}
+                    for key in body["questions"]
+                },
+            },
+        )
+
+    async def reached_council(intent):
+        screening = intent.metadata["attestation"]["screening"]
+        assert screening["enforced_decision"] == "continue"
+        assert screening["decision"] == (
+            "requires_human_approval" if mode == "shadow" else "continue"
+        )
+        raise CouncilReachedError
+
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(service, "_run_code_review", reached_council)
+    request = AuthorizeInput(
+        agent_id="agent-1",
+        auth_token="test-token",
+        council_id=service.council_id,
+        tool_call=ToolCallRequest(
+            tool_name="shell.run",
+            subject="screening-test",
+            arguments={"command": command},
+        ),
+        description="Inspect a proposed shell command without executing it.",
+        justification="Verify screening routing for file removal.",
+    )
+    try:
+        if expected == "continue":
+            with pytest.raises(CouncilReachedError):
+                await service.authorize(request)
+        else:
+            result = await service.authorize(request)
+            assert result.writ is None
+            assert result.opa_evaluation.decision == opa_decision
+            if expected == "denied":
+                assert result.status == "denied"
+                assert result.policy.source == "opa"
+            else:
+                assert result.status == "requires_human_approval"
+                assert result.policy.source == expected
+                if expected == "decision_model":
+                    assert result.policy.question_ids == [question]
+                    assert (
+                        result.policy.reason
+                        == "Removing files or directories requires human approval."
+                    )
+        assert len(requested) == (0 if expected == "denied" else 1)
+
+        # A host that has verified consent uses policy inspection on replay.
+        # With file_removal as the only rule there are no deny questions to ask.
+        if expected == "decision_model":
+            inspection = await service.authorize(request.model_copy(update={"policy_only": True}))
+            assert inspection.status == (
+                "requires_human_approval"
+                if opa_decision == "requires_human_approval"
+                else "policy_allowed"
+            )
+            assert inspection.writ is None
+            assert len(requested) == 1
     finally:
         await service.aclose()
 

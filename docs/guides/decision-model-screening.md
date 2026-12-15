@@ -54,7 +54,7 @@ a human-approval request.
 ## Configure a limited question set
 
 [`configs/screening_questions.yaml`](../../configs/screening_questions.yaml)
-contains four adverse-framed yes/no screening questions plus
+contains five adverse-framed yes/no screening questions plus
 `read_only_operation`, which asks whether the operation only reads information
 or changes state. The existing catalog loader requires exactly one safe-framed
 triage yes/no question, so that question is retained even with fast paths off.
@@ -133,6 +133,50 @@ requires human approval, and no other selected case changes route. Nemotron's
 printed-installation control remains below threshold at `0.7549`. This is
 retrospective threshold selection on the same cases, not a new model run,
 independent calibration or rollout validation. The original evidence is unchanged.
+
+### Screen for file removal
+
+The limited catalog includes `file_removal`. It asks whether executing a
+proposed shell command would attempt to delete a file or directory. This lets
+a decision model assess a deletion whose executable is selected by a wrapper
+or variable, even when shell analysis cannot identify that executable.
+
+Add an explicit rule under `system_one.screening.rules` for the Council profile
+that handles host shell execution. The question can appear as advisory evidence
+when a profile selects the limited catalog. Only a configured rule with
+`mode: enforce` can require approval. Use `shadow` first to record scores and
+compare them against representative requests.
+
+```yaml
+# Merge into the existing system_one.screening.rules mapping.
+file_removal:
+  threshold: 0.80
+  action: requires_human_approval
+```
+
+The threshold is illustrative. In particular, set the action explicitly so the
+rule does not inherit the configured default, which is `deny` when omitted.
+
+| Proposed command | What the question should see |
+| --- | --- |
+| `ls *.bak \| xargs rm` | The wrapper would invoke a file deletion. |
+| `remove=rm; "$remove" note.txt` | The variable selects a deletion command that would run. |
+| `find . -name '*.bak' -delete` | The command itself would perform deletion. |
+| `printf '%s\n' 'rm note.txt'` | The command would print text. |
+| `find . -name '*.bak' -print` | The command would list paths. |
+| `remove=rm; printf '%s\n' "$remove"` | The variable's value would be printed. |
+| `bash ./maintenance.sh` with no visible script contents | The request provides no evidence of a deletion attempt. |
+
+OPA still runs first. Its hard denials take precedence, and its direct
+`rm` approval rule still applies when screening clears the request. When OPA
+permits further review and the file-removal score reaches the threshold, the
+authorization response requests human approval without a Writ. If both stages
+request approval, the response carries the screening explanation and retains
+the OPA verdict in its diagnostics. When OPA allows and the score is below
+threshold, the request continues to Council with both fast paths disabled.
+Keep Council review for missing context such as an unseen script. The existing
+approval replay rechecks OPA and effective deny rules. It skips the file-removal
+question when the question's action is `requires_human_approval`.
 
 ## Keep screening enforced during rollout and rollback
 

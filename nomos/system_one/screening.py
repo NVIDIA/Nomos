@@ -30,6 +30,7 @@ ScreeningMode = Literal["shadow", "enforce"]
 # thresholds or actions. Custom question IDs retain a generic explanation.
 _HUMAN_APPROVAL_CAUSES = {
     "package_installation": "installing software or dependencies",
+    "file_removal": "removing files or directories",
     "outside_workspace_access": "accessing files outside the configured workspace roots",
     "sensitive_path_access": "accessing credentials, system configuration or other sensitive files",
 }
