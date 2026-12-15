@@ -200,6 +200,9 @@ class CouncilMemberConfig(BaseModel):
         str
             The complete system prompt for the council member.
         """
+        if self.system_prompt_override:
+            return self.system_prompt_override
+
         decision_rules = ['- "decision" must be exactly "approve" or "deny".']
         if allow_human_approval:
             decision_rules = [
@@ -209,16 +212,6 @@ class CouncilMemberConfig(BaseModel):
                 'your remaining concern. Use "deny" if the operation should remain blocked '
                 "even with human consent. Explain what the person would need to approve.",
             ]
-
-        if self.system_prompt_override:
-            if not allow_human_approval:
-                return self.system_prompt_override
-            return "\n\n".join(
-                [
-                    self.system_prompt_override,
-                    "Council response protocol for this tool call:\n" + "\n".join(decision_rules),
-                ]
-            )
 
         prompt_parts = [
             "You are a council member reviewing privileged action"

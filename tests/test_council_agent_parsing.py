@@ -49,6 +49,10 @@ def test_member_vote_parser_only_accepts_human_approval_when_offered():
     assert "requires_human_approval" not in member.build_system_prompt()
     assert "requires_human_approval" in member.build_system_prompt(allow_human_approval=True)
 
+    operator_prompt = "Return approve or deny. The operator owns this full prompt."
+    custom_member = member.model_copy(update={"system_prompt_override": operator_prompt})
+    assert custom_member.build_system_prompt(allow_human_approval=True) == operator_prompt
+
 
 def test_parse_chairman_decision_accepts_fenced_json_with_trailing_text():
     response = """```json

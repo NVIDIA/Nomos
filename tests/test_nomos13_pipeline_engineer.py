@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from nomos.auth.authenticator import AgentIdentity
-from nomos.config.settings import CouncilSettings, OPAConfig
+from nomos.config.settings import CouncilMemberConfig, CouncilSettings, OPAConfig
 from nomos.level_0.tool_catalog import AsyncToolCatalogResolver
 from nomos.level_0.types import Intent, ToolCallRequest
 from nomos.level_0.types.tool_definition import TrustedToolDefinition, TrustedToolReviewContext
@@ -274,31 +274,36 @@ async def test_every_reviewer_receives_separate_trusted_system_message(monkeypat
     intent = _intent(_call())
     if not catalog:
         intent._trusted_tool_context = None
+    custom_prompt = "Custom operator review instructions"
     if stage in ("member", "debate"):
-        agent = object.__new__(council_agent.CouncilMemberAgent)
-        agent._config = types.SimpleNamespace(id="member")
-    elif stage in ("chairman", "preauth"):
-        agent = object.__new__(council_agent.ChairmanAgent)
+        agent = council_agent.CouncilMemberAgent(
+            CouncilMemberConfig(id="member", backend="test", system_prompt_override=custom_prompt),
+            Mock(),
+            max_retries=0,
+        )
     else:
-        from nomos.level_0.types.packaged_file import PackagedFile
+        if stage in ("chairman", "preauth"):
+            agent = object.__new__(council_agent.ChairmanAgent)
+        else:
+            from nomos.level_0.types.packaged_file import PackagedFile
 
-        intent.packaged_files = [
-            PackagedFile(
-                path="sample.py",
-                content_base64=base64.b64encode(b"print(1)").decode(),
-                sha256=hashlib.sha256(b"print(1)").hexdigest(),
-            )
-        ]
-        agent = object.__new__(council_agent.CodeReviewAgent)
-        agent._max_file_bytes = 10000
-    agent._backend = Mock()
-    agent._call_candidates = None
-    agent._system_prompt = "Custom operator review instructions"
-    agent._temperature = 0
-    agent._max_tokens = 1000
-    agent._max_retries = 0
-    agent._retry_budget_seconds = 1
-    agent._max_retry_after_seconds = 1
+            intent.packaged_files = [
+                PackagedFile(
+                    path="sample.py",
+                    content_base64=base64.b64encode(b"print(1)").decode(),
+                    sha256=hashlib.sha256(b"print(1)").hexdigest(),
+                )
+            ]
+            agent = object.__new__(council_agent.CodeReviewAgent)
+            agent._max_file_bytes = 10000
+        agent._backend = Mock()
+        agent._call_candidates = None
+        agent._system_prompt = custom_prompt
+        agent._temperature = 0
+        agent._max_tokens = 1000
+        agent._max_retries = 0
+        agent._retry_budget_seconds = 1
+        agent._max_retry_after_seconds = 1
     with pytest.raises(RuntimeError, match="captured"):
         if stage == "member":
             await agent.evaluate_intent(intent)
@@ -317,7 +322,7 @@ async def test_every_reviewer_receives_separate_trusted_system_message(monkeypat
         else [LLMRole.SYSTEM, LLMRole.USER]
     )
     assert [m.role for m in messages] == expected_roles
-    assert messages[0].content == "Custom operator review instructions"
+    assert messages[0].content == custom_prompt
     if catalog:
         assert "Operator-only delete semantics" in messages[1].content
         assert "Only after explicit consent" in messages[1].content

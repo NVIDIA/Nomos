@@ -78,6 +78,10 @@ who believes consent would leave a concern unresolved should vote `deny`.
 Each reviewer still supplies their reasoning. Legacy command reviews and
 the separate packaged-file Code Review member keep their two-vote format.
 
+The built-in reviewer prompt lists all three votes for structured tool calls.
+If you supply a full `system_prompt_override`, include the third vote in your
+own response instructions when you want that reviewer to request consent.
+
 ### How the Council counts the votes
 
 The Council uses the required vote weight already selected for the review.
