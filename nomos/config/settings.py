@@ -36,8 +36,8 @@ from nomos_runtime import BindCheck, SecretCheck, validate_deployment_preflight
 logger = logging.getLogger(__name__)
 
 
-class MissingScreeningAPIKeyError(ValueError):
-    """An enabled Council cannot screen without a provider credential."""
+class ScreeningConfigurationError(ValueError):
+    """An enabled Council cannot apply its configured screening policy."""
 
 
 # Security-relevant keys that earlier revisions accepted but never enforced. They
@@ -1091,6 +1091,12 @@ class SystemOneScreeningConfig(BaseModel):
             raise ValueError("system_one.screening.enabled requires at least one rule")
         return self
 
+    def action_for(
+        self, rule: SystemOneScreeningRule
+    ) -> Literal["deny", "requires_human_approval"]:
+        """Use the profile default when a screening rule omits its action."""
+        return rule.action if rule.action is not None else self.default_action
+
 
 class SystemOneFastPathConfig(BaseModel):
     """Thresholds for the opt-in read-only fast path (``nomos.system_one.router``).
@@ -1830,11 +1836,26 @@ class CouncilSettings(BaseModel):
             raise ValueError("chairman.provider 'system_one' requires system_one.enabled")
         return self
 
-    def require_screening_api_key(self) -> None:
-        """Reject an active screening policy without a configured provider credential."""
+    def validate_screening_readiness(self) -> None:
+        """Check prerequisites when a Council activates its screening policy."""
         model = self.system_one
-        if self.enabled and model.screening.enabled and not model.api_key.strip():
-            raise MissingScreeningAPIKeyError(
+        screening = model.screening
+        if not self.enabled or not screening.enabled:
+            return
+        if (
+            not self.opa.enabled
+            and screening.mode == "enforce"
+            and any(
+                screening.action_for(rule) == "requires_human_approval"
+                for rule in screening.rules.values()
+            )
+        ):
+            raise ScreeningConfigurationError(
+                f"Council {self.council_id!r}: opa.enabled must be true when enforced screening "
+                "can require human approval"
+            )
+        if not model.api_key.strip():
+            raise ScreeningConfigurationError(
                 f"Council {self.council_id!r}: decision-model screening requires "
                 f"system_one.api_key (provider default: {model.api_key_env})"
             )

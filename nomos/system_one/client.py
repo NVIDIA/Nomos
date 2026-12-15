@@ -505,12 +505,12 @@ def _extract_confidence(
     return 0.0, CONFIDENCE_UNAVAILABLE
 
 
-def _parse_answer(question: CatalogQuestion, answer: Any, *, advisory: bool) -> Attestation:
+def _parse_answer(question: CatalogQuestion, answer: Any, *, strict_advisory: bool) -> Attestation:
     if not isinstance(answer, dict):
         raise SystemOneEvaluationError(
             f"system one response missing answer for question {question.id!r}"
         )
-    if advisory:
+    if strict_advisory:
         raw = answer.get(question.qtype)
         if question.qtype == QuestionType.CHOICE.value:
             invalid_value = not isinstance(raw, str) or not raw.strip()
@@ -557,11 +557,14 @@ def parse_response(
     requested_version: str,
     latency_ms: float,
     required_question_ids: set[str] | None = None,
+    strict_advisory_answers: bool = True,
 ) -> AttestationVector:
     """Normalize answers and optionally record missing or unusable advisory questions.
 
     By default every catalog question is required. Ordinary screening
     supplies its configured IDs, so other questions contribute only if usable.
+    Shadow uses legacy parsing for advisory values so valid legacy vectors
+    remain available to the existing authorization path.
     """
     model_version = str(payload.get("model") or requested_version)
     answers = _answers_map(payload, catalog)
@@ -572,7 +575,11 @@ def parse_response(
         advisory = required_question_ids is not None and question.id not in required_question_ids
         try:
             attestations.append(
-                _parse_answer(question, answers.get(question.id), advisory=advisory)
+                _parse_answer(
+                    question,
+                    answers.get(question.id),
+                    strict_advisory=advisory and strict_advisory_answers,
+                )
             )
         except SystemOneEvaluationError:
             if not advisory:
@@ -780,6 +787,7 @@ class SystemOneClient:
             requested_version=self._config.model_version,
             latency_ms=latency_ms,
             required_question_ids=required_question_ids,
+            strict_advisory_answers=screening.mode == "enforce",
         )
         # Shadow observes strict screening errors without discarding a response
         # accepted by the pre-existing attestation parser. Keep its vector for

@@ -24,7 +24,7 @@ import yaml  # type: ignore[import-untyped]
 from nomos.config.settings import (
     CouncilCatalogSettings,
     CouncilSettings,
-    MissingScreeningAPIKeyError,
+    ScreeningConfigurationError,
     load_council_catalog,
     load_council_yaml_mapping,
     resolve_catalog_council_settings,
@@ -75,8 +75,8 @@ def _validate_screening_profile(settings: CouncilSettings) -> None:
         return
     try:
         load_effective_catalog(settings.system_one)
-        settings.require_screening_api_key()
-    except MissingScreeningAPIKeyError as exc:
+        settings.validate_screening_readiness()
+    except ScreeningConfigurationError as exc:
         raise CouncilCatalogStoreError(str(exc)) from exc
     except (OSError, SystemOneEvaluationError, yaml.YAMLError) as exc:
         raise CouncilCatalogStoreError(

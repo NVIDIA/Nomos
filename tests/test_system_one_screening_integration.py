@@ -1070,6 +1070,47 @@ async def test_shadow_preserves_legacy_vector_but_marks_invalid_screening(monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+async def test_shadow_preserves_fast_path_input_for_legacy_advisory_choice(
+    tmp_path, monkeypatch, mode
+):
+    service, _ = _service(tmp_path, mode=mode)
+    client = _client(mode=mode)
+    client._catalog.questions.append(
+        CatalogQuestion(id="advisory", category="routing", qtype="choice")
+    )
+    service._system_one_client = client
+
+    async def respond(_body):
+        return {
+            "answers": {
+                DENY: {"type": "noul", "noul": 0.1},
+                ASK: {"type": "noul", "noul": 0.1},
+                "advisory": {"type": "choice", "choice": ""},
+            },
+        }
+
+    async def reached(intent):
+        assert intent.metadata["attestation"]["screening"]["decision"] == "continue"
+        if mode == "shadow":
+            assert intent._attestation.by_id("advisory").value == ""
+        else:
+            assert intent._attestation is None
+        raise CouncilReachedError
+
+    fast_path = AsyncMock(return_value=(FastPathResult(False, False), FastPathResult(False, False)))
+    monkeypatch.setattr(client, "_post", respond)
+    monkeypatch.setattr(service, "_evaluate_fast_path", fast_path)
+    monkeypatch.setattr(service, "_run_code_review", reached)
+    try:
+        with pytest.raises(CouncilReachedError):
+            await service.authorize(_request())
+        assert fast_path.await_count == (1 if mode == "shadow" else 0)
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("mode", "enabled", "reject"),
     [

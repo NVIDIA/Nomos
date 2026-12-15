@@ -291,7 +291,7 @@ class CouncilService:
         limiter_pool: LimiterPool | None = None,
         on_authorize_output: Callable[[AuthorizeOutput], None] | None = None,
     ):
-        settings.require_screening_api_key()
+        settings.validate_screening_readiness()
         if settings.llm_fallbacks:
             validate_council_deployment_preflight(settings)
         self._settings = settings

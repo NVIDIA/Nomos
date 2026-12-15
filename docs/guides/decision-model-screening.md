@@ -310,7 +310,7 @@ A missing key prevents that Council from serving requests. Other Councils in
 the same catalog can still initialize, subject to the deployment profile's
 own preflight requirements.
 
-Managed profile updates check the credential for an enabled Council and
+Managed profile updates check screening prerequisites for an enabled Council and
 validate screening rules against the effective catalog before saving.
 For example, a rule for `certified_evidence_absent` is rejected
 when `include_evidence` is `false`. A rejected update leaves the previous
@@ -331,8 +331,11 @@ an existing OPA ask or a triggered model-HITL rule requires human approval befor
 the application may execute the action.
 
 In `shadow` mode, these are recorded as hypothetical screening outcomes; the
-ordinary OPA/Council behavior remains in force. Shadow mode does not grant a
-permission or remove an existing human-approval requirement.
+ordinary OPA/Council behavior remains in force. Shadow mode preserves legacy
+parsing for advisory answers used by existing authorization controls. An
+advisory choice that previously accepted an empty string still has that value
+in shadow. The answers selected for screening are checked separately against
+the screening rules.
 
 ## Recheck only hard-denial questions after human approval
 
@@ -340,6 +343,13 @@ Applications that already verified approval for the exact operation can use the
 existing `policy_only` inspection path. This is not an authorization bypass:
 the application still owns identity, expiry, operation binding, and final
 argument verification.
+
+Set `opa.enabled: true` before enforcing any rule whose effective action is
+`requires_human_approval`, including rules that inherit that action from
+`default_action`. Both replay paths need a current, healthy OPA decision
+after the person approves. Nomos checks this when the Council initializes
+and before enabling a managed profile. Shadow mode and enforce policies that
+only deny can use screening with OPA disabled.
 
 ```text
 First proposal:
@@ -409,9 +419,9 @@ or unusable. For example, if
 provider returns `null` for `read_only_operation`, that screening rule clears.
 If OPA allows the request and all configured rules clear, it proceeds to
 Council review. Shadow records the same screening decision and leaves
-authorization to the ordinary path. In both modes, the Council uses its ordinary
-review when missing or unusable advisory answers leave the response incomplete.
-Both fast paths and System One chairman scoring require a complete response.
+authorization to the ordinary path. When authorization continues with an
+incomplete response, Council review proceeds without using the vector for
+fast paths or System One chairman scoring.
 The audit lists the affected questions under `missing_advisory_questions`.
 
 An unavailable model, missing or ambiguous required answer, wrong answer type,

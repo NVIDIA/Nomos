@@ -22,6 +22,7 @@ from nomos.config.settings import (
     LLMProvider,
     OPAConfig,
     RedisConfig,
+    ScreeningConfigurationError,
     StorageConfig,
     SystemOneConfig,
     load_config,
@@ -505,6 +506,41 @@ class TestLoadConfig:
                 base_url="http://provider.example",
                 screening={"enabled": True, "mode": mode, "rules": {"q": {"threshold": 0.8}}},
             )
+
+    @pytest.mark.parametrize(
+        ("enabled", "mode", "opa_enabled", "default_action", "action", "expect_error"),
+        [
+            (True, "enforce", False, "deny", "requires_human_approval", True),
+            (True, "enforce", False, "requires_human_approval", None, True),
+            (True, "enforce", False, "requires_human_approval", "deny", False),
+            (True, "enforce", False, "deny", None, False),
+            (True, "enforce", True, "deny", "requires_human_approval", False),
+            (True, "shadow", False, "deny", "requires_human_approval", False),
+            (False, "enforce", False, "deny", "requires_human_approval", False),
+        ],
+    )
+    def test_enforced_human_approval_screening_requires_opa(
+        self, enabled, mode, opa_enabled, default_action, action, expect_error
+    ):
+        config = {
+            "opa": {"enabled": opa_enabled},
+            "system_one": {
+                "enabled": True,
+                "api_key": "fixture-model-key",  # pragma: allowlist secret
+                "screening": {
+                    "enabled": enabled,
+                    "mode": mode,
+                    "default_action": default_action,
+                    "rules": {"package_installation": {"threshold": 0.8, "action": action}},
+                },
+            },
+        }
+        settings = CouncilSettings.model_validate(config)
+        if expect_error:
+            with pytest.raises(ScreeningConfigurationError, match=r"opa\.enabled must be true"):
+                settings.validate_screening_readiness()
+        else:
+            settings.validate_screening_readiness()
 
     def test_load_valid_yaml(self):
         config_data = {

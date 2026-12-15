@@ -130,7 +130,7 @@ def selected_screening_rules(
         return {}
     selected: dict[str, SelectedScreeningRule] = {}
     for question_id, rule in config.rules.items():
-        action = rule.action if rule.action is not None else config.default_action
+        action = config.action_for(rule)
         if not policy_only or action == "deny":
             selected[question_id] = SelectedScreeningRule(rule.threshold, action)
     return selected

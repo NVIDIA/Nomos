@@ -12,7 +12,7 @@ from mcp.server.lowlevel import Server
 
 from nomos.config import council_catalog_store as catalog_store
 from nomos.config.council_catalog_store import CouncilCatalogStore, CouncilCatalogStoreError
-from nomos.config.settings import MissingScreeningAPIKeyError, load_council_catalog
+from nomos.config.settings import ScreeningConfigurationError, load_council_catalog
 from nomos.mcp_server.tools import register_server_handlers
 from nomos.service.council_service import CouncilService
 from nomos.service.management import authorize_management_call
@@ -323,7 +323,13 @@ async def test_invalid_screening_update_keeps_the_running_council(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_missing_screening_key_only_blocks_affected_council(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("missing", "error"),
+    [("key", r"system_one\.api_key"), ("opa", r"opa\.enabled")],
+)
+async def test_missing_screening_prerequisite_only_blocks_affected_council(
+    tmp_path, monkeypatch, missing, error
+):
     monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
     monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
     monkeypatch.setattr(CouncilService, "init_redis", AsyncMock())
@@ -338,10 +344,15 @@ async def test_missing_screening_key_only_blocks_affected_council(tmp_path, monk
         ),
         "screening": {"enabled": True, "rules": {"credential_exfiltration": {"threshold": 0.8}}},
     }
+    if missing == "opa":
+        monkeypatch.setenv("NVIDIA_API_KEY", "fixture-model-key")  # pragma: allowlist secret
+        profile["system_one"]["screening"].update(
+            mode="enforce", default_action="requires_human_approval"
+        )
     profile_path.write_text(yaml.safe_dump(profile))
 
     assert not store.load_catalog().get("council-a").enabled
-    with pytest.raises(CouncilCatalogStoreError, match=r"screening requires system_one\.api_key"):
+    with pytest.raises(CouncilCatalogStoreError, match=error):
         store.set_enabled("council-a", True)
     assert not yaml.safe_load(profile_path.read_text())["enabled"]
 
@@ -350,15 +361,14 @@ async def test_missing_screening_key_only_blocks_affected_council(tmp_path, monk
     raw_catalog = store.load_raw_catalog()
     raw_catalog["councils"]["council-b"] = _minimal_profile("council-b")
     store.catalog_path.write_text(yaml.safe_dump(raw_catalog))
-    with pytest.raises(CouncilCatalogStoreError, match=r"Council 'council-a'.*system_one\.api_key"):
+    diagnostic = rf"Council 'council-a'.*{error}"
+    with pytest.raises(CouncilCatalogStoreError, match=diagnostic):
         store.validate()
 
     catalog = load_council_catalog(str(store.catalog_path))
     registry = CouncilRegistry(catalog, store.catalog_path)
     try:
-        with pytest.raises(
-            MissingScreeningAPIKeyError, match=r"Council 'council-a'.*system_one\.api_key"
-        ):
+        with pytest.raises(ScreeningConfigurationError, match=diagnostic):
             await registry.get("council-a")
         assert (await registry.get("council-b")).council_id == "council-b"
     finally:
