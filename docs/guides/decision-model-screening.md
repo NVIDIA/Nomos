@@ -303,13 +303,19 @@ do **not** select an enforcement action. The rule configuration does that.
 The initial screening contract accepts adverse-framed `noul` questions: high
 means the concerning condition is more likely. Unsupported actions, unknown
 question IDs, incompatible question types, and invalid thresholds are rejected
-during startup. Enforced screening must not silently disable itself when a
-catalog cannot load.
+during startup. An enabled Council using either screening mode needs a
+configured `system_one.api_key` when the server loads its configuration. The
+Council Service also requires a readable question catalog when it initializes.
 
 Managed profile updates check screening rules against the effective catalog
 before saving. For example, a rule for `certified_evidence_absent` is rejected
 when `include_evidence` is `false`. A rejected update leaves the previous
 profile and running Council in place.
+
+If several Council entries share a profile file, enabling that profile also
+enables entries that inherit its `enabled` setting. The enable operation checks
+each affected entry with its own overrides before saving. To manage enablement
+independently, give each Council its own profile file.
 
 ## Preserve denial precedence
 
@@ -391,15 +397,17 @@ and size checks.
 
 ## Missing answers and audit records
 
-Once the model response passes JSON and batch validation, ordinary enforced
-screening can use valid configured answers when an advisory answer is missing
+Once the model response passes JSON and batch validation, both screening modes
+can use valid configured answers when an advisory answer is missing
 or unusable. For example, if
 `package_installation` scores `0.10` against its `0.80` threshold and the
 provider returns `null` for `read_only_operation`, that screening rule clears.
 If OPA allows the request and all configured rules clear, it proceeds to
-Council review. Both fast paths and System One chairman scoring require a
-complete response. The audit records the scores and lists missing or unusable
-advisory questions under `missing_advisory_questions`.
+Council review. Shadow records the same screening decision and leaves
+authorization to the ordinary path. In both modes, the Council uses its ordinary
+review when missing or unusable advisory answers leave the response incomplete.
+Both fast paths and System One chairman scoring require a complete response.
+The audit lists the affected questions under `missing_advisory_questions`.
 
 An unavailable model, missing or ambiguous required answer, wrong answer type,
 or nonnumeric/out-of-range probability cannot establish that an operation is

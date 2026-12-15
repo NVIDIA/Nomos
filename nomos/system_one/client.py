@@ -560,7 +560,7 @@ def parse_response(
 ) -> AttestationVector:
     """Normalize answers and optionally record missing or unusable advisory questions.
 
-    By default every catalog question is required. Ordinary enforced screening
+    By default every catalog question is required. Ordinary screening
     supplies its configured IDs, so other questions contribute only if usable.
     """
     model_version = str(payload.get("model") or requested_version)
@@ -712,12 +712,10 @@ class SystemOneClient:
             raise
         invalid_screening_answers: set[str] = set()
         screening = self._config.screening
-        # Only ordinary enforced screening can continue with incomplete advisory
-        # answers. Replay and shadow keep their original parsing requirements.
+        # Shadow and enforcement need the same configured answers. Replay
+        # requests only the relevant screening questions and requires all of them.
         required_question_ids = (
-            set(screening.rules)
-            if screening.enabled and screening.mode == "enforce" and not policy_only
-            else None
+            set(screening.rules) if screening.enabled and not policy_only else None
         )
         if screening.enabled:
             # Responses from separate batches must not overwrite each other's

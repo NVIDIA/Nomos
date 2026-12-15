@@ -24,6 +24,7 @@ import yaml  # type: ignore[import-untyped]
 from nomos.config.settings import (
     CouncilCatalogSettings,
     CouncilSettings,
+    MissingScreeningAPIKeyError,
     load_council_catalog,
     load_council_yaml_mapping,
     resolve_catalog_council_settings,
@@ -152,7 +153,10 @@ class CouncilCatalogStore:
         return path
 
     def load_catalog(self) -> CouncilCatalogSettings:
-        return load_council_catalog(str(self.catalog_path))
+        try:
+            return load_council_catalog(str(self.catalog_path))
+        except MissingScreeningAPIKeyError as exc:
+            raise CouncilCatalogStoreError(str(exc)) from exc
 
     def load_raw_catalog(self) -> dict[str, Any]:
         if not self.catalog_path.exists():
@@ -261,7 +265,7 @@ class CouncilCatalogStore:
                 settings = CouncilSettings.model_validate(profile)
                 if run_preflight:
                     validate_council_deployment_preflight(settings)
-        except DeploymentPreflightError as exc:
+        except (DeploymentPreflightError, MissingScreeningAPIKeyError) as exc:
             raise CouncilCatalogStoreError(str(exc)) from exc
         if run_preflight:
             _validate_screening_questions(settings)
@@ -414,6 +418,24 @@ class CouncilCatalogStore:
                     f"catalog entry in {self.catalog_path} overrides enabled={settings.enabled!r}; "
                     "update the catalog entry directly"
                 )
+            if enabled:
+                resolved_ref = profile_ref.resolve()
+                # A shared profile's flag also enables entries that inherit it.
+                # Check those entries with their own overrides before publication.
+                for other_id, other in raw_catalog["councils"].items():
+                    if other_id == council_id or not isinstance(other, dict) or "enabled" in other:
+                        continue
+                    other_ref = other.get("config_file")
+                    if not isinstance(other_ref, str) or not other_ref:
+                        continue
+                    if (self.catalog_dir / other_ref).resolve() != resolved_ref:
+                        continue
+                    self._validate_profile_before_write(
+                        profile,
+                        raw_catalog=raw_catalog,
+                        council_id=other_id,
+                        entry_overrides={k: v for k, v in other.items() if k != "config_file"},
+                    )
             self._atomic_write_yaml(profile_ref, profile)
             return settings
 

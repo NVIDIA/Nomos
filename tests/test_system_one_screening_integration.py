@@ -104,6 +104,7 @@ def _service(
         opa=OPAConfig(enabled=True),
         system_one=SystemOneConfig(
             enabled=True,
+            api_key="test-authentication",  # pragma: allowlist secret -- offline test fixture
             catalog_path=catalog_path,
             screening={
                 "enabled": True,
@@ -285,6 +286,7 @@ async def test_clear_or_shadow_screening_preserves_review(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batch_size", [None, 1])
+@pytest.mark.parametrize("mode", ["enforce", "shadow"])
 @pytest.mark.parametrize(
     ("required_score", "advisory", "second_representation", "expected"),
     [
@@ -300,12 +302,19 @@ async def test_clear_or_shadow_screening_preserves_review(
     ],
 )
 async def test_incomplete_advisory_answers_preserve_screening_and_require_council_review(
-    tmp_path, monkeypatch, batch_size, required_score, advisory, second_representation, expected
+    tmp_path,
+    monkeypatch,
+    batch_size,
+    mode,
+    required_score,
+    advisory,
+    second_representation,
+    expected,
 ):
     catalog_path = str(Path(CATALOG).with_name("screening_questions.yaml"))
     required = "package_installation"
     rules = {required: {"threshold": 0.8}}
-    service, _ = _service(tmp_path, rules=rules, catalog_path=catalog_path)
+    service, _ = _service(tmp_path, mode=mode, rules=rules, catalog_path=catalog_path)
     client = SystemOneClient(
         SystemOneConfig(
             enabled=True,
@@ -313,11 +322,10 @@ async def test_incomplete_advisory_answers_preserve_screening_and_require_counci
             base_url="https://backend.example",
             catalog_path=catalog_path,
             max_questions_per_request=batch_size,
-            screening={"enabled": True, "mode": "enforce", "rules": rules},
+            screening={"enabled": True, "mode": mode, "rules": rules},
         )
     )
     service._system_one_client = client
-    _no_council(monkeypatch, service)
     requested = set()
 
     def respond(request):
@@ -343,17 +351,18 @@ async def test_incomplete_advisory_answers_preserve_screening_and_require_counci
         return httpx.Response(200, json=payload)
 
     async def reached(intent):
-        assert expected == "continue"
-        assert intent._attestation is None
         evidence = intent.metadata["attestation"]
-        assert evidence["missing_advisory_questions"] == ["read_only_operation"]
-        assert evidence["screening"]["decision"] == "continue"
+        assert evidence["screening"]["decision"] == expected
+        assert evidence["screening"]["enforced_decision"] == "continue"
+        if expected != "error":
+            assert evidence["missing_advisory_questions"] == ["read_only_operation"]
+            assert intent._attestation is None
         raise CouncilReachedError
 
     client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     monkeypatch.setattr(service, "_run_code_review", reached)
     try:
-        if expected != "continue":
+        if mode == "enforce" and expected != "continue":
             result = await service.authorize(_request())
             assert result.status == expected
             assert result.writ is None
@@ -774,7 +783,9 @@ async def test_failed_batch_cancels_and_drains_its_in_flight_sibling():
     client = _client()
     client._config.max_questions_per_request = 1
     sibling_started = asyncio.Event()
-    sibling_cancelled = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleanup_finished = asyncio.Event()
 
     async def respond(request):
         body = json.loads(request.content)
@@ -785,13 +796,25 @@ async def test_failed_batch_cancels_and_drains_its_in_flight_sibling():
         try:
             await asyncio.Future()
         finally:
-            sibling_cancelled.set()
+            cleanup_started.set()
+            await release_cleanup.wait()
+            cleanup_finished.set()
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
         client._client = transport
-        with pytest.raises(SystemOneEvaluationError, match="invalid JSON"):
-            await asyncio.wait_for(client.evaluate(_intent()), timeout=2)
-        assert sibling_cancelled.is_set()
+        evaluation = asyncio.create_task(client.evaluate(_intent()))
+        try:
+            await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+            assert not evaluation.done()
+            release_cleanup.set()
+            with pytest.raises(SystemOneEvaluationError, match="invalid JSON"):
+                await asyncio.wait_for(evaluation, timeout=2)
+            assert cleanup_finished.is_set()
+        finally:
+            release_cleanup.set()
+            if not evaluation.done():
+                evaluation.cancel()
+            await asyncio.gather(evaluation, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -943,6 +966,31 @@ async def test_replay_preserves_opa_ask_after_checking_only_hard_denials(
         await service.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["enforce", "shadow", None])
+async def test_missing_provider_key_only_prevents_startup_with_screening(
+    tmp_path, monkeypatch, mode
+):
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    settings = CouncilSettings(
+        council_id="screening-startup-test",
+        require_auth=False,
+        llm_backends={},
+        members=[],
+        council_key_path=str(tmp_path),
+        system_one=SystemOneConfig(
+            enabled=True,
+            catalog_path=CATALOG,
+            screening={"enabled": True, "mode": mode, "rules": RULES} if mode else {},
+        ),
+    )
+    if mode:
+        with pytest.raises(ValueError, match=r"screening requires system_one\.api_key"):
+            CouncilService(settings)
+    else:
+        await CouncilService(settings).aclose()
+
+
 def test_screening_catalog_failure_is_a_startup_error(tmp_path):
     """An enabled enforcement policy cannot silently disappear on bad input."""
     settings = CouncilSettings(
@@ -953,6 +1001,7 @@ def test_screening_catalog_failure_is_a_startup_error(tmp_path):
         council_key_path=str(tmp_path),
         system_one=SystemOneConfig(
             enabled=True,
+            api_key="test-authentication",  # pragma: allowlist secret -- offline test fixture
             catalog_path=str(tmp_path / "missing-catalog.yaml"),
             screening={"enabled": True, "mode": "enforce", "rules": RULES},
         ),

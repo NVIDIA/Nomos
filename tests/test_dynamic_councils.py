@@ -12,7 +12,7 @@ from mcp.server.lowlevel import Server
 
 from nomos.config import council_catalog_store as catalog_store
 from nomos.config.council_catalog_store import CouncilCatalogStore, CouncilCatalogStoreError
-from nomos.config.settings import load_council_catalog
+from nomos.config.settings import MissingScreeningAPIKeyError, load_council_catalog
 from nomos.mcp_server.tools import register_server_handlers
 from nomos.service.council_service import CouncilService
 from nomos.service.management import authorize_management_call
@@ -231,6 +231,7 @@ async def test_validate_catalog_checks_screening_for_enabled_councils(
     tmp_path, monkeypatch, enabled, catalog_name, rule_id, error
 ):
     monkeypatch.setenv("COUNCIL_STORAGE_MODE", "redis")
+    monkeypatch.setenv("NVIDIA_API_KEY", "fixture-model-key")  # pragma: allowlist secret
     token = "fixture-management-token"  # pragma: allowlist secret
     monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", token)
     store = _write_store(tmp_path, monkeypatch)
@@ -265,6 +266,7 @@ async def test_validate_catalog_checks_screening_for_enabled_councils(
 )
 async def test_invalid_screening_update_keeps_the_running_council(tmp_path, monkeypatch, rule_id):
     monkeypatch.setenv("COUNCIL_STORAGE_MODE", "redis")
+    monkeypatch.setenv("NVIDIA_API_KEY", "fixture-model-key")  # pragma: allowlist secret
     token = "fixture-management-token"  # pragma: allowlist secret
     monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", token)
     monkeypatch.setattr(CouncilService, "init_redis", AsyncMock())
@@ -318,6 +320,72 @@ async def test_invalid_screening_update_keeps_the_running_council(tmp_path, monk
         assert await registry.get("council-b") is original
     finally:
         await registry.aclose()
+
+
+def test_catalog_rejects_missing_screening_key_before_startup(tmp_path, monkeypatch):
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    store = _write_store(tmp_path, monkeypatch)
+    profile_path = tmp_path / "template.yaml"
+    profile = _minimal_profile("council-a")
+    profile["enabled"] = False
+    profile["system_one"] = {
+        "enabled": True,
+        "screening": {"enabled": True, "rules": {"credential_exfiltration": {"threshold": 0.8}}},
+    }
+    profile_path.write_text(yaml.safe_dump(profile))
+
+    assert not store.load_catalog().get("council-a").enabled
+    with pytest.raises(CouncilCatalogStoreError, match=r"screening requires system_one\.api_key"):
+        store.set_enabled("council-a", True)
+    assert not yaml.safe_load(profile_path.read_text())["enabled"]
+
+    profile["enabled"] = True
+    profile_path.write_text(yaml.safe_dump(profile))
+    with pytest.raises(
+        MissingScreeningAPIKeyError, match=r"screening requires system_one\.api_key"
+    ):
+        load_council_catalog(str(store.catalog_path))
+    with pytest.raises(CouncilCatalogStoreError, match=r"Council 'council-a'.*system_one\.api_key"):
+        store.load_catalog()
+
+
+@pytest.mark.parametrize("explicitly_disabled", [False, True])
+def test_enabling_shared_profile_checks_all_affected_screening_catalogs(
+    tmp_path, monkeypatch, explicitly_disabled
+):
+    monkeypatch.setenv("NVIDIA_API_KEY", "fixture-model-key")  # pragma: allowlist secret
+    store = _write_store(tmp_path, monkeypatch)
+    profile_path = tmp_path / "template.yaml"
+    profile = _minimal_profile("council-a")
+    profile["enabled"] = False
+    profile["system_one"] = {
+        "enabled": True,
+        "catalog_path": str(
+            Path(__file__).resolve().parents[1] / "configs/attestation_questions.yaml"
+        ),
+        "screening": {"enabled": True, "rules": {"credential_exfiltration": {"threshold": 0.8}}},
+    }
+    profile_path.write_text(yaml.safe_dump(profile))
+    raw_catalog = store.load_raw_catalog()
+    other = {
+        "config_file": str(profile_path),
+        "council_id": "council-b",
+        "system_one": {"catalog_path": str(tmp_path / "missing-questions.yaml")},
+    }
+    if explicitly_disabled:
+        other["enabled"] = False
+    raw_catalog["councils"]["council-b"] = other
+    store.catalog_path.write_text(yaml.safe_dump(raw_catalog))
+    before = profile_path.read_bytes()
+
+    if explicitly_disabled:
+        assert store.set_enabled("council-a", True).enabled
+        assert not store.load_catalog().get("council-b").enabled
+    else:
+        with pytest.raises(CouncilCatalogStoreError, match=r"Council 'council-b'.*Could not load"):
+            store.set_enabled("council-a", True)
+        assert profile_path.read_bytes() == before
 
 
 @pytest.mark.asyncio

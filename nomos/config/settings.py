@@ -35,6 +35,11 @@ from nomos_runtime import BindCheck, SecretCheck, validate_deployment_preflight
 
 logger = logging.getLogger(__name__)
 
+
+class MissingScreeningAPIKeyError(ValueError):
+    """An enabled Council cannot screen without a provider credential."""
+
+
 # Security-relevant keys that earlier revisions accepted but never enforced. They
 # have been removed from the models, so Pydantic's default extra="ignore" would
 # now drop them in silence — the same false sense of security the executor guards
@@ -1825,6 +1830,15 @@ class CouncilSettings(BaseModel):
             raise ValueError("chairman.provider 'system_one' requires system_one.enabled")
         return self
 
+    def require_screening_api_key(self) -> None:
+        """Reject an active screening policy without a configured provider credential."""
+        model = self.system_one
+        if self.enabled and model.screening.enabled and not model.api_key.strip():
+            raise MissingScreeningAPIKeyError(
+                f"Council {self.council_id!r}: decision-model screening requires "
+                f"system_one.api_key (provider default: {model.api_key_env})"
+            )
+
 
 class CouncilCatalogSettings(BaseModel):
     """Resolved deployment catalog for one or more councils."""
@@ -1847,12 +1861,13 @@ def validate_council_deployment_preflight(
     *,
     profile: str | None = None,
 ) -> None:
-    """Run deployment-profile checks for council settings.
+    """Check active screening credentials and deployment-profile requirements.
 
-    The default profile is development, so this is non-breaking unless operators
-    explicitly opt into Alpha behavior with NOMOS_DEPLOY_PROFILE=alpha.
+    The screening key check applies in every profile. Alpha adds stricter
+    checks when enabled through NOMOS_DEPLOY_PROFILE.
     """
 
+    settings.require_screening_api_key()
     selected_profile = profile if profile is not None else os.environ.get("NOMOS_DEPLOY_PROFILE")
     allow_public_bind = os.environ.get("NOMOS_ALPHA_ALLOW_PUBLIC_BIND", "").lower() in {
         "1",

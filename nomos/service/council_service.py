@@ -293,6 +293,8 @@ class CouncilService:
     ):
         if settings.llm_fallbacks:
             validate_council_deployment_preflight(settings)
+        else:
+            settings.require_screening_api_key()
         self._settings = settings
         # A held service keeps one operator revision even after registry reload.
         self._tools = deepcopy(settings.tools)
@@ -327,9 +329,8 @@ class CouncilService:
             OPAHttpClient(settings.opa) if settings.opa.enabled else None
         )
         # System one attestation filter runs after OPA, before council deliberation.
-        # Construction loads the question catalog from disk; a bad path or missing
-        # key may disable informational attestation; selected screening policy
-        # must instead fail startup rather than silently removing enforcement.
+        # Construction loads the question catalog. Screening requires a valid
+        # catalog at startup, while informational attestation can be disabled.
         self._system_one_client: SystemOneClient | None = None
         if settings.system_one.enabled:
             try:
@@ -1157,7 +1158,7 @@ class CouncilService:
             attestation["missing_advisory_questions"] = list(vector._missing_advisory_questions)
         metadata["attestation"] = attestation
         annotated = intent.model_copy(update={"metadata": metadata})
-        # Partial answers can enforce screening and appear in the audit. Require
+        # Partial answers can inform screening and appear in the audit. Require
         # a complete vector before using it for fast paths or Council deliberation.
         annotated._attestation = None if vector._missing_advisory_questions else vector
         return annotated
