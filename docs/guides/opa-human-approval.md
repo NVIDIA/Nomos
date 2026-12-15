@@ -127,6 +127,7 @@ or Writ issuance. Each status describes the current policy check.
 | Allows | `policy_allowed` | The inspection passed. Dispatch still needs separate authorization for the exact operation. |
 | Requires a human | `requires_human_approval` | Policy requires human approval for the exact operation. The application must verify that the saved approval satisfies this requirement. |
 | Prohibits | `denied` | Policy blocks replay even after human approval. |
+| Input exceeds local path validation limits | `denied` | `opa_evaluation.state` is `local_validation_rejected`. Follow the guidance and submit a smaller request. |
 | Disabled, undefined or unhealthy OPA | `error` | Current policy could not be confirmed. Stop replay even if ordinary authorization is configured to fail open. |
 
 Standalone inspection provides a policy result and issues no Writ. Reject an

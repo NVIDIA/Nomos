@@ -35,7 +35,7 @@ Relative globs
 
 Classification and limits
     A character-level classifier tracks quotes and backslash escapes, removes
-    line continuations outside single quotes, skips shell comments at word
+    line continuations outside single quotes, skips comments in shell mode at word
     boundaries, and splits shell control tokens.
     A word remains glob-eligible when any metacharacter is active, including in
     mixed-quoted words such as ``"/etc/"shado?``. This is a policy scanner, not
@@ -51,9 +51,12 @@ Classification and limits
 from __future__ import annotations
 
 import fnmatch
+import glob
 import posixpath
 import re
 import shlex
+
+from nomos_runtime.shell import command_needs_shell
 
 SENSITIVE_PATHS = frozenset(
     {
@@ -223,8 +226,9 @@ def _extract_references(
             alternatives.append(original)
         for alternative, active_syntax in alternatives:
             if _has_glob_chars(active_syntax):
-                budget.reference(alternative, glob_base)
-                globs.add(_resolve_glob(alternative, glob_base))
+                pattern = _glob_pattern(alternative, active_syntax)
+                budget.reference(pattern, glob_base)
+                globs.add(_resolve_glob(pattern, glob_base))
             elif _looks_path_like(alternative):
                 budget.reference(alternative, cwd if cwd.startswith("/") else "")
                 normalized = _normalize_path(alternative, cwd=cwd)
@@ -249,6 +253,9 @@ def _classified_tokens(command: str) -> list[tuple[str, str]]:
     The syntax string keeps the same offsets as the word. Quoted and escaped
     characters are masked so they cannot open, close or split a brace group.
     """
+    if not command_needs_shell(command):
+        return [(word, word) for word in shlex.split(command)]
+
     tokens: list[tuple[str, str]] = []
     chars: list[str] = []
     syntax: list[str] = []
@@ -375,6 +382,29 @@ def _has_glob_chars(value: str) -> bool:
     return any(char in value for char in _GLOB_MATCH_CHARS)
 
 
+def _glob_pattern(word: str, syntax: str) -> str:
+    """Use single-member classes for literal wildcard characters in a mixed word."""
+    if word == syntax:
+        return word
+    parts = []
+    last_close = syntax.rfind("]")
+    class_start = -1
+    for i, (char, active) in enumerate(zip(word, syntax, strict=True)):
+        if class_start >= 0:
+            if active == "]" and i > class_start:
+                class_start = -1
+            parts.append(char)
+        elif active == "[" and i < last_close:
+            # An initial closing bracket is a member, including after negation.
+            class_start = i + 1 + (syntax[i + 1] in "!^")
+            parts.append(char)
+        elif active == "\0":
+            parts.append(glob.escape(char))
+        else:
+            parts.append(char)
+    return "".join(parts)
+
+
 def _resolve_glob(value: str, base: str) -> str:
     # A parent of a matched component is resolved by the executor after
     # expansion. Lexical cancellation could erase the only wildcard and
@@ -404,6 +434,22 @@ def _literal_matches(path: str, sensitive: str) -> bool:
 
 
 def _glob_matches(path: str, sensitive: str) -> bool:
+    if any(escape in path for escape in ("[*]", "[?]", "[[]")):
+        # A text prefix can stop at an encoded literal wildcard, or before one.
+        # Match complete components, including a protected ancestor or descendant.
+        parts = path.split("/")
+        if sensitive.startswith("/"):
+            if not path.startswith("/"):
+                return False
+            return all(
+                fnmatch.fnmatchcase(name, pattern)
+                for name, pattern in zip(sensitive.split("/"), parts, strict=False)
+            )
+        return any(
+            (not sensitive.startswith(".") or part.startswith("."))
+            and fnmatch.fnmatchcase(sensitive, part)
+            for part in parts
+        )
     if path == _UNBOUNDED_GLOB:
         return True
     if sensitive.startswith("/"):

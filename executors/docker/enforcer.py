@@ -28,12 +28,12 @@ import shlex
 import subprocess
 import time
 
+from nomos_runtime.shell import command_needs_shell
+
 from .config import ExecutorConfig
 from .models import ExecutionContext, ExecutionResult, WritOfExecution
 from .nonce_store import NonceStore
 
-# Shell metacharacters that require shell=True to interpret correctly.
-_SHELL_META = re.compile(r"[|&;<>()$`\\\"\']|\*|\?|\[|\]|\{|\}|~|\n")
 _COMMAND_SEPARATORS = {";", "&&", "||", "|", "&", "\n"}
 _COMMAND_GROUP_TOKENS = {"(", ")"}
 _REDIRECT_TOKENS = {">", ">>", "<", "<<", "2>", "2>>", "&>", ">&"}
@@ -508,7 +508,7 @@ class WritEnforcer:
         redirects, subshells, variable expansion, globs, etc. still need
         ``shell=True``.
         """
-        return bool(_SHELL_META.search(command))
+        return command_needs_shell(command)
 
     def _is_allowed_directory(self, directory: str) -> bool:
         """Check if a directory is in the allowed list.

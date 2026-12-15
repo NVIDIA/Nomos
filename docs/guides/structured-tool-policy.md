@@ -863,6 +863,7 @@ applications can distinguish the evaluated verdict from deployment fallback.
 | `error` | `true` | `null` | Evaluation failed; fail-open configuration permits further Council review. OPA did not approve the operation. |
 | `undefined` | `false` | `null` | OPA returned no decision. The request remains blocked, including with fail-open configured. |
 | `disabled` | `null` | `null` | The request reached the OPA stage, but OPA was disabled. |
+| `local_validation_rejected` | `false` | `null` | Council rejected the request while preparing its policy input. It did not call OPA. |
 
 `opa_evaluation: null` means no OPA evaluation was recorded for this response,
 for example because authentication failed before that stage. It must not be

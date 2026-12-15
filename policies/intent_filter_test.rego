@@ -459,6 +459,15 @@ test_bracket_glob_matches_dotted_name_component if {
 	not intent.glob_part_reaches_name("[a]rchive*", "backup.v1")
 }
 
+test_mixed_literal_and_active_wildcards if {
+	intent.sensitive_glob_match("/reports/item[*]?", "/reports/item*1")
+	not intent.sensitive_glob_match("/reports/item[*]?", "/reports/itemA1")
+	intent.sensitive_glob_match("/reports/item?[?]", "item1?")
+	not intent.sensitive_glob_match("/reports/item?[?]", "item1A")
+	intent.sensitive_glob_match("/reports/item[*]?/draft", "/reports/item*1")
+	intent.sensitive_glob_match("/reports/item[*]?", "/reports/item*1/draft")
+}
+
 test_baseless_glob_can_match_name_but_not_absolute_root if {
 	intent.sensitive_glob_match("reports/archive.v1/*.json", "archive.v1")
 	not intent.sensitive_glob_match("reports/archive.v1/*.json", "/reports/archive.v1")

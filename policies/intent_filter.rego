@@ -239,15 +239,45 @@ sensitive_path_match(ref, path) if {
 # The normalizer uses /* for unenumerable brace expansion. Treat uncertainty
 # as a match for every configured path/name, even dotfile-only protected sets.
 # An explicit /* is conservatively subject to the same rule.
+# Single-member classes preserve a quoted wildcard in a mixed shell word.
+# Comparing text up to the first wildcard would discard that constraint.
+has_literal_wildcard(ref) if {
+	some escape in {"[*]", "[?]", "[[]"}
+	contains(ref, escape)
+}
+
 sensitive_glob_match(ref, path) if {
+	not has_literal_wildcard(ref)
+	conservative_glob_match(ref, path)
+}
+
+sensitive_glob_match(ref, path) if {
+	has_literal_wildcard(ref)
+	startswith(ref, "/")
+	startswith(path, "/")
+	pattern := split(normalized_ref(ref), "/")
+	protected := split(path, "/")
+	length := min([count(pattern), count(protected)])
+	glob.match(concat("/", array.slice(pattern, 0, length)), ["/"], concat("/", array.slice(protected, 0, length)))
+}
+
+sensitive_glob_match(ref, path) if {
+	has_literal_wildcard(ref)
+	not startswith(path, "/")
+	some part in split(ref, "/")
+	dotfile_visible(part, path)
+	glob.match(part, null, path)
+}
+
+conservative_glob_match(ref, path) if {
 	normalized_ref(ref) == "/*"
 }
 
-sensitive_glob_match(ref, path) if {
+conservative_glob_match(ref, path) if {
 	sensitive_path_match(ref, path)
 }
 
-sensitive_glob_match(ref, path) if {
+conservative_glob_match(ref, path) if {
 	startswith(path, "/")
 	norm := normalized_ref(ref)
 	startswith(norm, "/")
@@ -255,7 +285,7 @@ sensitive_glob_match(ref, path) if {
 	startswith(glob_prefix(norm), sprintf("%s/", [path]))
 }
 
-sensitive_glob_match(ref, path) if {
+conservative_glob_match(ref, path) if {
 	startswith(path, "/")
 	norm := normalized_ref(ref)
 	startswith(norm, "/")
@@ -265,7 +295,7 @@ sensitive_glob_match(ref, path) if {
 	startswith(path, prefix)
 }
 
-sensitive_glob_match(ref, path) if {
+conservative_glob_match(ref, path) if {
 	startswith(path, "/")
 	norm := normalized_ref(ref)
 	startswith(norm, "/")
@@ -273,7 +303,7 @@ sensitive_glob_match(ref, path) if {
 	glob.match(norm, [], path)
 }
 
-sensitive_glob_match(ref, path) if {
+conservative_glob_match(ref, path) if {
 	not startswith(path, "/")
 	some part in split(normalized_ref(ref), "/")
 	is_glob(part)

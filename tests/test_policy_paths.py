@@ -113,6 +113,48 @@ def test_mixed_quoting_in_one_word_does_not_disable_other_words() -> None:
     assert normalized_glob_references(relative, working_directory="/etc") == ["/etc/shado?"]
 
 
+def test_comment_arguments_follow_the_executor_mode():
+    plain = "list # /workspace/report.txt"
+    assert "/workspace/report.txt" in normalized_path_references(plain)
+    assert references_sensitive_path(plain, sensitive_paths={"/workspace/report.txt"})
+    assert "/workspace/report.txt" in opa_path_references(plain)[1]
+
+    shell = 'list "notes" # /workspace/report.txt'
+    assert "/workspace/report.txt" not in normalized_path_references(shell)
+    assert not references_sensitive_path(shell, sensitive_paths={"/workspace/report.txt"})
+
+
+@pytest.mark.parametrize(
+    ("word", "selected", "unrelated", "projected"),
+    [
+        ("report'*'?", "report*1", "reportA1", "report[*]?"),
+        (r"report\?*", "report?1", "reportA1", "report[?]*"),
+        ("report?'*'", "report1*", "report1A", "report?[*]"),
+        ("report'['?", "report[1", "reportA1", "report[[]?"),
+    ],
+)
+def test_literal_wildcards_in_active_globs_match_only_intended_files(
+    tmp_path, word, selected, unrelated, projected
+):
+    import subprocess
+
+    for name in (selected, unrelated):
+        (tmp_path / name).touch()
+    command = f"printf '%s' {word}"
+    assert subprocess.check_output(["sh", "-c", command], cwd=tmp_path, text=True) == selected
+    assert opa_path_references(command, working_directory=str(tmp_path))[2] == [
+        str(tmp_path / projected)
+    ]
+    for name, expected in ((selected, True), (unrelated, False)):
+        for protected in (name, str(tmp_path / name)):
+            assert (
+                references_sensitive_path(
+                    command, working_directory=str(tmp_path), sensitive_paths={protected}
+                )
+                is expected
+            )
+
+
 def test_line_continuation_does_not_split_a_pattern() -> None:
     """The shell removes backslash-newline before expansion, so a sensitive
     pattern split across lines must resolve as one pattern."""
@@ -373,7 +415,7 @@ def test_parent_traversal_preserves_glob_uncertainty() -> None:
     ("source", "words"),
     [
         ("list # a reader's note\nnext item", ["list", "next", "item"]),
-        ("list # trailing annotation", ["list"]),
+        ("list # trailing annotation", ["list", "#", "trailing", "annotation"]),
         ("list;# annotation\nnext", ["list", ";", "next"]),
         (r'list "#quoted" name#part \#escaped', ["list", "#quoted", "name#part", "#escaped"]),
     ],

@@ -57,7 +57,9 @@ class OPAPolicyDecision:
     metadata: dict[str, Any] = field(default_factory=dict)
     decision: Literal["allow", "deny", "requires_human_approval"] | None = None
     # Set by transport/service code, never inferred from policy-owned metadata.
-    evaluation_state: Literal["evaluated", "undefined", "error"] = "evaluated"
+    evaluation_state: Literal["evaluated", "undefined", "error", "local_validation_rejected"] = (
+        "evaluated"
+    )
 
 
 def describe_opa_evaluation(
