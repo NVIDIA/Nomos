@@ -193,7 +193,7 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
 
     <div class="lane agent">
       <div class="lh"><div class="lhi">Your code</div><div class="lhn">Agent</div>
-        <div class="lhd">Carries <code>auth_token</code> in payload + <code>Bearer</code> token on transport.</div></div>
+        <div class="lhd">Sends its account token in the HTTP <code>Authorization: Bearer</code> header.</div></div>
       <div class="axis"></div>
     </div>
     <div class="lane council">
@@ -218,7 +218,7 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
   </div>
 
   <div class="grid four">
-    <div class="card"><h3 style="font-size:14px">1. propose_intent</h3><p style="font-size:12px">Agent POSTs MCP tools/call with <code>auth_token</code> + intent fields. Council enqueues the workflow.</p></div>
+    <div class="card"><h3 style="font-size:14px">1. request authorization</h3><p style="font-size:12px">The agent initializes MCP with its account bearer and calls <code>council_authorize</code> with the intent fields.</p></div>
     <div class="card cfg"><h3 style="font-size:14px">2. review &amp; sign</h3><p style="font-size:12px">OPA preflight → council members vote → chairman picks threshold → Ed25519 signs the writ.</p></div>
     <div class="card"><h3 style="font-size:14px">3. receive the writ</h3><p style="font-size:12px">The signed <code>writ</code> (base64) comes back from the same <code>council_authorize</code> call. There is no separate fetch step, and no polling: the writ belongs to the evaluation you just read.</p></div>
     <div class="card sec"><h3 style="font-size:14px">4. submit + execute</h3><p style="font-size:12px">Agent POSTs the writ to executor <code>/v1/writs/execute</code> with <code>X-Agent-ID</code>. Executor verifies, runs, signs evidence.</p></div>
@@ -241,7 +241,7 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
     <button class="part on" data-part="A">
       <div class="pkic">Part A</div>
       <div class="pkt">Shipped stack</div>
-      <div class="pkd">Use the council + a shipped executor (docker / openshell). The fastest path. Working Python client below.</div>
+      <div class="pkd">Use the Council Service with a shipped Docker or OpenShell executor. See the Python adapter below.</div>
     </button>
     <button class="part" data-part="B" id="bring-your-own-executor-tab">
       <div class="pkic">Part B</div>
@@ -265,6 +265,7 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
         <p>What the agent stores in its environment:</p>
         <ul>
           <li><strong>NOMOS_AGENT_ID</strong> — your identifier.</li>
+          <li><strong>NOMOS_COUNCIL_ID</strong> — the Council profile your account can access.</li>
           <li><strong>NOMOS_AUTH_TOKEN</strong> — the agent token, sent in the HTTP bearer header.</li>
           <li><strong>NOMOS_COUNCIL_URL</strong> — e.g. <code>https://nomos.example.com/mcp</code>.</li>
           <li><strong>NOMOS_EXECUTOR_URL</strong> — e.g. <code>https://exec-prod.example.com</code>.</li>
@@ -277,84 +278,14 @@ footer a:hover{color:var(--app);border-bottom-color:rgba(159,226,74,.4)}
       </div>
     </div>
 
-    <div class="section-head"><h2 style="font-size:18px">A.3 — Working Python client</h2><span class="lab">propose · poll · run · verify</span></div>
-<pre class="code"><button class="copy" data-copy>copy</button><span class="cm">"""Minimal Nomos agent client.
-Submits an intent, polls until approval, runs the writ against the executor."""</span>
-<span class="kw">import</span> base64, json, os, time, uuid
-<span class="kw">import</span> httpx
-<span class="kw">from</span> trusted_executor_contract <span class="kw">import</span> ExecutionEvidence
-
-COUNCIL_URL       = os.environ[<span class="str">"NOMOS_COUNCIL_URL"</span>]
-EXECUTOR_URL      = os.environ[<span class="str">"NOMOS_EXECUTOR_URL"</span>]
-AGENT_ID          = os.environ[<span class="str">"NOMOS_AGENT_ID"</span>]
-AGENT_TOKEN       = os.environ[<span class="str">"NOMOS_AUTH_TOKEN"</span>]
-
-<span class="kw">def</span> <span class="fn">_mcp</span>(client, name, **arguments):
-    <span class="cm">"""One MCP tools/call. Returns the tool's result object.
-
-    The council's tool results are FLAT -- there is no success/data envelope.
-    council_authorize returns status/writ/writ_id/guidance/error directly."""</span>
-    r = client.post(COUNCIL_URL,
-        headers={<span class="str">"Authorization"</span>: <span class="str">f"Bearer {AGENT_TOKEN}"</span>},
-        json={<span class="str">"jsonrpc"</span>: <span class="str">"2.0"</span>, <span class="str">"id"</span>: str(uuid.uuid4()),
-              <span class="str">"method"</span>: <span class="str">"tools/call"</span>,
-              <span class="str">"params"</span>: {<span class="str">"name"</span>: name,
-                         <span class="str">"arguments"</span>: arguments}},
-        <span class="cm"># Give the Council Service time to complete its configured review.</span>
-        timeout=240)
-    r.raise_for_status()
-    parsed = json.loads(r.json()[<span class="str">"result"</span>][<span class="str">"content"</span>][0][<span class="str">"text"</span>])
-    <span class="kw">if</span> parsed.get(<span class="str">"status"</span>) == <span class="str">"error"</span> <span class="kw">or</span> parsed.get(<span class="str">"error"</span>):
-        <span class="kw">raise</span> RuntimeError(parsed.get(<span class="str">"error"</span>) <span class="kw">or</span> <span class="str">"tool failed"</span>)
-    <span class="kw">return</span> parsed
-
-<span class="cm"># One blocking call: the council evaluates the intent AND returns the signed</span>
-<span class="cm"># writ for that same evaluation. Do not pair it with council_propose_intent +</span>
-<span class="cm"># council_check_status -- council_authorize creates a NEW intent, so a client</span>
-<span class="cm"># that polls one intent and then authorizes would execute a decision it never</span>
-<span class="cm"># inspected. There is no separate writ-fetch tool.</span>
-<span class="kw">def</span> <span class="fn">authorize</span>(client, **kw):
-    <span class="kw">return</span> _mcp(client, <span class="str">"council_authorize"</span>, agent_id=AGENT_ID, **kw)
-
-<span class="kw">def</span> <span class="fn">run_writ</span>(client, writ_blob):
-    r = client.post(<span class="str">f"{EXECUTOR_URL}/v1/writs/execute"</span>,
-        headers={<span class="str">"X-Agent-ID"</span>: AGENT_ID},
-        json={<span class="str">"writ"</span>: writ_blob, <span class="str">"request_id"</span>: str(uuid.uuid4())},
-        timeout=120)
-    r.raise_for_status()
-    <span class="kw">return</span> r.json()
-
-<span class="kw">def</span> <span class="fn">main</span>():
-    <span class="kw">with</span> httpx.Client() <span class="kw">as</span> client:
-        auth = authorize(client,
-            description=<span class="str">"Read the README"</span>,
-            target_resource=<span class="str">"/workspace/README.md"</span>,
-            justification=<span class="str">"Map repo before opening a PR"</span>,
-            command=<span class="str">"cat /workspace/README.md"</span>,
-            working_directory=<span class="str">"/workspace"</span>,
-            blast_radius=<span class="str">"Read-only"</span>,
-            target_environment=<span class="str">"development"</span>)
-        <span class="kw">if</span> auth[<span class="str">"status"</span>] != <span class="str">"approved"</span>:
-            <span class="kw">return</span> print(<span class="str">"denied:"</span>, auth.get(<span class="str">"guidance"</span>) <span class="kw">or</span> auth.get(<span class="str">"error"</span>))
-
-        <span class="cm"># The writ belongs to the evaluation just returned, so what runs below</span>
-        <span class="cm"># is the decision that was actually inspected above.</span>
-        writ_blob = auth[<span class="str">"writ"</span>]
-        result    = run_writ(client, writ_blob)
-
-        ev = ExecutionEvidence(**result[<span class="str">"evidence"</span>])
-        <span class="kw">assert</span> ev.verify(),       <span class="str">"executor evidence sig invalid"</span>
-        <span class="kw">assert</span> ev.payload.writ_id == result[<span class="str">"writ_id"</span>]
-        print(<span class="str">"stdout:"</span>, result[<span class="str">"stdout"</span>])
-
-<span class="kw">if</span> __name__ == <span class="str">"__main__"</span>: main()</pre>
+    <div class="section-head" id="python-adapter"><h2 style="font-size:18px">A.3 — Python adapter</h2><span class="lab">initialize · authorize · execute</span></div>
+    <p>The <a href="../integrate-your-agent.md#a-minimal-python-adapter">Python SDK example</a> opens an authenticated MCP session, requests authorization for a small command, and submits the returned Writ to the executor if approved.</p>
 
     <div class="grid two" style="margin-top:22px">
       <div class="card">
-        <h3>What this client gets right</h3>
+        <h3>What to verify</h3>
         <ul>
-          <li><strong>Bearer on every council call</strong> — transport credential, monitor-level.</li>
-          <li><strong>auth_token inside arguments</strong> — identity, council-level.</li>
+          <li><strong>Account bearer on every MCP request</strong> — the Council Gateway verifies it with the Council Service.</li>
           <li><strong>X-Agent-ID on executor call</strong> — binds caller to writ's <code>target_agent_id</code>.</li>
           <li><strong>Evidence sig + writ-id pin</strong> — proves the result wasn't fabricated by something between you and the executor.</li>
         </ul>
@@ -587,12 +518,12 @@ curl -s https://my-exec.example.com\
   <div class="checkrow">
     <div class="dot"></div>
     <div><h5>1. Authentication works</h5>
-      <p>Set <code>COUNCIL</code> to the Council Gateway base URL and run <code>curl -fsS "$COUNCIL/health"</code> to check reachability. To verify authentication and tool discovery, initialize MCP with the account bearer as shown in step 2 and call <code>tools/list</code>.</p></div>
+      <p>Set <code>COUNCIL</code> to the Council Gateway base URL and run <code>curl -fsS "$COUNCIL/health"</code> to check reachability. For a discovery-only check, open the authenticated MCP session shown in the <a href="../integrate-your-agent.md#a-minimal-python-adapter">Python SDK example</a>. Immediately after <code>await session.initialize()</code>, run <code>print(await session.list_tools())</code> and exit the session.</p></div>
   </div>
   <div class="checkrow">
     <div class="dot"></div>
     <div><h5>2. A low-risk intent gets approved</h5>
-      <p>Run the Python client in Part A with <code>command="echo hello"</code>. State transitions <code>pending → approved</code> within ~10s.</p></div>
+      <p>Run the <a href="#python-adapter">Python adapter in Part A</a> to request authorization for its sample <code>echo</code> command. A successful authorization returns <code>status: approved</code> and a signed Writ.</p></div>
   </div>
   <div class="checkrow">
     <div class="dot"></div>
@@ -663,13 +594,13 @@ curl -s https://my-exec.example.com\
     Array.prototype.slice.call(svg.querySelectorAll('line,text')).forEach(function(n){n.remove();});
     // x-coords of lane axes: agent ~210, council ~700, executor ~1190
     var XA=210,XC=700,XE=1190;
-    // 1. propose
-    line(XA,200,XC,235,{c:'app',label:'1 · propose_intent',sub:'Bearer + auth_token'});
+    // 1. request authorization
+    line(XA,200,XC,235,{c:'app',label:'1 · council_authorize',sub:'account bearer'});
     // 2. council internal (curved with a return)
     line(XC,265,XC+90,295,{c:'cfg',label:'2 · OPA · vote · sign',op:.7});
     line(XC+90,295,XC,325,{c:'cfg'});
-    // 3. fetch writ
-    line(XC,355,XA,355,{c:'app',label:'3 · council_authorize',sub:'writ (base64)'});
+    // 3. return writ
+    line(XC,355,XA,355,{c:'app',label:'3 · authorize response',sub:'writ (base64)'});
     // 4. submit + run
     line(XA,420,XE,420,{c:'sec',label:'4 · POST /v1/writs/execute',sub:'X-Agent-ID'});
     line(XE,450,XE+60,480,{c:'sec',op:.6});
