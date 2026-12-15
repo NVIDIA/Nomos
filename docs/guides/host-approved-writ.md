@@ -107,6 +107,14 @@ rule, so two unconditional approvals can still outweigh one reviewer who
 identifies a credential concern. Use a hard-deny rule when an independently
 confirmed condition must always block execution.
 
+A Council vote can ask the host for consent only where the native Council
+policy permits a single human approval. For example, when a native rule
+requires Council quorum and the tally contains only enough weight by counting
+conditional votes, the service returns `denied` with no Writ. The audit
+preserves the individual ballots and explains the native policy requirement.
+A tally of outright approvals that meets the native quorum can still authorize
+the operation through the ordinary Council flow.
+
 ### When a reviewer times out
 
 While reviewers are still responding, a conditional majority stays open.

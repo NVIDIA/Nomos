@@ -4068,13 +4068,7 @@ class CouncilService:
             preflight = preflight_result.preflight
             try:
                 deterministic = preflight.policy_evaluation.decision
-                if (
-                    deterministic.decision
-                    in {DecisionType.DENY, DecisionType.REQUIRE_QUORUM, DecisionType.ESCALATE}
-                    or deterministic.required_approvers > 1
-                    or deterministic.required_quorum_weight > 1
-                    or deterministic.conditions
-                ):
+                if not deterministic.permits_host_approval():
                     await self._record_consolidated_review(
                         intent,
                         request_type="host_approved",
@@ -5287,7 +5281,18 @@ class CouncilService:
             )
 
         if state != WorkflowState.APPROVED:
-            guidance_parts = build_denial_guidance(votes)
+            conditional_denial = (
+                reviewed_workflow.denial_reason
+                if state == WorkflowState.DENIED
+                and reviewed_workflow is not None
+                and reviewed_workflow.vote_record is not None
+                and reviewed_workflow.vote_record.outcome == VoteType.REQUIRES_HUMAN_APPROVAL
+                else ""
+            )
+            # A policy denial takes precedence over a reviewer's suggestion to ask the user.
+            guidance_parts = (
+                [conditional_denial] if conditional_denial else build_denial_guidance(votes)
+            )
             # A review whose deadline passed while the members deliberated is
             # EXPIRED: not approved, so no writ, and final, so it gets the same
             # single record a denial does.
@@ -5361,6 +5366,7 @@ class CouncilService:
                 council_id=effective_council_id,
                 status="denied",
                 decision_id=intent.intent_id,
+                error=conditional_denial,
                 guidance=guidance_parts,
                 council_members=votes,
                 chairman=chairman_info,

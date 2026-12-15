@@ -253,6 +253,77 @@ async def test_council_human_approval_waits_for_verified_host_and_current_policy
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("second_vote", ["requires_human_approval", "approve"])
+async def test_native_quorum_preserves_outright_approval_and_blocks_host_handoff(
+    tmp_path, monkeypatch, second_vote
+):
+    from nomos.level_1.policy.rules import DecisionType, PolicyRule
+
+    svc = service(tmp_path, monkeypatch, verdict="allow")
+    svc.council._policy_engine.rules.add(
+        PolicyRule(
+            rule_id="test-native-quorum",
+            name="Require native quorum",
+            priority=0,
+            decision=DecisionType.REQUIRE_QUORUM,
+            required_quorum_weight=2,
+        )
+    )
+    for member_id, decision in (("first", "approve"), ("second", second_vote)):
+        svc.council.register_council_member(
+            CouncilMember(member_id=member_id, public_key_hex="", display_name=member_id, weight=1)
+        )
+        svc._agents.append(
+            SimpleNamespace(
+                member_id=member_id,
+                display_name=member_id,
+                provider_name="fixture",
+                evaluate_intent=AsyncMock(
+                    return_value=IntentEvaluation(
+                        decision=decision,
+                        reasoning=f"Reviewer chose {decision}.",
+                        guidance="Ask the user for approval." if decision != "approve" else "",
+                    )
+                ),
+            )
+        )
+
+    replay = request()
+    result = await svc.authorize(replay.model_copy(update={"host_approval": None}))
+    workflow = svc.council.get_workflow(result.decision_id)
+    audit = svc.council.ledger.get_review_by_intent(result.decision_id).payload
+    assert workflow.vote_record.required_weight == 2
+    assert [vote.decision for vote in result.council_members] == ["approve", second_vote]
+
+    if second_vote == "approve":
+        assert result.status == "approved", result.error
+        assert workflow.state.value == "approved"
+        assert result.writ is not None
+        assert WritFactory.deserialize_writ(result.writ).verify(
+            svc._key_manager.key_pair.public_key
+        )
+        assert audit["final"]["decision"] == "approve"
+    else:
+        assert result.status == "denied"
+        assert result.writ is None
+        assert workflow.state.value == "denied"
+        assert result.error == workflow.denial_reason
+        assert "Council policy requires further authorization" in result.error
+        assert result.error in result.guidance
+        assert "Ask the user for approval." not in result.guidance
+        assert audit["final"]["decision"] == "deny"
+        assert audit["final"]["denial_reason"] == result.error
+        assert audit["quorum"]["outcome"] == "requires_human_approval"
+        assert audit["quorum"]["member_votes"][1]["decision"] == second_vote
+
+        replay_result = await svc.authorize(replay)
+        assert replay_result.status == "denied"
+        assert replay_result.writ is None
+        assert not svc._durable_store.writs
+    assert not svc._durable_store.claims
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["missing", "working_directory"])
 async def test_host_approved_runtime_cannot_be_changed_without_invalidating_signature(
     tmp_path, monkeypatch, change

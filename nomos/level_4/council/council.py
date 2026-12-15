@@ -505,19 +505,29 @@ class SecurityCouncil:
         denial_reason: str = "",
     ) -> None:
         """Apply the current quorum outcome to the workflow state."""
-        if status == QuorumStatus.APPROVED and workflow.state == WorkflowState.AWAITING_APPROVAL:
+        if workflow.state != WorkflowState.AWAITING_APPROVAL:
+            return
+
+        if status == QuorumStatus.REQUIRES_HUMAN_APPROVAL:
+            evaluation = workflow.evaluation_result
+            if evaluation is None or not evaluation.decision.permits_host_approval():
+                # Keep the recorded ballot. The workflow denies because the
+                # applicable native policy would also refuse host-approved replay.
+                status = QuorumStatus.DENIED
+                denial_reason = (
+                    "Council policy requires further authorization beyond a single human approval."
+                )
+
+        if status == QuorumStatus.APPROVED:
             workflow.transition_to(WorkflowState.APPROVED)
             workflow.approved_at = self._clock.now()
             workflow.denial_reason = ""
             self._persist_workflow(workflow)
-        elif (
-            status == QuorumStatus.REQUIRES_HUMAN_APPROVAL
-            and workflow.state == WorkflowState.AWAITING_APPROVAL
-        ):
+        elif status == QuorumStatus.REQUIRES_HUMAN_APPROVAL:
             workflow.transition_to(WorkflowState.REQUIRES_HUMAN_APPROVAL)
             workflow.completed_at = self._clock.now()
             self._persist_workflow(workflow)
-        elif status == QuorumStatus.DENIED and workflow.state == WorkflowState.AWAITING_APPROVAL:
+        elif status == QuorumStatus.DENIED:
             workflow.transition_to(WorkflowState.DENIED)
             workflow.denied_at = self._clock.now()
             workflow.denial_reason = denial_reason
