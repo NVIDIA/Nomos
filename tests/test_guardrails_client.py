@@ -42,6 +42,12 @@ def payload(text="safe prose", *, kind="input", stop=False):
     }
 
 
+def test_guardrails_channels_from_environment(monkeypatch):
+    monkeypatch.setenv("COUNCIL_GUARDRAILS_CHANNELS", "[description, context]")
+    config = GuardrailsConfig.model_validate({"channels": "${COUNCIL_GUARDRAILS_CHANNELS}"})
+    assert config.channels == ["description", "context"]
+
+
 def test_defaults_and_independent_channels():
     a, b = CouncilSettings(), CouncilSettings()
     assert not a.guardrails.enabled
