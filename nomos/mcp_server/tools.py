@@ -354,7 +354,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="council_validate_catalog",
-        description="Validate the dynamic council catalog and referenced profiles.",
+        description="Validate the Council catalog and profiles. Requires a management token.",
         input_model=CouncilCatalogValidateInput,
         handler=_make_management_handler("validate_catalog"),
         uses_runtime=False,
