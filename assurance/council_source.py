@@ -3,8 +3,8 @@
 """Authenticated, read-only bridge to Nomos's internal stateless MCP council.
 
 NAT exposes tool discovery under /debug, but tool calls use /mcp. The bridge
-terminates its own reader credential; it needs neither an agent token nor
-database access. Ledger signature and chain verification remain in the observer.
+terminates its reader credential and uses a dedicated agent token upstream.
+Ledger signature and chain verification remain in the observer.
 """
 
 from __future__ import annotations
@@ -76,6 +76,7 @@ def create_app(
     upstream_url = os.environ["COUNCIL_SOURCE_URL"] if upstream_url is None else upstream_url
     council_id = os.environ["COUNCIL_ID"] if council_id is None else council_id
     token = os.environ["SOURCE_TOKEN"] if token is None else token
+    ledger_token = os.environ.get("COUNCIL_SOURCE_LEDGER_AGENT_TOKEN", "")
     parsed = urlsplit(upstream_url)
     if (
         parsed.scheme not in {"http", "https"}
@@ -95,6 +96,7 @@ def create_app(
         tls=tls,
         label="COUNCIL_SOURCE_URL",
         strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
+        require_verified_https=bool(ledger_token),
     )
     tls_kwargs = tls.httpx_kwargs()
     endpoint = upstream_url.rstrip("/") + "/mcp"
@@ -171,6 +173,8 @@ def create_app(
 
     async def read(tool: str, fields: dict) -> dict:
         try:
+            if ledger_token:
+                fields = {**fields, "auth_token": ledger_token}
             async with asyncio.timeout(READ_TIMEOUT_SECONDS):
                 initialized = await rpc(
                     {
