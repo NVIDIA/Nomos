@@ -113,6 +113,9 @@ services:
       - ./mtls/council-proxy.key:/run/nomos/tls/tls.key:ro
 
   council-gateway:
+    # Replace the base loopback mapping so only the verified TLS listener can be published remotely.
+    ports: !override
+      - "${COUNCIL_GATEWAY_TLS_BIND_ADDR:-127.0.0.1}:${COUNCIL_GATEWAY_PORT:-9900}:8080"
     depends_on:
       council-mtls:
         condition: service_started

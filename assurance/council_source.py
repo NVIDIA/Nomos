@@ -146,6 +146,8 @@ def create_app(
         return {**value.model_dump(), "council_id": council_id}
 
     async def rpc(body: dict) -> dict:
+        if not ledger_token:
+            raise ValueError("An Assurance ledger account token is required")
         async with app.state.client.stream(
             "POST",
             endpoint,
@@ -153,6 +155,7 @@ def create_app(
             headers={
                 "Accept": "application/json, text/event-stream",
                 "MCP-Protocol-Version": PROTOCOL_VERSION,
+                "Authorization": f"Bearer {ledger_token}",
             },
             auth=None,
             follow_redirects=False,
@@ -173,8 +176,6 @@ def create_app(
 
     async def read(tool: str, fields: dict) -> dict:
         try:
-            if ledger_token:
-                fields = {**fields, "auth_token": ledger_token}
             async with asyncio.timeout(READ_TIMEOUT_SECONDS):
                 initialized = await rpc(
                     {

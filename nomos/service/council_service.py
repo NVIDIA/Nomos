@@ -97,6 +97,7 @@ from nomos.opa import (
     build_intent_filter_input,
 )
 from nomos.opa.client import describe_opa_evaluation
+from nomos.opa.shell_parser import ShellParser
 from nomos.service.audit import (
     _is_duplicate_review_violation,
     _is_unique_constraint_violation,
@@ -154,6 +155,11 @@ from nomos.system_one.screening import (
 from trusted_executor_contract import ExecutionEvidence, ExecutionResult
 
 logger = logging.getLogger(__name__)
+
+
+# The MCP transport binds this after verifying the HTTP credential.
+request_agent_token: ContextVar[str] = ContextVar("mcp_request_agent_token", default="")
+
 
 # Hard ceiling on debate rounds. ``max_debate_rounds`` can originate from
 # request input, so it is clamped to this bound before being used as a loop
@@ -356,6 +362,7 @@ class CouncilService:
         self._guardrails_client: GuardrailsHttpClient | None = (
             GuardrailsHttpClient(settings.guardrails) if settings.guardrails.enabled else None
         )
+        self._shell_parser = ShellParser() if settings.opa.shell_parser_fallback else None
         # System one attestation filter runs after OPA, before council deliberation.
         # Construction loads the question catalog. Screening requires a valid
         # catalog at startup, while informational attestation can be disabled.
@@ -475,6 +482,8 @@ class CouncilService:
         await attempt("telemetry", self._telemetry.aclose)
         if self._opa_client is not None:
             await attempt("OPA", self._opa_client.aclose)
+        if self._shell_parser is not None:
+            await attempt("Bash parser", self._shell_parser.aclose)
         if self._system_one_client is not None:
             await attempt("system one", self._system_one_client.aclose)
 
@@ -790,6 +799,8 @@ class CouncilService:
             # Expire rows left by replicas that stopped, without waiting for
             # this replica's first propose/authorize.
             self.start_workflow_maintenance()
+        if self._shell_parser is not None:
+            await self._shell_parser.start()
 
     async def init_redis(self) -> None:
         """Deprecated alias for init_stores()."""
@@ -810,19 +821,18 @@ class CouncilService:
         """Configured council id for this service instance."""
         return self._settings.council_id
 
-    async def _authenticate(self, auth_token: str) -> AgentIdentity | None:
-        """Authenticate an agent token. Returns None if auth is disabled or fails."""
-        if self._authenticator is None:
-            return None
-        if not auth_token:
+    async def authenticate_agent(self, auth_token: str) -> AgentIdentity | None:
+        """Validate the supplied account token without logging any of its value."""
+        if self._authenticator is None or not auth_token:
             return None
         identity = await self._authenticator.authenticate(auth_token)
         if identity is None:
-            logger.warning(
-                "Authentication failed for token %s...",
-                auth_token[:8] if len(auth_token) > 8 else "***",
-            )
+            logger.warning("Agent authentication failed")
         return identity
+
+    async def _authenticate(self, auth_token: str) -> AgentIdentity | None:
+        """Use the authenticated HTTP bearer when a transport has bound one."""
+        return await self.authenticate_agent(request_agent_token.get() or auth_token)
 
     async def _resolve_request_agent(
         self,
@@ -837,16 +847,22 @@ class CouncilService:
         authenticated callers cannot spoof another identity by passing a
         different string in the payload.
         """
+        authenticated_transport = bool(request_agent_token.get())
+        requires_identity = self.auth_required or authenticated_transport
+        if authenticated_transport and not self.auth_available:
+            return None, "Authentication service unavailable"
         if self.auth_required and not self.auth_available:
             return None, "Authentication service unavailable (fail-closed: require_auth is enabled)"
 
         identity = await self._authenticate(auth_token)
+        if authenticated_transport and identity is None:
+            return None, "Authentication failed for this Council"
         if self.auth_required and identity is None:
             return None, "Authentication failed or missing token (require_auth is enabled)"
 
         if (
             identity is not None
-            and self.auth_required
+            and requires_identity
             and self._settings.require_council_membership
             and not AgentAuthenticator.can_petition_council(identity, self.council_id)
         ):
@@ -931,6 +947,7 @@ class CouncilService:
         agent_permissions: set[str],
         agent_councils: set[str],
         required_permissions: set[str],
+        stages: dict[str, float] | None = None,
     ) -> OPAPolicyDecision | None:
         """Evaluate OPA and retain service-derived shell completeness for routing.
 
@@ -939,6 +956,7 @@ class CouncilService:
         agent metadata, so it cannot accidentally qualify for a Writ fast path.
         """
         intent._opa_shell_analysis_complete = None
+        intent._opa_shell_parser_failure = None
         if self._opa_client is None:
             return None
 
@@ -950,10 +968,46 @@ class CouncilService:
             agent_permissions=agent_permissions,
             agent_councils=agent_councils,
             required_permissions=required_permissions,
+            stages=stages,
         )
         analysis = input_doc["intent"].get("shell_analysis")
         if isinstance(analysis, dict):
             intent._opa_shell_analysis_complete = analysis.get("fully_parsed") is True
+            if not intent._opa_shell_analysis_complete and self._shell_parser is not None:
+                material = intent._tool_review_material
+                assert material is not None
+                key = self._settings.opa.shell_command_arguments[material.tool_name]
+                command = input_doc["intent"]["tool_arguments"].get(key)
+                if isinstance(command, str):
+                    start = time.perf_counter()
+                    result = await self._shell_parser.analyze(command)
+                    if result.outcome == "limit_exceeded":
+                        intent._opa_shell_parser_failure = "limit_exceeded"
+                    elif result.outcome in {
+                        "busy",
+                        "unavailable",
+                        "timeout",
+                        "error",
+                    }:
+                        intent._opa_shell_parser_failure = "unavailable"
+                    elapsed = _elapsed_ms(start)
+                    if stages is not None:
+                        stages["shell_parser_fallback"] = elapsed
+                        stages[f"shell_parser_fallback_{result.outcome}"] = elapsed
+                        if result.parse_ms is not None:
+                            stages["shell_parser_parse"] = result.parse_ms
+                    logger.info(
+                        "council_shell_parser intent=%s outcome=%s ms=%.3f",
+                        intent.intent_id,
+                        result.outcome,
+                        elapsed,
+                    )
+                    # Preserve baseline facts and the incomplete flag. Broader
+                    # syntax coverage cannot qualify this request for a Writ shortcut.
+                    commands = analysis["commands"]
+                    for fact in result.commands:
+                        if fact not in commands:
+                            commands.append(fact)
         try:
             return await self._opa_client.evaluate(input_doc)
         except OPAEvaluationError:
@@ -2723,7 +2777,13 @@ class CouncilService:
             "council_id": self.council_id,
             "intent_id": intent_id,
             "outcome": outcome,
-            "stages": {k: round(v, 1) for k, v in stages.items()},
+            "stages": {
+                k: round(
+                    v,
+                    3 if k == "shell_analysis" or k.startswith("shell_parser_") else 1,
+                )
+                for k, v in stages.items()
+            },
             "actors": actors,
             "limiters": [limiter.gauge() for limiter in self._limiters],
         }
@@ -3157,6 +3217,7 @@ class CouncilService:
             agent_permissions=agent_permissions,
             agent_councils=agent_councils,
             required_permissions=required_perms,
+            stages=stages,
         )
         _stage(stages, tool, "opa", stage_start, intent_id=intent.intent_id)
         intent._opa_evaluation = describe_opa_evaluation(
@@ -3982,6 +4043,32 @@ class CouncilService:
             ),
         )
 
+    async def _council_read_error(self, operation: str) -> str:
+        """Require an authenticated MCP account with access to this Council."""
+        try:
+            identity = await self.authenticate_agent(request_agent_token.get())
+        except DEPENDENCY_TRANSPORT_ERRORS:
+            return f"{operation} authentication service unavailable"
+        if identity is None:
+            return f"{operation} authentication required"
+        if not AgentAuthenticator.can_petition_council(identity, self.council_id):
+            return f"{operation} require access to this Council"
+        return ""
+
+    async def read_intent_status(self, input_data: IntentStatusInput) -> IntentStatusOutput:
+        """Authorize an MCP status read before looking up the intent."""
+        error = await self._council_read_error("Intent status reads")
+        if error:
+            return IntentStatusOutput(found=False, intent_id=input_data.intent_id, error=error)
+        return await self.check_intent_status_async(input_data)
+
+    async def read_pending_approvals(self) -> PendingApprovalsOutput:
+        """Require the MCP account to belong to this Council before reading its queue."""
+        error = await self._council_read_error("Pending approvals")
+        if error:
+            return PendingApprovalsOutput(council_id=self.council_id, error=error)
+        return await self.get_pending_approvals_async()
+
     async def get_pending_approvals_async(self) -> PendingApprovalsOutput:
         loaded: list[dict[str, Any]] = []
         read_error = ""
@@ -4652,14 +4739,36 @@ class CouncilService:
             agent_permissions=agent_permissions,
             agent_councils=agent_councils,
             required_permissions={p.value for p in required_perms},
+            stages=stages,
         )
         _stage(stages, tool, "opa", stage_start, intent_id=intent.intent_id)
         intent._opa_evaluation = describe_opa_evaluation(
             opa_decision, policy_id=self._settings.opa.policy_id
         )
-        if input_data.policy_only and (
-            opa_decision is None or opa_decision.evaluation_state != "evaluated"
-        ):
+        inspection_error = ""
+        inspection_error_code = None
+        if input_data.policy_only:
+            if opa_decision is None or opa_decision.evaluation_state != "evaluated":
+                inspection_error = "Policy inspection requires an enabled, healthy OPA decision."
+            elif intent._opa_shell_parser_failure and (
+                opa_decision.allow or opa_decision.decision == "requires_human_approval"
+            ):
+                # An explicit hard denial remains valid on the facts OPA received.
+                # A lesser verdict cannot clear a replay when expected facts were lost.
+                if intent._opa_shell_parser_failure == "limit_exceeded":
+                    inspection_error = (
+                        "Policy inspection could not complete because the Bash parser fallback "
+                        "reached an analysis limit. Submit a simpler operation for fresh "
+                        "authorization."
+                    )
+                    inspection_error_code = "shell_parser_limit_exceeded"
+                else:
+                    inspection_error = (
+                        "Policy inspection could not complete because the Bash parser fallback "
+                        "was unavailable. Retry the policy inspection before execution."
+                    )
+                    inspection_error_code = "shell_parser_unavailable"
+        if inspection_error:
             await self._record_consolidated_review(
                 intent,
                 stages=stages,
@@ -4667,7 +4776,7 @@ class CouncilService:
                 final_state="policy_error",
                 decision="error",
                 opa_decision=opa_decision,
-                denial_reason="Policy inspection requires an enabled, healthy OPA decision.",
+                denial_reason=inspection_error,
             )
             _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
             self._publish_latency(
@@ -4684,7 +4793,9 @@ class CouncilService:
                 council_id=effective_council_id,
                 status="error",
                 decision_id=intent.intent_id,
-                error="Policy inspection requires an enabled, healthy OPA decision.",
+                error=inspection_error,
+                error_code=inspection_error_code,
+                retryable=inspection_error_code == "shell_parser_unavailable",
             )
         attestation_vector = None
         screening_config = self._settings.system_one.screening
