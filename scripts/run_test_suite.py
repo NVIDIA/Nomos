@@ -111,6 +111,7 @@ SUITES: dict[str, SuiteSpec] = {
             "tests/test_key_manager.py",
             "tests/test_key_rotation.py",
             "tests/test_nv_inference_backend.py",
+            "tests/test_mcp_server.py",
             "tests/test_stateless_worker.py",
             "tests/test_writ_factory.py",
         ],
@@ -151,7 +152,7 @@ SUITES: dict[str, SuiteSpec] = {
         (
             "Dynamic councils",
             "CouncilRegistry",
-            "NAT/MCP",
+            "MCP server",
             "OPA",
             "gRPC proxy",
             "Monitor",
@@ -159,7 +160,7 @@ SUITES: dict[str, SuiteSpec] = {
             "Writ lifecycle",
         ),
         "In-process integration tests for routing, dynamic catalog management, "
-        "MCP/NAT adapters, OPA, monitor proxying, executor checks, and writ lifecycle.",
+        "MCP server, OPA, monitor proxying, executor checks, and writ lifecycle.",
     ),
     "redis": _pytest_suite(
         "redis",
@@ -243,7 +244,7 @@ COMPONENTS = (
     "Config",
     "Dynamic councils",
     "CouncilRegistry",
-    "NAT/MCP",
+    "MCP server",
     "Authentication",
     "Redis",
     "OPA",

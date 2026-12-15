@@ -1041,3 +1041,9 @@ async def test_a_signed_command_with_unsupported_line_syntax_stops_before_attach
 
     assert not result.success
     assert result.verification_stage == "blocked_pattern"
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r", "\r\n"])
+def test_legacy_tool_names_respect_quotes_and_continuations(enforcer, ending):
+    command = f"/bin/echo 'one{ending}two' \\{ending}tail{ending}/bin/printf three"
+    assert enforcer._extract_tool_names(command) == ["echo", "printf"]

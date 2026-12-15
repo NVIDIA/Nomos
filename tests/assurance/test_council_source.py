@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import ssl
 from contextlib import asynccontextmanager
 
 import httpx
@@ -44,11 +45,11 @@ def tool_response(payload=PAGE, *, sse=True):
 
 
 @asynccontextmanager
-async def gateway(handler):
+async def gateway(handler, *, upstream_url="http://council:9901"):
     calls = []
 
     async def transport(request):
-        assert str(request.url) == "http://council:9901/mcp"
+        assert str(request.url) == f"{upstream_url}/mcp"
         assert "authorization" not in request.headers
         assert "cookie" not in request.headers
         body = json.loads(request.content)
@@ -62,7 +63,7 @@ async def gateway(handler):
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as upstream:
         app = create_app(
-            upstream_url="http://council:9901",
+            upstream_url=upstream_url,
             council_id=COUNCIL,
             token="test-reader",
             client=upstream,
@@ -71,6 +72,39 @@ async def gateway(handler):
             transport=httpx.ASGITransport(app), base_url="http://bridge"
         ) as client:
             yield client, calls
+
+
+def test_scoped_reader_refuses_plaintext(monkeypatch):
+    monkeypatch.setenv("COUNCIL_SOURCE_LEDGER_AGENT_TOKEN", "fixture-council-reader")
+    with pytest.raises(ValueError, match=r"COUNCIL_SOURCE_URL.*verified HTTPS"):
+        create_app(upstream_url="http://council:9901", council_id=COUNCIL, token="test-reader")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied", [False, True])
+async def test_reader_account_is_separate_from_the_bridge_token(monkeypatch, denied):
+    monkeypatch.setenv("COUNCIL_SOURCE_LEDGER_AGENT_TOKEN", "fixture-council-reader")
+
+    async def respond(request):
+        arguments = json.loads(request.content)["params"]["arguments"]
+        assert arguments == {
+            "council_id": COUNCIL,
+            "cursor": None,
+            "limit": 1,
+            "auth_token": "fixture-council-reader",
+        }
+        return tool_response(
+            {"council_id": COUNCIL, "error": "private upstream detail"} if denied else PAGE
+        )
+
+    async with gateway(respond, upstream_url="https://council:9443") as (client, _):
+        response = await client.post(PAGE_PATH, json={"limit": 1}, headers=AUTH)
+    assert response.status_code == (502 if denied else 200)
+    if denied:
+        assert "private upstream detail" not in response.text
+        assert "fixture-council-reader" not in response.text
+    else:
+        assert response.json() == PAGE
 
 
 @pytest.mark.asyncio
@@ -215,7 +249,7 @@ async def test_whole_read_has_a_deadline(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["session", "version", "connection"])
+@pytest.mark.parametrize("failure", ["session", "version", "connection", "tls"])
 async def test_initialization_failures_never_attempt_a_tool_call(failure):
     calls = []
 
@@ -223,6 +257,8 @@ async def test_initialization_failures_never_attempt_a_tool_call(failure):
         calls.append(json.loads(request.content)["method"])
         if failure == "connection":
             raise httpx.ConnectError("private connection details", request=request)
+        if failure == "tls":
+            raise ssl.SSLError("TLSV13_ALERT_CERTIFICATE_REQUIRED: private TLS details")
         response = rpc_response(
             {"protocolVersion": "unsupported" if failure == "version" else "2025-03-26"},
             request_id=1,

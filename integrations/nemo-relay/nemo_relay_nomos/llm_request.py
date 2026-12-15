@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import OrderedDict
 from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
@@ -170,6 +171,19 @@ def transcript_ids(messages: list) -> tuple[list[str], list[str]]:
     """
     text = json.dumps(messages, ensure_ascii=True, default=str)
     return list(dict.fromkeys(_TURN_TOKENS.findall(text))), list(dict.fromkeys(_EVIDENCE_IDS.findall(text)))
+
+
+def recent_evidence_ids(messages: list) -> list[str]:
+    """The most recently mentioned distinct IDs first, bounded even when a transcript repeats old IDs."""
+    recent: OrderedDict[str, None] = OrderedDict()
+    for message in messages:
+        for match in _EVIDENCE_IDS.finditer(json.dumps(message, ensure_ascii=True)):
+            evidence_id = match[0]
+            recent[evidence_id] = None
+            recent.move_to_end(evidence_id)
+            if len(recent) > MAX_CITATIONS:
+                recent.popitem(last=False)
+    return list(reversed(recent))
 
 
 def render_message(turn: str, entries: list[dict]) -> str:

@@ -36,7 +36,7 @@ from .nonce_store import NonceStore
 
 # Shell metacharacters that require shell=True to interpret correctly.
 _SHELL_META = re.compile(r"[|&;<>()$`\\\"\']|\*|\?|\[|\]|\{|\}|~|\n")
-_COMMAND_SEPARATORS = {";", "&&", "||", "|", "&", "\n"}
+_COMMAND_SEPARATORS = {";", "&&", "||", "|", "&"}
 _COMMAND_GROUP_TOKENS = {"(", ")"}
 _REDIRECT_TOKENS = {">", ">>", "<", "<<", "2>", "2>>", "&>", ">&"}
 
@@ -308,7 +308,7 @@ class WritEnforcer:
         return bool(sep and name and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name))
 
     @staticmethod
-    def _shell_tokens(command: str) -> list[str]:
+    def _shell_tokens(command: str) -> list[str | None]:
         """Tokenize a shell command while preserving command separators."""
         return control_tokens(command, "|&;()<>")
 
@@ -325,12 +325,12 @@ class WritEnforcer:
         skip_redirect_target = False
 
         for word in tokens:
-            if not word:
-                continue
-
-            if word in _COMMAND_SEPARATORS:
+            if word is None or word in _COMMAND_SEPARATORS:
                 expect_command = True
                 skip_redirect_target = False
+                continue
+
+            if not word:
                 continue
 
             if word in _COMMAND_GROUP_TOKENS:

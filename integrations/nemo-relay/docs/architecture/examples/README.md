@@ -5,8 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Recorded examples
 
-The JSON files here are real payloads, recorded by the integration test bed (`nomos_relay_playground`,
-`docs/build/capture_examples.py`), which drives this plugin through an unchanged agent and the real Relay host:
+The JSON files hold payloads captured from an application using the direct-mode plugin through the Relay host.
 
 | Mark | Recorded from |
 |---|---|
@@ -16,5 +15,5 @@ The JSON files here are real payloads, recorded by the integration test bed (`no
 Tokens are replaced by `<redacted>`, and the recording host's file paths by `/opt/relay/…` and
 `/run/secrets/nomos/…`; the keys are test keys. [`../../build/architecture.py`](../../build/architecture.py)
 renders the pages in [`docs/architecture/`](../README.md) from these files and from the current source, and fails on
-any path, symbol or column the files or the code do not have. Re-record in the test bed after a change to the wire
-format or the store's tables, then copy the files here and run `make docs`.
+any missing path, symbol or column. If the wire format or store tables change, capture new payloads through
+the installed worker, redact credentials and host paths, and run `make docs` from the integration directory.

@@ -36,8 +36,9 @@ from nomos.level_0.types import Attestation, AttestationVector, CouncilMember, I
 from nomos.level_1.ledger import LedgerEntryType
 from nomos.level_1.policy import DecisionType, PolicyRule
 from nomos.llm.council_agent import IntentEvaluation, _format_intent_for_review
-from nomos.nat.functions import AuthorizeInput, CouncilService
 from nomos.opa import OPAEvaluationError, OPAPolicyDecision
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput
 from nomos.system_one import (
     SystemOneChairmanAgent,
     SystemOneClient,
@@ -207,6 +208,7 @@ class TestFastPathRouter:
             ({"policy_allows": False}, "policy rule"),
             ({"floor_fired": True}, "floor"),
             ({"has_packaged_files": True}, "packaged files"),
+            ({"shell_analysis_ready": False}, "shell analysis"),
         ],
     )
     def test_each_deterministic_exclusion_blocks(self, override, reason):
@@ -597,7 +599,13 @@ class TestMutationFastPathRouter:
         assert "risk_level confidence 0.85 < 0.90" in result.failed
 
     @pytest.mark.parametrize(
-        "override", [{"authenticated": False}, {"policy_allows": False}, {"floor_fired": True}]
+        "override",
+        [
+            {"authenticated": False},
+            {"policy_allows": False},
+            {"floor_fired": True},
+            {"shell_analysis_ready": False},
+        ],
     )
     def test_deterministic_exclusions_block(self, override):
         config = SystemOneMutationFastPathConfig(enabled=True, question_limits=_MUTATION_LIMITS)
@@ -838,6 +846,29 @@ def _review_record(service: CouncilService) -> dict:
 
 
 class TestServiceFastPath:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fast_path", [True, False])
+    async def test_authorize_records_mint_attempt_separately_from_review(
+        self, tmp_path, monkeypatch, fast_path
+    ):
+        service, reviewed = _service(tmp_path, monkeypatch, vector=_vector(), fast_path=fast_path)
+        result = await service.authorize(_request())
+
+        assert result.status == "approved", result.error
+        assert bool(reviewed) is not fast_path
+        writ = WritFactory.deserialize_writ(result.writ)
+        assert (writ.threshold_used == "fast_path") is fast_path
+        ledger = service.council.ledger
+        tracked = [
+            entry
+            for entry in ledger.query_by_intent(result.decision_id)
+            if entry.entry_type == LedgerEntryType.WRIT_ISSUANCE_RECORDED
+        ]
+        assert [entry.payload["outcome"] for entry in tracked] == ["started", "completed"]
+        assert all(entry.payload["writ_id"] == result.writ_id for entry in tracked)
+        assert tracked[0].sequence > ledger.get_review_by_intent(result.decision_id).sequence
+        assert ledger.validate()
+
     @pytest.mark.asyncio
     async def test_eligible_read_mints_without_the_council(self, tmp_path, monkeypatch):
         service, reviewed = _service(tmp_path, monkeypatch, vector=_vector(), fast_path=True)

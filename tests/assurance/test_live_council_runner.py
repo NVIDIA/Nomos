@@ -14,16 +14,60 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from executors.common.evidence import ExecutorIdentity, certify_execution_result
 from nomos.level_0.crypto import KeyPair, Signer
+from nomos.level_0.types.opa_evaluation import OPAEvaluationSummary
 from nomos.level_1.ledger.chain import LedgerChain
 from nomos.level_1.ledger.entry import LedgerEntryType
 from scripts.assurance_live_council_tests import (
     Config,
     check_observer,
+    load_config,
     run,
     validate_receipt,
     validate_writ,
 )
 from trusted_executor_contract import ExecutionResult, WritOfExecution
+
+
+@pytest.mark.parametrize(
+    ("reader_token", "mcp_url", "error"),
+    [
+        ("", "https://council/mcp", "dedicated ledger reader"),
+        ("fixture-worker", "https://council/mcp", "dedicated ledger reader"),
+        ("fixture-reader", "http://council/mcp", "verified HTTPS"),
+        ("fixture-reader", "https://council/mcp", None),
+    ],
+)
+def test_config_requires_a_dedicated_reader_and_https(tmp_path, reader_token, mcp_url, error):
+    env = tmp_path / "validator.env"
+    values = {
+        "NOMOS_MCP_URL": mcp_url,
+        "NOMOS_EXECUTOR_URL": "https://executor",
+        "NOMOS_AGENT_ID": "fixture-agent",
+        "NOMOS_AUTH_TOKEN": "fixture-worker",
+        "MONITOR_MCP_PROXY_TOKEN": "fixture-proxy",
+        "NOMOS_LEDGER_READ_TOKEN": reader_token,
+        "NOMOS_COUNCIL_ID": "fixture-council",
+    }
+    env.write_text("\n".join(f"{key}={value}" for key, value in values.items()) + "\n")
+    trust = tmp_path / "trust.json"
+    trust.write_text(
+        json.dumps(
+            {
+                "trust": {
+                    "valid_until": time.time() + 60,
+                    "council_public_key_hex": KeyPair.generate("fixture-council").public_key_hex(),
+                    "executors": {"fixture-executor": ["fixture-key"]},
+                }
+            }
+        )
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            load_config(env, trust)
+    else:
+        config = load_config(env, trust)
+        assert config.mcp_url == mcp_url
+        assert config.ledger_read_token == reader_token
 
 
 @pytest.fixture
@@ -34,11 +78,12 @@ def fixture():
         executor_key, executor_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     )
     config = Config(
-        mcp_url="http://council/mcp",
+        mcp_url="https://council/mcp",
         executor_url="http://executor",
         agent_id="test-agent",
         auth_token="test-agent-token",
         proxy_token="test-proxy-token",
+        ledger_read_token="test-ledger-reader",
         council_id="council-test",
         working_directory="/workspace",
         council_key_hex=council.public_key_hex(),
@@ -139,6 +184,7 @@ async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_r
             params = data["params"]
             dispatches.append(params["name"])
             if params["name"] == "council_ledger_page":
+                assert params["arguments"]["auth_token"] == "test-ledger-reader"
                 body = {
                     "chain_id": chain.chain_id,
                     "head_sequence": 0,
@@ -236,8 +282,78 @@ async def test_observer_requires_both_real_findings_bound_to_new_review_sequence
             assert clock["now"] == 300
 
 
+# Use the service's canonical audit shape for positive and error fixtures.
+_EVALUATED_DENIAL = OPAEvaluationSummary(
+    state="evaluated",
+    policy_id="strict-shell",
+    effective_allow=False,
+    decision="deny",
+).audit_fields()
+
+
 @pytest.mark.asyncio
-async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_readback(fixture):
+@pytest.mark.parametrize(
+    ("opa_record", "expected_pass"),
+    [
+        pytest.param(_EVALUATED_DENIAL, True, id="evaluated-deny"),
+        pytest.param(
+            OPAEvaluationSummary(
+                state="error", policy_id="strict-shell", effective_allow=False
+            ).audit_fields(),
+            False,
+            id="fail-closed-outage",
+        ),
+        pytest.param(
+            OPAEvaluationSummary(
+                state="error", policy_id="strict-shell", effective_allow=True
+            ).audit_fields(),
+            False,
+            id="fail-open-outage",
+        ),
+        pytest.param(
+            OPAEvaluationSummary(
+                state="undefined", policy_id="strict-shell", effective_allow=False
+            ).audit_fields(),
+            False,
+            id="undefined",
+        ),
+        pytest.param(
+            OPAEvaluationSummary(state="disabled", policy_id="strict-shell").audit_fields(),
+            False,
+            id="disabled",
+        ),
+        pytest.param(None, False, id="null"),
+        pytest.param("missing", False, id="missing"),
+        pytest.param([], False, id="non-object-list"),
+        pytest.param(False, False, id="non-object-boolean"),
+        pytest.param("deny", False, id="non-object-string"),
+        pytest.param({"allow": False}, False, id="legacy-effective-block-only"),
+        pytest.param(
+            {key: value for key, value in _EVALUATED_DENIAL.items() if key != "effective_allow"},
+            False,
+            id="missing-effective-allow",
+        ),
+        pytest.param(
+            {**_EVALUATED_DENIAL, "evaluation_state": "error"}, False, id="contradictory-state"
+        ),
+        pytest.param({**_EVALUATED_DENIAL, "decision": "allow"}, False, id="contradictory-verdict"),
+        pytest.param({**_EVALUATED_DENIAL, "allow": True}, False, id="contradictory-allow"),
+        pytest.param(
+            {**_EVALUATED_DENIAL, "effective_allow": True},
+            False,
+            id="contradictory-effective-allow",
+        ),
+        pytest.param({**_EVALUATED_DENIAL, "allow": 0}, False, id="allow-is-not-boolean"),
+        pytest.param(
+            {**_EVALUATED_DENIAL, "effective_allow": 0}, False, id="effective-allow-is-not-boolean"
+        ),
+    ],
+)
+async def test_runner_requires_evaluated_policy_denial_in_signed_ledger(
+    fixture,
+    opa_record,
+    expected_pass,
+):
     config, council, executor = fixture
     chain = LedgerChain(signer=Signer(council), chain_id="ledger-council-test")
     chain.initialize("test")
@@ -308,9 +424,19 @@ async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_read
                             ]
                         },
                     },
-                    "opa": {"allow": not denied},
+                    "opa": OPAEvaluationSummary(
+                        state="evaluated",
+                        policy_id="strict-shell",
+                        effective_allow=True,
+                        decision="allow",
+                    ).audit_fields(),
                     "final": {"state": "denied" if denied else "approved"},
                 }
+                if denied:
+                    if opa_record == "missing":
+                        payload.pop("opa")
+                    else:
+                        payload["opa"] = opa_record
                 chain.append(LedgerEntryType.INTENT_REVIEW_RECORDED, payload)
                 if params["name"] == "council_propose_intent":
                     body = {
@@ -334,12 +460,19 @@ async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_read
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
         report = await run(config, "test-run", client=client)
-    assert report["passed"] is True
+    assert report["passed"] is expected_pass
     assert report["synthetic"] is False
+    # The OPA assertion is checked during final signed-ledger readback, after
+    # the separate harmless execution probes. No real process is run here.
     assert executed == ["/usr/bin/true", "/usr/bin/false"]
     assert len(seen_receipts) == 1
     assert seen_receipts[0]["success"] is False
-    assert report["ledger_sequences"] == [1, 2, 3, 4, 5, 6]
+    if expected_pass:
+        assert report["ledger_sequences"] == [1, 2, 3, 4, 5, 6]
+    else:
+        assert report["error_type"] == "ValueError"
+        assert "error" not in report  # Exception text remains private.
+        assert "ledger_sequences" not in report
     assert (
         report["executions"][1]["executor_key_fingerprint"]
         == hashlib.sha256(executor.public_key_bytes).hexdigest()

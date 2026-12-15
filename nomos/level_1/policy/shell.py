@@ -7,7 +7,7 @@ import re
 
 from nomos_runtime.shell_line import control_tokens
 
-_COMMAND_SEPARATORS = {"|", "||", "&", "&&", ";", "\n"}
+_COMMAND_SEPARATORS = {"|", "||", "&", "&&", ";"}
 _COMMAND_GROUP_TOKENS = {"(", ")"}
 _REDIRECT_TOKENS = {">", ">>", "<", "<<", "<<<", ">|", "<>", "&>", "&>>", "2>", "2>>"}
 _SHELL_BUILTINS = {"cd"}
@@ -20,12 +20,12 @@ def _is_env_assignment(word: str) -> bool:
     return bool(sep and name and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name))
 
 
-def _shell_tokens(command: str) -> list[str]:
+def _shell_tokens(command: str) -> list[str | None]:
     """Tokenize a shell command while preserving command separators."""
     return control_tokens(command, "|&;()<>")
 
 
-def _shell_tokens_preserving_redirection_words(command: str) -> list[str]:
+def _shell_tokens_preserving_redirection_words(command: str) -> list[str | None]:
     """Tokenize shell words while preserving compact redirections like ``2>/dev/null``."""
     return control_tokens(command, "|&;()")
 
@@ -64,7 +64,7 @@ def shell_redirection_writes_to_disk(command: str) -> bool:
     i = 0
     while i < len(tokens):
         token = tokens[i]
-        if token in _COMMAND_SEPARATORS or token in _COMMAND_GROUP_TOKENS:
+        if token is None or token in _COMMAND_SEPARATORS or token in _COMMAND_GROUP_TOKENS:
             i += 1
             continue
 
@@ -76,7 +76,7 @@ def shell_redirection_writes_to_disk(command: str) -> bool:
         operator, attached_target = split
         target = attached_target
         if not target and i + 1 < len(tokens):
-            target = tokens[i + 1]
+            target = tokens[i + 1] or ""
 
         if operator in {
             "<>",
@@ -99,12 +99,12 @@ def extract_shell_command_words(command: str) -> list[str]:
     skip_redirect_target = False
 
     for word in _shell_tokens(command):
-        if not word:
-            continue
-
-        if word in _COMMAND_SEPARATORS:
+        if word is None or word in _COMMAND_SEPARATORS:
             expect_command = True
             skip_redirect_target = False
+            continue
+
+        if not word:
             continue
 
         if word in _COMMAND_GROUP_TOKENS:

@@ -538,3 +538,70 @@ async def test_ledger_api_lists_chains_and_entries(upstream_app, monkeypatch, tm
     assert payload["entries"][0]["sequence"] == 1
     assert detail.status_code == 200
     assert detail.json()["payload"]["auth_token"] == "[redacted]"
+
+
+@pytest.mark.asyncio
+async def test_proxy_records_decision_metrics_from_wrapped_structured_content(monkeypatch):
+    from monitor.server.main import build_app
+
+    monkeypatch.setenv("MONITOR_INTERNAL_TOKEN", "test-monitor-token")
+    monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
+
+    inner = json.dumps(
+        {
+            "status": "approved",
+            "writ": "opaque-writ",
+            "writ_id": "writ-1",
+            "decision_id": "dec-1",
+            "chairman": {"threshold": "unanimous", "risk_level": "low"},
+            "council_members": [
+                {"member_id": "m1", "decision": "approve"},
+                {"member_id": "m2", "decision": "approve"},
+            ],
+        }
+    )
+
+    upstream = FastAPI()
+
+    @upstream.post("/mcp")
+    async def mcp_wrapped():
+        return JSONResponse(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "content": [{"type": "text", "text": inner}],
+                    "structuredContent": {"result": inner},
+                    "isError": False,
+                },
+            }
+        )
+
+    @upstream.get("/healthz")
+    async def healthz():
+        return {"ok": True}
+
+    app = build_app(
+        upstream_url="http://upstream/mcp",
+        upstream_health_url="http://upstream/healthz",
+        upstream_transport=httpx.ASGITransport(app=upstream),
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://m") as c:
+        resp = await c.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "council_authorize", "arguments": {"agent_id": "agent-demo"}},
+            },
+            headers={"x-council-source": "demo"},
+        )
+        metrics = await c.get("/api/metrics")
+
+    assert resp.status_code == 200
+    data = metrics.json()
+    assert data["decisions_total"] == 1
+    assert data["by_decision_outcome"] == {"approved": 1}
+    assert data["by_risk"] == {"low": 1}

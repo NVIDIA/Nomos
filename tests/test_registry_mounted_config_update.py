@@ -9,19 +9,38 @@ repoints ``..data`` and deletes the old directory. A path that was resolved
 through the symlinks names the deleted directory from then on.
 """
 
+import asyncio
 import os
 import shutil
+from typing import ClassVar
 
 import pytest
 import yaml
 
-pytest.importorskip("nat", reason="nvidia-nat not installed")
-
-import nomos.nat.registry as registry_module
+import nomos.service.registry as registry_module
 from nomos.config.settings import load_council_catalog
-from nomos.nat.registry import get_registry
+from nomos.service.registry import get_registry
 from tests.test_council_registry import _write_catalog
-from tests.test_registry_lifecycle import FakeService
+
+
+class FakeService:
+    """Minimal CouncilService stand-in for mounted config update tests."""
+
+    instances: ClassVar[list] = []
+    init_release = None
+    init_entered = None
+
+    def __init__(self, settings, limiter_pool=None):
+        self.settings = settings
+        self.closed = asyncio.Event()
+        self.initialized = False
+        type(self).instances.append(self)
+
+    async def init_redis(self):
+        self.initialized = True
+
+    async def aclose(self):
+        self.closed.set()
 
 
 def _mount(root, name, version, content):
@@ -44,7 +63,7 @@ def _mount(root, name, version, content):
 def mounted(tmp_path, monkeypatch):
     FakeService.instances = []
     FakeService.init_release = FakeService.init_entered = None
-    monkeypatch.setattr("nomos.nat.registry.CouncilService", FakeService)
+    monkeypatch.setattr("nomos.service.registry.CouncilService", FakeService)
     monkeypatch.setattr(registry_module, "_registries", {})
     source = _write_catalog(tmp_path)
     root = tmp_path / "bootstrap-config"

@@ -56,7 +56,7 @@ jobs:
           key: python-3.13-uv-${{ hashFiles('uv.lock') }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           version: "0.12.1"
           enable-cache: false
@@ -78,12 +78,14 @@ jobs:
           uv run python -c "from nomos.config.settings import load_config; load_config('configs/council.yaml')"
           uv run python scripts/validate_council_routing.py --mode public
 
-      - name: Validate published NAT extra
+      - name: Validate clean package install
         run: |
-          python -m venv /tmp/nomos-nat-install
-          /tmp/nomos-nat-install/bin/python -m pip install --upgrade "pip @ https://files.pythonhosted.org/packages/62/36/a3aed958d60531cb442b7ab4596cda7b3621cfb916f8ae1d6769795c7dc1/pip-26.2-py3-none-any.whl#sha256=931c303696af6fa3417112103b1cad26890e5a07eccb5b99783700e33f2b8aad"
-          /tmp/nomos-nat-install/bin/python -m pip install ".[nat]"
-          /tmp/nomos-nat-install/bin/python -m pip check
+          python -m venv /tmp/nomos-install
+          /tmp/nomos-install/bin/python -m pip install --upgrade "pip @ https://files.pythonhosted.org/packages/62/36/a3aed958d60531cb442b7ab4596cda7b3621cfb916f8ae1d6769795c7dc1/pip-26.2-py3-none-any.whl#sha256=931c303696af6fa3417112103b1cad26890e5a07eccb5b99783700e33f2b8aad"
+          /tmp/nomos-install/bin/python -m pip install "."
+          /tmp/nomos-install/bin/python -m pip check
+          /tmp/nomos-install/bin/python -c "import importlib.metadata, importlib.util, nomos.mcp_server.app, nomos.service.registry; assert importlib.util.find_spec('nat') is None; assert not any('nat' in d.metadata['Name'].lower().split('-') for d in importlib.metadata.distributions())"
+          /tmp/nomos-install/bin/nomos-mcp-server --help
 
   lint:
     name: Lint
@@ -110,7 +112,7 @@ jobs:
           key: python-3.13-uv-${{ hashFiles('uv.lock') }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           version: "0.12.1"
           enable-cache: false
@@ -150,7 +152,7 @@ jobs:
           key: python-3.13-uv-${{ hashFiles('uv.lock') }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           version: "0.12.1"
           enable-cache: false
@@ -175,7 +177,7 @@ jobs:
       - name: Prepare container
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git nodejs
+          apt-get install -y --no-install-recommends git nodejs curl
           rm -rf /var/lib/apt/lists/*
 
       - name: Checkout
@@ -192,7 +194,7 @@ jobs:
           key: python-3.13-uv-${{ hashFiles('uv.lock') }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           version: "0.12.1"
           enable-cache: false
@@ -201,6 +203,16 @@ jobs:
         run: |
           python -m pip install --upgrade "pip @ https://files.pythonhosted.org/packages/62/36/a3aed958d60531cb442b7ab4596cda7b3621cfb916f8ae1d6769795c7dc1/pip-26.2-py3-none-any.whl#sha256=931c303696af6fa3417112103b1cad26890e5a07eccb5b99783700e33f2b8aad"
           uv sync --frozen --extra all
+
+      - name: Install pinned OPA for structured policy integration tests
+        run: |
+          curl --fail --location --silent --show-error \
+            https://github.com/open-policy-agent/opa/releases/download/v1.17.0/opa_linux_amd64_static \
+            --output "$RUNNER_TEMP/opa"
+          printf '%s  %s\n' e83da46804832578e9d9e1733dffbe4d3b5f8cc9c26eb124da9ceea4abfe189f "$RUNNER_TEMP/opa" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/opa"
+          printf 'NOMOS_TEST_OPA_BINARY=%s\n' "$RUNNER_TEMP/opa" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/opa" test policies
 
       - name: Run local tests with coverage
         run: |
@@ -234,7 +246,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           version: "0.12.1"
           enable-cache: false
@@ -298,7 +310,7 @@ jobs:
           key: python-3.13-uv-${{ hashFiles('uv.lock') }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           version: "0.12.1"
           enable-cache: false
@@ -338,7 +350,7 @@ jobs:
           key: python-3.13-uv-${{ hashFiles('uv.lock') }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           version: "0.12.1"
           enable-cache: false
@@ -465,7 +477,7 @@ jobs:
           key: python-3.13-uv-${{ hashFiles('uv.lock') }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           version: "0.12.1"
           enable-cache: false

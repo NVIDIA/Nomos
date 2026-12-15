@@ -117,7 +117,7 @@ SPDX-License-Identifier: Apache-2.0
           <tr><td><code>readonly</code></td><td><code>shell:read</code>, <code>file:read</code></td></tr>
           <tr><td><code>developer</code></td><td>read/write shell and file scopes</td></tr>
           <tr><td><code>operator</code></td><td>developer scopes plus <code>infra:deploy</code></td></tr>
-          <tr><td><code>admin</code></td><td>every scope — the only role granting <code>infra:destroy</code></td></tr>
+          <tr><td><code>admin</code></td><td>all action scopes, including <code>infra:destroy</code>. Runtime reporting requires an explicit grant.</td></tr>
           <tr><td><code>demo</code></td><td>mirrors <code>developer</code>; kept distinct so the demo persona can be re-scoped separately</td></tr>
         </tbody>
       </table>

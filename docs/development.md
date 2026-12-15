@@ -73,7 +73,7 @@ uv run --extra dev pre-commit run unit-tests-coverage --hook-stage manual
 The core suite currently collects 2,000+ tests:
 
 ```bash
-# Lightweight development run; optional NAT MCP tests skip
+# Standard development and test run
 uv sync --extra dev
 uv run pytest tests/ -v
 
@@ -158,7 +158,8 @@ Nomos/
 │   ├── crypto/               # CouncilKeyManager
 │   ├── config/               # CouncilSettings, RedisConfig
 │   ├── llm/                  # LLM backends (Anthropic, OpenAI, NIM, NV Inference)
-│   ├── nat/                  # NAT/MCP integration (functions, plugin)
+│   ├── service/              # Transport-neutral council service, registry, schemas
+│   ├── mcp_server/           # Native Streamable-HTTP MCP server & security middleware
 │   ├── grpc/                 # gRPC proxy server + MCP client
 │   ├── opa/                  # OPA policy-filter client
 │   └── store/                # Redis + Postgres stores, migrations
@@ -179,7 +180,7 @@ Nomos/
 │   └── executor-openshell.yaml  # OpenShell executor config
 ├── configs/
 │   ├── council.yaml          # Council configuration
-│   └── council_nat_workflow.yaml  # NAT MCP workflow
+│   └── local_council_catalog.yaml  # Default multi-council catalog
 ├── scripts/
 │   ├── agent_accounts.py     # Manage agent accounts in Redis
 │   ├── seed_accounts.py      # Seed local demo accounts

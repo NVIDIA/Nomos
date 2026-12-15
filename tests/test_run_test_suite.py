@@ -74,3 +74,9 @@ def test_run_suite_handles_timeout_without_output(monkeypatch, tmp_path) -> None
     assert result.stdout == ""
     assert result.stderr == "Timed out after 1s"
     assert "Timed out after 1s" in run_test_suite._output_block(result)
+
+
+def test_component_matrix_labels_align_with_integration_suite() -> None:
+    assert "MCP server" in run_test_suite.COMPONENTS
+    assert "MCP server" in run_test_suite.SUITES["integration"].components
+    assert "NAT/MCP" not in run_test_suite.COMPONENTS

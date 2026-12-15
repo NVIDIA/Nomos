@@ -12,8 +12,18 @@ What changed for operators and integrators. Interface-level detail: [`DESIGN.md`
 The first release, from NVIDIA/Nomos. The versions under [development history](#development-history-standalone-repository-unpublished)
 were never published.
 
-- **Requires NeMo Relay 0.11** (`>=0.11.0,<0.12`; was `>=0.9.0,<1.0`): the worker SDK, bindings and CLI move
-  together, and Relay 0.10 refuses to add the plugin. 0.11 fixes the codec limitation with several edited tools
+- **Adds experimental cooperative native CLI governance** for Codex CLI 0.166.0 and Claude Code 2.1.318.
+  Both profiles are disabled by default. A dedicated worker and broker correlate supported tool calls, issue single-use claims and record hook
+  observations. With evidence enabled, the hooks publish citable receipt IDs for the model to select
+  on a later turn. The broker verifies the selection before submitting it to the Council.
+  Claude accepts post-hook events up to 1 MiB, signs a bounded excerpt of eligible results and can
+  include the digest of a Bash result file under an operator-configured directory.
+  [Capture limits](docs/native-governance-integrator.md#claude-bash-persisted-output) · [Live Claude trial results](docs/native-testing.md#hosted-claude-with-a-real-council)
+  Enforced profiles refuse activation. Native OpenAI Responses streaming requires a
+  [patched Relay binary](docs/native-relay-compatibility.md). The [operator guide](docs/native-governance-integrator.md)
+  lists the gateway, native hook and live Council checks required before launch.
+- **Requires NeMo Relay 0.11.2.** The worker SDK, test bindings and test CLI are pinned to 0.11.2.
+  The manifest declares `>=0.11.2,<0.12`. Relay 0.11 fixes the codec limitation with several edited tools
   ([findings](docs/findings.md)), so the one-guarded-tool workaround is no longer needed.
 - **Authorization runs before Relay's caches.** H3 runs at priority 90 (was 10000), below the tool and LLM caches
   (150) and NeMo Guardrails (100): before, a tool-cache hit returned before the Council was asked.
@@ -46,6 +56,13 @@ were never published.
   the replay journal), so `limits.max_storage_bytes` must be larger. A later writ is not bound to a cited
   certificate (Nomos's intent hash does not cover certified evidence). Without a `signing_key` nothing changes: nothing is stored or cited.
 
+- **The user request reaches the Council once.** With `signing_key`, every guarded call carries the bounded user
+  request of its turn as one certified `nomos.observed_user_request` item, and `context` no longer repeats it (nor
+  the tool-definitions digest); without one it is `context`, labeled `unsigned host observation, latest user
+  request: …`. `nomos_http` calls keep `tool=<name>` at the start of `context`; v2 calls, whose operation names the
+  tool, do not. See [DESIGN](DESIGN.md#observed-user-request) for how the 4000-character item limit shortens
+  non-ASCII text. With `signing_key`, the model may cite 19 evidence ids instead of 20.
+
 - **Opt-in: observed tool definitions for the Council, as certified evidence.** `tool_definitions = "called"`
   sends the Council, with every guarded call, the called tool's definition as the application offered it to the
   model, plus the digest of the whole tool list; `"all"` sends every definition (the Council shows the first 4000
@@ -53,9 +70,9 @@ were never published.
   executor id `nomos-relay-plugin:<first 16 hex of the key fingerprint>`, that says no command ran. **Register that
   key with the Council as a trusted executor** (`scripts/agent_accounts.py trusted-executor register …`); a Council
   that has not registered it refuses the call. Nothing is sent as asserted evidence, so a Council with
-  `allow_uncertified_evidence = false` accepts it, and `context` names the item's digest for the reviewers (review
-  metadata: Nomos's intent hash does not cover `context`, so the writ is not bound to the item). Needs `signing_key` (without one the option is ignored, with a `nomos.config.tool_definitions_disabled`
-  warning). When on, the model may cite 19 evidence ids instead of 20. Tool lists count toward the storage quota,
+  `allow_uncertified_evidence = false` accepts it (Nomos's intent hash does not cover certified evidence, so the
+  writ is not bound to the item). Without `signing_key` the same observation goes in `context`, labeled unsigned and
+  cut at 4000 characters, with a `nomos.config.tool_definitions_unsigned` warning. With `signing_key` and this on, the model may cite 18 evidence ids instead of 20 (one slot each for the user request and the tool definitions). Tool lists count toward the storage quota,
   once store-wide and in the share of each conversation that keeps them; a list over `limits.max_citation_bytes`
   or the quota is not kept for that turn and is reported unavailable (the call goes ahead). The default (`"off"`)
   is unchanged. With it on, a call must name the turn of the request it answers (the definitions certified are that
@@ -76,9 +93,8 @@ Development versions of the plugin before it moved into NVIDIA/Nomos. None was r
   `council_get_public_key` at `connection.mcp_url` on the first guarded call, instead of pinning
   `council_public_key_hex`. Fetched once per activation; refused calls (`council_key_unavailable`) until it arrives;
   needs https or loopback; `validate()` warns. The default (`pinned`) is unchanged.
-- This repository: the plugin moved out of the Nomos × NeMo Relay integration test bed
-  (`nomos_relay_playground` @ `324ae2a`), with its tests and documentation. The test bed keeps the unchanged agent,
-  the dashboard and the cluster-level live tests, and installs this package.
+- The standalone plugin, tests and documentation were extracted from the original integration
+  test bed at revision `324ae2a`. The test bed retained its agent, dashboard and cluster tests.
 - Package metadata: readme, SPDX license (`Apache-2.0`), classifiers and project URLs; the build backend needs
   `setuptools>=77`.
 - Tooling: pre-commit (file hygiene, ruff, mypy, codespell, manifest and schema checks, rendered docs current,

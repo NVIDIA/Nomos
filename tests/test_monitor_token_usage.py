@@ -22,7 +22,7 @@ from nomos.llm.council_agent import (
     _complete_with_retry,
     _RetryExhaustedError,
 )
-from nomos.nat.functions import CouncilService
+from nomos.service.council_service import CouncilService
 
 
 def _actor(member_id, *, role="council_member", tokens=(None, None), provider="nim"):

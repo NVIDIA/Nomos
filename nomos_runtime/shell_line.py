@@ -3,7 +3,11 @@
 
 """Line-oriented command syntax shared by the council and executor."""
 
+import re
 import shlex
+from collections.abc import Iterator
+
+_LINE_ENDINGS = {"\n", "\r", "\r\n"}
 
 
 def shell_line_problem(command: str) -> str:
@@ -17,13 +21,45 @@ def shell_line_problem(command: str) -> str:
     return ""
 
 
-def control_tokens(command: str, punctuation: str) -> list[str]:
-    """Keep line breaks as separators when inspecting previously stored commands."""
-    tokens: list[str] = []
-    lines = command.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+def _logical_lines(command: str) -> Iterator[str]:
+    """Split legacy command text at unquoted, unescaped line endings."""
+    characters = (match[0] for match in re.finditer(r"\r\n|.", command, re.DOTALL))
+    line: list[str] = []
+    quote = ""
+    in_comment = False
+    for character in characters:
+        if character in _LINE_ENDINGS and not quote:
+            yield "".join(line)
+            line.clear()
+            in_comment = False
+            continue
+
+        if not in_comment:
+            if character == "\\" and quote != "'":
+                escaped = next(characters, "")
+                if escaped not in _LINE_ENDINGS:
+                    line.extend((character, escaped))
+                continue
+            if quote:
+                if character == quote:
+                    quote = ""
+            elif character in {"'", '"'}:
+                quote = character
+            elif character == "#":
+                # Match shlex's comment handling outside quoted text.
+                in_comment = True
+        line.append(character)
+
+    yield "".join(line)
+
+
+def control_tokens(command: str, punctuation: str) -> list[str | None]:
+    """Tokenize commands, using None for a line boundary and strings for shell tokens."""
+    tokens: list[str | None] = []
+    lines = _logical_lines(command) if "\r" in command or "\n" in command else (command,)
     for index, line in enumerate(lines):
         if index:
-            tokens.append("\n")
+            tokens.append(None)
         try:
             lexer = shlex.shlex(line, posix=True, punctuation_chars=punctuation)
             lexer.whitespace_split = True

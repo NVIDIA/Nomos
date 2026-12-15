@@ -80,8 +80,9 @@ async def test_environment_proxy_and_no_proxy_are_honored(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("forward_tool_arguments", [False, True])
 async def test_tls_rejects_untrusted_and_hostname_mismatch_but_honors_ca_file(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, forward_tool_arguments
 ):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
@@ -119,7 +120,12 @@ async def test_tls_rejects_untrusted_and_hostname_mismatch_but_honors_ca_file(
         ):
             if trusted:
                 monkeypatch.setenv("SSL_CERT_FILE", str(certpath))
-            client = OPAHttpClient(OPAConfig(url=f"https://{host}:{port}"))
+            client = OPAHttpClient(
+                OPAConfig(
+                    url=f"https://{host}:{port}",
+                    forward_tool_arguments=forward_tool_arguments,
+                )
+            )
             try:
                 if succeeds:
                     assert (await client.evaluate({})).allow

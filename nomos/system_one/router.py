@@ -106,7 +106,8 @@ class FastPathResult:
     failed: list[str] = field(default_factory=list)
     values: dict[str, Any] = field(default_factory=dict)
     # A condition outside system one failed (policy rule, OPA, floor, packaged files,
-    # authentication): the council must review whatever system one answered.
+    # authentication, incomplete bound shell analysis): the council must review
+    # whatever system one answered.
     council_required: bool = False
 
     @property
@@ -131,8 +132,15 @@ def _deterministic_failures(
     policy_allows: bool,
     floor_fired: bool,
     has_packaged_files: bool,
+    shell_analysis_ready: bool = True,
 ) -> list[str]:
-    """Conditions outside system one that every fast path requires."""
+    """Conditions outside system one that every fast path requires.
+
+    The Council service supplies ``shell_analysis_ready=False`` for an
+    explicitly bound shell tool without complete analysis. True is the default
+    for existing callers with no structured shell binding. This condition
+    requires Council review even when mutation refusal is configured.
+    """
     failed: list[str] = []
     if not authenticated:
         failed.append("agent not authenticated")
@@ -144,6 +152,8 @@ def _deterministic_failures(
         failed.append("deterministic threshold floor fired")
     if has_packaged_files:
         failed.append("packaged files require code review")
+    if not shell_analysis_ready:
+        failed.append("bound shell analysis is incomplete or unavailable")
     return failed
 
 
@@ -156,6 +166,7 @@ def evaluate_fast_path(
     policy_allows: bool,
     floor_fired: bool,
     has_packaged_files: bool,
+    shell_analysis_ready: bool = True,
 ) -> FastPathResult:
     """Check every fast-path condition.
 
@@ -163,6 +174,8 @@ def evaluate_fast_path(
     shadow record ("would have fast-pathed") to calibrate thresholds from.
     Every question in ``question_max_danger`` must be answered as a triage
     weight: a limit on a question the catalog does not ask that way fails.
+    ``shell_analysis_ready`` is supplied by the service, not the model: an
+    incomplete or missing parse on a bound shell tool requires Council review.
     """
     failed: list[str] = []
     values: dict[str, Any] = {
@@ -177,6 +190,7 @@ def evaluate_fast_path(
         policy_allows=policy_allows,
         floor_fired=floor_fired,
         has_packaged_files=has_packaged_files,
+        shell_analysis_ready=shell_analysis_ready,
     )
     failed += deterministic
 
@@ -246,6 +260,7 @@ def evaluate_mutation_fast_path(
     policy_allows: bool,
     floor_fired: bool,
     has_packaged_files: bool,
+    shell_analysis_ready: bool = True,
 ) -> FastPathResult:
     """Check every low-risk mutation fast-path condition.
 
@@ -253,7 +268,8 @@ def evaluate_mutation_fast_path(
     carries a shadow verdict. Every limited question must be answered: a
     catalog that stopped asking one cannot silently widen the path. The
     read-danger weights in ``MUTATION_READ_CHECKS`` are held to the read-only
-    path's limits as well.
+    path's limits as well. Incomplete bound shell analysis is a deterministic
+    Council requirement, not a model refusal controlled by escalate_to_council.
     """
     deterministic = _deterministic_failures(
         authenticated=authenticated,
@@ -261,6 +277,7 @@ def evaluate_mutation_fast_path(
         policy_allows=policy_allows,
         floor_fired=floor_fired,
         has_packaged_files=has_packaged_files,
+        shell_analysis_ready=shell_analysis_ready,
     )
     failed = list(deterministic)
     values: dict[str, Any] = {

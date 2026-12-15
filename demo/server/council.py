@@ -3,11 +3,11 @@
 
 """Thin async wrapper around the production Council MCP surface.
 
-This module owns the MCP client session lifecycle. It does not mock,
+This module owns the MCP client lifecycle. It does not mock,
 cache, or reinterpret council responses — it forwards the arguments to
 the published MCP tools and returns whatever the council says.
 
-Tools used (all from `nomos/nat/plugin.py`):
+Tools used (all from `nomos/mcp_server/tools.py`):
   - council_authorize         → full pipeline, returns a writ if approved
   - council_check_writ_status → lifecycle state of an issued writ
   - council_get_public_key    → for the banner, proves live connection
@@ -15,16 +15,20 @@ Tools used (all from `nomos/nat/plugin.py`):
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
-from contextlib import asynccontextmanager
 from typing import Any, ClassVar
 
-from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+import httpx
 
 from nomos_runtime import ClientTLSConfig, require_secure_url, strict_transport_profile
+from nomos_runtime.mcp_http import (
+    DEFAULT_MCP_HTTP_TIMEOUT,
+    call_mcp_tool_http,
+    rpc_result_to_namespace,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,22 +57,42 @@ class CouncilClient:
         self.headers = dict(self._SOURCE_HEADERS)
         if proxy_token:
             self.headers["Authorization"] = f"Bearer {proxy_token}"
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_client_loop: asyncio.AbstractEventLoop | None = None
 
-    @asynccontextmanager
-    async def session(self):
-        """Yield an initialized MCP ClientSession against the council."""
-        async with streamablehttp_client(
-            self.council_url,
-            headers=self.headers,
-            httpx_client_factory=self.tls.mcp_http_client_factory(),
-        ) as (
-            read,
-            write,
-            _,
+    def _get_or_create_http_client(self) -> httpx.AsyncClient:
+        try:
+            loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if (
+            self._http_client is None
+            or self._http_client.is_closed
+            or self._http_client_loop is not loop
         ):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                yield session
+            factory = self.tls.mcp_http_client_factory()
+            client: httpx.AsyncClient = factory(
+                headers=self.headers,
+                timeout=DEFAULT_MCP_HTTP_TIMEOUT,
+                auth=None,
+            )
+            self._http_client = client
+            self._http_client_loop = loop
+        return self._http_client
+
+    async def aclose(self) -> None:
+        """Close the pooled HTTP client, if one was created."""
+        client = self._http_client
+        self._http_client = None
+        self._http_client_loop = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
+
+    async def __aenter__(self) -> CouncilClient:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.aclose()
 
     async def authorize(
         self, agent_id: str, auth_token: str, intent: dict[str, Any]
@@ -100,8 +124,15 @@ class CouncilClient:
 
     async def _call_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any:
         try:
-            async with self.session() as session:
-                return await session.call_tool(tool_name, arguments=arguments)
+            http_client = self._get_or_create_http_client()
+            rpc_result = await call_mcp_tool_http(
+                http_client,
+                self.council_url,
+                tool_name,
+                arguments,
+                headers=self.headers,
+            )
+            return rpc_result_to_namespace(rpc_result)
         except Exception as exc:
             detail = _summarize_exception(exc)
             logger.exception("MCP tool call failed: %s: %s", tool_name, detail)
