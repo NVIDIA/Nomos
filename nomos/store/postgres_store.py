@@ -23,15 +23,16 @@ import hmac
 import json
 import logging
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 
 from nomos.auth.account_integrity import ACCOUNT_INTEGRITY_FIELD, sign_account_record
-from nomos.store.base import AccountAuthSnapshot
+from nomos.store.base import AccountAuthSnapshot, HostApprovalDurabilityError
 
 if TYPE_CHECKING:
     import psycopg
+    from psycopg.errors import Diagnostic
     from psycopg_pool import AsyncConnectionPool
 
 logger = logging.getLogger(__name__)
@@ -51,12 +52,14 @@ class PostgresStore:
         pool_max_size: int = 10,
         connect_timeout_s: float = 5.0,
         account_integrity_key: str = "",
+        host_approval_claims: Literal["disabled", "enabled"] = "disabled",
     ):
         self._dsn = dsn
         self._pool_min_size = pool_min_size
         self._pool_max_size = pool_max_size
         self._connect_timeout_s = connect_timeout_s
         self._account_integrity_key = account_integrity_key
+        self._host_approval_claims = host_approval_claims
         self._pool: AsyncConnectionPool | None = None
 
     # ── lifecycle ─────────────────────────────────────────────────────
@@ -561,6 +564,67 @@ class PostgresStore:
             "executed_at": executed_at,
             "executor_id": executor_id,
         }
+
+    async def claim_host_approval(self, approval_key: str, intent_id: str) -> bool:
+        """Consume one approval and wait for its independent transaction to commit.
+
+        Force synchronous_commit=on even if the connection defaults to async
+        commits. PostgreSQL then waits for local WAL flush and, when configured,
+        synchronous standby flush. Replication and safe promotion belong to the
+        database deployment; this method neither configures nor verifies HA.
+        PostgreSQL can send a warning and return a successful COMMIT after
+        abandoning its standby wait. Treat that claim as uncertain too.
+        """
+        if self._host_approval_claims != "enabled":
+            raise HostApprovalDurabilityError(
+                "Host approval consumption requires storage.host_approval_claims=enabled"
+            )
+        from psycopg.pq import TransactionStatus
+
+        async with self.pool.connection() as conn:
+            if conn.info.transaction_status != TransactionStatus.IDLE:
+                raise HostApprovalDurabilityError(
+                    "Approval consumption requires an independent committing transaction"
+                )
+            claim_warning = False
+
+            def observe_warning(diagnostic: Diagnostic) -> None:
+                nonlocal claim_warning
+                if diagnostic.severity_nonlocalized == "WARNING":
+                    claim_warning = True
+
+            conn.add_notice_handler(observe_warning)
+            try:
+                async with conn.transaction():
+                    # Override weaker defaults for this transaction and ensure
+                    # warnings reach the client, regardless of message locale.
+                    await conn.execute("SET LOCAL synchronous_commit = 'on'")
+                    await conn.execute("SET LOCAL client_min_messages = 'warning'")
+                    cursor = await conn.execute(
+                        "INSERT INTO host_approval_claims (approval_key, intent_id) "
+                        "VALUES (%s, %s) "
+                        "ON CONFLICT (approval_key) DO NOTHING RETURNING approval_key",
+                        (approval_key, intent_id),
+                    )
+                    claimed = await cursor.fetchone() is not None
+            finally:
+                conn.remove_notice_handler(observe_warning)
+            if claimed and claim_warning:
+                raise HostApprovalDurabilityError(
+                    "PostgreSQL warned during the approval claim transaction. "
+                    "The commit may have succeeded locally. Reconcile before retrying."
+                )
+        return claimed
+
+    async def get_host_approval_intent_id(self, approval_key: str) -> str | None:
+        """Read the intent ID that won the approval claim."""
+        async with self.pool.connection() as conn:
+            cursor = await conn.execute(
+                "SELECT intent_id FROM host_approval_claims WHERE approval_key = %s",
+                (approval_key,),
+            )
+            row = await cursor.fetchone()
+        return str(row[0]) if row is not None else None
 
     async def store_intent(self, intent_id: str, intent_data: dict[str, Any]) -> None:
         from psycopg.types.json import Json
