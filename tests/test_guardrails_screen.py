@@ -28,6 +28,8 @@ from nomos.service.audit import build_intent_review_ledger_payload
 from nomos.service.council_service import CouncilService
 from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
+HELM_VALUES = str(Path(__file__).resolve().parents[1] / "tests/fixtures/helm-render-values.yaml")
+
 
 class Screen:
     def __init__(self, outcome="clean", calls=None):
@@ -420,6 +422,8 @@ def test_internal_screen_policy_allows_catalog_councils_and_target_port(service_
             "template",
             "nomos",
             str(chart),
+            "-f",
+            HELM_VALUES,
             "--set",
             "networkPolicy.enabled=true",
             "--set",
@@ -482,7 +486,16 @@ def test_profile_only_change_updates_guardrails_pod_checksum(tmp_path):
 
     def pod_checksum():
         rendered = subprocess.run(
-            [helm, "template", "nomos", str(chart), "--set", "guardrails.enabled=true"],
+            [
+                helm,
+                "template",
+                "nomos",
+                str(chart),
+                "-f",
+                HELM_VALUES,
+                "--set",
+                "guardrails.enabled=true",
+            ],
             check=True,
             capture_output=True,
             text=True,
@@ -656,7 +669,16 @@ def test_bundled_screen_restricts_ingress_without_chart_wide_policy():
         pytest.skip("Helm is required for the offline Guardrails policy regression")
     chart = Path(__file__).resolve().parents[1] / "deploy/kubernetes/nomos"
     rendered = subprocess.run(
-        [helm, "template", "nomos", str(chart), "--set", "guardrails.enabled=true"],
+        [
+            helm,
+            "template",
+            "nomos",
+            str(chart),
+            "-f",
+            HELM_VALUES,
+            "--set",
+            "guardrails.enabled=true",
+        ],
         check=True,
         capture_output=True,
         text=True,
@@ -729,3 +751,31 @@ async def test_reload_preserves_screen_until_pending_proposal_expires(tmp_path, 
         assert svc not in registry._retired
     finally:
         await registry.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["authorize", "propose_intent"])
+@pytest.mark.parametrize("mode", ["enforce", "shadow"])
+@pytest.mark.parametrize("ask", [False, True])
+async def test_guardrails_precedes_decision_model_screening(tmp_path, route, mode, ask):
+    from tests.test_system_one_screening_integration import ASK, DENY, _service
+
+    opa = OPAPolicyDecision(allow=False, decision="requires_human_approval") if ask else None
+    svc, model = _service(tmp_path, scores={DENY: 0.9, ASK: 0.1}, opa=opa)
+    svc._settings.guardrails = GuardrailsConfig(enabled=True, mode=mode)
+    screen = Screen("blocked")
+    svc._guardrails_client = screen
+    try:
+        result = await invoke(svc, route, tmp_path)
+        assert (result.status if route == "authorize" else result.state) == "denied"
+        assert screen.calls == ["guardrails"]
+        assert model.calls == ([None] if mode == "shadow" else [])
+        identifier = result.decision_id if route == "authorize" else result.intent_id
+        audit = svc.council.ledger.get_review_by_intent(identifier).payload
+        assert audit["guardrails"]["blocked"] is True
+        assert audit["guardrails"]["allow"] is (mode == "shadow")
+        if mode == "shadow":
+            assert audit["attestation"]["screening"]["enforced_decision"] == "denied"
+        assert svc.council.get_workflow(identifier) is None
+    finally:
+        await svc.aclose()

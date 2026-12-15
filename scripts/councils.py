@@ -69,11 +69,11 @@ def store_from_args(args: argparse.Namespace) -> CouncilCatalogStore:
 
 def cmd_list(args: argparse.Namespace) -> dict[str, Any]:
     store = store_from_args(args)
-    catalog = store.validate()
+    catalog = store.load_catalog()
     return {
         "status": "ok",
         "default_council_id": catalog.default_council_id,
-        "councils": store.list_councils(),
+        "councils": store.list_councils(catalog=catalog),
     }
 
 
@@ -89,7 +89,7 @@ def cmd_validate(args: argparse.Namespace) -> dict[str, Any]:
         "status": "ok",
         "message": "catalog validates",
         "default_council_id": catalog.default_council_id,
-        "councils": list(store.list_councils()),
+        "councils": store.list_councils(catalog=catalog),
     }
 
 

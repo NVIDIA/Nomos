@@ -17,10 +17,13 @@ Both `authorize` and `propose_intent`, including parallel-chairman mode, follow:
 
 1. Resolve the council and apply its existing route-specific authentication,
    membership, and permission checks.
-2. Evaluate OPA. A denial stops here; disabled OPA is a no-op.
-3. A standalone `policy_only` inspection returns the OPA result here. For a
-   full authorization or a proposal, evaluate that council's optional Guardrails screen.
-4. Run the existing policy, model review, approval, and writ pipeline.
+2. Evaluate OPA. A hard denial stops here.
+3. For a full authorization or a proposal, run Guardrails before System One.
+   This includes an OPA request for human approval when decision-model
+   screening will evaluate it. A standalone `policy_only` inspection skips
+   Guardrails and retains the configured decision-model denial checks.
+4. Continue through the existing model review, approval, and Writ pipeline
+   only if the preceding checks permit it.
 
 A delegated host approval requests execution authority. Council screens the
 request after OPA allows it or requires a human, before consuming the approval.

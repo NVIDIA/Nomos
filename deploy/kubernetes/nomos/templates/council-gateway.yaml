@@ -96,6 +96,10 @@ spec:
             - name: config-template
               mountPath: /etc/nginx/templates
               readOnly: true
+            - name: config-template
+              mountPath: /docker-entrypoint.d/19-validate-mcp-token.sh
+              subPath: 19-validate-mcp-token.sh
+              readOnly: true
             - name: conf-d
               mountPath: /etc/nginx/conf.d
             - name: cache
@@ -111,6 +115,12 @@ spec:
         - name: config-template
           configMap:
             name: {{ include "nomos.fullname" . }}-council-gateway-config
+            items:
+              - key: default.conf.template
+                path: default.conf.template
+              - key: 19-validate-mcp-token.sh
+                path: 19-validate-mcp-token.sh
+                mode: 0555
         - name: conf-d
           emptyDir: {}
         - name: cache
