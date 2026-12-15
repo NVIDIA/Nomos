@@ -26,6 +26,8 @@ x-redis-node-mtls-command: &redis-node-mtls-command
     replica-announce-ip $$REDIS_ANNOUNCE_HOST
     replica-announce-port 6379
     EOF
+    . /run/nomos/monitor-reader.sh
+    monitor_reader_rule stream >> /tmp/redis.conf
     self_host="$$REDIS_ANNOUNCE_HOST"
     master_host=""
     master_port=""
@@ -143,6 +145,8 @@ x-redis-sentinel-mtls-command: &redis-sentinel-mtls-command
       ' /data/sentinel/sentinel.conf > "$$next_config"
       mv "$$next_config" /data/sentinel/sentinel.conf
     fi
+    . /run/nomos/monitor-reader.sh
+    refresh_monitor_sentinel_rule /data/sentinel/sentinel.conf
     exec redis-sentinel /data/sentinel/sentinel.conf
 
 x-redis-node-mtls-healthcheck: &redis-node-mtls-healthcheck

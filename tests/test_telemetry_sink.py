@@ -7,6 +7,7 @@ publisher fan-out (council writes stats to the Redis stream post-gateway)."""
 import asyncio
 import json
 
+import httpx
 import pytest
 
 from nomos.service.telemetry import RedisTelemetrySink
@@ -138,6 +139,41 @@ async def test_publisher_fans_out_to_redis_when_http_disabled():
 
     assert len(client.calls) == 1
     assert client.calls[0]["stream"].endswith("council:telemetry")
+
+
+@pytest.mark.asyncio
+async def test_publisher_keeps_dashboard_attribution_on_the_redis_lane():
+    from nomos.config.settings import CouncilSettings
+    from nomos.service.telemetry import CouncilTelemetryPublisher
+
+    publisher = CouncilTelemetryPublisher(
+        CouncilSettings(
+            telemetry={"enabled": True, "url": "https://monitor.invalid/records", "token": "test"}
+        )
+    )
+    redis = FakeRedis()
+    publisher.attach_redis(redis)
+    http_payloads = []
+
+    def record_request(request):
+        http_payloads.append(json.loads(request.content))
+        return httpx.Response(200)
+
+    publisher._http_client = httpx.AsyncClient(transport=httpx.MockTransport(record_request))
+    enriched = {
+        **PAYLOAD,
+        "agent_id": "agent-a",
+        "agent_authenticated": True,
+        "decision": {"approval_votes": 2, "missing_permissions": ["example"]},
+        "dashboard": {"agent_id": "agent-a", "source": "grpc", "approval_votes": 2},
+    }
+
+    publisher.publish_later(enriched)
+    await publisher.aclose()
+
+    assert http_payloads == [PAYLOAD]
+    assert [json.loads(call["fields"]["data"]) for call in redis.calls] == [enriched]
+    assert enriched["dashboard"]["agent_id"] == "agent-a"
 
 
 @pytest.mark.asyncio

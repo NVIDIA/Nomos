@@ -37,6 +37,10 @@ REPLAY_TTL_SECONDS = 1.0
 MAX_REPLAYED_REFUSALS = 100
 
 
+class RedisStatsUnavailableError(RuntimeError):
+    """Monitor could not initialize the Redis reader or read its telemetry stream."""
+
+
 def _entry_ts_seconds(entry_id: str) -> float:
     """Redis stream IDs are '<ms>-<seq>'; return the millisecond part as seconds."""
     try:
@@ -61,7 +65,7 @@ class RedisStatsReader:
         self._window_seconds = window_seconds
         self._history_limit = history_limit
         self._cached: MetricsRegistry | None = None
-        self._cached_at = 0.0
+        self._cached_at: float | None = None
         self._replay_lock = asyncio.Lock()
         self._error = ""
         self._last_success = 0.0
@@ -75,6 +79,7 @@ class RedisStatsReader:
             "stream": self._stream,
             "ok": False if self._error else True if self._last_success else None,
             "error": self._error,
+            "partial": bool(self._error) and self._cached is not None,
             "last_success_ms": int(self._last_success * 1000.0) if self._last_success else None,
             "records": self._records,
             "skipped_records": self._skipped,
@@ -88,32 +93,33 @@ class RedisStatsReader:
         """Replay the most-recent stream entries into a fresh registry.
 
         Every dashboard endpoint (metrics, recent requests, CSV export) reads this
-        one registry so they agree with each other. Replays are shared for
-        REPLAY_TTL_SECONDS. A failed read never raises: the last good replay is
-        served again (its records age out of the window on their own) and
-        `status()` reports the failure, so an unreachable Redis cannot pass for
-        an idle council.
+        one registry so they agree with each other. Cache both successful reads
+        and connection failures for REPLAY_TTL_SECONDS. A failed read cannot
+        establish that the stream is empty.
         """
         async with self._replay_lock:
-            if self._cached is None or time.monotonic() - self._cached_at >= REPLAY_TTL_SECONDS:
+            if self._cached_at is None or time.monotonic() - self._cached_at >= REPLAY_TTL_SECONDS:
                 self._cached = await self._replay()
                 self._cached_at = time.monotonic()
+            if self._cached is None:
+                raise RedisStatsUnavailableError("Redis telemetry is unavailable")
             return self._cached
 
-    async def _replay(self) -> MetricsRegistry:
+    async def _replay(self) -> MetricsRegistry | None:
+        try:
+            # Newest first, capped at history_limit; "totals" ≈ last N entries.
+            entries = await self._client.xrevrange(self._stream, count=self._history_limit)
+        except Exception as exc:
+            self._error = type(exc).__name__
+            logger.warning("redis stats read failed (%s)", self._error)
+            return None
+
         refusal_limit = min(MAX_REPLAYED_REFUSALS, self._history_limit)
         registry = MetricsRegistry(
             window_seconds=self._window_seconds,
             history_limit=self._history_limit + refusal_limit,
             stats_source="redis",
         )
-        try:
-            # Newest first, capped at history_limit; "totals" ≈ last N entries.
-            entries = await self._client.xrevrange(self._stream, count=self._history_limit)
-        except Exception as exc:  # degrade, never 500 the dashboard
-            logger.warning("redis stats read failed: %s", exc)
-            self._error = f"{type(exc).__name__}: {exc}"[:200]
-            return self._cached if self._cached is not None else registry
         try:
             refusals = await self._client.xrevrange(f"{self._stream}:preauth", count=refusal_limit)
         except Exception as exc:

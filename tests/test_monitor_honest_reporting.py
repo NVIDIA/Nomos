@@ -20,8 +20,7 @@ from monitor.server.ledger import _entry_from_raw, _hash_entry, load_ledger_page
 from monitor.server.ledger_api import load_ledger_page_from_api
 from monitor.server.main import _latency_targets, _probe_upstream, build_app
 from monitor.server.metrics import Completion, DecisionSummary, MetricsRegistry, RequestSummary
-from monitor.server.proxy import _classify_error, _propose_outcome
-from monitor.server.redis_stats import RedisStatsReader
+from monitor.server.redis_stats import RedisStatsReader, RedisStatsUnavailableError
 
 NOW = 1_000_000.0
 
@@ -165,13 +164,6 @@ async def test_telemetry_counts_council_errors_and_says_transport_was_not_observ
     assert (snap["error_count"], snap["council_error_count"]) == (1, 1)
     assert snap["transport_error_count"] is None
     assert {row.status_code for row in await registry.recent(now=NOW)} == {None}
-
-
-def test_proposal_denial_with_an_explanation_is_not_an_error():
-    assert (
-        _propose_outcome(success=True, state="denied", error="OPA denied the proposal") == "denied"
-    )
-    assert _propose_outcome(success=False, state="", error="request failed") == "error"
 
 
 # ── telemetry: recorded facts, and facts that were never sent ────────────────
@@ -379,24 +371,28 @@ class _Stream:
 
 
 @pytest.mark.asyncio
-async def test_an_unreachable_stream_is_reported_and_the_last_good_read_is_kept(monkeypatch):
+async def test_an_unreachable_stream_preserves_last_read_time_without_serving_stale_metrics(
+    monkeypatch,
+):
     monkeypatch.setattr("monitor.server.redis_stats.REPLAY_TTL_SECONDS", 0.0)
     stream = _Stream()
     stream.entries.append(("1000000000-0", {"data": json.dumps(_record())}))
     stream.entries.append(("1000000001-0", {"data": "not json"}))
     reader = RedisStatsReader(stream, stream="s")  # type: ignore[arg-type]
 
-    first = await reader.registry()
+    await reader.registry()
     status = reader.status()
     assert (status["ok"], status["records"], status["skipped_records"]) == (True, 2, 1)
 
     stream.fail = True
-    second = await reader.registry()
+    last_success = status["last_success_ms"]
+    with pytest.raises(RedisStatsUnavailableError):
+        await reader.registry()
     status = reader.status()
 
-    assert second is first
+    assert status["last_success_ms"] == last_success
     assert status["ok"] is False
-    assert "connection refused" in status["error"]
+    assert status["error"] == "ConnectionError"
     assert status["last_success_ms"] is not None
 
 
@@ -407,7 +403,8 @@ async def test_a_stream_that_was_never_read_says_so():
     reader = RedisStatsReader(stream, stream="s")  # type: ignore[arg-type]
 
     assert reader.status()["ok"] is None
-    await reader.registry()
+    with pytest.raises(RedisStatsUnavailableError):
+        await reader.registry()
 
     assert reader.status()["ok"] is False
     assert reader.status()["last_success_ms"] is None
@@ -594,25 +591,6 @@ def test_ledger_detail_redacts_holder_outside_its_scalar_event_field(entry_type,
     assert detail["payload"]["bearer_agent_id"] == "[redacted]"
 
 
-# ── classification, configuration, health ────────────────────────────────────
-@pytest.mark.parametrize(
-    ("error", "outcome", "expected"),
-    [
-        ("Authentication failed or missing token (require_auth is enabled)", "error", "auth"),
-        ("Agent 'a' is not a member of council 'c'", "error", "auth"),
-        ("council member evaluation failed: token limit exceeded", "error", "upstream"),
-        ("council_overloaded: average intent response time 41s", "error", "overload"),
-        ("Denied by OPA policy: no remote scripts", "denied", "opa"),
-        ("Certified evidence is missing signature", "error", "evidence"),
-        ("Invalid intent: command is required", "error", "validation"),
-        ("", "denied", "council"),
-        ("", "approved", ""),
-    ],
-)
-def test_decline_reasons_are_read_from_whole_words(error, outcome, expected):
-    assert _classify_error(error, (), outcome) == expected
-
-
 def test_latency_targets_are_parsed_and_bad_entries_ignored():
     assert _latency_targets("total=15000, auth=50,request=20000") == {
         "total": 15000.0,
@@ -661,7 +639,8 @@ async def test_healthz_only_shows_diagnostics_to_dashboard_operator(monkeypatch,
     stream = _Stream()
     stream.fail = True
     reader = RedisStatsReader(stream, stream="monitor-telemetry")  # type: ignore[arg-type]
-    await reader.registry()
+    with pytest.raises(RedisStatsUnavailableError):
+        await reader.registry()
     monkeypatch.setattr("monitor.server.main._build_stats_reader", lambda *_args: reader)
 
     health_url = "http://upstream/healthz"
@@ -675,6 +654,7 @@ async def test_healthz_only_shows_diagnostics_to_dashboard_operator(monkeypatch,
         upstream_health_url=health_url,
         upstream_transport=httpx.MockTransport(handler),
     )
+    app.state.stats_reader = reader
     transport = httpx.ASGITransport(app=app)
     async with (
         app.state.upstream,
@@ -728,7 +708,7 @@ async def test_config_and_metrics_describe_the_mode_that_is_running(api_mode_app
     assert metrics["councils"] == []
     assert len(history["points"]) == 61
     assert health["monitor"]["stats_source"]["source"] == "inline"
-    assert health["monitor"]["inflight"] == 0
+    assert "inflight" not in health["monitor"]
 
 
 @pytest.mark.asyncio

@@ -34,8 +34,7 @@ LATENCY_SAMPLES_PER_REQUEST = 16
 HISTORY_SECONDS = 300.0
 HISTORY_STEP_SECONDS = 5.0
 
-# Source values we recognize. The proxy accepts any string but the dashboard
-# colors these three. Anything else is rendered under "other".
+# Source categories shown separately in the dashboard.
 KNOWN_SOURCES = ("direct", "grpc", "demo")
 COUNCIL_TOOLS = frozenset(
     {
@@ -600,10 +599,13 @@ class MetricsRegistry:
         stages = record.get("stages")
         total_ms = _float_or_none(stages.get("total")) if isinstance(stages, dict) else None
         duration_ms = total_ms if total_ms is not None else 0.0
+        dashboard = record.get("dashboard")
+        dashboard = dashboard if isinstance(dashboard, dict) else {}
+        source = _clean_label(dashboard.get("source"))
         facts = record.get("decision")
-        recorded = isinstance(facts, dict)
-        facts = facts if recorded else {}
-        agent_id = _clean_label(record.get("agent_id"))
+        recorded = isinstance(facts, dict) or "approval_votes" in dashboard
+        facts = facts if isinstance(facts, dict) else dashboard
+        agent_id = _clean_label(record.get("agent_id", dashboard.get("agent_id")))
         request = None
         if agent_id:
             authenticated = record.get("agent_authenticated")
@@ -623,18 +625,18 @@ class MetricsRegistry:
             error_class=_clean_label(record.get("error_class")),
             risk_level=_clean_label(facts.get("risk_level")),
             threshold=_clean_label(facts.get("threshold")),
-            approval_votes=_count(facts.get("approval_votes")),
-            denial_votes=_count(facts.get("denial_votes")),
-            abstain_votes=_count(facts.get("abstain_votes")),
-            debate_rounds=_count(facts.get("debate_rounds")),
-            changed_votes=_count(facts.get("changed_votes")),
+            approval_votes=_nonnegative_int(facts.get("approval_votes")),
+            denial_votes=_nonnegative_int(facts.get("denial_votes")),
+            abstain_votes=_nonnegative_int(facts.get("abstain_votes")),
+            debate_rounds=_nonnegative_int(facts.get("debate_rounds")),
+            changed_votes=_nonnegative_int(facts.get("changed_votes")),
             code_review=_clean_label(facts.get("code_review")),
             missing_permissions=tuple(
                 label for label in (_clean_label(p) for p in missing) if label
             )
             if isinstance(missing, list)
             else (),
-            guidance_count=_count(facts.get("guidance_count")),
+            guidance_count=_nonnegative_int(facts.get("guidance_count")),
             writ_issued=bool(_clean_label(facts.get("writ_id"))),
             decision_id=_clean_label(record.get("intent_id")),
             writ_id=_clean_label(facts.get("writ_id")),
@@ -650,7 +652,7 @@ class MetricsRegistry:
                     duration_ms=duration_ms,
                     method="tools/call",
                     tool=tool,
-                    source="council",
+                    source=source if source in KNOWN_SOURCES else "council",
                     status_code=None,
                     ok=True,
                     request=request,
@@ -1294,9 +1296,8 @@ def _float_or_none(value: Any) -> float | None:
     return None
 
 
-def _count(value: Any) -> int:
-    numeric = _float_or_none(value)
-    return int(numeric) if numeric is not None else 0
+def _nonnegative_int(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
 
 
 def _attempt_outcomes(value: Any) -> tuple[str, ...]:

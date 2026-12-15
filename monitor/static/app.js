@@ -49,7 +49,6 @@ const history = {
   stageLatency: {},
   actorLatency: {},
 };
-let lastInflight = null;
 let pollingRevision = null;
 let scopeRevision = 0;
 let ledgerRevision = 0;
@@ -220,7 +219,6 @@ function setCouncilScope(councilId) {
   els.sampleValue.classList.remove("stale");
   els.lastPollPill.textContent = "last poll: loading";
   els.lastPollPill.className = "pill pill-meta";
-  lastInflight = null;
   globalThis.nomosPipeline?.reset();
   for (const key of ["throughput", "p50", "p95"]) history[key] = [];
   history.stageLatency = {};
@@ -345,7 +343,7 @@ async function loadConfig() {
     // Reading the telemetry stream, the monitor is not on the request path.
     els.endpointValue.textContent = cfg.stats_source === "redis"
       ? "council telemetry stream (Redis)"
-      : `/mcp -> ${trimUrl(cfg.upstream_url || "upstream")}`;
+      : "Council timing samples (HTTP)";
   } catch (_) {
     /* ignore — config is optional */
   }
@@ -382,8 +380,9 @@ async function tick() {
     els.lastPollPill.classList.add("pill-meta");
   } catch (err) {
     if (revision !== scopeRevision) return;
-    if (els.metricsPanels.hidden) setMetricsStatus("Metrics unavailable");
-    els.lastPollPill.textContent = "last poll: failed";
+    if (err.status === 503) setMetricsStatus("Telemetry unavailable");
+    else if (els.metricsPanels.hidden) setMetricsStatus("Metrics unavailable");
+    els.lastPollPill.textContent = err.status === 503 ? "telemetry unavailable" : "last poll: failed";
     els.lastPollPill.classList.remove("pill-meta", "pill-ok");
     els.lastPollPill.classList.add("pill-bad");
     console.error("poll failed:", err);
@@ -413,7 +412,7 @@ async function pollRecent() {
     if (revision === scopeRevision) renderRecent(recent.rows);
   } catch (err) {
     if (revision !== scopeRevision) return;
-    if (latestRows === null) setRecentStatus("Requests unavailable");
+    if (err.status === 503 || latestRows === null) setRecentStatus("Requests unavailable");
     console.error("recent poll failed:", err);
   }
 }
@@ -472,24 +471,10 @@ function renderCouncilOptions(councils) {
 
 // ── Renderers ─────────────────────────────────────────────────────
 function renderStats(m) {
-  // Inflight
-  const inflight = m.inflight ?? 0;
-  if (lastInflight !== null && lastInflight !== inflight) {
-    els.inflight.parentElement.classList.add("changed");
-    setTimeout(
-      () => els.inflight.parentElement.classList.remove("changed"),
-      400,
-    );
-  }
-  // The Redis stream only carries finished requests, so inflight is unknowable there.
-  const inflightKnown = m.stats_source !== "redis";
-  els.inflight.textContent = inflightKnown ? inflight : "n/a";
-  els.inflight.classList.toggle("na", !inflightKnown);
-  els.inflightSub.textContent = inflightKnown
-    ? "requests in progress"
-    : "not reported by council telemetry";
-  els.inflightCard.classList.toggle("active", inflightKnown && inflight > 0);
-  lastInflight = inflight;
+  // Neither telemetry transport observes in-flight Gateway requests.
+  els.inflight.textContent = "n/a";
+  els.inflight.classList.add("na");
+  els.inflightSub.textContent = "not reported by council telemetry";
 
   const completed = m.completed_in_window ?? 0;
   const councilCompleted = m.council_completed_in_window ?? councilRequestCount(m);
@@ -761,7 +746,7 @@ function renderRecent(rows) {
   if (latestRows.length === 0) {
     els.recentBody.innerHTML =
       '<tr class="empty"><td colspan="11">no requests yet</td></tr>';
-    els.recentSub.textContent = "inflight + last 50 completed";
+    els.recentSub.textContent = "last 50 completed";
     return;
   }
   if (viewRows.length === 0) {
@@ -771,9 +756,8 @@ function renderRecent(rows) {
     return;
   }
   els.recentBody.innerHTML = viewRows.map(renderRecentRow).join("");
-  const inflight = viewRows.filter((r) => r.state === "inflight").length;
   const suffix = viewRows.length === latestRows.length ? "shown" : `shown from ${latestRows.length}`;
-  els.recentSub.textContent = `${inflight} inflight, ${viewRows.length - inflight} completed ${suffix}`;
+  els.recentSub.textContent = `${viewRows.length} completed ${suffix}`;
 }
 
 function invalidateLedgerRequests() {
@@ -1568,7 +1552,7 @@ function formatWindow(seconds) {
 
 function formatStatus(statusCode, ok) {
   if (statusCode == null) {
-    return '<span class="status-code muted" title="HTTP status is seen only by the proxy">—</span>';
+    return '<span class="status-code muted" title="Council telemetry omits HTTP status">—</span>';
   }
   const numeric = Number(statusCode);
   const cls = !ok || numeric >= 500 ? "bad" : numeric >= 400 ? "warn" : "ok";
@@ -1604,10 +1588,6 @@ function decisionTitle(decision) {
   if (decision.debate_rounds) bits.push(`${decision.debate_rounds} debate round(s)`);
   if (decision.writ_id) bits.push(`writ: ${decision.writ_id}`);
   return bits.join(" · ");
-}
-
-function trimUrl(url) {
-  return String(url).replace(/^https?:\/\//, "");
 }
 
 function councilRequestCount(metrics) {

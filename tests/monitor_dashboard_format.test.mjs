@@ -67,6 +67,9 @@ test('an unreachable source is named, with the time of the last good read', () =
   const down = F.sourceStatus(
     { source_status: { source: 'redis', ok: false, error: 'refused', last_success_ms: now - 12_000 } }, now,
   );
+  const partial = F.sourceStatus({ source_status: { source: "redis", ok: false, partial: true } }, now);
+  assert.match(partial.text, /refusals unavailable/);
+  assert.equal(partial.bad, true);
   assert.deepEqual(down, { text: 'source: Redis unreachable · last read 12s ago', bad: true, detail: 'refused' });
   assert.match(F.sourceStatus({ source_status: { source: 'redis', ok: false } }, now).text, /never read/);
 });
@@ -252,7 +255,7 @@ test('changing councils hides prior metrics and requests through failure and rec
   await new Promise(setImmediate);
 
   assert.equal(page.element('metrics-panels').hidden, true);
-  assert.equal(page.element('metrics-status').textContent, 'Metrics unavailable');
+  assert.equal(page.element('metrics-status').textContent, 'Telemetry unavailable');
   assert.match(page.element('recent-body').innerHTML, /Requests unavailable/);
   assert.equal(page.run('latestRows'), null);
 
@@ -274,6 +277,12 @@ test('changing councils hides prior metrics and requests through failure and rec
   assert.equal(page.element('scope-total').textContent, 'retained requests');
   page.run('renderScopeLabels({ stats_source: "inline" })');
   assert.equal(page.element('scope-total').textContent, 'since monitor start');
+
+  const unavailable = page.run('pollRecent()');
+  page.reply(destination('/api/recent?'), {}, 503);
+  await unavailable;
+  assert.equal(page.run('latestRows'), null);
+  assert.match(page.element('recent-body').innerHTML, /Requests unavailable/);
 });
 
 test('a request link opens its reported non-default council from All councils', async () => {

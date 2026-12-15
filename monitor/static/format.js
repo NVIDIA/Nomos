@@ -65,7 +65,8 @@
 
   function sourceStatus(m, nowMs) {
     const status = m.source_status || {};
-    if (status.source !== "redis") return { text: "source: proxy", bad: false };
+    if (status.source !== "redis") return { text: "source: HTTP timing", bad: false };
+    if (status.partial) return { text: "source: decisions only · refusals unavailable", bad: true, detail: status.error };
     if (status.ok) return { text: "source: council telemetry", bad: false };
     if (status.ok == null) return { text: "source: Redis not checked", bad: false };
     const last = status.last_success_ms

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 {{- if .Values.councilGrpc.enabled }}
+{{- $viaGateway := and .Values.councilGateway.enabled (not .Values.mtls.enabled) }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -60,23 +61,14 @@ spec:
             - name: NOMOS_DEPLOY_PROFILE
               value: {{ .Values.deploymentProfile | quote }}
             - name: COUNCIL_MCP_URL
-              value: {{ printf "%s://%s-monitor:%v/mcp" (ternary "https" "http" .Values.mtls.enabled) (include "nomos.fullname" .) .Values.monitor.service.port | quote }}
+              value: {{ printf "%s://%s-%s:%v/mcp" (ternary "https" "http" .Values.mtls.enabled) (include "nomos.fullname" .) (ternary "council-gateway" "council" $viaGateway) (ternary .Values.councilGateway.service.port .Values.council.service.port $viaGateway) | quote }}
             {{- include "nomos.mtlsClientEnv" (dict "root" . "prefix" "COUNCIL_MCP") | nindent 12 }}
             {{- include "nomos.mtlsListenerEnv" (dict "root" . "prefix" "COUNCIL_GRPC") | nindent 12 }}
-            # COUNCIL_MCP_URL routes through the monitor, whose /mcp proxy
-            # requires a Bearer token. Without this the gRPC proxy 401s on every
-            # call ("MCP tool ... failed"), i.e. gRPC is entirely non-functional.
-            # docker-compose.yml already wires the same value.
-            #
-            # Read it from the MONITOR's Secret, not this component's. The token
-            # belongs to the monitor and both pods must see the same value. Under
-            # secrets.componentSecrets.enabled a monitor-only override would
-            # otherwise point these two pods at different Secret objects, silently
-            # reintroducing the 401-on-every-call failure this wiring exists to
-            # fix. council-gateway.yaml resolves the same key the same way.
+            {{- if $viaGateway }}
             - name: COUNCIL_MCP_PROXY_TOKEN
               valueFrom:
                 {{- include "nomos.secretKeyRef" (dict "root" . "component" "monitor" "key" .Values.secrets.keys.monitorMcpProxyToken) | nindent 16 }}
+            {{- end }}
             - name: COUNCIL_GRPC_HOST
               value: 0.0.0.0
             - name: COUNCIL_GRPC_PORT

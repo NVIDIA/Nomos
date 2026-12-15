@@ -128,7 +128,7 @@ from nomos.service.schemas import (
     WritStatusInput,
     WritStatusOutput,
 )
-from nomos.service.telemetry import CouncilTelemetryPublisher
+from nomos.service.telemetry import CouncilTelemetryPublisher, request_source
 from nomos.service.workflow_runtime import WorkflowRuntime, drain
 from nomos.store.base import DurableStore, HostApprovalDurabilityError
 from nomos.store.postgres_store import PostgresStore
@@ -306,6 +306,11 @@ def _complete_telemetry(
     agent_id = authenticated or input_data.agent_id or ""
     payload["agent_id"] = str(agent_id)[:_TELEMETRY_LABEL_MAX]
     payload["agent_authenticated"] = bool(authenticated)
+    # Keep the bounded dashboard summary for readers deployed before decision facts.
+    dashboard: dict[str, Any] = {"source": request_source.get()}
+    if authenticated:
+        dashboard["agent_id"] = payload["agent_id"]
+    payload["dashboard"] = dashboard
     if result is None:
         return
     # The public wrapper can withhold an approved writ if it expires
@@ -332,6 +337,19 @@ def _complete_telemetry(
         guidance_count=len(getattr(result, "guidance", [])),
         writ_id=getattr(result, "writ_id", ""),
     ).model_dump()
+    facts = payload["decision"]
+    if facts["risk_level"] in {"low", "medium", "high", "critical"}:
+        dashboard["risk_level"] = facts["risk_level"]
+    if facts["threshold"] in {"quorum", "unanimous"}:
+        dashboard["threshold"] = facts["threshold"]
+    for key in (
+        "approval_votes",
+        "denial_votes",
+        "abstain_votes",
+        "changed_votes",
+        "debate_rounds",
+    ):
+        dashboard[key] = facts[key]
     if not payload["error_class"]:
         outcome = payload["outcome"]
         if missing:

@@ -9,7 +9,12 @@ import json
 import pytest
 
 from monitor.server.metrics import MetricsRegistry
-from monitor.server.redis_stats import RedisStatsReader, _decode_record, _entry_ts_seconds
+from monitor.server.redis_stats import (
+    RedisStatsReader,
+    RedisStatsUnavailableError,
+    _decode_record,
+    _entry_ts_seconds,
+)
 
 
 def _rec(tool, outcome, total_ms, **stages):
@@ -70,6 +75,35 @@ async def test_unverified_caller_does_not_change_authenticated_agent_totals():
     assert recent[0].request is not None
     assert recent[0].request.agent_id == "agent-1"
     assert recent[0].request.agent_authenticated is False
+
+
+@pytest.mark.asyncio
+async def test_replay_preserves_dashboard_attribution_with_older_records():
+    reg = MetricsRegistry(window_seconds=60.0)
+    now = 1_000_000.0
+    await reg.ingest_council_record(_rec("council_authorize", "denied", 40.0), entry_ts=now - 1)
+    record = {
+        **_rec("council_authorize", "approved", 120.0),
+        "dashboard": {
+            "source": "demo",
+            "agent_id": "demo-agent",
+            "risk_level": "medium",
+            "threshold": "quorum",
+            "approval_votes": 2,
+            "denial_votes": 1,
+        },
+    }
+    await reg.ingest_council_record(record, entry_ts=now)
+
+    snap = (await reg.snapshot(now=now)).to_dict()
+    assert snap["completed_in_window"] == 2
+    assert snap["by_source"] == {"council": 1, "demo": 1}
+    assert snap["by_agent"] == {"demo-agent": 1}
+    assert snap["by_risk"] == {"medium": 1}
+    assert snap["council_stage_latency"]
+    entries = await reg.recent(now=now)
+    assert entries[0].decision.approval_votes == 2
+    assert entries[0].decision.denial_votes == 1
 
 
 @pytest.mark.asyncio
@@ -147,9 +181,19 @@ async def test_reader_keeps_decisions_and_refusals_on_separate_replay_budgets():
 
 
 @pytest.mark.asyncio
-async def test_reader_degrades_to_empty_on_redis_error():
-    reader = RedisStatsReader(FakeRedisStream([], fail=True), stream="s")
-    snap = (await reader.snapshot()).to_dict()  # must not raise
+async def test_reader_distinguishes_redis_failure_from_an_empty_stream(monkeypatch):
+    client = FakeRedisStream([], fail=True)
+    reader = RedisStatsReader(client, stream="s")
+    with pytest.raises(RedisStatsUnavailableError):
+        await reader.snapshot()
+
+    client._fail = False
+    # A failed read is cached just like a successful one, across dashboard requests.
+    with pytest.raises(RedisStatsUnavailableError):
+        await reader.snapshot()
+
+    monkeypatch.setattr(reader, "_cached_at", float("-inf"))
+    snap = (await reader.snapshot()).to_dict()
     assert snap["completed_in_window"] == 0
 
 
@@ -159,3 +203,20 @@ def test_entry_ts_and_decode_helpers():
     assert _decode_record({"data": '{"tool":"x"}'}) == {"tool": "x"}
     assert _decode_record({"data": "not json"}) is None
     assert _decode_record({"nope": "1"}) is None
+
+
+@pytest.mark.asyncio
+async def test_unavailable_refusal_stream_preserves_decisions_and_marks_partial_read():
+    class DecisionsOnly:
+        async def xrevrange(self, stream, count):
+            if stream.endswith(":preauth"):
+                raise PermissionError("private endpoint")
+            return [_entry(1000, _rec("council_authorize", "approved", 10))]
+
+    reader = RedisStatsReader(DecisionsOnly(), stream="main")
+    registry = await reader.registry()
+    assert (await registry.snapshot(now=2)).by_decision_outcome_total == {"approved": 1}
+    status = reader.status()
+    assert status["ok"] is False
+    assert status["partial"] is True
+    assert status["error"] == "pre-authentication stream: PermissionError"

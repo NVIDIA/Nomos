@@ -793,7 +793,7 @@ SPDX-License-Identifier: Apache-2.0
           Nomos stops unwanted or overeager agent actions by reviewing each one
           against the agent's own context: its permissions, its task, its
           justification and the signed receipts of what it has observed. This
-          walkthrough explains that authorization path: monitored MCP ingress,
+          walkthrough explains that authorization path: MCP ingress through the Council Gateway,
           optional multi-council routing, OPA filtering, LLM council review, writ
           minting, executor verification, and audit visibility.
         </p>
@@ -939,12 +939,12 @@ SPDX-License-Identifier: Apache-2.0
         <article class="step" data-sim-step="1">
           <div class="num">02</div>
           <div class="step-main">
-            <h3>Monitor forwards and observes</h3>
-            <p>The monitor preserves the request, forwards it to the internal council MCP server, and records source attribution, latency, status, and JSON-RPC method.</p>
+            <h3>Council Gateway forwards the request</h3>
+            <p>The Council Gateway checks the request's transport credential and forwards the MCP request to the Council Service. Monitor displays decision telemetry emitted by the Council Service.</p>
           </div>
           <div class="step-side">
-            <span class="tag blue">external port 9901</span>
-            <code>X-Council-Source</code>
+            <span class="tag blue">Compose port 9900</span>
+            <code>/mcp</code>
           </div>
         </article>
 
@@ -1276,11 +1276,11 @@ SPDX-License-Identifier: Apache-2.0
         result: "intent packaged"
       },
       {
-        title: "Monitor forwards and observes",
-        detail: "The public monitor captures method, source, latency timing, and status while forwarding the JSON-RPC request to the internal council.",
-        actor: "Monitor proxy",
-        route: "external 9901 -> internal council MCP",
-        result: "request observed"
+        title: "Council Gateway forwards the request",
+        detail: "The Council Gateway checks the transport credential before forwarding the JSON-RPC request to the Council Service.",
+        actor: "Council Gateway",
+        route: "Compose port 9900 → Council Service MCP",
+        result: "request forwarded"
       },
       {
         title: "Registry selects the council",
