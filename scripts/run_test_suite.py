@@ -454,8 +454,15 @@ def _run_suite(
         suite_env.setdefault("NOMOS_MCP_LIVE_MUTATE", "1")
 
     missing_env = [key for key in spec.needs_env if not suite_env.get(key)]
-    if spec.deployed and missing_env and not require_deployed:
-        return SuiteResult(spec=spec, status="skipped", reason="missing " + ", ".join(missing_env))
+    if spec.deployed and missing_env:
+        reason = "missing " + ", ".join(missing_env)
+        if require_deployed:
+            print(f"{spec.label}: {reason}", file=sys.stderr)
+        return SuiteResult(
+            spec=spec,
+            status="failed" if require_deployed else "skipped",
+            reason=reason,
+        )
 
     command = list(spec.command)
     junit_path: Path | None = None

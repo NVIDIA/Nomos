@@ -57,17 +57,30 @@ def test_mcp_suites_run_with_gateway_and_without_monitor(monkeypatch, tmp_path, 
     assert result.status == "passed"
 
 
-def test_mcp_authorization_suite_skips_if_credentials_are_missing(tmp_path) -> None:
+@pytest.mark.parametrize("require_deployed,status", [(False, "skipped"), (True, "failed")])
+def test_mcp_suite_reports_missing_bearer_before_launch(
+    tmp_path, monkeypatch, capsys, require_deployed, status
+) -> None:
+    monkeypatch.setattr(
+        run_test_suite.subprocess,
+        "run",
+        lambda *a, **kw: pytest.fail("suite started without a token"),
+    )
     result = run_test_suite._run_suite(
-        run_test_suite.SUITES["mcp-live-council"],
-        env={"NOMOS_MCP_LIVE_URL": "http://127.0.0.1:9900/mcp"},
+        run_test_suite.SUITES["mcp-live"],
+        env={
+            "NOMOS_MCP_LIVE_URL": "http://127.0.0.1:9900/mcp",
+            "NOMOS_COUNCIL_MANAGEMENT_TOKEN": "fixture-management",
+        },
         junit_dir=tmp_path,
         timeout=1,
-        require_deployed=False,
+        require_deployed=require_deployed,
     )
 
-    assert result.status == "skipped"
+    assert result.status == status
     assert result.reason == "missing NOMOS_AUTH_TOKEN"
+    stderr = capsys.readouterr().err
+    assert ("missing NOMOS_AUTH_TOKEN" in stderr) is require_deployed
 
 
 def test_integration_suite_references_existing_test_files() -> None:
