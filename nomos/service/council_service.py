@@ -11,11 +11,13 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 
 import anyio
+from pydantic import ValidationError
 
 from nomos.auth.authenticator import AgentAuthenticator, AgentIdentity
 from nomos.auth.permissions import PermissionScope, categorize_intent
@@ -36,12 +38,19 @@ from nomos.crypto.signer_provider import (
     VaultTransitSigner,
 )
 from nomos.level_0.crypto import ContentHasher, Signer
+from nomos.level_0.tool_catalog import (
+    AsyncToolCatalogResolver,
+    ToolCatalogError,
+    ToolCatalogUnavailableError,
+)
 from nomos.level_0.types import (
     AgentRole,
     AttestationVector,
     CouncilMember,
     Intent,
+    ToolCallRequest,
 )
+from nomos.level_0.types.host_approval import HostApprovalAttestation, HostApprovalAuthorization
 from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_0.types.writ import VoteSummary
 from nomos.level_1.ledger import (
@@ -118,9 +127,9 @@ from nomos.service.schemas import (
     WritStatusInput,
     WritStatusOutput,
 )
-from nomos.service.telemetry import CouncilTelemetryPublisher
+from nomos.service.telemetry import CouncilTelemetryPublisher, request_source
 from nomos.service.workflow_runtime import WorkflowRuntime, drain
-from nomos.store.base import DurableStore
+from nomos.store.base import DurableStore, HostApprovalDurabilityError
 from nomos.store.postgres_store import PostgresStore
 from nomos.store.redis_store import RedisStore
 from nomos.system_one import (
@@ -178,6 +187,19 @@ class PendingReviewAudit:
 
 _workflow_request: ContextVar[dict[str, Intent] | None] = ContextVar(
     "workflow_request", default=None
+)
+
+
+@dataclass
+class _ReviewTelemetry:
+    """Dashboard fields collected for one review and sent with its existing timing record."""
+
+    agent_id: str = ""
+    records: list[dict[str, Any]] = field(default_factory=list)
+
+
+_review_telemetry: ContextVar[_ReviewTelemetry | None] = ContextVar(
+    "review_telemetry", default=None
 )
 
 
@@ -279,6 +301,9 @@ class CouncilService:
         if settings.llm_fallbacks:
             validate_council_deployment_preflight(settings)
         self._settings = settings
+        # A held service keeps one operator revision even after registry reload.
+        self._tools = deepcopy(settings.tools)
+        self._tool_catalog_resolver = AsyncToolCatalogResolver()
         self._limiter_pool = limiter_pool if limiter_pool is not None else LimiterPool()
         self._on_authorize_output = on_authorize_output
         self._limiters: list[EndpointLimiter] = []
@@ -721,6 +746,7 @@ class CouncilService:
                 pool_max_size=storage_cfg.pool_max_size,
                 connect_timeout_s=storage_cfg.connect_timeout_s,
                 account_integrity_key=redis_cfg.account_integrity_key,
+                host_approval_claims=storage_cfg.host_approval_claims,
             )
             if not await store.connect_with_retry():
                 # Fail closed: a postgres-mode council without its durable
@@ -819,7 +845,7 @@ class CouncilService:
         failures and keep their existing behaviour.
         """
         try:
-            return await self._resolve_request_agent(requested_agent_id, auth_token)
+            identity, error = await self._resolve_request_agent(requested_agent_id, auth_token)
         except DEPENDENCY_TRANSPORT_ERRORS as exc:
             # Driver messages can carry DSNs or hosts; log the class only.
             logger.warning(
@@ -827,6 +853,10 @@ class CouncilService:
                 type(exc).__name__,
             )
             raise DependencyUnavailableError("Authentication") from exc
+        telemetry = _review_telemetry.get()
+        if telemetry is not None and identity is not None and error is None:
+            telemetry.agent_id = identity.agent_id[:96]
+        return identity, error
 
     def _trusted_runtime_context(
         self, request: AuthorizeInput, identity: AgentIdentity | None
@@ -1425,9 +1455,13 @@ class CouncilService:
         owned: dict[str, Intent] = {}
         token = _workflow_request.set(owned)
         self.start_workflow_maintenance()
+        review = _ReviewTelemetry()
+        review_token = _review_telemetry.set(review)
         interrupted = False
+        result: _TaskResultT | None = None
         try:
-            return await call
+            result = await call
+            return result
         except BaseException:
             interrupted = True
             raise
@@ -1480,8 +1514,12 @@ class CouncilService:
                 self._council.maintain_local_workflows()
 
             try:
-                await drain(asyncio.create_task(finish()))
+                try:
+                    self._publish_review_telemetry(review, result)
+                finally:
+                    await drain(asyncio.create_task(finish()))
             finally:
+                _review_telemetry.reset(review_token)
                 _workflow_request.reset(token)
 
     async def _maintain_workflows(self) -> None:
@@ -2449,7 +2487,35 @@ class CouncilService:
             payload["stage_intervals"] = stage_intervals
         if timing_model is not None:
             payload["timing_model"] = timing_model
-        self._telemetry.publish_later(payload)
+        review = _review_telemetry.get()
+        if review is None:
+            self._telemetry.publish_later(payload)
+        else:
+            review.records.append(payload)
+
+    def _publish_review_telemetry(self, review: _ReviewTelemetry, result: object) -> None:
+        """Enrich existing timing records using only bounded dashboard metadata."""
+        if not review.records:
+            return
+        summary: dict[str, Any] = {"source": request_source.get()}
+        if review.agent_id:
+            summary["agent_id"] = review.agent_id
+        if isinstance(result, (AuthorizeOutput, ProposeIntentOutput)):
+            if result.chairman:
+                if result.chairman.risk_level in {"low", "medium", "high", "critical"}:
+                    summary["risk_level"] = result.chairman.risk_level
+                if result.chairman.threshold in {"quorum", "unanimous"}:
+                    summary["threshold"] = result.chairman.threshold
+            votes = result.council_members
+            summary.update(
+                approval_votes=sum(vote.decision == "approve" for vote in votes),
+                denial_votes=sum(vote.decision == "deny" for vote in votes),
+                abstain_votes=sum(vote.decision == "abstain" for vote in votes),
+                changed_votes=sum(vote.changed_vote for vote in votes),
+                debate_rounds=result.debate_rounds,
+            )
+        for record in review.records:
+            self._telemetry.publish_later({**record, "dashboard": summary})
 
     @asynccontextmanager
     async def _record_cancelled_actor(
@@ -2815,6 +2881,21 @@ class CouncilService:
 
         try:
             intent = Intent.create(**intent_kwargs)
+            intent._trusted_tool_context = await self._tool_catalog_resolver.resolve(
+                council_id=self.council_id,
+                tools=self._tools,
+            )
+            intent.trusted_tool_context_for_review()
+        except ToolCatalogUnavailableError as e:
+            _stage(stages, tool, "intent_build", stage_start)
+            _stage(stages, tool, "total", total_start)
+            return ProposeIntentOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                success=False,
+                error=f"Tool catalog unavailable: {e}",
+                retryable=True,
+            )
         except Exception as e:
             _stage(stages, tool, "intent_build", stage_start)
             _stage(stages, tool, "total", total_start)
@@ -3673,14 +3754,312 @@ class CouncilService:
             intents=intents,
         )
 
+    async def _recover_host_approval_decision_id(
+        self,
+        store: DurableStore,
+        approval_key: str,
+        approval: HostApprovalAttestation,
+        agent_id: str,
+    ) -> str:
+        """Resolve an audit reference only for the original Council, account, and operation."""
+        try:
+            intent_id = await store.get_host_approval_intent_id(approval_key)
+            if intent_id is None:
+                return ""
+            record = await asyncio.get_running_loop().run_in_executor(
+                self._ledger_executor, self._intact_review_record, intent_id
+            )
+        except Exception as exc:
+            # A failed lookup cannot weaken the claim or expose backend details.
+            logger.warning("Host approval audit lookup failed: %s", type(exc).__name__)
+            return ""
+
+        if record is None:
+            return ""
+        payload = record.payload
+        if (
+            payload.get("request_type") != "host_approved"
+            or payload.get("council_id") != self.council_id
+            or payload.get("agent_id") != agent_id
+        ):
+            return ""
+        try:
+            original = HostApprovalAuthorization.model_validate(
+                payload["intent"]["metadata"]["authorization_basis"]
+            )
+        except (KeyError, TypeError, ValidationError):
+            return ""
+        if (
+            original.authenticated_agent_id != agent_id
+            or original.source != approval.source
+            or original.approval_id != approval.approval_id
+            or original.operation != approval.operation
+        ):
+            return ""
+        return intent_id
+
+    async def _authorize_host_approved(self, input_data: AuthorizeInput) -> AuthorizeOutput:
+        """Issue signed authority from a separately permissioned worker assertion.
+
+        Reuse inspection rather than duplicating current OPA or decision-model
+        denial checks. The host authenticates the person; Council authenticates
+        and authorizes the attesting account. An inspection alone never mints.
+        A durable, non-expiring claim prevents issuance with the same approval
+        ID on another replica, even if the caller refreshes assertion timestamps.
+        Claims are not released after failures with an uncertain outcome.
+        """
+        total_start = time.perf_counter()
+        intent = None
+        inspection = None
+        try:
+            # Detach every nested value before waiting on authentication/policy.
+            request = AuthorizeInput.model_validate(input_data.model_dump(mode="json"))
+            approval = request.host_approval
+            call = request.tool_call
+            if approval is None or call is None or request.policy_only:
+                raise ValueError("invalid host approval authorization request")
+            approval.validate_for(call, time.time())
+            try:
+                identity, error = await self._resolve_pre_intent_agent(
+                    request.agent_id, request.auth_token
+                )
+            except DependencyUnavailableError as exc:
+                return AuthorizeOutput(
+                    api_version=request.api_version,
+                    council_id=self.council_id,
+                    status="error",
+                    error=str(exc),
+                    error_code="dependency_unavailable",
+                    retryable=True,
+                )
+            if (
+                error
+                or identity is None
+                or PermissionScope.HOST_APPROVAL_ATTEST.value not in identity.permissions
+            ):
+                return AuthorizeOutput(
+                    api_version=request.api_version,
+                    council_id=request.council_id,
+                    status="denied",
+                    error="Authenticated host_approval:attest permission required",
+                    missing_permissions=["host_approval:attest"],
+                )
+            store = self._durable()
+            approval_key = approval.consumption_key(identity.agent_id)
+            # An exact retry can recover an audit reference while OPA is down.
+            # Requests without a matching record still need policy and an atomic claim.
+            if store is not None and request.council_id == self.council_id:
+                original_id = await self._recover_host_approval_decision_id(
+                    store, approval_key, approval, identity.agent_id
+                )
+                if original_id:
+                    _, runtime_error = self._trusted_runtime_context(request, identity)
+                    recovery_intent = Intent.create(
+                        **self._build_authorize_intent_kwargs(request, identity.agent_id)
+                    )
+                    if not runtime_error and all(
+                        permission.value in identity.permissions
+                        for permission in categorize_intent(recovery_intent)
+                    ):
+                        approval.validate_for(call, time.time())
+                        return AuthorizeOutput(
+                            api_version=request.api_version,
+                            council_id=self.council_id,
+                            status="error",
+                            decision_id=original_id,
+                            error="Host approval already consumed. Reconcile the original attempt.",
+                            error_code="host_approval_already_consumed",
+                        )
+            # The explicit assertion selects authorization; policy_only stays
+            # inspection-only, including on older callers and ordinary requests.
+            inspection_request = request.model_copy(
+                update={"host_approval": None, "policy_only": True}
+            )
+            # Reuse the inspection early return, but ask OPA whether execution
+            # is permitted: this verdict can become the basis for a signed Writ.
+            inspection = await self._authorize(inspection_request, _opa_request_type="authorize")
+            if inspection.status not in {"policy_allowed", "requires_human_approval"}:
+                return inspection
+            if (
+                inspection.opa_evaluation is None
+                or inspection.opa_evaluation.state != "evaluated"
+                or inspection.opa_evaluation.decision not in {"allow", "requires_human_approval"}
+            ):
+                raise ValueError("host approval requires an evaluated policy result")
+            # Recheck delegated authority after a potentially slow policy/model call.
+            current, error = await self._resolve_pre_intent_agent(
+                request.agent_id, request.auth_token
+            )
+            if (
+                error
+                or current is None
+                or current.agent_id != identity.agent_id
+                or PermissionScope.HOST_APPROVAL_ATTEST.value not in current.permissions
+            ):
+                raise ValueError("host approval authority changed during policy review")
+            approval.validate_for(call, time.time())
+            runtime, runtime_error = self._trusted_runtime_context(request, current)
+            if runtime_error:
+                raise ValueError("host approval runtime was not admitted")
+            policy_decision = inspection.opa_evaluation.decision
+            if policy_decision not in ("allow", "requires_human_approval"):
+                raise ValueError("host approval requires a usable policy verdict")
+            basis = HostApprovalAuthorization(
+                **approval.model_dump(mode="json"),
+                authenticated_agent_id=current.agent_id,
+                policy_check_id=inspection.decision_id,
+                policy_decision=policy_decision,
+            )
+            intent = Intent.create(**self._build_authorize_intent_kwargs(request, current.agent_id))
+            if any(
+                permission.value not in current.permissions
+                for permission in categorize_intent(intent)
+            ):
+                raise ValueError("host approval operation permission changed during policy review")
+            intent._tool_review_material = call
+            intent._trusted_runtime_context = runtime
+            intent._opa_evaluation = inspection.opa_evaluation
+            intent.metadata["authorization_basis"] = basis.model_dump(mode="json")
+            # Inspection covers OPA (and configured denial screening). Preserve
+            # deterministic Council prohibitions as well; human approval is an
+            # alternate review basis, never a bypass for an explicit hard deny.
+            preflight_result = await self._preflight_intent(intent)
+            if not preflight_result.success or preflight_result.preflight is None:
+                raise ValueError("Council policy preflight could not complete")
+            preflight = preflight_result.preflight
+            try:
+                deterministic = preflight.policy_evaluation.decision
+                if (
+                    deterministic.decision
+                    in {DecisionType.DENY, DecisionType.REQUIRE_QUORUM, DecisionType.ESCALATE}
+                    or deterministic.required_approvers > 1
+                    or deterministic.required_quorum_weight > 1
+                    or deterministic.conditions
+                ):
+                    await self._record_consolidated_review(
+                        intent,
+                        request_type="host_approved",
+                        final_state="denied",
+                        decision="deny",
+                        force_record=True,
+                        denial_reason=(
+                            "Council policy does not permit this host-approved authorization"
+                        ),
+                    )
+                    return AuthorizeOutput(
+                        api_version=request.api_version,
+                        council_id=self.council_id,
+                        status="denied",
+                        decision_id=intent.intent_id,
+                        opa_evaluation=inspection.opa_evaluation,
+                        error="Council policy does not permit this host-approved authorization",
+                    )
+            finally:
+                await self._release_preflight_safely(preflight)
+            signer = self._active_signer()
+            if store is None or signer is None:
+                raise ValueError("host approval requires durable consumption and a Council signer")
+            if await store.claim_host_approval(approval_key, intent.intent_id):
+                # Record why authority is granted, with zero fabricated Council votes.
+                await self._record_consolidated_review(
+                    intent,
+                    request_type="host_approved",
+                    final_state="approved",
+                    decision="approve",
+                    force_record=True,
+                )
+                factory = WritFactory(
+                    signer=signer,
+                    council_id=self.council_id,
+                    store=store,
+                    sign_async=self._writ_signing.sign,
+                    audit_issuance=self._record_writ_issuance,
+                    require_issuance_audit=True,
+                )
+                writ = await factory.mint_writ(
+                    intent=intent,
+                    target_agent_id=current.agent_id,
+                    threshold_used="host_human_approval",
+                    member_votes=[],
+                    chairman_risk_level="critical",
+                    authorization_basis=basis,
+                    still_approved=lambda: time.time() < basis.expires_at,
+                )
+                result = AuthorizeOutput(
+                    api_version=request.api_version,
+                    council_id=self.council_id,
+                    status="approved",
+                    writ=WritFactory.serialize_writ(writ),
+                    writ_id=writ.writ_id,
+                    decision_id=intent.intent_id,
+                    opa_evaluation=inspection.opa_evaluation,
+                )
+            else:
+                original_id = await self._recover_host_approval_decision_id(
+                    store, approval_key, approval, current.agent_id
+                )
+                result = AuthorizeOutput(
+                    api_version=request.api_version,
+                    council_id=self.council_id,
+                    status="error",
+                    decision_id=original_id,
+                    error="Host approval already consumed. Reconcile the original attempt.",
+                    error_code="host_approval_already_consumed",
+                    opa_evaluation=inspection.opa_evaluation,
+                )
+        except asyncio.CancelledError:
+            raise
+        except HostApprovalDurabilityError as error:
+            result = AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=self.council_id,
+                status="error",
+                error=str(error),
+                error_code="host_approval_durability_unavailable",
+                decision_id=intent.intent_id if intent is not None else "",
+                opa_evaluation=inspection.opa_evaluation if inspection is not None else None,
+            )
+        except Exception as error:
+            # Never return database/provider bodies, credentials or submitted arguments.
+            logger.warning("Host-approved authorization stopped: %s", type(error).__name__)
+            result = AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=self.council_id,
+                status="error",
+                error=(
+                    "Host-approved authorization could not be completed; "
+                    "nothing was authorized by this response. "
+                    "Reconcile any consumed approval before retrying."
+                ),
+                error_code="host_approval_authorization_failed",
+                decision_id=intent.intent_id if intent is not None else "",
+                opa_evaluation=inspection.opa_evaluation if inspection is not None else None,
+            )
+        if intent is not None:
+            self._publish_latency(
+                tool="council_authorize_host_approved",
+                intent_id=intent.intent_id,
+                outcome=result.status,
+                stages={"total": _elapsed_ms(total_start)},
+                actors=[],
+                include_in_model_latency=False,
+            )
+        return result
+
     async def _authorize(
         self,
         input_data: AuthorizeInput,
         enable_debate: bool = False,
         max_debate_rounds: int = 1,
+        *,
+        _opa_request_type: Literal["authorize", "policy_only"] | None = None,
     ) -> AuthorizeOutput:
         """
         Full authorization flow: authenticate → categorize → pre-auth → evaluate → mint writ.
+
+        The private OPA request type lets host-approved grants reuse the policy
+        inspection early return while checking execution policy. It is never
+        read from caller input; ordinary inspections retain policy_only semantics.
 
         1. Authenticate agent (if Redis configured)
         2. Build Intent from request
@@ -3693,6 +4072,8 @@ class CouncilService:
         8. If approved → mint writ → return serialized writ blob
         9. If denied → return denial with guidance
         """
+        if input_data.host_approval is not None:
+            return await self._authorize_host_approved(input_data)
         tool = "council_authorize"
         self._ensure_loop_lag_monitor()
         stages: dict[str, float] = {}
@@ -3722,7 +4103,23 @@ class CouncilService:
                 status="error",
                 error=metadata_error,
             )
-        input_data = input_data.model_copy(update={"council_id": effective_council_id})
+        try:
+            tool_call = (
+                ToolCallRequest.model_validate(input_data.tool_call.model_dump(mode="python"))
+                if input_data.tool_call is not None
+                else None
+            )
+        except (ValueError, TypeError, RecursionError):
+            _stage(stages, tool, "total", total_start)
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                error="Invalid tool call: malformed structured request",
+            )
+        input_data = input_data.model_copy(
+            update={"council_id": effective_council_id, "tool_call": tool_call}
+        )
         try:
             agent_identity, auth_error = await self._resolve_pre_intent_agent(
                 input_data.agent_id,
@@ -3831,7 +4228,7 @@ class CouncilService:
             if input_data.tool_call is not None:
                 # Keep exact business arguments in process only for this
                 # review; the durable Intent and writ use the derived digest.
-                intent._tool_review_material = input_data.tool_call
+                intent._tool_review_material = tool_call
                 intent._trusted_runtime_context = trusted_runtime
             elif not input_data.description:
                 intent._shell_description_generated = True
@@ -3848,12 +4245,12 @@ class CouncilService:
 
         # 3. Categorize intent → required permissions
         required_perms = categorize_intent(intent)
-        _stage(stages, tool, "intent_build", stage_start, intent_id=intent.intent_id)
         if agent_identity:
             missing_permissions = sorted(
                 p.value for p in required_perms if p.value not in agent_permissions
             )
             if missing_permissions:
+                _stage(stages, tool, "intent_build", stage_start, intent_id=intent.intent_id)
                 if input_data.policy_only:
                     # Record the authenticated refusal without inventing an OPA
                     # verdict: permission checks stop inspection before policy runs.
@@ -3885,10 +4282,52 @@ class CouncilService:
                     missing_permissions=missing_permissions,
                 )
 
+        # Check permissions before consulting the catalog or validating arguments.
+        try:
+            intent._trusted_tool_context = await self._tool_catalog_resolver.resolve(
+                council_id=self.council_id,
+                tools=self._tools,
+                tool_call=tool_call,
+            )
+            intent.trusted_tool_context_for_review()
+        except ToolCatalogUnavailableError as e:
+            # Out of time or capacity, not an invalid call: the same request may succeed.
+            _stage(stages, tool, "intent_build", stage_start)
+            _stage(stages, tool, "total", total_start)
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                error=f"Tool catalog unavailable: {e}",
+                retryable=True,
+            )
+        except ToolCatalogError as e:
+            _stage(stages, tool, "intent_build", stage_start)
+            _stage(stages, tool, "total", total_start)
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                error=f"Invalid tool call: {e}",
+            )
+        except Exception as e:
+            _stage(stages, tool, "intent_build", stage_start)
+            _stage(stages, tool, "total", total_start)
+            return AuthorizeOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="error",
+                error=f"Invalid intent: {e}",
+                decision_id="",
+            )
+        _stage(stages, tool, "intent_build", stage_start, intent_id=intent.intent_id)
+
         stage_start = time.perf_counter()
         opa_decision = await self._evaluate_opa_filter(
             intent,
-            request_type="policy_only" if input_data.policy_only else "authorize",
+            request_type=(
+                _opa_request_type or ("policy_only" if input_data.policy_only else "authorize")
+            ),
             authenticated=agent_identity is not None,
             agent_permissions=agent_permissions,
             agent_councils=agent_councils,

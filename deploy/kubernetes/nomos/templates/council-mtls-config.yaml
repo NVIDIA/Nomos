@@ -12,6 +12,12 @@
 {{- if and $strict .Values.assurance.enabled }}
 {{- fail "strict deploymentProfile requires assurance.enabled=false because Assurance API and reader listeners are plaintext" }}
 {{- end }}
+{{- if and (not .Values.mtls.enabled) (not .Values.councilGateway.enabled) (or .Values.councilGrpc.enabled .Values.agentSignup.enabled) }}
+{{- $allowDirectPlaintext := .Values.councilGateway.allowDirectPlaintextClients }}
+{{- if not (and (eq $profile "dev") (kindIs "bool" $allowDirectPlaintext) $allowDirectPlaintext) }}
+{{- fail "Council gRPC and Agent Signup require councilGateway.enabled=true or mtls.enabled=true. To use direct plaintext Council clients in an isolated dev deployment, explicitly set councilGateway.allowDirectPlaintextClients=true" }}
+{{- end }}
+{{- end }}
 {{- if .Values.mtls.enabled }}
 {{- if .Values.postgres.dev.enabled }}
 {{- fail "mtls.enabled cannot be combined with postgres.dev.enabled because the chart-managed development PostgreSQL listener is plaintext; use an external PostgreSQL endpoint configured with verify-full TLS" }}

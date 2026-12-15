@@ -133,7 +133,7 @@ steps for Kind, see
   clears the Postgres volume too, keeping the pair consistent.
 - **Gateway** — `council-gateway` (nginx, `nginx/council-gateway.conf.template`) is the
   token-gated `/mcp` entrypoint: `Bearer <MONITOR_MCP_PROXY_TOKEN>` → council, anything else →
-  `401`. The monitor remains the internal proxy + dashboard and reads the ledger via the council
+  `401`. Monitor serves the dashboard and reads the ledger via the Council
   API (`MONITOR_LEDGER_SOURCE=api`).
 - **Ledger genesis upgrade** — run the migration runner as the schema owner to apply
   `0006_ledger_genesis_guard.sql`, including on installations that already applied `0005`.
@@ -171,7 +171,8 @@ steps for Kind, see
   rotation keep the previous versions' public keys in the list alongside the current one;
   otherwise every entry signed before the rotation reads as tampered. If the variable is set
   but none of its entries loads, ledger reads return HTTP 503. Monitor retries key loading on
-  the next ledger read. The MCP proxy can serve requests while Council exports the key. Vault-backed Compose service mode defaults to
+  the next ledger read. Dashboard metrics remain available while Council exports the key.
+  Vault-backed Compose service mode defaults to
   hash and link checks until keys are provisioned. Local-signer Compose defaults to its
   exported key file. An explicit empty value selects hash and link checks in either mode.
   API-mode full validation allows one history walk per Monitor process, with a 15-second

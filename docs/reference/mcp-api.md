@@ -22,13 +22,13 @@ Connect with any MCP client:
 from mcp.client.streamable_http import streamablehttp_client
 from mcp import ClientSession
 
-# PROXY_TOKEN is MONITOR_MCP_PROXY_TOKEN from deploy/.env. Port 9901 is the
-# monitor's /mcp proxy, which returns 401 without the Bearer header.
+# PROXY_TOKEN is MONITOR_MCP_PROXY_TOKEN from deploy/.env. Port 9900 is the
+# Council Gateway, which returns 401 without the Bearer header.
 async with streamablehttp_client(
-    "http://localhost:9901/mcp",
+    "http://localhost:9900/mcp",
     headers={"Authorization": f"Bearer {PROXY_TOKEN}"},
     timeout=240,
-    sse_read_timeout=240,  # response reads must outlast the monitor proxy
+    sse_read_timeout=240,  # response reads must outlast the upstream review
 ) as (r, w, _):
     async with ClientSession(r, w) as session:
         await session.initialize()
@@ -130,6 +130,10 @@ application must also:
 
 The authenticated agent needs the dedicated `tool:write` scope. Existing shell
 requests and trusted-executor writs retain their current command contract.
+
+A council that declares a `tools` catalog also requires `tool_name` to match a
+catalog entry exactly and `arguments` to satisfy its JSON Schema before OPA or
+review; see [Trusted council tools](../guides/trusted-council-tools.md).
 
 Mutating dynamic-council tools are fail-closed unless the service environment
 sets `COUNCIL_MANAGEMENT_TOKEN` or `NOMOS_COUNCIL_MANAGEMENT_TOKEN`. To require
