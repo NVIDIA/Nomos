@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import types
+from functools import partial
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from nomos.llm.base import LLMMessage, LLMRole
@@ -106,6 +109,54 @@ async def test_nv_inference_sends_temperature_for_other_models(fake_openai):
     assert call["temperature"] == 0.0
     assert call["max_tokens"] == 1024
     assert "max_completion_tokens" not in call
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "token_field", "sampling"),
+    [
+        ("openai/openai/gpt-6.1-sol", "max_completion_tokens", {}),
+        ("gcp/google/gemini-4-argon", "max_tokens", {}),
+        ("azure/anthropic/claude-opus-4-8", "max_tokens", {}),
+        ("azure/openai/gpt-5.4", "max_tokens", {"temperature": 0.7, "top_p": 0.9}),
+    ],
+)
+async def test_nv_inference_serializes_model_request_fields(
+    monkeypatch, model, token_field, sampling
+):
+    openai = pytest.importorskip("openai")
+    requests = []
+
+    def capture_request(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "model": model,
+                "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(capture_request)) as client:
+        monkeypatch.setattr(openai, "AsyncOpenAI", partial(openai.AsyncOpenAI, http_client=client))
+        backend = NVInferenceBackend(api_key="test", model=model, top_p=0.9)
+        await backend.complete(
+            [LLMMessage(role=LLMRole.USER, content="Return JSON.")],
+            temperature=0.7,
+            max_tokens=123,
+            response_format={"type": "json_object"},
+        )
+
+    assert requests == [
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": "Return JSON."}],
+            token_field: 123,
+            "response_format": {"type": "json_object"},
+            **sampling,
+        }
+    ]
 
 
 @pytest.mark.asyncio

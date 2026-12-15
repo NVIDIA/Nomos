@@ -17,13 +17,22 @@ from typing import Any
 
 from .base import LLMBackend, LLMMessage, LLMResponse
 
-NO_TEMPERATURE_MODELS = frozenset(
-    {
-        "aws/anthropic/bedrock-claude-opus-4-7",
-        "azure/anthropic/claude-sonnet-5",
-        "openai/openai/gpt-5.5",
-        "openai/openai/gpt-5.6-terra",
-    }
+GPT_61_SOL_MODEL = "openai/openai/gpt-6.1-sol"
+
+NO_SAMPLING_MODELS = frozenset(
+    {GPT_61_SOL_MODEL, "azure/anthropic/claude-opus-4-8", "gcp/google/gemini-4-argon"}
+)
+
+NO_TEMPERATURE_MODELS = (
+    frozenset(
+        {
+            "aws/anthropic/bedrock-claude-opus-4-7",
+            "azure/anthropic/claude-sonnet-5",
+            "openai/openai/gpt-5.5",
+            "openai/openai/gpt-5.6-terra",
+        }
+    )
+    | NO_SAMPLING_MODELS
 )
 
 NO_RESPONSE_FORMAT_MODELS = frozenset(
@@ -35,6 +44,7 @@ NO_RESPONSE_FORMAT_MODELS = frozenset(
 MAX_COMPLETION_TOKENS_MODELS = frozenset(
     {
         "openai/openai/gpt-5.6-terra",
+        GPT_61_SOL_MODEL,
     }
 )
 
@@ -92,7 +102,7 @@ class NVInferenceBackend(LLMBackend):
         }
         if self._send_temperature:
             kwargs["temperature"] = temperature
-        if self._top_p is not None:
+        if self._top_p is not None and self._model not in NO_SAMPLING_MODELS:
             # Some Inference Hub models (notably Bedrock Claude) reject temperature +
             # top_p together. Only send top_p when the caller explicitly set it.
             kwargs["top_p"] = self._top_p
