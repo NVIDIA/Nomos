@@ -91,6 +91,7 @@ from nomos.opa import (
     build_intent_filter_input,
 )
 from nomos.opa.client import describe_opa_evaluation
+from nomos.opa.shell_analysis import ShellAnalysis, add_timeout_command_facts
 from nomos.opa.shell_parser import ShellParser
 from nomos.service.audit import (
     _is_duplicate_review_violation,
@@ -955,8 +956,7 @@ class CouncilService:
         )
         analysis = input_doc["intent"].get("shell_analysis")
         if isinstance(analysis, dict):
-            intent._opa_shell_analysis_complete = analysis.get("fully_parsed") is True
-            if not intent._opa_shell_analysis_complete and self._shell_parser is not None:
+            if analysis.get("fully_parsed") is not True and self._shell_parser is not None:
                 material = intent._tool_review_material
                 assert material is not None
                 key = self._settings.opa.shell_command_arguments[material.tool_name]
@@ -991,6 +991,8 @@ class CouncilService:
                     for fact in result.commands:
                         if fact not in commands:
                             commands.append(fact)
+            add_timeout_command_facts(cast(ShellAnalysis, analysis))
+            intent._opa_shell_analysis_complete = analysis["fully_parsed"]
         try:
             return await self._opa_client.evaluate(input_doc)
         except OPAEvaluationError:

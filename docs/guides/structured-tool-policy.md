@@ -161,6 +161,13 @@ The same applies to `echo ready | sudo id` and `echo ready & sudo id`: OPA sees
 both proposed invocations and the `sudo` rule denies the call. Analysis does not
 predict pipe contents, execution order or whether a background process finishes.
 
+The Council Service also recognizes the literal child in `timeout DURATION COMMAND [ARG ...]`.
+For `timeout 5 openssl version`, OPA receives both `timeout` and `openssl` as command
+facts. If the configured deny list includes `openssl`, the existing rule blocks the call.
+In `timeout 5 echo openssl`, `openssl` stays an argument to `echo`. This works with
+command facts from the primary analyzer or the Tree-sitter fallback. Timeout options
+and unresolved child executables keep the analysis incomplete for fast-path approval.
+
 An incomplete analysis can still retain literal command facts. For example,
 `rm -rf "$TARGET"` produces:
 
