@@ -41,6 +41,14 @@ def test_probe_requires_a_token_and_supports_explicit_reader_credentials(monkeyp
     }
 
 
+@pytest.mark.parametrize("agent_token", [None, "fixture-agent"])
+def test_probe_requires_https_for_remote_council(monkeypatch, agent_token):
+    monkeypatch.setattr(helpers, "MCP_URL", "http://council.example.net/mcp")
+    monkeypatch.setenv("NOMOS_AUTH_TOKEN", "fixture-agent")
+    with pytest.raises(ValueError, match="Use HTTPS for a remote Council endpoint"):
+        helpers.mcp_probe_headers(agent_token=agent_token)
+
+
 def test_every_script_mcp_client_uses_an_auth_header_helper() -> None:
     """Live probes must select credentials before opening an MCP session."""
     header_helpers = {"mcp_probe_headers"}

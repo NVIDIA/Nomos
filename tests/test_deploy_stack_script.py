@@ -68,6 +68,12 @@ def test_standalone_kind_preserves_its_monitor_redis_password(tmp_path: Path) ->
     assert fresh["MONITOR_REDIS_PASSWORD"] != fresh["REDIS_PASSWORD"]
     assert render_secrets()["MONITOR_REDIS_PASSWORD"] == fresh["MONITOR_REDIS_PASSWORD"]
 
+    # A retained value can contain characters that require quoting in the override.
+    retained = r'fixture\path"quoted' + chr(0x85) + chr(0x1F600)
+    with env_file.open("a") as env_out:
+        env_out.write(f"MONITOR_REDIS_PASSWORD={retained}\n")
+    assert render_secrets()["MONITOR_REDIS_PASSWORD"] == retained
+
 
 def _compose_account_provision_source() -> str:
     shell = (ROOT / "scripts/deploy_stack.sh").read_text()
@@ -1268,6 +1274,7 @@ def test_compose_mtls_summary_uses_generated_certificate_loopback_san(tmp_path: 
             "NOMOS_PUBLIC_HOST": "192.0.2.10",
             "NOMOS_SIGNUP_COUNCIL_ENDPOINT": "",
             "MONITOR_REDIS_PASSWORD": "fixture-reader-password",  # pragma: allowlist secret
+            "MONITOR_DASHBOARD_PASSWORD": "fixture-dashboard-value",  # pragma: allowlist secret
         },
         check=True,
         capture_output=True,
@@ -2037,6 +2044,8 @@ def test_helm_redis_default_renders_sentinel_topology() -> None:
             "template",
             "nomos",
             "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
             "--namespace",
             "nomos",
             "-f",
@@ -2075,6 +2084,8 @@ def test_helm_redis_standalone_override_renders_one_redis_pod() -> None:
             "template",
             "nomos",
             "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
             "--namespace",
             "nomos",
             "-f",
@@ -2108,6 +2119,8 @@ def test_helm_rejects_invalid_redis_topology_mode() -> None:
             "template",
             "nomos",
             "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
             "--namespace",
             "nomos",
             "-f",
@@ -2137,6 +2150,8 @@ def test_helm_consumers_receive_sentinel_redis_env() -> None:
             "template",
             "nomos",
             "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
             "--namespace",
             "nomos",
             "-f",
@@ -2177,6 +2192,8 @@ def test_helm_council_receives_workflow_concurrency(value: str | None, rendered:
             "template",
             "nomos",
             "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
             "--namespace",
             "nomos",
             "-f",
@@ -2208,6 +2225,8 @@ def _helm_council_pod_template(chart: Path, *args: str) -> dict:
             "template",
             "nomos",
             str(chart),
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
             "--namespace",
             "nomos",
             *args,
@@ -2317,6 +2336,8 @@ def test_helm_network_policy_restricts_redis_ingress() -> None:
             "template",
             "nomos",
             "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
             "--namespace",
             "nomos",
             "-f",

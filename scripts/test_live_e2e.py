@@ -29,13 +29,13 @@ import time
 import urllib.error
 import urllib.request
 
+from council_test_helpers import MCP_URL as COUNCIL_URL
 from council_test_helpers import mcp_probe_headers
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
-COUNCIL_URL = os.environ.get("NOMOS_MCP_URL", "http://localhost:9900/mcp")
 EXECUTOR_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9907
 EXECUTOR_URL = f"http://localhost:{EXECUTOR_PORT}"
 WORKSPACE = "/workspace"

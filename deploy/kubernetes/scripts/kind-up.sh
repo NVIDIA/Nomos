@@ -86,7 +86,17 @@ ok "secrets ready ($([[ "$REGENERATE_SECRETS" = 1 ]] && echo regenerated || echo
 
 OVERRIDE="$(mktemp)"; chmod 600 "$OVERRIDE"
 trap 'rm -f "$OVERRIDE"' EXIT
-emit() { printf '    %s: "%s"\n' "$1" "$(env_get "$2")"; }
+emit() {
+  printf '    %s: ' "$1"
+  # Pass secrets on stdin. YAML needs single code-point escapes for non-ASCII text.
+  env_get "$2" | PYTHONIOENCODING=utf-8 python3 -c '
+import json
+import sys
+
+quoted = json.dumps(sys.stdin.read().rstrip("\n"), ensure_ascii=False)
+print(quoted.encode("ascii", "backslashreplace").decode("ascii"))
+'
+}
 {
   echo "secrets:"
   echo "  stringData:"

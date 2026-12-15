@@ -145,7 +145,11 @@ class CouncilTelemetryPublisher:
                 if name == "redis":
                     await self._redis_sink.publish(payload)
                 else:
-                    await self._post(payload)
+                    # Dashboard attribution belongs to the Redis reader. Keep the HTTP
+                    # timing contract for collectors configured before that was added.
+                    await self._post(
+                        {key: value for key, value in payload.items() if key != "dashboard"}
+                    )
         except Exception as exc:
             logger.debug("telemetry %s delivery failed: %s", name, type(exc).__name__)
 

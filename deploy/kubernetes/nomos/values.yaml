@@ -139,6 +139,7 @@ secrets:
     objectStorage: ""
     signer: ""
   stringData:
+    # Replace this development default when Monitor reads Redis and Helm creates the Secret.
     redisPassword: nomos-dev  # pragma: allowlist secret
     nvidiaApiKey: ""
     anthropicApiKey: ""
@@ -147,9 +148,10 @@ secrets:
     councilRedisAccountIntegrityKey: kind-account-integrity-change-me  # pragma: allowlist secret
     councilManagementToken: kind-council-management-change-me  # pragma: allowlist secret
     monitorInternalToken: kind-monitor-internal-change-me  # pragma: allowlist secret
-    monitorRedisPassword: kind-monitor-redis-change-me  # pragma: allowlist secret
+    # Required when Monitor reads Redis and Helm creates the Secret.
+    monitorRedisPassword: ""
     monitorDashboardUser: admin
-    monitorDashboardPassword: admin  # pragma: allowlist secret
+    monitorDashboardPassword: ""
     signupAdminUser: admin
     signupAdminPassword: admin  # pragma: allowlist secret
     signupCouncilAdminUser: council-admin
@@ -485,13 +487,17 @@ councilGateway:
   # Stateless nginx reverse proxy: token-gates the public /mcp endpoint and
   # load-balances per request across the council pods (council MCP is stateless,
   # so plain round-robin to the council ClusterIP needs no session affinity).
-  # Disabled by default; the route -> gateway cutover is a separate step.
-  enabled: false
+  # The Council Service validates an enrolled account's bearer token.
+  # The Gateway Service is ClusterIP. Configure external routing separately.
+  enabled: true
+  # For isolated dev deployments that deliberately use direct HTTP for gRPC's
+  # upstream or Agent Signup's advertised endpoint with the Gateway disabled.
+  allowDirectPlaintextClients: false
   replicas: 2
   upstreamTimeoutSeconds: 3600
-  # Preserve the Council's existing request contract. Set a size such as 8m
-  # to apply an operator-defined limit to MCP request bodies.
-  maxRequestBodySize: "0"
+  # Preserve the existing Helm Gateway limit. Set a larger budget for clients
+  # that move from Monitor and send large encoded files in requests.
+  maxRequestBodySize: "1m"
   service:
     port: 8080
   topologySpreadConstraints:
@@ -729,6 +735,8 @@ agentSignup:
     # When set on OpenShift, the Service is annotated for a generated serving
     # cert and the pod mounts that secret as /app/certs/server.{crt,key}.
     servingCertSecretName: ""
+  # Empty advertises the in-cluster Gateway, or the direct Council Service for
+  # mTLS. Set a client-reachable absolute HTTPS URL for external mTLS clients.
   councilEndpoint: ""
   allowedCouncils: council-prod
   defaultRole: developer

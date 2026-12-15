@@ -14,8 +14,10 @@ monitor_reader_rule() {
     stream)
       case "${MONITOR_STATS_STREAM:-}" in
         ''|*[!a-zA-Z0-9:._/-]*)
-          echo "Monitor Redis ACL requires a literal telemetry stream key" >&2
-          return 1
+          # This optional reader must not make the Council's Redis unavailable.
+          # Emit no ACL grant so Monitor fails closed.
+          echo "Monitor telemetry disabled: MONITOR_STATS_STREAM must be a nonempty literal using A-Z, a-z, 0-9, :, ., _, / or -" >&2
+          return 0
           ;;
       esac
       printf 'user nomos-monitor reset on #%s %%R~%s +xrevrange +ping\n' \

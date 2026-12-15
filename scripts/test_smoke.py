@@ -44,17 +44,14 @@ import urllib.error
 import urllib.request
 
 import httpx
+from council_test_helpers import MCP_URL as CONFIGURED_MCP_URL
 from council_test_helpers import mcp_probe_headers
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
 from nomos.auth.account_integrity import ACCOUNT_INTEGRITY_FIELD, sign_account_record
 
-MCP_URL = (
-    os.environ.get("NOMOS_MCP_LIVE_URL")
-    or os.environ.get("NOMOS_MCP_URL")
-    or "http://localhost:9900/mcp"
-)
+MCP_URL = os.environ.get("NOMOS_MCP_LIVE_URL") or CONFIGURED_MCP_URL
 EXECUTOR_URL = os.environ.get("NOMOS_EXECUTOR_URL", "http://localhost:9907")
 REDIS_PASSWORD = os.environ.get("REDIS_PASSWORD", "nomos-dev")
 ACCOUNT_INTEGRITY_KEY = os.environ.get("COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY") or os.environ.get(

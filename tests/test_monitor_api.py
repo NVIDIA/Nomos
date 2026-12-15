@@ -14,12 +14,14 @@ import csv
 import hashlib
 import io
 import json
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from monitor.server.redis_stats import RedisStatsReader
 from nomos_runtime import DeploymentPreflightError
 
 
@@ -57,6 +59,88 @@ def monitor_app(upstream_app, monkeypatch):
         upstream_health_url="http://upstream/healthz",
         upstream_transport=upstream_transport,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "username", "has_password", "mode", "expected"),
+    [
+        ("redis", "", True, "standalone", "unavailable"),
+        ("redis", "default", True, "standalone", "unavailable"),
+        ("redis", "nomos-monitor", False, "standalone", "unavailable"),
+        ("redis", "nomos-monitor", True, "sentinel", "unavailable"),
+        ("redis", "nomos-monitor", True, "standalone", "redis"),
+        ("inline", "", False, "sentinel", "inline"),
+    ],
+)
+async def test_monitor_selects_configured_telemetry_at_startup(
+    monkeypatch, source, username, has_password, mode, expected
+):
+    from monitor.server.main import build_app
+    from nomos_runtime import redis_client
+
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+    monkeypatch.setenv("MONITOR_STATS_SOURCE", source)
+    monkeypatch.setenv("MONITOR_REDIS_USERNAME", username)
+    reader_password = "fixture-redis-reader"  # pragma: allowlist secret
+    monkeypatch.setenv("MONITOR_REDIS_PASSWORD", reader_password if has_password else "")
+    monkeypatch.setenv("MONITOR_REDIS_MODE", mode)
+    monkeypatch.delenv("MONITOR_REDIS_SENTINEL_SERVICE_NAME", raising=False)
+    monkeypatch.setenv("MONITOR_REDIS_TLS_ENABLED", "false")
+    monkeypatch.setenv("MONITOR_LEDGER_SOURCE", "files")
+    monkeypatch.setenv("MONITOR_LEDGER_PATHS", "")
+    monkeypatch.setenv("MONITOR_UPSTREAM_TLS_ENABLED", "false")
+    dashboard_password = "fixture-dashboard-value"  # pragma: allowlist secret
+    monkeypatch.setenv("MONITOR_DASHBOARD_USER", "admin")
+    monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", dashboard_password)
+
+    redis = AsyncMock()
+    redis.xrevrange.return_value = []
+    if expected == "redis":
+        monkeypatch.setattr(redis_client, "create_redis_client", lambda config: redis)
+
+    app = build_app(upstream_url="http://upstream/mcp")
+    if source == "redis":
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://monitor"
+        ) as browser:
+            assert (await browser.get("/api/recent")).status_code == 401
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://monitor",
+        auth=("admin", dashboard_password),
+    ) as browser:
+        metrics = await browser.get("/api/metrics")
+        recent = await browser.get("/api/recent")
+        export = await browser.get("/api/export.csv")
+        if expected == "unavailable":
+            for result in (metrics, recent, export):
+                assert result.status_code == 503
+                assert result.json() == {"error": "stats_unavailable"}
+        else:
+            assert metrics.status_code == recent.status_code == export.status_code == 200
+            assert metrics.json()["stats_source"] == expected
+            assert metrics.json()["completed_in_window"] == 0
+            assert recent.json() == {"rows": []}
+        for path in ("/", "/livez", "/api/ledger"):
+            assert (await browser.get(path)).status_code == 200
+    await app.state.upstream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_monitor_reports_unavailable_redis_telemetry(monitor_app):
+    redis = AsyncMock()
+    redis.xrevrange.side_effect = ConnectionError("Redis fixture is offline")
+    monitor_app.state.stats_reader = RedisStatsReader(redis, stream="test:telemetry")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=monitor_app), base_url="http://monitor"
+    ) as browser:
+        for path in ("/api/metrics", "/api/recent", "/api/export.csv"):
+            result = await browser.get(path)
+            assert result.status_code == 503
+            assert result.json() == {"error": "stats_unavailable"}
+        assert (await browser.get("/livez")).status_code == 200
+    redis.xrevrange.assert_awaited_once()
 
 
 def _ledger_entry(sequence: int, payload: dict, previous_hash: str | None) -> dict:
@@ -98,6 +182,38 @@ def test_monitor_dev_profile_allows_blank_dashboard_password(upstream_app, monke
     )
 
     assert app.state.dashboard_password == ""
+
+
+@pytest.mark.parametrize("password", [None, " ", "admin"])
+@pytest.mark.parametrize("source", ["redis", "inline"])
+def test_monitor_requires_a_nondefault_dashboard_password(monkeypatch, password, source):
+    from monitor.server.main import build_app
+
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+    monkeypatch.setenv("MONITOR_STATS_SOURCE", f" {source.upper()} ")
+    if source == "inline":
+        monkeypatch.setenv("MONITOR_REQUIRE_DASHBOARD_PASSWORD", "true")
+    else:
+        monkeypatch.delenv("MONITOR_REQUIRE_DASHBOARD_PASSWORD", raising=False)
+    if password is None:
+        monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
+    else:
+        monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", password)
+
+    with pytest.raises(ValueError, match="MONITOR_DASHBOARD_PASSWORD"):
+        build_app()
+
+
+def test_monitor_inline_starts_with_a_configured_dashboard_password(monkeypatch):
+    from monitor.server.main import build_app
+
+    dashboard_password = "fixture-dashboard-value"  # pragma: allowlist secret
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+    monkeypatch.setenv("MONITOR_STATS_SOURCE", "inline")
+    monkeypatch.setenv("MONITOR_REQUIRE_DASHBOARD_PASSWORD", "true")
+    monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", dashboard_password)
+
+    assert build_app().state.dashboard_password == dashboard_password
 
 
 def test_monitor_alpha_profile_rejects_blank_dashboard_password(upstream_app, monkeypatch):

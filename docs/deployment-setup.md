@@ -282,6 +282,13 @@ container name. The environment file must come from the same Compose deployment
 being tested. For Kind, keep to the portable MCP and gRPC tests unless you add
 matching port-forwards and container lookup logic.
 
+The smoke and end-to-end scripts send the agent account token as the HTTP
+bearer credential. Set `NOMOS_MCP_URL` to the intended Council endpoint and
+use HTTPS for remote connections. For local HTTP, use a loopback address such
+as the standard Kind port-forward at `http://127.0.0.1:9900/mcp`. If your
+environment uses an HTTP proxy, include `localhost,127.0.0.1,::1` in `NO_PROXY`
+so the request stays local.
+
 ## Deployment Control Flags
 
 These are evaluated by `scripts/deploy_stack.sh`.
@@ -515,8 +522,9 @@ Important volumes:
 The Council Gateway is the NGINX entry point for MCP. The Council Service runs
 the MCP tools and evaluates requests. Monitor serves the dashboard and ledger
 views. Docker Compose publishes the Council Gateway on port 9900 and Monitor
-on port 9901 by default. In Helm deployments that enable the Council Gateway,
-route external MCP traffic to its Service.
+on port 9901 by default. Helm enables the Gateway as a ClusterIP Service. To
+offer a Gateway-backed URL outside the cluster, configure external HTTPS
+routing. Clients authenticate with their enrolled account tokens.
 
 ```mermaid
 flowchart LR
@@ -533,12 +541,13 @@ dashboard links on the Monitor port (`MONITOR_PORT`, default 9901). Helm
 clients already using the Council Gateway keep their existing MCP URL.
 
 The Gateway carries the full MCP request body, including base64-encoded
-packaged files. The default request budget of `0` preserves the former
-proxy's behavior by disabling NGINX's implicit 1 MiB limit. To set a budget,
-use `COUNCIL_GATEWAY_MAX_BODY_SIZE=8m` in Compose or
-`councilGateway.maxRequestBodySize: "8m"` in Helm. Size it for the encoded
-JSON body and any ingress limits in front of the Gateway. Requests larger
-than the configured limit receive HTTP 413.
+packaged files. Helm preserves the existing 1 MiB Gateway limit. If you are
+moving Helm clients from Monitor's former proxy and they send larger requests,
+set a budget such as `councilGateway.maxRequestBodySize: "8m"` before upgrading.
+Compose preserves its former proxy behavior with a default of `0` (unlimited).
+Set `COUNCIL_GATEWAY_MAX_BODY_SIZE=8m` to apply a limit there. Size any limit
+for the encoded JSON body and check the limits at each ingress in front of the
+Gateway. NGINX returns HTTP 413 for a request above its configured limit.
 
 ### Monitor telemetry access
 
@@ -553,28 +562,121 @@ the accompanying Sentinel account can discover the primary with
   commands, supply a generated password distinct from `REDIS_PASSWORD`. The
   reader and the Redis ACL both use `MONITOR_STATS_STREAM`, which defaults
   to `nomos:council:telemetry`.
-- **Helm:** Provide the same `MONITOR_REDIS_PASSWORD` key in the Redis and
-  Monitor component Secrets when using separate existing Secrets. Bundled
-  Redis and Sentinel provision the ACL on startup. The ACL and the Monitor
-  reader use the same `monitor.statsStream` value with the `nomos:` prefix.
-  Set a generated value when deploying beyond local development.
+- **Helm:** When Monitor reads Redis and Helm creates the Secret, set two
+  distinct, deployment-specific passwords in private values. Use
+  `secrets.stringData.redisPassword` for Redis and the Council Service, and
+  `secrets.stringData.monitorRedisPassword` for Monitor's read-only account.
+  Helm rejects blank passwords and the bundled development defaults for these
+  two settings. If you manage the Secret yourself, supply `REDIS_PASSWORD`
+  and `MONITOR_REDIS_PASSWORD` there. With separate component Secrets, use the
+  same reader password in Redis and Monitor. If upgrading from a deployment
+  that used the bundled Redis password, coordinate its rotation across Redis
+  and its clients before enabling this configuration. Kind bootstrap generates
+  both passwords on fresh installs. Bundled Redis and Sentinel provision the
+  ACL on startup using the same `monitor.statsStream` key as Monitor, with the
+  `nomos:` prefix.
 - **Custom Redis:** Provision a named ACL user with the same command and key
   restrictions on every eligible primary. For custom credentials, set
   `MONITOR_REDIS_USERNAME` and `MONITOR_REDIS_PASSWORD`. Sentinel discovery
   uses those credentials by default and supports independent
   `MONITOR_REDIS_SENTINEL_USERNAME` and `MONITOR_REDIS_SENTINEL_PASSWORD`.
 
-When rotating the bundled reader password, recreate the Redis and Sentinel
-workloads that provision the ACL and roll Monitor with the updated secret.
+For bundled Redis, use only ASCII letters, digits, colons, periods, underscores,
+slashes, and hyphens in the telemetry stream key. Helm rejects an unsupported
+`monitor.statsStream` before applying the chart. In Compose, an unsupported
+`MONITOR_STATS_STREAM` leaves Redis running and logs that Monitor telemetry is
+disabled. Set the same supported key on the Council writer and the Monitor reader
+before enabling that feed.
+
+The dashboard shows completed reviews from the configured stream, including
+reviews submitted directly to the Council Service. Dashboard credentials grant
+access to the whole stream displayed there. Give them only to people who may
+view those reviews. Helm requires a deployment-specific dashboard password in
+both `redis` and `inline` modes. Monitor also requires one whenever Redis
+telemetry is selected. It refuses to start if `MONITOR_DASHBOARD_PASSWORD` is
+missing, blank, or a known development default. The Compose and Kind bootstrap
+scripts generate a password when none is set. For direct `docker compose`
+commands, put a generated value in your private environment file before
+starting the stack.
+
+If Monitor cannot initialize its selected Redis reader or read its stream, the
+dashboard shows **telemetry unavailable**.
+The metrics, recent requests, and CSV endpoints return HTTP 503 with
+`{"error": "stats_unavailable"}`. The dashboard shell and audit views remain
+available. A readable stream with no activity still returns zero. The `inline`
+stats source accepts HTTP timing records. Use the Redis source for
+completed-review counts now that MCP requests go through the Gateway.
+
+An MCP request that fails between the Gateway and the Council Service has no
+Council review record. A quiet Monitor dashboard can therefore coincide with
+Gateway upstream failures. The Gateway's `/healthz` responds locally. When MCP
+clients see errors such as HTTP 502 or 504, check the Gateway logs alongside
+Council readiness. For example, from the repo root in Compose or from the
+deployment namespace in Kubernetes:
+
+```sh
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml logs --since 15m council-gateway
+kubectl logs -l app.kubernetes.io/component=council-gateway --since=15m
+```
+
+If you previously used the bundled development reader password, replace it
+before upgrading. After updating the Secret, recreate the Redis and Sentinel
+workloads that provision the ACL and roll Monitor so all three use the new value.
+
+#### Roll back Compose with existing Sentinel volumes
+
+When downgrading to a release before the Monitor reader was added, remove its
+discovery grant on **each** Sentinel before switching releases. Connect to each
+running Sentinel as its administrator using the deployment's normal TLS settings
+and run these commands in the authenticated Redis CLI session.
+
+```text
+ACL DELUSER nomos-monitor
+SENTINEL FLUSHCONFIG
+ACL USERS
+```
+
+Check that `ACL USERS` omits `nomos-monitor`. `SENTINEL FLUSHCONFIG` persists
+the removal with the current failover state. After the rollback, check the user
+list again on all Sentinels. Restarting a Sentinel on the newer release before
+downgrading will recreate the grant, so repeat the cleanup if that happens.
+Keep the existing volumes so Sentinel has its master and failover state.
+[Redis Sentinel command reference](https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/#sentinel-commands)
 
 ### Council Gateway transport
 
 In Compose mTLS mode, the Council Gateway authenticates client certificates and
-uses its own certificate to connect to the Council Service's mTLS sidecar. For
-Helm, gRPC uses the Council Gateway when enabled with plaintext transport. A
-Helm gRPC bridge with mTLS connects to the Council Service's mTLS endpoint to
-preserve peer verification. Set the signup endpoint explicitly when clients
-use an external ingress hostname.
+uses its own certificate to connect to the Council Service's mTLS sidecar.
+
+| Helm deployment | gRPC upstream and generated signup URL | Transport admission |
+|---|---|---|
+| Gateway enabled, mTLS off (default and Kind) | Gateway Service over HTTP | Gateway bearer |
+| mTLS enabled | Council Service over HTTPS | Client certificate on the Council mTLS listener |
+| Gateway and mTLS off, dev opt-in | Council Service over HTTP | No Gateway bearer or client certificate |
+
+Protected Council tools still authorize the agent account on all three paths.
+The Gateway bearer is checked only on requests sent through the Gateway. With
+the Gateway disabled and `networkPolicy.enabled: true`, the chart admits
+`ingress-nginx` to the Council Service when an enabled chart ingress host
+explicitly targets `service: council`. For an ingress managed outside the
+chart or a controller in another namespace, add a NetworkPolicy that allows
+that controller to reach the advertised Council listener.
+
+For an mTLS deployment, Agent Signup advertises the direct Council HTTPS URL
+by default, even if the Gateway is also running. Set `agentSignup.councilEndpoint`
+to a client-reachable HTTPS URL if enrolled clients use an external hostname.
+An HTTPS route in front of the Helm Gateway terminates TLS before its HTTP
+listener. Strict Helm profiles use the direct Council mTLS listener.
+
+Helm refuses to render gRPC or Agent Signup with both Gateway and mTLS off
+unless you explicitly opt in for isolated development:
+
+```yaml
+deploymentProfile: dev
+councilGateway:
+  enabled: false
+  allowDirectPlaintextClients: true
+```
 
 Monitor uses the Council telemetry stream for completed-review counts, outcomes,
 and latency. Each review record can also include the authenticated account ID,
@@ -804,11 +906,18 @@ The chart can use three secret modes:
 those keys through `secretKeyRef`, so the pod specs do not care whether the
 source is Helm stringData, a pre-created Secret, or Vault/ESO.
 
+Redis telemetry is the Helm default. Before upgrading a deployment that used
+the shipped dashboard password, replace it in `secrets.stringData.monitorDashboardPassword`
+in your private Helm values file, or update `MONITOR_DASHBOARD_PASSWORD` in the
+Secret's source. Restart Monitor after the Secret changes so the pod reads the
+new value.
+
 Important secret keys:
 
 | Logical value | Default Secret key |
 |---|---|
 | Redis password | `REDIS_PASSWORD` |
+| Monitor Redis reader password | `MONITOR_REDIS_PASSWORD` |
 | NVIDIA API key | `NVIDIA_API_KEY` |
 | Anthropic API key | `ANTHROPIC_API_KEY` |
 | OpenAI API key | `OPENAI_API_KEY` |
@@ -907,14 +1016,16 @@ Council OPA values:
 
 | Helm value | Default | Effect |
 |---|---:|---|
-| `councilGateway.enabled` | `false` | Render the Council Gateway. The shipped Kind values enable it. |
+| `councilGateway.enabled` | `true` | Render the Council Gateway. Set to `false` for strict mTLS profiles. |
+| `councilGateway.allowDirectPlaintextClients` | `false` | Opt in to direct plaintext gRPC upstream and signup URLs when the Gateway and mTLS are off in an isolated `dev` deployment. |
+| `councilGateway.maxRequestBodySize` | `"1m"` | MCP request body limit at the Helm Gateway. |
 | `monitor.enabled` | `true` | Render monitor. |
 | `monitor.service.port` | `9901` | Monitor service port. |
 | `councilGrpc.enabled` | `true` | Render gRPC proxy. |
 | `councilGrpc.service.port` | `9904` | gRPC service port. |
 | `agentSignup.enabled` | `true` | Render signup UI/API. |
 | `agentSignup.service.port` | `9905` | Signup service port. |
-| `agentSignup.councilEndpoint` | generated in-cluster MCP URL | Uses the gateway Service when enabled and the Council Service otherwise. Set this explicitly to advertise a URL reachable by external clients. |
+| `agentSignup.councilEndpoint` | generated in-cluster MCP URL | Advertises the Council HTTPS listener when mTLS is enabled. Otherwise, uses the Gateway when enabled and the Council Service for explicitly allowed plaintext development. Set an explicit client-reachable URL for external clients. mTLS requires HTTPS. |
 | `agentSignup.allowedCouncils` | `council-prod` | Signup allowed councils. |
 | `agentSignup.defaultRole` | `developer` | Signup default role. |
 | `agentSignup.allowedRoles` | `readonly,developer` | Signup allowed roles. |

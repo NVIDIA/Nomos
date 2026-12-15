@@ -8,9 +8,10 @@ import os
 import textwrap
 from urllib.parse import urlsplit
 
-MCP_URL = os.environ.get(
-    "NOMOS_MCP_URL",
-    os.environ.get("NOMOS_COUNCIL_URL", "http://localhost:9900/mcp"),
+MCP_URL = (
+    os.environ.get("NOMOS_MCP_URL")
+    or os.environ.get("NOMOS_COUNCIL_URL")
+    or f"http://localhost:{os.environ.get('COUNCIL_GATEWAY_PORT') or '9900'}/mcp"
 )
 
 
@@ -22,15 +23,19 @@ def _endpoint(url: str) -> tuple[str, str, int | None]:
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
     if host in _LOOPBACK_HOSTS:
-        host = "loopback"
+        host = "localhost"
     port = parts.port or {"http": 80, "https": 443}.get(parts.scheme.lower())
     return parts.scheme.lower(), host, port
 
 
 def mcp_probe_headers(url: str | None = None, *, agent_token: str | None = None) -> dict[str, str]:
     """Build an agent bearer header for the configured or explicitly trusted MCP endpoint."""
+    target = _endpoint(MCP_URL if url is None else url)
+    scheme, host, _ = target
+    if not host or (scheme != "https" and (scheme, host) != ("http", "localhost")):
+        raise ValueError("Use HTTPS for a remote Council endpoint or HTTP on loopback")
     if agent_token is None:
-        if url is not None and _endpoint(url) != _endpoint(MCP_URL):
+        if target != _endpoint(MCP_URL):
             raise ValueError("Set NOMOS_MCP_URL to the intended Council endpoint")
         agent_token = os.environ.get("NOMOS_AUTH_TOKEN", "")
     token = agent_token.strip()

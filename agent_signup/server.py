@@ -2505,15 +2505,33 @@ Call `council_authorize` with arguments like:
 def _skill_mcp(agent_id: str, council_id: str, endpoint: str) -> str:
     example = (
         "```python\n"
-        "import os\n\n"
+        "import os\n"
+        "import ssl\n"
+        "from urllib.parse import urlsplit\n\n"
         "import httpx\n"
         "from mcp import ClientSession\n"
         "from mcp.client.streamable_http import streamable_http_client\n\n"
         'token = os.environ["NOMOS_AUTH_TOKEN"]\n'
         'headers = {"Authorization": f"Bearer {token}"}\n'
+        f"endpoint = {endpoint!r}\n"
+        'ca_file = os.environ.get("COUNCIL_MCP_TLS_CA_FILE") or None\n'
+        'cert_file = os.environ.get("COUNCIL_MCP_TLS_CERT_FILE")\n'
+        'key_file = os.environ.get("COUNCIL_MCP_TLS_KEY_FILE")\n'
+        "verify = True\n"
+        "if ca_file or cert_file or key_file:\n"
+        '    if urlsplit(endpoint).scheme != "https":\n'
+        '        raise ValueError("Council TLS files require an HTTPS MCP endpoint")\n'
+        "    if bool(cert_file) != bool(key_file):\n"
+        '        raise ValueError("Set both the Council MCP client certificate and its key")\n'
+        "    verify = ssl.create_default_context(cafile=ca_file)\n"
+        "    if cert_file and key_file:\n"
+        "        verify.load_cert_chain(certfile=cert_file, keyfile=key_file)\n\n"
         "async with (\n"
-        "    httpx.AsyncClient(headers=headers, follow_redirects=False) as client,\n"
-        f"    streamable_http_client({endpoint!r}, http_client=client) as (read, write, _),\n"
+        "    httpx.AsyncClient(\n"
+        "        headers=headers, verify=verify, follow_redirects=False,\n"
+        "        timeout=httpx.Timeout(30.0, read=300.0),\n"
+        "    ) as client,\n"
+        "    streamable_http_client(endpoint, http_client=client) as (read, write, _),\n"
         "    ClientSession(read, write) as session,\n"
         "):\n"
         "    await session.initialize()\n"
@@ -2535,6 +2553,12 @@ its tools directly. `council_id` (`{council_id}`) is required by the v2 tools.
 Load `NOMOS_AUTH_TOKEN` in your local environment. Send it as the HTTP bearer
 credential from MCP initialization onward. The Council Service uses the account
 from the header for tool permission checks.
+
+For an MCP endpoint that requires mutual TLS, use its HTTPS URL. Set
+`COUNCIL_MCP_TLS_CA_FILE` to the CA bundle for that endpoint and set
+`COUNCIL_MCP_TLS_CERT_FILE` and `COUNCIL_MCP_TLS_KEY_FILE` to the client certificate
+and private key your operator provided. The example verifies the server's
+certificate and hostname and uses the files from your local environment.
 
 1. `initialize` the session.
 2. `tools/list` — `council_propose_intent`, `council_authorize`, `council_check_status`, …

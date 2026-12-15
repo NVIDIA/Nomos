@@ -34,6 +34,7 @@ def _run_service_compose_config(
     password: str | None,
     encoded_password: str | None,
     reader_password: str = "fixture-reader-password",  # noqa: S107
+    dashboard_password: str = "fixture-dashboard-value",  # noqa: S107
     redis_prefix: str = "nomos:",
     monitor_stream: str = "",
     gateway_body_size: str = "",
@@ -56,6 +57,7 @@ def _run_service_compose_config(
     env = {
         **os.environ,
         "MONITOR_REDIS_PASSWORD": reader_password,
+        "MONITOR_DASHBOARD_PASSWORD": dashboard_password,
         "COUNCIL_GATEWAY_MAX_BODY_SIZE": gateway_body_size,
         "NOMOS_REDIS_PREFIX": redis_prefix,
         "MONITOR_STATS_STREAM": monitor_stream,
@@ -96,14 +98,32 @@ def test_compose_requires_a_telemetry_reader_password(tmp_path: Path) -> None:
     assert "MONITOR_REDIS_PASSWORD" in result.stderr
 
 
+def test_compose_requires_a_dashboard_password(tmp_path: Path) -> None:
+    fixture_db = "fixture-db"
+    result = _run_service_compose_config(
+        tmp_path, password=fixture_db, encoded_password=fixture_db, dashboard_password=""
+    )
+    assert result.returncode != 0
+    assert "MONITOR_DASHBOARD_PASSWORD" in result.stderr
+
+
 @pytest.mark.parametrize(
-    ("key", "password", "error"),
+    ("key", "password", "success", "error"),
     [
-        ("test:*", "fixture-reader", "requires a literal telemetry stream key"),
-        ("test:telemetry", "fixture-admin", "must differ from the Redis default-user password"),
+        ("test:*", "fixture-reader", True, "Monitor telemetry disabled"),
+        ("test:{review}", "fixture-reader", True, "Monitor telemetry disabled"),
+        (
+            "test:telemetry",
+            "fixture-admin",
+            False,
+            "must differ from the Redis default-user password",
+        ),
+        ("test:telemetry", "", False, "MONITOR_REDIS_PASSWORD"),
     ],
 )
-def test_monitor_acl_refuses_unsafe_configuration(key: str, password: str, error: str) -> None:
+def test_monitor_acl_refuses_unsafe_configuration(
+    key: str, password: str, success: bool, error: str
+) -> None:
     path = ROOT / "deploy" / "kubernetes" / "nomos" / "files" / "redis" / "monitor-reader.sh"
     result = subprocess.run(
         ["sh", "-c", '. "$1"; monitor_reader_rule stream', "sh", str(path)],
@@ -117,9 +137,118 @@ def test_monitor_acl_refuses_unsafe_configuration(key: str, password: str, error
         capture_output=True,
         text=True,
     )
-    assert result.returncode == 1
+    assert (result.returncode == 0) is success
     assert result.stdout == ""
     assert error in result.stderr
+
+
+def test_helm_rejects_an_unsupported_bundled_monitor_stream_before_rollout() -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the chart")
+    result = subprocess.run(
+        [
+            helm,
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
+            "--set-string",
+            r"monitor.statsStream=council:{telemetry}",
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "monitor.statsStream must use only" in result.stderr
+
+
+@pytest.mark.parametrize("value", ["", "kind-monitor-redis-change-me"])  # pragma: allowlist secret
+def test_helm_rejects_missing_or_bundled_monitor_reader_password(value: str) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the chart")
+    result = subprocess.run(
+        [
+            helm,
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "--set-string",
+            f"secrets.stringData.monitorRedisPassword={value}",
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "Set a deployment-specific secrets.stringData.monitorRedisPassword" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "", "   ", " nomos-dev "],  # pragma: allowlist secret
+    ids=["bundled-default", "empty", "whitespace", "padded-default"],
+)
+def test_helm_requires_a_redis_admin_password_for_monitor_telemetry(value: str | None) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the chart")
+    overrides = (
+        ["--set-string", f"secrets.stringData.redisPassword={value}"] if value is not None else []
+    )
+    result = subprocess.run(
+        [
+            helm,
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "--set-string",
+            "secrets.stringData.monitorRedisPassword=fixture-reader",  # pragma: allowlist secret
+            *overrides,
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "Set a deployment-specific secrets.stringData.redisPassword" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        ["-f", "tests/fixtures/helm-render-values.yaml"],
+        ["--set", "monitor.enabled=false"],
+        ["--set", "monitor.statsSource=inline"],
+        ["--set", "secrets.create=false,secrets.existingSecret=operator-secret"],
+        ["--set", "externalSecrets.enabled=true"],
+    ],
+    ids=[
+        "custom-passwords",
+        "monitor-disabled",
+        "inline-telemetry",
+        "existing-secret",
+        "external-secret",
+    ],
+)
+def test_helm_renders_supported_monitor_credential_configurations(overrides: list[str]) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the chart")
+    result = subprocess.run(
+        [helm, "template", "nomos", "deploy/kubernetes/nomos", *overrides],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize(("configured", "expected"), [("", "0"), ("8m", "8m")])
