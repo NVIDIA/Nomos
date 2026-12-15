@@ -4,14 +4,37 @@
 
 from __future__ import annotations
 
+import re
 
-def claude_hook_settings(hook_command: tuple[str, ...], timeout: float) -> dict:
+from .native_contracts import valid_guarded_tool_names
+
+
+def claude_hook_matcher(guarded_tool_names: tuple[str, ...] | None) -> str:
+    """Use Claude's regex matcher for exact tool names, or match its entire inventory."""
+    if guarded_tool_names is None:
+        return ".*"
+    if not valid_guarded_tool_names(guarded_tool_names):
+        raise ValueError("invalid exact Claude tool names")
+    return "^(" + "|".join(re.escape(name) for name in sorted(guarded_tool_names)) + ")$"
+
+
+def claude_hook_settings(
+    hook_command: tuple[str, ...],
+    timeout: float,
+    guarded_tool_names: tuple[str, ...] | None = None,
+    *,
+    prompt_capture: bool = False,
+) -> dict:
     """Register native lifecycle hooks without changing Claude's permissions or tool inventory."""
     return {
         "hooks": {
             event: [
                 {
-                    **({"matcher": ".*"} if event != "PostToolBatch" else {}),
+                    **(
+                        {"matcher": claude_hook_matcher(guarded_tool_names)}
+                        if event not in ("PostToolBatch", "UserPromptSubmit")
+                        else {}
+                    ),
                     "hooks": [
                         {
                             "type": "command",
@@ -28,6 +51,7 @@ def claude_hook_settings(hook_command: tuple[str, ...], timeout: float) -> dict:
                 ("PostToolUse", "post"),
                 ("PostToolUseFailure", "failure"),
                 ("PostToolBatch", "batch"),
+                *([("UserPromptSubmit", "prompt")] if prompt_capture else []),
             )
         }
     }

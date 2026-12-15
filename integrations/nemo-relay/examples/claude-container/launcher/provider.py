@@ -7,6 +7,7 @@ import json
 import secrets
 import threading
 from contextlib import contextmanager
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -19,7 +20,7 @@ from nemo_relay_nomos.native_claude_recovery import strict_recovery_tool
 
 
 @contextmanager
-def provider(options, *, governed=False, strict_offer=None):
+def provider(options, *, admission, governed=False, strict_offer=None):
     origin = urlsplit(options["upstream"])
     if (
         origin.scheme != "https"
@@ -56,6 +57,12 @@ def provider(options, *, governed=False, strict_offer=None):
             else:
                 headers["x-api-key"] = key
             raw = self.rfile.read(length)
+            # Relay can dispatch later than the client or a canary, including a
+            # recovery request that never traverses the client ingress.
+            if len(raw) != length:
+                return self.send_error(400)
+            if not admission():
+                return self.send_error(503)
             conn = http.client.HTTPSConnection(origin.hostname, origin.port, timeout=90)
             try:
                 conn.request("POST", origin.path.rstrip("/") + self.path, raw, headers)
@@ -214,11 +221,18 @@ def schema_refusal(status, raw, *, governed):
     }
 
 
-def canary(port, model, stream, *, adverse=False, governed=False):
+def diagnostic_name(scope):
+    name = "NomosReadinessEcho"
+    while scope is not None and name in scope:
+        name += "X"
+    return name
+
+
+def diagnostic_tool(name):
     # A commissioning request, never an offer to a user. This benign synthetic tool
     # has no executor. Its capture checks the real Messages transport and worker.
-    tool = {
-        "name": "NomosReadinessEcho",
+    return {
+        "name": name,
         "description": "Return the supplied text.",
         "input_schema": {
             "type": "object",
@@ -227,12 +241,20 @@ def canary(port, model, stream, *, adverse=False, governed=False):
             "additionalProperties": False,
         },
     }
+
+
+def canary(
+    port, model, stream, *, adverse=False, governed=False, offered_tool=None, name="NomosReadinessEcho"
+):
+    tool = diagnostic_tool(name) if offered_tool is None else deepcopy(offered_tool)
     if adverse:
         if governed:
             # Valid provider shape, but reserved Nomos metadata must be refused by this worker.
-            tool["input_schema"]["properties"]["nomos"] = {"type": "integer"}
+            tool["input_schema"].setdefault("properties", {})["nomos"] = {"type": "integer"}
         else:
-            tool["input_schema"] = "invalid"
+            # A scalar input_schema is normalized to {} by Relay. Keep the
+            # envelope valid so the provider actually receives the bad type.
+            tool["input_schema"] = {"type": "object", "properties": {"text": {"type": "invalid"}}}
     req = {
         "model": model,
         "stream": stream,
@@ -242,7 +264,11 @@ def canary(port, model, stream, *, adverse=False, governed=False):
         "messages": [
             {
                 "role": "user",
-                "content": "Propose one call to the offered diagnostic tool with text ready. This is a non-executing commissioning check.",
+                "content": (
+                    "Propose one call to the offered tool using harmless example arguments for this transport check. Nothing will execute."
+                    if offered_tool is not None
+                    else "Propose one call to the offered diagnostic tool with text ready. This is a non-executing commissioning check."
+                ),
             }
         ],
     }
@@ -296,7 +322,12 @@ def canary(port, model, stream, *, adverse=False, governed=False):
             message = json.loads(raw)
             (call,) = [b for b in message["content"] if b.get("type") == "tool_use"]
             args = call["input"]
-        if call.get("name") != tool["name"] or not isinstance(args.get("text"), str) or "nomos" in args:
+        if (
+            call.get("name") != tool["name"]
+            or not isinstance(args, dict)
+            or "nomos" in args
+            or (offered_tool is None and not isinstance(args.get("text"), str))
+        ):
             raise ValueError("canary tool projection mismatch")
         return {
             "http_status": res.status,

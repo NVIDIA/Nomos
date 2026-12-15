@@ -1047,3 +1047,24 @@ async def test_real_pending_claim_open_ack_is_distinguishable_from_uncertain_tra
         )
     assert blocked.value.code == "session_requires_reconciliation"
     assert blocked.value.execution_status == "unknown"
+
+
+async def test_private_prompt_receiver_precedes_activation(native_test_dir, linux_native_host):
+    from nemo_relay_nomos.native_broker import prompt_receiver
+    from nemo_relay_nomos.native_claude import _submit_prompt
+
+    root = native_test_dir
+    event = dict(hook_event_name="UserPromptSubmit", session_id="s", prompt_id="first", prompt="Exact input")
+    async with prompt_receiver(root, "s") as lookup:
+        await _submit_prompt(root, event)
+        await _submit_prompt(root, event)
+        await _submit_prompt(root, {**event, "prompt_id": "second", "prompt": "queued"})
+        assert lookup("s", "first") == "Exact input"
+        assert lookup("s", "second") == "queued"
+        assert lookup("other", "first") is lookup("s", "absent") is None
+        for changed in ({"session_id": "other"}, {"prompt": "replacement"}):
+            with pytest.raises(asyncio.IncompleteReadError):
+                await _submit_prompt(root, {**event, **changed})
+        assert lookup("s", "first") == "Exact input"
+    assert lookup("s", "first") is None
+    assert not (root / "prompt.sock").exists()

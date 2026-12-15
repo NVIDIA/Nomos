@@ -312,7 +312,13 @@ def test_record_type_validation_and_result_contracts():
 
     assert _record(c.NativeLimits, _marshal(c.NativeLimits())).rpc_bytes == 1048576
     policy = c.RelayPolicy(("toy",), (), ("toy",), True, ("openai_responses",))
-    assert _record(c.RelayPolicy, _marshal(policy)) == policy
+    encoded_policy = _marshal(policy)
+    assert _record(c.RelayPolicy, encoded_policy) == policy
+    del encoded_policy["guarded_tool_names"]
+    assert _record(c.RelayPolicy, encoded_policy) == policy
+    assert _record(c.RelayPolicy, {**encoded_policy, "guarded_tool_names": ["Bash"]}).guarded_tool_names == (
+        "Bash",
+    )
     assert (
         _record(
             c.EvidenceEntry,

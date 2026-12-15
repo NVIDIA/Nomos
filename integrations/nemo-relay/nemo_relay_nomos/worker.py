@@ -22,6 +22,7 @@ from uuid import UUID, uuid4
 from nemo_relay_plugin import serve_plugin
 
 from .llm_request import nomos_field
+from .native_codec import project_claude_tool
 from .native_contracts import (
     Activation,
     BrokerPort,
@@ -36,6 +37,7 @@ from .native_contracts import (
     RequestBinding,
     RequestHandle,
     SessionBinding,
+    valid_guarded_tool_names,
 )
 from .native_relay import NativeRelayAdapter
 from .native_rpc import BrokerClient
@@ -325,14 +327,21 @@ class _NativeBindingResolver:
             ):
                 _join_fail()
         if (
-            not policy.guarded_tools
+            (not policy.guarded_tools and policy.guarded_tool_names is None)
+            or not valid_guarded_tool_names(policy.guarded_tool_names)
+            or (policy.guarded_tool_names is not None and not policy.observed_tool_inventory)
             or type(policy.observed_tool_inventory) is not bool
             or (
                 policy.observed_tool_inventory
                 and (
                     activation.profile != "native-claude-2.1.318-cooperative-v1"
                     or policy.allowed_apis != ("anthropic_messages",)
-                    or policy.control_tools
+                    or (policy.guarded_tool_names is None and policy.control_tools)
+                    or (
+                        policy.guarded_tool_names is not None
+                        and set(policy.guarded_tools)
+                        != set(policy.supported_tools).intersection(policy.guarded_tool_names)
+                    )
                     or policy.excluded_offers
                 )
             )
@@ -382,7 +391,10 @@ class _NativeBindingResolver:
             if name in seen or type(row["guarded"]) is not bool or type(row["definition"]) is not dict:
                 _join_fail()
             if self._policy.observed_tool_inventory:
-                if not row["guarded"] or "input_schema" not in row["definition"]:
+                expected_guard = (
+                    self._policy.guarded_tool_names is None or name in self._policy.guarded_tool_names
+                )
+                if row["guarded"] != expected_guard or "input_schema" not in row["definition"]:
                     _join_fail()
             elif name not in self._policy.supported_tools or row["guarded"] != (
                 name in self._policy.guarded_tools
@@ -435,7 +447,10 @@ class _NativeBindingResolver:
         tool_free = (
             self._policy.observed_tool_inventory
             and phase in ("complete", "stream")
-            and scope.get("augmented_schemas") == []
+            and isinstance(scope.get("augmented_schemas"), list)
+            and all(
+                isinstance(row, dict) and row.get("guarded") is False for row in scope["augmented_schemas"]
+            )
         )
         keys = ("phase", "scope_stack_id", "parent_scope_id", "scopes", *extra[phase])
         _join_object(scope, (*keys, "tool_free_turn") if tool_free else keys)
@@ -509,9 +524,25 @@ class _NativeBindingResolver:
                 now = self._now()
         return now
 
+    async def abort_unbound(self, binding: RequestBinding) -> bool:
+        """Release just the provisional slot on a confirmed refusal. IDs stay spent."""
+        async with self._lock:
+            entry = self._entries.get(_join_json(asdict(binding)))
+            if entry is not None and entry.stage == "request" and entry.handle is None:
+                self._retire(entry, "cancelled")
+                return True
+            return False
+
     def _expected_augmented(self, original: list[dict], token: str) -> bytes:
         expected = deepcopy(original)
         for row in expected:
+            if self._policy.guarded_tool_names is not None and not row["guarded"]:
+                continue
+            if self._policy.observed_tool_inventory and row["guarded"]:
+                row["definition"] = project_claude_tool(
+                    row["definition"], token, self._policy.evidence_enabled
+                )
+                continue
             _, _, schema = _join_parameters(row["definition"])
             schema["properties"] = dict(schema.get("properties", {}))
             schema["required"] = list(schema.get("required", []))
@@ -875,6 +906,7 @@ class _NativeWorkerFactory:
             optional=(
                 "excluded_offers_sha256",
                 "observed_tool_inventory",
+                "guarded_tool_names",
                 "claude_strict_recovery",
                 "claude_strict_recovery_model",
             ),
@@ -895,10 +927,18 @@ class _NativeWorkerFactory:
             _join_fail("invalid_native_configuration")
         if strict_recovery:
             strict_model = _join_text(strict_model)
+        scope_names = record.get("guarded_tool_names")
+        if scope_names is not None and (type(scope_names) is not list or not observed):
+            _join_fail("invalid_native_configuration")
+        selected = tuple(scope_names) if scope_names is not None else None
+        if not valid_guarded_tool_names(selected):
+            _join_fail("invalid_native_configuration")
         policy_record = record["relay_policy"]
-        if isinstance(policy_record, dict) and "observed_tool_inventory" in policy_record:
+        if isinstance(policy_record, dict):
             policy_record = dict(policy_record)
-            if policy_record.pop("observed_tool_inventory") is not observed:
+            if policy_record.pop("observed_tool_inventory", observed) is not observed:
+                _join_fail("invalid_native_configuration")
+            if policy_record.pop("guarded_tool_names", scope_names) != scope_names:
                 _join_fail("invalid_native_configuration")
         policy = _worker_policy(policy_record)
         if type(observed) is not bool or (
@@ -906,7 +946,15 @@ class _NativeWorkerFactory:
             and (
                 activation.profile != "native-claude-2.1.318-cooperative-v1"
                 or policy.allowed_apis != ("anthropic_messages",)
-                or policy.control_tools
+                or (selected is None and policy.control_tools)
+                or (
+                    selected is not None
+                    and (
+                        settings.guard.exclude
+                        or set(settings.guard.include) != set(selected)
+                        or not all(settings.guard.matches(name) for name in selected)
+                    )
+                )
                 or policy.excluded_offers
             )
         ):
@@ -914,7 +962,7 @@ class _NativeWorkerFactory:
         if observed:
             from dataclasses import replace
 
-            policy = replace(policy, observed_tool_inventory=True)
+            policy = replace(policy, observed_tool_inventory=True, guarded_tool_names=selected)
         if type(record["tool_bindings"]) is not list or not record["tool_bindings"]:
             _join_fail("invalid_native_configuration")
         bindings = tuple(_worker_tool_binding(row) for row in record["tool_bindings"])

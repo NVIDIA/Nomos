@@ -26,6 +26,16 @@ def test_shell_cwd_rejects_malformed_event_paths(path):
     assert not c.valid_working_directory(path)
 
 
+@pytest.mark.parametrize("names", [None, ("Bash",), ("Edit", "Write", "mcp__example__read")])
+def test_exact_guard_names(names):
+    assert c.valid_guarded_tool_names(names)
+
+
+@pytest.mark.parametrize("names", [(), [], "Bash", ("Bash", "Bash"), ("Bash*",), ("^Read$",), ([],)])
+def test_malformed_guard_names(names):
+    assert not c.valid_guarded_tool_names(names)
+
+
 def keys():
     session = c.SessionBinding("activation-a", "epoch-a", "subject-a", "session-a", "root")
     request = c.RequestBinding(session, "request-a", "attempt-a", "route-a")

@@ -1228,6 +1228,9 @@ def test_native_settings_must_call_the_actual_nominal_bridge(launch):
     ],
 )
 async def test_native_auto_background_results_are_launch_observations(binding, event, result):
+    tool = replace(binding.tool_bindings[0], provider_name="Bash", native_name="Bash")
+    binding = replace(binding, tool_bindings=(tool,), supported_tools=("Bash",))
+    event = {**event, "tool_name": "Bash", "tool_input": {"command": "printf marker"}}
     broker = Broker(binding)
     await claude_pre(event, binding, broker)
     assert (
@@ -1747,6 +1750,7 @@ async def test_observed_tool_uses_captured_schema_and_defers_to_native_permissio
     event = {
         **event,
         "tool_name": name,
+        "prompt_id": "p1",
         "cwd": "/another/current/directory",
         "tool_input": {"stdin": "a field"},
     }
@@ -1760,6 +1764,8 @@ async def test_observed_tool_uses_captured_schema_and_defers_to_native_permissio
     reply = await claude_pre(event, binding, broker)
     assert (reply.exit_code, reply.stdout, reply.decision) == (0, "{}", "allow")
     invocation = broker.calls[1][1]["invocation"]
+    assert broker.calls[1][1]["prompt_id"] == "p1"
+    assert "prompt_id" not in broker.calls[2][1]
     assert invocation["tool_name"] == name
     assert invocation["context"]["cwd"] == event["cwd"]
     assert invocation["context"]["schema_sha256"] == "3" * 64
@@ -1833,3 +1839,209 @@ async def test_batch_forwards_only_session_and_exact_call_identities(binding, ev
         "deadline": 100.0,
         "calls": [{"tool_use_id": "call-1", "tool_name": TOOL, "arguments_sha256": digest({"x": 1})}],
     }
+
+
+async def test_selected_batch_skips_native_only_inputs_and_never_contacts_broker_for_native_only_batch(
+    binding, event
+):
+    from nemo_relay_nomos.native_claude import claude_batch
+
+    class BatchBroker:
+        calls = []
+
+        async def call(self, method, payload):
+            self.calls.append((method, payload["calls"]))
+            return {"recorded": True}
+
+    broker = BatchBroker()
+    binding = replace(binding, observed_tool_inventory=True, guarded_tool_names=(TOOL,))
+    native = {"tool_name": "Read", "tool_input": {"path": "private"}, "tool_use_id": "local"}
+    guarded = {"tool_name": TOOL, "tool_input": {"x": 1}, "tool_use_id": "chosen"}
+    batch = {**event, "hook_event_name": "PostToolBatch", "tool_calls": [native]}
+    assert (await claude_batch(batch, binding, broker, 100)).stdout == "{}"
+    assert not broker.calls
+    assert (
+        await claude_batch({**batch, "tool_calls": [native, guarded]}, binding, broker, 100)
+    ).stdout == "{}"
+    assert len(broker.calls) == 1 and broker.calls[0][0] == "batch.complete"
+    (seen,) = broker.calls[0][1]
+    assert seen["tool_name"] == TOOL and seen["tool_use_id"] == "chosen"
+
+
+def test_selected_binding_must_match_reviewed_settings_and_hashed_configuration(launch):
+    from nemo_relay_nomos.native_claude_bootstrap import claude_hook_settings
+
+    selected = ("Bash", "Edit", "Write")
+    hooks = claude_hook_settings(launch.hook_command, launch.config.content["hook_timeout_seconds"], selected)
+    content = {
+        **launch.config.content,
+        "observed_tool_inventory": True,
+        "guarded_tool_names": list(selected),
+        "native_settings": hooks,
+    }
+    config = replace(launch.config, content=content, sha256=digest(content))
+    candidate = replace(
+        launch,
+        config=config,
+        isolation=replace(launch.isolation, config_sha256=config.sha256),
+        binding=replace(
+            launch.binding,
+            observed_tool_inventory=True,
+            guarded_tool_names=selected,
+            effective_config_sha256=config.sha256,
+        ),
+    )
+    result = claude_configuration(candidate)
+    assert "--tools" not in result.argv
+    with pytest.raises(ValueError):
+        claude_configuration(replace(candidate, binding=replace(candidate.binding, guarded_tool_names=None)))
+
+
+@pytest.mark.parametrize("name", ["Agent", "Task"])
+@pytest.mark.parametrize("background", [False, True])
+async def test_guarded_child_tools_denied_before_resolution(binding, event, name, background):
+    binding = replace(binding, observed_tool_inventory=True, guarded_tool_names=(name,))
+    broker = Broker(binding)
+    event.update(tool_name=name, tool_input={"prompt": "Report a greeting", "run_in_background": background})
+    reply = await claude_pre(event, binding, broker)
+    assert reply.decision == "deny" and not broker.calls
+    reason = json.loads(json.loads(reply.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+    assert reason["code"] == "child_session_unsupported" and reason["stage"] == "PreToolUse"
+    assert reason["execution_status"] == "not_executed" and reason["decision_id"] is None
+
+
+@pytest.mark.parametrize(
+    "name,response,expected",
+    [
+        ("Agent", {"isAsync": True, "status": "async_launched", "agentId": "a1"}, "launch"),
+        ("Agent", {"isAsync": True}, "launch"),
+        ("Task", {"status": "async_launched"}, "launch"),
+        ("Task", {"agentId": "a1"}, "launch"),
+        ("Agent", {"agentId": "a1", "isError": True}, "terminal"),
+        ("Agent", {"status": "completed", "agentId": "a1", "content": []}, "terminal"),
+        (TOOL, {"isAsync": True, "status": "async_launched", "backgroundTaskId": "a1"}, "terminal"),
+        ("Bash", {"stdout": "status=async_launched"}, "terminal"),
+    ],
+)
+async def test_only_stock_lifecycle_markers_indicate_launch(binding, event, name, response, expected):
+    # Replay a PostToolUse for an existing claim. New child claims are independently refused.
+    binding = replace(binding, observed_tool_inventory=True)
+    broker = AlterBroker(
+        binding,
+        "native.resolve",
+        lambda r: {
+            "binding": {
+                **r["binding"],
+                "observed_schema_sha256": "c" * 64,
+                "observed_tool_name": name,
+            }
+        },
+    )
+    broker.claimed = True
+    broker.native = {
+        "session": wire(binding.session),
+        "native_call_id": event["tool_use_id"],
+        "invocation_attempt_id": "attempt",
+    }
+    event.update(hook_event_name="PostToolUse", tool_name=name, tool_response=response)
+    if name in ("Agent", "Task"):
+        event["tool_input"] = {"description": "Report a greeting", "prompt": "Reply with hello."}
+    reply = await claude_post(event, binding, broker)
+    assert reply.decision == "observed" and reply.stdout == "{}"
+    observation = broker.calls[-1][1]["observation"]
+    assert observation["finality"] == expected
+    terminal_outcome = "failure" if response.get("isError") else "success"
+    assert observation["outcome"] == ("unknown" if expected == "launch" else terminal_outcome)
+
+
+@pytest.mark.parametrize(
+    "method,code,status",
+    [
+        ("call.authorize", "native_hook_timeout", "not_executed"),
+        ("call.claim", "claim_status_unknown", "unknown"),
+    ],
+)
+async def test_hook_timeout_preserves_claim_uncertainty(binding, event, method, code, status):
+    def timeout(_result):
+        raise TimeoutError("private diagnostic")
+
+    broker = AlterBroker(binding, method, timeout)
+    reply = await claude_pre(event, binding, broker)
+    assert reply.decision == "deny" and "private diagnostic" not in reply.stdout
+    reason = json.loads(json.loads(reply.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+    assert reason["code"] == code and reason["execution_status"] == status
+    assert reason["stage"] == "PreToolUse" and reason["decision_id"] is None
+    assert broker.claimed is (status == "unknown")
+
+
+@pytest.mark.parametrize("tool_count", [12, 55, 60])
+def test_private_launch_spec_roundtrip_and_digest_check(operator_case, tool_count):
+    from nemo_relay_nomos.native_claude_bootstrap import claude_hook_settings
+
+    case = operator_case
+    spec = case["spec"]
+    tool = spec.binding.tool_bindings[0]
+    tools = tuple(
+        replace(tool, provider_name=f"local{i}", native_name=f"local{i}") for i in range(tool_count)
+    )
+    settings = claude_hook_settings(
+        spec.hook_command, spec.config.content["hook_timeout_seconds"], prompt_capture=True
+    )
+    content = {
+        **spec.config.content,
+        "observed_tool_inventory": True,
+        "prompt_capture": True,
+        "native_settings": settings,
+        "tool_bindings": [wire(t) for t in tools],
+    }
+    names = tuple(t.provider_name for t in tools)
+    config = replace(spec.config, content=content, sha256=digest(content), tool_inventory=names)
+    spec = replace(
+        spec,
+        config=config,
+        cli_args=("--print", "q" * 64000),
+        binding=replace(
+            spec.binding,
+            observed_tool_inventory=True,
+            tool_bindings=tools,
+            supported_tools=names,
+            effective_config_sha256=config.sha256,
+        ),
+        isolation=replace(spec.isolation, config_sha256=config.sha256),
+    )
+    files = claude_configuration(spec).files
+    for name, value in files.items():
+        case["write"](name, value)
+    manifest = case["root"] / "native-manifest.json"
+    assert manifest.stat().st_size < 1024 and json.loads(manifest.read_text())["schema_version"] == 2
+    assert claude_main(["configuration", "--manifest", case["manifest"]]) == 0
+    sidecar = case["root"] / "native-launch-spec.json"
+    sidecar.write_bytes(sidecar.read_bytes().replace(b"qqqq", b"xxxx", 1))
+    assert claude_main(["configuration", "--manifest", case["manifest"]]) == 2
+
+
+async def test_submit_prompt_before_manifest_and_reject_conflicting_reuse(
+    native_test_dir, linux_native_host, monkeypatch, capsys
+):
+    import asyncio
+    import io
+    import sys
+    from types import SimpleNamespace
+
+    from nemo_relay_nomos.native_broker import prompt_receiver
+
+    manifest = native_test_dir / "native-manifest.json"
+    args = ["--manifest", str(manifest), "prompt"]
+
+    async def submit(text, event="UserPromptSubmit"):
+        message = {"session_id": "local", "prompt_id": "original", "hook_event_name": event, "prompt": text}
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(message).encode())))
+        return await asyncio.to_thread(claude_main, args)
+
+    async with prompt_receiver(native_test_dir, "local") as lookup:
+        assert await submit("literal user text") == 0
+        assert await submit("different text") == 2
+        assert await submit("wrong hook", "PreToolUse") == 2
+        assert lookup("local", "original") == "literal user text"
+    assert not manifest.exists()
+    assert "literal user text" not in capsys.readouterr().err

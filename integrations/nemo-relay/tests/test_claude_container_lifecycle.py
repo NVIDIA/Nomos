@@ -4,8 +4,10 @@
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import http.client
+import json
 import os
 import select
 import sqlite3
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -249,7 +252,7 @@ def test_missing_or_replaced_host_watch_fails_closed(tmp_path, replace):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["stop", "watcher", "record"])
+@pytest.mark.parametrize("reason", ["stop", "watcher", "record", "expires", "monotonic"])
 async def test_count_admission_withdraws_before_gateway_and_broker_drain(tmp_path, monkeypatch, reason):
     import supervisor
     from first_offer import FirstOffer
@@ -271,22 +274,16 @@ async def test_count_admission_withdraws_before_gateway_and_broker_drain(tmp_pat
         owner.enter_context(hold_host_watch(tmp_path))
         try:
             with observe_host_watch(tmp_path) as alive:
-                gate = FirstOffer(f"http://127.0.0.1:{upstream.server_port}", alive)
                 stop, admitted, draining, finish = (asyncio.Event() for _ in range(4))
                 record = tmp_path / "acceptance.json"
                 record.write_text("approved")
                 previous = {record: supervisor.file_digest(record)}
+                grant = supervisor.Admission(previous, time.time() + 30, stop, alive)
+                gate = FirstOffer(f"http://127.0.0.1:{upstream.server_port}", grant)
                 readiness = tmp_path / "native-readiness.json"
 
                 def renew():
-                    supervisor.require_admission(
-                        previous,
-                        time.time() + 30,
-                        stop,
-                        SimpleNamespace(returncode=None),
-                        SimpleNamespace(done=lambda: False),
-                        alive,
-                    )
+                    grant.check()
                     readiness.write_text("ready")
                     admitted.set()
 
@@ -322,8 +319,15 @@ async def test_count_admission_withdraws_before_gateway_and_broker_drain(tmp_pat
                             assert await asyncio.to_thread(post) == 503
                         elif reason == "record":
                             record.write_text("changed")
+                        elif reason == "expires":
+                            grant.expires_at = time.time() - 1
+                        elif reason == "monotonic":
+                            grant.deadline = time.monotonic() - 1
                         else:
                             stop.set()
+                        # Neither route may forward even within the two-second polling interval.
+                        assert await asyncio.to_thread(post) == 503
+                        assert await asyncio.to_thread(post, "/v1/messages") == 503
                         await asyncio.wait_for(draining.wait(), 4)
                         assert not task.done() and not readiness.exists()
                         assert await asyncio.to_thread(post) == 503
@@ -342,3 +346,555 @@ async def test_count_admission_withdraws_before_gateway_and_broker_drain(tmp_pat
         finally:
             upstream.shutdown()
             thread.join(3)
+
+
+def test_exact_guard_scope_accepts_native_names_and_rejects_patterns():
+    from launch import exact_guard_scope
+
+    assert exact_guard_scope(None) is None
+    assert exact_guard_scope(["Write", "Bash", "Edit"]) == ["Bash", "Edit", "Write"]
+    for ambiguous in ([], ["*"], ["Bash", "Bash"], [" Read"], "Bash"):
+        with pytest.raises(ValueError):
+            exact_guard_scope(ambiguous)
+
+
+def test_reviewed_scope_validates_all_three_records_and_canonicalizes_policy_digest():
+    from supervisor import digest, reviewed_scope
+
+    def record(*names):
+        return {"guarded_tool_names": list(names)}
+
+    canonical = record("Bash", "Edit", "Write")
+    review = record("Write", "Bash", "Edit")
+    assert reviewed_scope(canonical, review, record("Edit", "Write", "Bash")) == ("Bash", "Edit", "Write")
+    assert digest(review) == digest(canonical)
+    assert reviewed_scope({}, {}, {}) is None
+    for invalid in (record("Bash", "Edit", "Edit"), record("bash", "Edit", "Write"), record("*"), {}):
+        with pytest.raises(ValueError):
+            reviewed_scope(canonical, invalid, canonical)
+
+
+@pytest.mark.asyncio
+async def test_withdrawal_during_probe_blocks_all_subsequent_requests(monkeypatch):
+    import supervisor
+
+    received = []
+    grant = supervisor.Admission({}, time.time() + 30, asyncio.Event(), lambda: True)
+
+    def canary(port, model, stream, **kwargs):
+        received.append(stream)
+        grant.withdraw()
+        return {}
+
+    monkeypatch.setattr(supervisor, "canary", canary)
+    with pytest.raises(RuntimeError, match="admission"):
+        await supervisor.probes(12345, "demo", grant)
+    assert received == [False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [False, True])
+async def test_delayed_guarded_commissioning(tmp_path, monkeypatch, failure):
+    import supervisor
+
+    monkeypatch.setattr(supervisor, "AUDIT", tmp_path)
+    calls = []
+    readiness = []
+    native = {"name": "Read"}
+    deferred = {"name": "Edit", "input_schema": {"type": "object"}, "defer_loading": True}
+    gate = SimpleNamespace(verify=None)
+    session = SimpleNamespace(options={"model": "demo"}, scope=("Edit",), ready=readiness.append)
+    grant = supervisor.Admission({}, time.time() + 30, asyncio.Event(), lambda: True)
+
+    async def probes(port, model, admission, *, session, selected):
+        calls.append(selected)
+        if selected and failure:
+            raise RuntimeError("missing commissioning capture")
+        return {"complete": {}, "stream": {}}
+
+    monkeypatch.setattr(supervisor, "probes", probes)
+    checks = supervisor.Commissioning(session, gate, 12345, grant)
+    await checks.commission(supervisor.selected_tool([native, deferred], session.scope))
+    audit = tmp_path / "gateway-canaries.json"
+    assert json.loads(audit.read_text())["guarded_capture"] == "pending"
+    assert await asyncio.to_thread(gate.verify, [native])
+    assert calls == [None]
+    assert await asyncio.to_thread(gate.verify, [native, deferred]) is not failure
+    assert calls == [None, {"name": "Edit", "input_schema": deferred["input_schema"]}]
+    assert deferred["defer_loading"]
+    if failure:
+        assert not grant()
+        assert len(readiness) == 1
+        assert json.loads(audit.read_text())["guarded_capture"] == "pending"
+    else:
+        assert gate.verify is None
+        assert len(readiness) == 2
+        assert json.loads(audit.read_text())["guarded_capture"] == "verified"
+
+
+def test_abrupt_supervisor_exit_reports_stale_epochs_without_mutating_journal(tmp_path):
+    from launch import mark_interrupted
+
+    with sqlite3.connect(tmp_path / "native.sqlite") as db:
+        db.execute("CREATE TABLE native_state (kind, id, state)")
+        db.execute("INSERT INTO native_state VALUES ('activation','former','CLOSED')")
+        db.commit()
+        mark_interrupted(tmp_path)
+        assert not (tmp_path / "interrupted.json").exists()
+        db.execute("INSERT INTO native_state VALUES ('activation','newer','ACTIVE')")
+        db.commit()
+        mark_interrupted(tmp_path)
+        mark_interrupted(tmp_path)
+        assert json.loads((tmp_path / "interrupted.json").read_text()) == {
+            "state": "INTERRUPTED",
+            "activation_ids": ["newer"],
+        }
+        assert db.execute("SELECT state FROM native_state WHERE id='newer'").fetchone() == ("ACTIVE",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["normal", "empty", "withdraw_install", "startup_failure", "bad_capture"])
+async def test_supervisor_opens_prompt_receiver_first_and_closes_real_activation(
+    tmp_path, monkeypatch, outcome
+):
+    import native_session as native
+    import supervisor
+
+    from nemo_relay_nomos import native_contracts as c
+
+    key = "a" * 64
+    options = {
+        "workdir": "/case/work",
+        "model": "demo",
+        "cli_args": ["--model", "demo"],
+        "session_id": str(uuid.uuid4()),
+        "council": "Demo",
+        "agent": "Alice",
+        "council_key": key,
+        "guarded_tool_names": ["Alpha", "Demo"],
+    }
+    trace = {"image_id": "fixture", "guarded_tool_names": options["guarded_tool_names"]}
+    acceptance = {
+        "accepted": True,
+        "image_id": "fixture",
+        "scope": "local-cooperative-claude",
+        "reviewer": "tester",
+        "expires_at": time.time() + 100,
+        "guarded_tool_names": ["Demo", "Alpha"],
+    }
+    records = {"isolation.json": trace, "acceptance.json": acceptance, "te-record": {}}
+    identity = {"agent": "Alice", "council": "Demo", "council_key": key, "registration_hash": key}
+    tool = {"name": "Demo", "description": "Test", "input_schema": {"type": "object", "properties": {}}}
+    (tmp_path / "claude-config").mkdir()
+    for module in (native, supervisor):
+        for name in ("CASE", "AUDIT", "CTRL"):
+            monkeypatch.setattr(module, name, tmp_path)
+        monkeypatch.setattr(module, "file_digest", lambda path: key)
+    monkeypatch.setattr(supervisor, "load", lambda p: options)
+    monkeypatch.setattr(supervisor, "load_admission_record", lambda p: (records[Path(p).name], key))
+    monkeypatch.setattr(supervisor, "positive_registration", lambda *a: identity)
+    monkeypatch.setattr(native.subprocess, "check_output", lambda *a, **kw: "2.1.318 (Claude Code)")
+    monkeypatch.setattr(Path, "is_socket", lambda p: True)
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", lambda *a: None)
+    read_text, write = Path.read_text, native.write
+
+    def fixture_read(path, *args, **kw):
+        if path.parent == Path("/inputs") or path == Path("/kit/claude.sha256"):
+            return key
+        if path == Path("/case/claude-config/settings.json"):
+            return read_text(tmp_path / "claude-config/settings.json")
+        return read_text(path, *args, **kw)
+
+    def fixture_write(path, data):
+        if outcome == "startup_failure" and path.name == "native-manifest.json":
+            raise RuntimeError("startup fixture")
+        write(tmp_path / path.name, data)
+
+    monkeypatch.setattr(Path, "read_text", fixture_read)
+    monkeypatch.setattr(native, "write", fixture_write)
+    events = []
+    withdrawn = threading.Event()
+
+    @contextlib.asynccontextmanager
+    async def prompts(path, session_id):
+        assert path == tmp_path and session_id == options["session_id"]
+        assert not (path / "startup.json").exists()
+        events.append("prompts")
+        yield lambda session, prompt_id: "operator"
+
+    async def transport_key(*args):
+        return {"public_key_hex": key, "council_id": "Demo"}
+
+    async def bridge(*args):
+        return contextlib.nullcontext()
+
+    @contextlib.asynccontextmanager
+    async def gateway(prefix, upstream, name):
+        events.append(name)
+        yield 12345, SimpleNamespace(returncode=None)
+        if name == "guarded-gateway":
+            assert not (tmp_path / "native-readiness.json").exists()
+            events.append("gateway_stopped")
+
+    class Gate:
+        def __init__(self, *args):
+            pass
+
+        def listen(self):
+            return contextlib.nullcontext(9876)
+
+        async def first(self, stop, until):
+            self.stop = stop
+            assert (tmp_path / "startup.json").exists()
+            hooks = json.loads((tmp_path / "claude-config/settings.json").read_text())["hooks"]
+            assert "UserPromptSubmit" in hooks
+            events.append("first")
+            return [] if outcome == "empty" else [tool]
+
+        def release(self, port):
+            assert (tmp_path / "native-readiness.json").exists()
+            events.append("release")
+            if outcome == "empty":
+                status = json.loads((tmp_path / "gateway-canaries.json").read_text())
+                assert status["guarded_capture"] == "pending"
+                self.followup = asyncio.create_task(self.offer_guarded())
+            else:
+                self.stop.set()
+
+        async def offer_guarded(self):
+            try:
+                if await asyncio.get_running_loop().run_in_executor(None, self.verify, [tool]):
+                    events.append("verified")
+            finally:
+                self.stop.set()
+
+        def withdraw(self):
+            events.append("withdraw")
+
+    async def broker(core, config, ended):
+        await ended.wait()
+        events.append("broker_stopped")
+
+    def install(session, *args):
+        nonlocal active_session
+        active_session = session
+        events.append("install")
+        if outcome == "withdraw_install":
+            withdrawn.set()
+        write(
+            tmp_path / "registration.json",
+            {
+                "route_id": session.route,
+                "activation_id": session.activation.activation_id,
+                "epoch": session.activation.epoch,
+                "registration": dataclasses.asdict(native.REG),
+            },
+        )
+        write(tmp_path / "binding-evidence.json", {})
+        return []
+
+    active_session = None
+
+    def canary(port, model, stream, *, adverse, governed, offered_tool, name):
+        if not governed or adverse:
+            return {}
+        if offered_tool is None:
+            assert outcome == "empty" and name == "NomosReadinessEcho"
+            return {"provider_call_id": "diagnostic", "provider_message_id": "diagnostic"}
+        assert offered_tool == tool
+        session = active_session
+        kind = "stream" if stream else "complete"
+        events.append(kind)
+        binding = c.RequestBinding(session.binding, "request-" + kind, "attempt-" + kind, session.route)
+        handle = session.core.open_request(binding, (c.ToolSchema("Demo", tool, True),), "demo")
+        intent = dict(
+            turn=handle.turn_token,
+            description="demo",
+            justification="test",
+            target_resource="demo",
+            blast_radius="test",
+        )
+        session.core.capture(
+            c.CapturedCall(
+                c.CallKey(binding, "response-" + kind, "call-" + kind),
+                handle,
+                "Demo",
+                {},
+                intent,
+                key,
+                "call-" + kind,
+            )
+        )
+        return {
+            "provider_call_id": "call-" + kind,
+            "provider_message_id": "response-" + kind,
+            "business_arguments": {"different": True} if outcome == "bad_capture" else {},
+        }
+
+    # Fixture canaries own the same SQLite connection as the broker. Run on the supervisor loop.
+    async def inline(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline)
+    monkeypatch.setattr(supervisor, "prompt_receiver", prompts)
+    monkeypatch.setattr(
+        supervisor, "_CredentialCouncil", lambda *a: SimpleNamespace(public_key=transport_key)
+    )
+    monkeypatch.setattr(supervisor, "tcp_to_unix", bridge)
+    monkeypatch.setattr(supervisor, "unix_to_tcp", bridge)
+    monkeypatch.setattr(supervisor, "gateway", gateway)
+    monkeypatch.setattr(supervisor, "provider", lambda *a, **kw: contextlib.nullcontext("http://127.0.0.1:1"))
+    monkeypatch.setattr(supervisor, "strict_recovery_probe", lambda *a: {"compatible": False})
+    monkeypatch.setattr(supervisor, "FirstOffer", Gate)
+    monkeypatch.setattr(supervisor, "serve_broker", broker)
+    monkeypatch.setattr(supervisor, "canary", canary)
+    monkeypatch.setattr(native.Session, "install", install)
+
+    if outcome in ("normal", "empty"):
+        await asyncio.wait_for(supervisor.supervise(lambda: not withdrawn.is_set()), 5)
+        if outcome == "empty":
+            assert events.index("release") < events.index("complete") < events.index("verified")
+            assert (
+                json.loads((tmp_path / "gateway-canaries.json").read_text())["guarded_capture"] == "verified"
+            )
+        assert events.index("prompts") < events.index("first") < events.index("release")
+        assert events.index("withdraw") < events.index("gateway_stopped") < events.index("broker_stopped")
+        active_session.close()
+    else:
+        with pytest.raises(RuntimeError, match="admission|startup fixture|different call"):
+            await supervisor.supervise(lambda: not withdrawn.is_set())
+        assert "release" not in events
+        if outcome != "bad_capture":
+            assert "guarded-gateway" not in events
+    assert not (tmp_path / "native-readiness.json").exists()
+    with sqlite3.connect(tmp_path / "native.sqlite") as db:
+        assert db.execute("SELECT state FROM native_state WHERE kind='activation'").fetchall() == [
+            ("CLOSED",)
+        ]
+        calls = db.execute("SELECT state FROM native_state WHERE kind='call'").fetchall()
+        assert calls == [("CANCELLED_BEFORE_CLAIM",)] * {"normal": 2, "empty": 2, "bad_capture": 1}.get(
+            outcome, 0
+        )
+
+
+@pytest.mark.asyncio
+async def test_council_audit_does_not_duplicate_unsigned_operator_prompt(tmp_path, monkeypatch):
+    import supervisor
+
+    prompt = "operator text"
+
+    async def authorize(**fields):
+        assert fields["user_request"] == prompt
+        return {"status": "approved"}
+
+    monkeypatch.setattr(supervisor, "AUDIT", tmp_path)
+    council = supervisor.AuditCouncil(SimpleNamespace(public_key=None, authorize=authorize))
+    await council.authorize(
+        agent_id="a", council_id="c", tool_call={}, user_request=prompt, certified_evidence=[]
+    )
+    raw = (tmp_path / "council.jsonl").read_text()
+    assert prompt not in raw
+    assert json.loads(raw)["user_request_sha256"] == hashlib.sha256(prompt.encode()).hexdigest()
+
+
+def test_provider_rechecks_admission_for_recovery_and_token_counts(monkeypatch):
+    from provider import provider
+
+    outbound = []
+    monkeypatch.setattr(Path, "read_text", lambda path: "test-key")
+    monkeypatch.setattr(http.client, "HTTPSConnection", lambda *a, **kw: outbound.append(a))
+    with provider({"upstream": "https://fixture.invalid", "auth": "bearer"}, admission=lambda: False) as url:
+        for path in ("/v1/messages", "/v1/messages/count_tokens"):
+            with contextlib.closing(
+                http.client.HTTPConnection(url.removeprefix("http://"), timeout=3)
+            ) as conn:
+                conn.request("POST", path, b"{}")
+                assert conn.getresponse().status == 503
+    assert not outbound
+
+
+@pytest.mark.asyncio
+async def test_pending_ingress_holds_guarded_messages_until_verification():
+    from first_offer import FirstOffer
+
+    seen = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as upstream:
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        try:
+            gate = FirstOffer(f"http://127.0.0.1:{upstream.server_port}", lambda: True)
+            with gate.listen() as ingress:
+
+                def post(raw):
+                    with contextlib.closing(
+                        http.client.HTTPConnection("127.0.0.1", ingress, timeout=5)
+                    ) as conn:
+                        conn.request("POST", "/v1/messages", raw)
+                        return conn.getresponse().status
+
+                first = asyncio.create_task(asyncio.to_thread(post, b"{}"))
+                assert await gate.first(asyncio.Event(), time.time() + 4) == []
+                gate.verify = lambda tools: not tools
+                gate.release(upstream.server_port)
+                assert await first == 200
+                guarded = b'{"tools":[{"name":"Edit"}]}'
+                assert await asyncio.to_thread(post, guarded) == 503
+                assert await asyncio.to_thread(post, b'{"tools":{}}') == 400
+                assert seen == [b"{}"]
+                gate.verify = lambda tools: tools == [{"name": "Edit"}]
+                assert await asyncio.to_thread(post, guarded) == 200
+                assert seen == [b"{}", guarded]
+        finally:
+            upstream.shutdown()
+            thread.join(3)
+    with pytest.raises(RuntimeError, match="admission"):
+        await FirstOffer("http://127.0.0.1:1", lambda: False).first(asyncio.Event(), time.time() + 10)
+
+
+def test_diagnostic_canary_respects_scope_and_rejects_unstripped_metadata(monkeypatch):
+    from provider import canary, diagnostic_name
+
+    name = diagnostic_name(("NomosReadinessEcho",))
+    assert name == "NomosReadinessEchoX"
+    supplied = {"text": "ready"}
+
+    class LocalConnection:
+        status = 200
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, method, path, raw, headers):
+            assert json.loads(raw)["tools"][0]["name"] == name
+
+        def getresponse(self):
+            return self
+
+        def read(self, limit):
+            return json.dumps(
+                {
+                    "id": "message",
+                    "model": "demo",
+                    "content": [{"type": "tool_use", "id": "call", "name": name, "input": supplied}],
+                }
+            ).encode()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPConnection", LocalConnection)
+    assert canary(1, "demo", False, name=name)["business_arguments"] == supplied
+    supplied["nomos"] = {}
+    with pytest.raises(ValueError, match="projection mismatch"):
+        canary(1, "demo", False, name=name)
+
+
+def test_unreadable_native_journal_is_reported_as_interrupted(tmp_path):
+    from launch import mark_interrupted
+
+    (tmp_path / "native.sqlite").write_bytes(b"interrupted database write")
+    mark_interrupted(tmp_path)
+    assert json.loads((tmp_path / "interrupted.json").read_text()) == {
+        "state": "INTERRUPTED",
+        "activation_ids": None,
+    }
+
+
+@pytest.mark.parametrize("command", ["inspect", "matching", "changed"])
+def test_host_reuses_inspected_scope_only_when_review_matches(tmp_path, monkeypatch, command):
+    import launch
+
+    image = "sha256:" + "a" * 64
+    private = tmp_path / "private"
+    private.mkdir()
+    (tmp_path / "tmp").mkdir()
+    (private / "launcher-image.id").write_text(image)
+    approval = private / "launcher-acceptance.json"
+    approval.write_text(
+        json.dumps(
+            {
+                "accepted": True,
+                "reviewer": "local",
+                "scope": "local-cooperative-claude",
+                "expires_at": time.time() + 30,
+                "image_id": image,
+                "guarded_tool_names": ["Write", "Edit"],
+            }
+        )
+    )
+    approval.chmod(0o600)
+    monkeypatch.setenv("RUN_DIR", str(tmp_path))
+    names = "Edit,Bash" if command == "changed" else "Edit,Write"
+    mode = ["--inspect"] if command == "inspect" else ["--print", "hello"]
+    monkeypatch.setattr(sys, "argv", ["launch", "--case", "trial", "--guard-tools", names, *mode])
+    monkeypatch.setattr(launch, "inspect_client", lambda *a: {"image_id": image})
+    work = tmp_path / "cases/trial/work"
+
+    def docker(args, **kwargs):
+        if "exec" in args:
+            stat = work.stat()
+            return SimpleNamespace(
+                stdout=json.dumps(
+                    {
+                        "device": stat.st_dev,
+                        "inode": stat.st_ino,
+                        "owner_uid": stat.st_uid,
+                    }
+                )
+            )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(launch.subprocess, "run", docker)
+    if os.getuid() == 0:
+        # The fixture has no daemon. Emulate a non-root container user for the launcher check.
+        monkeypatch.setattr(launch.os, "getgid", lambda: 1000)
+        monkeypatch.setattr(launch, "private_file", lambda path: Path(path))
+        original = launch.run_session
+
+        def nonroot(*args):
+            with monkeypatch.context() as m:
+                m.setattr(launch.os, "getuid", lambda: 1000)
+                return original(*args)
+
+        monkeypatch.setattr(launch, "run_session", nonroot)
+    if command == "inspect":
+        assert launch.main() == 0
+    elif command == "changed":
+        with pytest.raises(ValueError, match="reviewed scope"):
+            launch.main()
+        return
+    else:
+        # No deployment inputs are supplied. A matching scope must reach credential loading.
+        with pytest.raises(FileNotFoundError, match="nomos.env"):
+            launch.main()
+    trace = json.loads((work.parent / "audit/isolation.json").read_text())
+    assert trace["guarded_tool_names"] == ["Edit", "Write"]
+
+
+def test_prebinding_negative_probe_survives_object_schema_normalization(monkeypatch):
+    import provider
+
+    class Gateway:
+        def request(self, method, path, body, headers):
+            schema = json.loads(body)["tools"][0]["input_schema"]
+            assert schema["type"] == "object"
+            assert schema["properties"]["text"]["type"] == "invalid"
+
+        def getresponse(self):
+            return SimpleNamespace(
+                status=400,
+                read=lambda _: b'{"error":{"message":"tools.0.custom.input_schema: JSON schema is invalid"}}',
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(provider.http.client, "HTTPConnection", lambda *args, **kwargs: Gateway())
+    assert provider.canary(1, "demo", False, adverse=True)["rejected"]

@@ -92,14 +92,17 @@ class Council:
 
 @pytest.fixture
 def fixture(request):
-    if getattr(request, "param", None) == "observed-claude":
+    if getattr(request, "param", None) in ("observed-claude", "scoped-claude"):
         schema = {"name": TOOL_NAME, "input_schema": TOOL_SCHEMA["function"]["parameters"]}
-        yield from native_case(schema=schema, observed_inventory=True)
+        selection = (TOOL_NAME, "Write") if request.param == "scoped-claude" else None
+        yield from native_case(schema=schema, observed_inventory=True, guarded_tool_names=selection)
     else:
         yield from native_case(getattr(request, "param", None))
 
 
-def native_case(option=None, *, harness="claude", schema=TOOL_SCHEMA, observed_inventory=False):
+def native_case(
+    option=None, *, harness="claude", schema=TOOL_SCHEMA, observed_inventory=False, guarded_tool_names=None
+):
     """Build an isolated native activation around the harness's pinned provider tool definition."""
     profile, version = {
         "claude": ("native-claude-2.1.318-cooperative-v1", "2.1.318"),
@@ -145,6 +148,7 @@ def native_case(option=None, *, harness="claude", schema=TOOL_SCHEMA, observed_i
         "00" * 32,
         "own-test-v1",
         observed_tool_inventory=observed_inventory,
+        guarded_tool_names=guarded_tool_names,
     )
     if isinstance(option, str):
         if option == "short-trust":
@@ -1625,5 +1629,178 @@ async def test_model_and_native_arguments_must_match_after_path_expansion(fixtur
     assert decision.feedback["code"] == (
         "native_path_expanded" if change == "expanded" else "native_binding_mismatch"
     )
+    assert decision.feedback["execution_status"] == "not_executed"
+    assert decision.feedback["decision_id"] is None and decision.feedback["stage"] == "PreToolUse"
+    assert "uncertain" not in decision.feedback["action"]
     if change == "expanded":
         assert cwd in decision.feedback["message"] and "new proposal" in decision.feedback["message"]
+
+
+@pytest.mark.parametrize("fixture", ["scoped-claude"], indirect=True)
+def test_observed_scope_classifies_new_offers_and_only_binds_selected_names(fixture):
+    f = fixture
+    core = f["core"]
+    read = c.ToolSchema("Read", {"name": "Read", "input_schema": {"properties": {"nomos": {}}}}, False)
+    write = c.ToolSchema("Write", {"name": "Write", "input_schema": {"type": "object"}}, True)
+    request = dataclasses.replace(f["request"].binding, request_id="mixed-offer")
+    for wrong in ((dataclasses.replace(read, guarded=True),), (dataclasses.replace(write, guarded=False),)):
+        with pytest.raises(c.NativeError) as caught:
+            core.open_request(request, wrong, "mixed")
+        assert caught.value.code == "native_binding_mismatch"
+    handle = core.open_request(request, (read, write), "mixed")
+    row = core._request(handle)["value"]
+    assert [item["provider_name"] for item in row["bindings"]] == ["Write"]
+    assert row["schemas"][0] == dataclasses.asdict(read)
+    capture = dataclasses.replace(
+        f["capture"],
+        request=handle,
+        key=dataclasses.replace(f["capture"].key, request=request),
+        intent={**INTENT, "turn": handle.turn_token},
+        tool_name="Read",
+    )
+    with pytest.raises(c.NativeError) as caught:
+        core.capture(capture)
+    assert caught.value.code == "invalid_native_intent"
+    assert core.capture(dataclasses.replace(capture, tool_name="Write")).committed
+    followup = core.open_request(dataclasses.replace(request, request_id="read-only-offer"), (read,), "read")
+    assert core._request(followup)["value"]["bindings"] == []
+    assert f["council"].calls == []
+
+
+def test_fixed_inventory_refuses_claude_only_selection(fixture):
+    f = fixture
+    settings = dataclasses.replace(f["settings"], guarded_tool_names=("Bash",))
+    with pytest.raises(c.NativeError) as caught:
+        NativeCore(settings, f["store"], f["council"], f["signer"], lambda: 1001, lambda: "other", ())
+    assert caught.value.code == "invalid_native_configuration"
+
+
+@pytest.mark.parametrize("name", ["Agent", "Task"])
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_broker_refuses_child_launch_before_council_or_claim(monkeypatch, name, scoped):
+    from contextlib import contextmanager
+
+    monkeypatch.setitem(globals(), "TOOL_NAME", name)
+    monkeypatch.setitem(globals(), "ARGUMENTS", {"prompt": "Reply with hello.", "run_in_background": True})
+    schema = {"name": name, "input_schema": {"type": "object"}}
+    with contextmanager(native_case)(
+        schema=schema, observed_inventory=True, guarded_tool_names=(name,) if scoped else None
+    ) as f:
+        core = f["core"]
+        core.capture(f["capture"])
+        decision = await core.authorize(f["invocation"])
+        assert decision.status == "denied" and decision.permit_id is None
+        assert decision.feedback["code"] == "child_session_unsupported"
+        assert decision.feedback["execution_status"] == "not_executed"
+        with pytest.raises(c.NativeError) as error:
+            core.claim("no-permit", f["invocation"])
+        assert error.value.code == "child_session_unsupported"
+        assert core._session(f["session"])["value"]["busy"] is None
+        assert f["council"].calls == []
+        assert not core.store.native_scan("evidence", core._key(f["session"]), now=core.clock())
+
+
+async def test_claude_council_timeout_has_distinct_nonexecution_feedback(fixture, monkeypatch):
+    async def timeout(**fields):
+        raise TimeoutError("private diagnostic")
+
+    core = fixture["core"]
+    monkeypatch.setattr(fixture["council"], "authorize", timeout)
+    core.capture(fixture["capture"])
+    decision = await core.authorize(fixture["invocation"])
+    assert decision.status == "denied" and decision.permit_id is None
+    assert decision.feedback["code"] == "council_timeout"
+    assert decision.feedback["execution_status"] == "not_executed"
+    assert "private diagnostic" not in json.dumps(decision.feedback)
+    assert core._session(fixture["session"])["value"]["busy"] is None
+
+
+@pytest.mark.parametrize(
+    "prompt", ["<system-reminder>Literal operator text</system-reminder>", "first" + "x" * 10000 + "last"]
+)
+async def test_prompt_id_selects_exact_unsigned_context_before_reservation(prompt):
+    from contextlib import contextmanager
+
+    schema = {"name": TOOL_NAME, "input_schema": TOOL_SCHEMA["function"]["parameters"]}
+    with contextmanager(native_case)(schema=schema, observed_inventory=True) as f:
+        core = f["core"]
+        prompts = {("native-session-test", "submitted"): prompt, ("native-session-test", "newer"): "wrong"}
+        core._prompts = lambda session, key: prompts.get((session, key))
+        core.cancel_request(f["request"], "reopen")
+        request = core.open_request(
+            dataclasses.replace(f["request"].binding, request_id="next", attempt_id="next-try"),
+            (c.ToolSchema(TOOL_NAME, schema, True),),
+            "<system-reminder>" + "x" * 12000 + "</system-reminder> tool output",
+            evidence_enabled=True,
+        )
+        assert core.catalog(f["session"], (), request=request) == ()
+        key = dataclasses.replace(f["capture"].key, request=request.binding)
+        capture = dataclasses.replace(
+            f["capture"], key=key, request=request, intent={**INTENT, "turn": request.turn_token}
+        )
+        core.capture(capture)
+        call = dataclasses.replace(f["invocation"], call=key)
+        for missing in (None, "absent"):
+            refusal = await core.authorize(call, prompt_id=missing)
+            assert refusal.feedback["code"] == "operator_prompt_unavailable"
+            assert not f["council"].calls
+        assert (await core.authorize(call, prompt_id="submitted")).status == "authorized"
+        (fields,) = f["council"].calls
+        assert fields["certified_evidence"] == []
+        actual = fields["user_request"]
+        if len(prompt) <= 800:
+            assert actual == prompt
+        else:
+            assert actual.startswith("first") and actual.endswith("last") and "truncated" in actual
+            assert len(actual) <= 800
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+@pytest.mark.parametrize("offer", [False, True])
+async def test_catalog_freezes_genuine_same_session_citation_before_dispatch(fixture, offer):
+    from nemo_relay_nomos.tool_call import canonical_tool_arguments
+
+    f = fixture
+    core = f["core"]
+    claim = await claimed(f)
+    receipt = core.observe(
+        dataclasses.replace(
+            observed(f, claim), executed_arguments_sha256=sha256_hex(canonical_tool_arguments(ARGUMENTS))
+        )
+    )
+    assert receipt.citable
+    schema = {"name": TOOL_NAME, "input_schema": TOOL_SCHEMA["function"]["parameters"]}
+    binding = dataclasses.replace(f["request"].binding, request_id="second", attempt_id="second")
+    request = core.open_request(
+        binding, (c.ToolSchema(TOOL_NAME, schema, True),), "second", evidence_enabled=True
+    )
+    visible = (receipt.evidence_id,) if offer else ()
+    for _ in range(2):
+        entries = core.catalog(f["session"], visible, request=request)
+        assert tuple(entry.evidence_id for entry in entries) == visible
+    with pytest.raises(c.NativeError):
+        core.catalog(f["session"], () if offer else (receipt.evidence_id,), request=request)
+    key = c.CallKey(binding, "second-response", "second-call")
+    core.capture(
+        dataclasses.replace(
+            f["capture"],
+            key=key,
+            request=request,
+            native_call_alias="second-call",
+            intent={**INTENT, "turn": request.turn_token, "evidence": [receipt.evidence_id]},
+        )
+    )
+    call = dataclasses.replace(
+        f["invocation"],
+        call=key,
+        native=dataclasses.replace(
+            f["invocation"].native, native_call_id="second-call", invocation_attempt_id="next"
+        ),
+    )
+    decision = await core.authorize(call)
+    if not offer:
+        assert decision.feedback["code"] == "evidence_not_offered"
+        assert len(f["council"].calls) == 1
+    else:
+        assert len(f["council"].calls) == 2
+        assert len(f["council"].calls[-1]["certified_evidence"]) == 1

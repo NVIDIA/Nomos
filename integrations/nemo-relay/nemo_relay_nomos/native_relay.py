@@ -30,6 +30,7 @@ from .native_codec import (
     response_identities,
     schema_inventory,
     source_digest,
+    stock_claude_edit,
 )
 from .native_contracts import (
     CLAUDE_PROFILE,
@@ -52,6 +53,7 @@ from .native_contracts import (
     RelayRegistrationPort,
     RequestBinding,
     RequestHandle,
+    valid_guarded_tool_names,
 )
 from .tool_call import canonical_tool_arguments
 from .wire import canonical, sha256_hex
@@ -220,23 +222,24 @@ def _finish_proposal(
 ) -> tuple[CapturedCall, ...]:
     try:
         captures = codec.finish(digest, streaming)
-        if expected and codec.calls:
-            if tuple(codec.business_proposals) != expected:
-                raise _CorrectableProposal("proposal_changed", ())
-            if any(
-                eid not in catalog
-                for call in captures
-                for eid in cast(list[str], call.intent.get("evidence", []))
-            ):
-                raise _CorrectableProposal("invalid_native_intent", ())
+        if expected and codec.calls and tuple(codec.business_proposals) != expected:
+            raise _CorrectableProposal("proposal_changed", ())
+        if codec.policy.observed_tool_inventory and any(
+            eid not in catalog
+            for call in captures
+            for eid in cast(list[str], call.intent.get("evidence", []))
+        ):
+            raise refuse("invalid_native_intent", detail="evidence_not_offered")
         return captures
     except NativeError as exc:
         if allow_correction and codec.calls and exc.code == "invalid_native_intent":
+            if expected and tuple(codec.business_proposals) != expected:
+                raise _CorrectableProposal("proposal_changed", ()) from None
             raise _CorrectableProposal(exc.diagnostic, tuple(codec.business_proposals)) from None
         raise
 
 
-def _serial_claude_request(request: dict) -> dict:
+def _serial_claude_request(request: dict, disable_parallel: bool = True) -> dict:
     # The broker holds one native claim per session. Signal that capacity at
     # the actual Messages transport, preserving the caller's tool selection.
     body = obj(request["content"])
@@ -245,7 +248,10 @@ def _serial_claude_request(request: dict) -> dict:
     choice = body.get("tool_choice", {"type": "auto"})
     if not isinstance(choice, dict) or choice.get("type") not in ("auto", "any", "tool"):
         return request
-    return {**request, "content": {**body, "tool_choice": {**choice, "disable_parallel_tool_use": True}}}
+    return {
+        **request,
+        "content": {**body, "tool_choice": {**choice, "disable_parallel_tool_use": disable_parallel}},
+    }
 
 
 def _correction_request(
@@ -255,6 +261,9 @@ def _correction_request(
     proposals: tuple[tuple[str, bytes], ...] = (),
     strict_recovery: bool = False,
     evidence: bool = False,
+    guarded_tool_names: tuple[str, ...] | None = None,
+    diagnostic: str = "invalid_native_intent",
+    stock_edit: bool = False,
 ) -> dict:
     # The execution continuation accepts an LlmRequest with the provider's original
     # headers and raw Anthropic content. Preserve the bound tools, catalog and messages.
@@ -262,13 +271,31 @@ def _correction_request(
     _instruct(
         obj(corrected["content"]),
         "anthropic_messages",
-        "Nomos withheld the entire previous proposal before any tool ran. For every tool call, "
-        f'include an object named "nomos" inside its input, with "turn" set to "{turn}". '
+        f"Nomos wrapper validation ({diagnostic}) withheld only this response before release. "
+        "Independently reconstruct the same ordered tool calls with identical business inputs "
+        "only if they are still justified. Otherwise reply without using tools. "
+        + (
+            "For Edit include replace_all explicitly. A previously omitted value must be false. "
+            if stock_edit
+            else ""
+        )
+        + (
+            "For every tool call, "
+            if guarded_tool_names is None
+            else "Keep the entire ordered tool proposal and its business inputs. For these governed tools only "
+            + json.dumps(guarded_tool_names)
+            + ", "
+        )
+        + f'include an object named "nomos" inside its input, with "turn" set to "{turn}". '
         "Inside that object provide nonblank description, justification, target_resource "
         "and blast_radius, each at most 4096 characters. For a read-only check describe its actual effect, "
-        "such as no persistent change. Cite only distinct evidence_id values "
-        "copied verbatim from the current catalog, up to 20. If required evidence is unavailable, "
-        "gather it with a governed check or explain what is missing.",
+        "such as no persistent change. "
+        + (
+            "Cite only distinct evidence_id values copied verbatim from the current catalog, "
+            "up to 20. If required evidence is unavailable, explain what is missing without a tool call."
+            if evidence
+            else "Do not include evidence."
+        ),
     )
     if strict_recovery and len(proposals) == 1:
         name, business = proposals[0]
@@ -281,19 +308,7 @@ def _correction_request(
             choice.get("type") in ("auto", "any")
             or (choice.get("type") == "tool" and choice.get("name") == name)
         )
-        # Stock Messages can include trailing system metadata. Preserve role order and
-        # append after native tool_result blocks within the same final conversational turn.
-        user: dict = next(
-            (message for message in reversed(body.get("messages", [])) if message.get("role") != "system"),
-            {},
-        )
-        content = user.get("content")
-        if (
-            tool is not None
-            and compatible
-            and user.get("role") == "user"
-            and isinstance(content, (str, list))
-        ):
+        if tool is not None and compatible:
             # Preserve the full offer, including deferred tool references, cache
             # breakpoints and provider-specific choices. Only the held target
             # receives a stricter input grammar. Other calls cannot pass the exact replay comparison.
@@ -301,37 +316,38 @@ def _correction_request(
             # Original examples lack the new required oversight object.
             replacement.pop("input_examples", None)
             body["tools"] = [replacement if original is offered else original for original in body["tools"]]
-            # This is ephemeral correction data, never presented as the operator's
-            # original context or copied into a cached schema or system prompt.
-            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
-            user["content"] = [
-                *blocks,
-                {
-                    "type": "text",
-                    "text": "Nomos correction data. The following JSON is the withheld model proposal. "
-                    "Keep its tool name and business input exactly. Supply the missing oversight details yourself. "
-                    "If you cannot support this action, respond without a tool call.\n"
-                    + json.dumps(
-                        {"name": name, "input": arguments}, ensure_ascii=True, separators=(",", ":")
-                    ),
-                },
-            ]
     return corrected
 
 
 def _withheld_message(
-    handle: RequestHandle, *, stream: bool, unverified: bool = False, expired: bool = False
+    handle: RequestHandle, *, stream: bool, code: str, stage: str = "proposal_withheld"
 ) -> dict | list[dict]:
-    # A wrapper-authored status, with its own identity and no provider content.
-    text = "Nomos withheld the proposed tool calls because Claude did not provide valid oversight details. No tool from that proposal ran."
-    if expired:
-        text = "Nomos reached the time limit for this model response. No local tool call from this response was released."
-    elif unverified:
-        text = (
-            "Nomos could not verify the model correction. No local tool call from this proposal was released."
-        )
+    # Messages requires an assistant response. Attribute the status explicitly,
+    # correlate it to the broker cancellation and never echo model arguments.
+    reference = sha256_hex(canonical(_record(handle.binding)))
+    summary = {
+        "response_deadline_exceeded": "Nomos reached the time limit for this model response.",
+        "unverified_provider_attempt": "Nomos could not verify the model correction.",
+        "proposal_changed": "Nomos withheld a correction that changed the proposed actions.",
+        "evidence_not_offered": "Nomos withheld a proposal citing evidence outside the current catalog.",
+        "evidence_duplicate": "Nomos withheld a proposal citing the same evidence more than once.",
+        "edit_replace_all_missing": "Nomos withheld an Edit missing its explicit replace_all value.",
+    }.get(code, "Nomos withheld this response before release.")
+    status = {
+        "stage": stage,
+        "code": code,
+        "request_id": reference,
+        "execution_status": "not_executed",
+        "decision_id": None,
+    }
+    text = (
+        "[Nomos wrapper status] "
+        + summary
+        + " No tool from this response ran. "
+        + json.dumps(status, separators=(",", ":"))
+    )
     message = {
-        "id": "msg_nomos_" + sha256_hex(canonical(_record(handle.binding))),
+        "id": "msg_nomos_" + reference,
         "type": "message",
         "role": "assistant",
         "model": "nomos-wrapper",
@@ -392,17 +408,28 @@ class NativeRelayAdapter:
             allowed_apis=tuple(policy.allowed_apis),
             excluded_offers=tuple(policy.excluded_offers),
         )
-        if type(policy.observed_tool_inventory) is not bool:
+        if (
+            type(policy.observed_tool_inventory) is not bool
+            or not valid_guarded_tool_names(policy.guarded_tool_names)
+            or (policy.guarded_tool_names is not None and not policy.observed_tool_inventory)
+        ):
             raise refuse("invalid_relay_policy")
         if policy.observed_tool_inventory and (
             profile != CLAUDE_PROFILE
             or policy.allowed_apis != ("anthropic_messages",)
-            or policy.control_tools
+            or (policy.guarded_tool_names is None and policy.control_tools)
+            or (
+                policy.guarded_tool_names is not None
+                and set(policy.guarded_tools)
+                != set(policy.supported_tools).intersection(policy.guarded_tool_names)
+            )
             or policy.excluded_offers
         ):
             raise refuse("invalid_relay_policy")
         self._observed_policies: dict[RequestBinding, RelayPolicy] = {}
         self._observed_catalogs: dict[RequestBinding, frozenset[str]] = {}
+        self._stock_edits: set[RequestBinding] = set()
+        self._parallel_preferences: dict[RequestBinding, bool] = {}
         excluded_names = set()
         if len(policy.excluded_offers) > 16:
             raise refuse("invalid_relay_policy")
@@ -451,6 +478,8 @@ class NativeRelayAdapter:
         self._response_tools.pop(request.binding, None)
         self._observed_policies.pop(request.binding, None)
         self._observed_catalogs.pop(request.binding, None)
+        self._stock_edits.discard(request.binding)
+        self._parallel_preferences.pop(request.binding, None)
 
     async def _expire(self) -> None:
         now = self.clock()
@@ -490,9 +519,16 @@ class NativeRelayAdapter:
         json_bytes(body)
         body = _filter_offers(body, request.api, self.policy, self.limits)
         schemas, tools = prepare_tools(request.api, body, self.policy, self.limits)
+        stock_edit = self.policy.observed_tool_inventory and any(
+            schema.guarded and stock_claude_edit(schema.definition) for schema in schemas
+        )
         user_text = _user_text(
             body, request.api, claude=self.profile == CLAUDE_PROFILE and request.api == "anthropic_messages"
         )
+        if self.policy.observed_tool_inventory:
+            # The legacy broker uses an 800-character preview. One extra character
+            # keeps its truncation signal. Prompt-aware brokers ignore this preview.
+            user_text = user_text[:801]
         if len(user_text.encode("utf-8")) > self.limits.schema_bytes:
             raise refuse("user_context_size_exceeded")
         try:
@@ -536,6 +572,8 @@ class NativeRelayAdapter:
                 messages = body.get("input" if request.api == "openai_responses" else "messages", [])
                 visible = recent_evidence_ids(messages if isinstance(messages, list) else [messages])
                 payload = {"binding": _record(request.binding.session), "visible_ids": cast(Any, visible)}
+                if self.policy.observed_tool_inventory:
+                    payload["request"] = _record(handle)
                 # A real authenticated RPC includes credentials and binding data in its frame.
                 if hasattr(self.broker, "remaining_request_bytes"):
                     while visible and self.broker.remaining_request_bytes("evidence.catalog", payload) < 0:
@@ -553,14 +591,32 @@ class NativeRelayAdapter:
                         raise refuse("broker_protocol_error")
                     offered.remove(entry["evidence_id"])
                 text = render_message(handle.turn_token, [{**e, "certified": True} for e in entries])
-            if self.profile == CLAUDE_PROFILE and request.api == "anthropic_messages" and tools:
+            if self.policy.guarded_tool_names is not None:
+                governed = [schema.tool_name for schema in schemas if schema.guarded]
                 text += (
-                    "\nEach tool whose input schema requires nomos needs that object inside its input, "
+                    "\nOnly the following tools in this offer receive Nomos oversight: "
+                    + json.dumps(governed)
+                    + ". All others take their native business inputs unchanged."
+                )
+            if (
+                self.profile == CLAUDE_PROFILE
+                and request.api == "anthropic_messages"
+                and any(schema.guarded for schema in schemas)
+            ):
+                subject = (
+                    "Each listed governed tool needs its nomos object"
+                    if self.policy.guarded_tool_names is not None
+                    else "Each tool whose input schema requires nomos needs that object"
+                )
+                text += (
+                    f"\n{subject} inside its input, "
                     "alongside its ordinary arguments. Fill in description, justification, target_resource "
                     "and blast_radius for that specific action and set turn to the value above. "
                     "Use absolute paths for path arguments that Claude expands before running a tool. "
                     "Use prior tool results to answer directly when you already have the requested information."
                 )
+                if stock_edit:
+                    text += " For Edit state replace_all explicitly. Use false for a single replacement."
                 if entries:
                     text += (
                         " If a certified result supplied a value you are about to use, or established a "
@@ -573,6 +629,8 @@ class NativeRelayAdapter:
             if request.api == "openai_responses":
                 self._response_tools[request.binding] = response_identities(body)
             if self.policy.observed_tool_inventory:
+                if stock_edit:
+                    self._stock_edits.add(request.binding)
                 self._observed_catalogs[request.binding] = frozenset(
                     entry["evidence_id"] for entry in entries
                 )
@@ -687,6 +745,7 @@ class NativeRelayAdapter:
                 self._observed_policies.get(request.binding, self.policy),
                 self.limits,
                 self._response_tools.get(request.binding),
+                stock_edit=request.binding in self._stock_edits,
             )
             codec.complete(body)
             captures = _finish_proposal(
@@ -739,16 +798,12 @@ class NativeRelayAdapter:
                     self._observed_policies.get(request.binding, self.policy),
                     self.limits,
                     self._response_tools.get(request.binding),
+                    stock_edit=request.binding in self._stock_edits,
                 )
                 for frame in collected:
                     codec.frame(frame)
                 if allow_correction:
-                    stops = [
-                        obj(frame.body["delta"]).get("stop_reason")
-                        for frame in collected
-                        if frame.event == "message_delta"
-                    ]
-                    allow_correction = stops == ["tool_use"]
+                    allow_correction = codec.stop_reason == "tool_use"
                 captures = _finish_proposal(
                     codec,
                     digest,
@@ -913,15 +968,16 @@ def _provider_body(annotated: dict, api: Api) -> dict:
         tools = []
         for tool in array(body.get("tools", [])):
             tool = obj(tool)
-            if api == "openai_responses" and tool.get("type") == "provider_native":
+            if tool.get("type") == "provider_native":
+                expected = "namespace" if api == "openai_responses" else "custom"
                 if (
                     set(tool) != {"type", "provider", "kind", "value"}
                     or tool["provider"] != api
-                    or tool["kind"] != "namespace"
+                    or tool["kind"] != expected
                 ):
                     raise refuse("unsupported_tool_schema")
                 value = obj(tool["value"])
-                if value.get("type") != "namespace":
+                if value.get("type") != expected:
                     raise refuse("unsupported_tool_schema")
                 tools.append(value)
                 continue
@@ -952,8 +1008,10 @@ def _annotated_body(body: dict, api: Api) -> dict:
         tools = []
         for tool in array(annotated.get("tools", [])):
             fn = deepcopy(obj(tool))
-            if api == "openai_responses" and fn.get("type") == "namespace":
-                tools.append({"type": "provider_native", "provider": api, "kind": "namespace", "value": fn})
+            if (api == "openai_responses" and fn.get("type") == "namespace") or (
+                api == "anthropic_messages" and fn.get("type") == "custom"
+            ):
+                tools.append({"type": "provider_native", "provider": api, "kind": fn["type"], "value": fn})
                 continue
             if api == "anthropic_messages":
                 fn["parameters"] = fn.pop("input_schema")
@@ -1014,6 +1072,15 @@ def register_native_relay(
             _provider_body(annotated, api) if annotated is not None else deepcopy(obj(request.get("content")))
         )
         body = _filter_offers(body, api, adapter.policy, adapter.limits)
+        # The SDK's canonical tool_choice loses this flag. Read it from the
+        # original envelope and bind it to this admission, never to the session.
+        raw = request.get("content")
+        choice = raw.get("tool_choice") if observed_claude and isinstance(raw, dict) else None
+        parallel = None
+        if isinstance(choice, dict) and "disable_parallel_tool_use" in choice:
+            parallel = choice["disable_parallel_tool_use"]
+            if type(parallel) is not bool:
+                raise refuse("unsupported_tool_choice")
         original = schema_inventory(api, body, adapter.policy)
         scope = await _scope(context, "request")
         scope["original_schemas"] = [_record(schema) for schema in original]
@@ -1028,10 +1095,19 @@ def register_native_relay(
                 else body,
                 adapter.limits.calls_per_response,
             )
-            augmented = await adapter.augment(model_request, previous_tool_errors=previous)
+            try:
+                augmented = await adapter.augment(model_request, previous_tool_errors=previous)
+            except BaseException:
+                # A local refusal, confirmed precommit refusal or acknowledged cancellation
+                # leaves no live broker handle. Lost replies close the route in _open.
+                if not adapter._closed and hasattr(adapter.bindings, "abort_unbound"):
+                    await adapter.bindings.abort_unbound(binding)
+                raise
         else:
             augmented = await adapter.augment(model_request)
         try:
+            if parallel is not None:
+                adapter._parallel_preferences[binding] = parallel
             body = deepcopy(augmented.body)
             bind_schema_token(api, body, adapter.policy, augmented.request.turn_token)
             inventory = schema_inventory(api, body, adapter.policy, augmented=True)
@@ -1049,8 +1125,14 @@ def register_native_relay(
                 return LlmRequestInterceptOutcome(request, _annotated_body(body, api))
             return LlmRequestInterceptOutcome({**request, "content": body}, None)
         except BaseException:
-            await adapter._cancel(augmented.request, "request_binding_failed")
-            await retire(augmented.request, "cancelled")
+            confirmed = await adapter._cancel(augmented.request, "request_binding_failed")
+            if not (
+                observed_claude
+                and confirmed
+                and hasattr(adapter.bindings, "abort_unbound")
+                and await adapter.bindings.abort_unbound(binding)
+            ):
+                await retire(augmented.request, "cancelled")
             raise
 
     async def bound(request, execution_context, phase):
@@ -1082,7 +1164,7 @@ def register_native_relay(
         inventory = schema_inventory(api, body, adapter.policy, augmented=True)
         scope = await _scope(context, phase)
         scope["augmented_schemas"] = [_record(schema) for schema in inventory]
-        if adapter.policy.observed_tool_inventory and not inventory:
+        if adapter.policy.observed_tool_inventory and not any(schema.guarded for schema in inventory):
             # With no tool schema the H1 token survives only in the appended system instruction.
             system = body.get("system")
             if isinstance(system, list):
@@ -1144,16 +1226,46 @@ def register_native_relay(
             raise refuse("native_route_closed")
         await retire(handle, "cancelled")
         adapter._check_route()
-        return _withheld_message(handle, stream=stream, expired=True)
+        return _withheld_message(
+            handle, stream=stream, code="response_deadline_exceeded", stage="response_refused"
+        )
 
     async def reviewed(handle, api, request, attempt, *, stream):
+        try:
+            return await propose(handle, api, request, attempt, stream=stream)
+        except NativeError as exc:
+            # A malformed terminal signal is never a repairable proposal. Return
+            # a local status only after strip_* obtained this cancellation ACK.
+            if (
+                not observed_claude
+                or exc.code not in ("provider_incomplete", "provider_event_conflict")
+                or exc.execution_status != "not_executed"
+                or adapter._cancelled.get(id(handle)) is not handle
+            ):
+                raise
+            adapter._check_route()
+            stage = "stream_refused" if stream else "response_refused"
+            return _withheld_message(handle, stream=stream, code=exc.diagnostic, stage=stage), "cancelled"
+
+    async def propose(handle, api, request, attempt, *, stream):
         repair = adapter.profile == CLAUDE_PROFILE and api == "anthropic_messages"
         if repair and adapter.policy.observed_tool_inventory:
-            request = _serial_claude_request(request)
+            policy = adapter._observed_policies[handle.binding]
+            choice = obj(request["content"]).get("tool_choice")
+            fixed_control = (
+                isinstance(choice, dict)
+                and choice.get("type") == "tool"
+                and choice.get("name") in policy.control_tools
+            )
+            if policy.guarded_tools and not fixed_control:
+                request = _serial_claude_request(request)
+            elif handle.binding in adapter._parallel_preferences:
+                request = _serial_claude_request(request, adapter._parallel_preferences[handle.binding])
         try:
             return await attempt(request, allow_correction=repair), "finished"
         except _CorrectableProposal as withheld:
             proposals = withheld.proposals
+            diagnostic = str(withheld.args[0])
             await adapter._expire()
             adapter._check_route(handle)
             if adapter._requests.get(handle.binding) is not handle:
@@ -1163,11 +1275,18 @@ def register_native_relay(
                 request,
                 handle.turn_token,
                 proposals=proposals,
+                diagnostic=diagnostic,
+                stock_edit=handle.binding in adapter._stock_edits,
                 strict_recovery=(
                     adapter.claude_strict_recovery_model is not None
                     and obj(request["content"]).get("model") == adapter.claude_strict_recovery_model
                 ),
                 evidence=adapter.policy.evidence_enabled,
+                guarded_tool_names=(
+                    adapter._observed_policies[handle.binding].guarded_tools
+                    if adapter.policy.guarded_tool_names is not None
+                    else None
+                ),
             )
             strict_attempt = obj(corrected["content"]).get("tools") != obj(request["content"]).get("tools")
             try:
@@ -1180,14 +1299,16 @@ def register_native_relay(
                 if not await adapter._cancel(handle, "proposal_withheld:unverified_provider_attempt"):
                     raise refuse("native_route_closed") from None
                 adapter._check_route()
-                return _withheld_message(handle, stream=stream, unverified=True), "cancelled"
+                return _withheld_message(
+                    handle, stream=stream, code="unverified_provider_attempt"
+                ), "cancelled"
         except _CorrectableProposal as exc:
             # Both attempts stopped before the atomic capture. The normal Messages
             # status may leave this worker only after confirmed cancellation and retirement.
             if not await adapter._cancel(handle, "proposal_withheld:" + str(exc.args[0])):
                 raise refuse("native_route_closed") from None
             adapter._check_route()
-            return _withheld_message(handle, stream=stream), "cancelled"
+            return _withheld_message(handle, stream=stream, code=str(exc.args[0])), "cancelled"
 
     async def h2(model_name, request, execution_context, next_call):
         handle, api = await bound(request, execution_context, "complete")

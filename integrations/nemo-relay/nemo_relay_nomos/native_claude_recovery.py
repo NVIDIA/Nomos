@@ -59,7 +59,7 @@ def strict_recovery_tool(tool: dict, arguments: dict, *, evidence: bool) -> dict
     properties = {**schema["properties"], "nomos": _object(fields)}
     return {
         "name": tool["name"],
-        "description": "Resubmit the same local tool action with its required Nomos oversight details.",
+        "description": "Optional correction for the same proposed action. Abstain if the action is no longer justified.",
         "input_schema": _object(properties),
         "strict": True,
     }

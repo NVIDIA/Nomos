@@ -26,7 +26,7 @@ import struct
 import sys
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,85 @@ def _refuse(code: str = "invalid_broker_protocol", *, uncertain: bool = False) -
     return c.NativeError(
         code, "unknown" if uncertain else "not_executed", "Native broker refused this operation"
     )
+
+
+@contextlib.asynccontextmanager
+async def prompt_receiver(root: Path, session_id: str) -> AsyncIterator[Callable[[str, str], str | None]]:
+    """Private, single-launch, in-memory context only. Never an evidence authority."""
+    endpoint = root / "prompt.sock"
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise _refuse("invalid_native_configuration")
+    prompts: dict[str, tuple[float, str]] = {}
+    expires = c.NativeLimits().retention_seconds
+    active: set[asyncio.StreamWriter] = set()
+    closed = False
+    size = 0
+
+    def lookup(session: str, key: str) -> str | None:
+        item = prompts.get(key)
+        if not closed and session == session_id and item and item[0] > time.monotonic():
+            return item[1]
+        return None
+
+    async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal size
+        try:
+            if len(active) >= 8 or closed:
+                return
+            active.add(writer)
+            async with asyncio.timeout(3):
+                peer = writer.get_extra_info("socket")
+                if (
+                    peer is None
+                    or struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+                    != os.getuid()
+                ):
+                    return
+                record = _keys(
+                    _decode(await reader.readuntil(b"\n"), c.NativeLimits()),
+                    ("session_id", "prompt_id", "prompt"),
+                )
+                key, prompt = record["prompt_id"], record["prompt"]
+                if (
+                    closed
+                    or record["session_id"] != session_id
+                    or type(key) is not str
+                    or not key.strip()
+                    or len(key.encode()) > 256
+                    or type(prompt) is not str
+                ):
+                    return
+                if key in prompts:
+                    if lookup(session_id, key) != prompt:
+                        return
+                else:
+                    encoded = len(prompt.encode())
+                    if len(prompts) >= 4096 or size + encoded > 8 * 1024 * 1024:
+                        return
+                    size += encoded
+                    prompts[key] = (time.monotonic() + expires, prompt)
+                writer.write(b"ok\n")
+                await writer.drain()
+        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, c.NativeError):
+            pass
+        finally:
+            active.discard(writer)
+            writer.close()
+
+    server = await asyncio.start_unix_server(receive, path=endpoint, limit=1048576, start_serving=False)
+    try:
+        endpoint.chmod(0o600)
+        async with server:
+            await server.start_serving()
+            yield lookup
+    finally:
+        closed = True
+        server.close()
+        for writer in active:
+            writer.close()
+        prompts.clear()
+        endpoint.unlink(missing_ok=True)
 
 
 def _keys(value: Any, names: tuple[str, ...]) -> dict:
@@ -194,11 +273,18 @@ async def _dispatch(
         resolved = core.resolve_native(binding, payload["native_call_id"], reserved_rpc=reserved_rpc)
         return {"binding": _marshal(resolved)}
     if method in ("call.authorize", "call.claim"):
-        _keys(payload, ("invocation",) if method == "call.authorize" else ("permit_id", "invocation"))
+        authorization = ("invocation", "prompt_id") if "prompt_id" in payload else ("invocation",)
+        _keys(payload, authorization if method == "call.authorize" else ("permit_id", "invocation"))
         invocation = _record(c.NativeInvocation, payload["invocation"])
         _session_scope(invocation.native.session, activation, epoch)
         _session_scope(invocation.call.request.session, activation, epoch)
         if method == "call.authorize":
+            if "prompt_id" in payload:
+                if not core._s.observed_tool_inventory or type(payload["prompt_id"]) is not str:
+                    raise _refuse()
+                return {
+                    "decision": _marshal(await core.authorize(invocation, prompt_id=payload["prompt_id"]))
+                }
             return {"decision": _marshal(await core.authorize(invocation))}
         if not isinstance(payload["permit_id"], str):
             raise _refuse()
@@ -226,13 +312,19 @@ async def _dispatch(
             )
         }
     if method == "evidence.catalog":
-        _keys(payload, ("binding", "visible_ids"))
+        catalog_fields = ("binding", "visible_ids")
+        _keys(payload, (*catalog_fields, "request") if "request" in payload else catalog_fields)
         binding = _record(c.SessionBinding, payload["binding"])
         _session_scope(binding, activation, epoch)
         if not isinstance(payload["visible_ids"], list) or not all(
             isinstance(item, str) for item in payload["visible_ids"]
         ):
             raise _refuse()
+        if "request" in payload:
+            request = _record(c.RequestHandle, payload["request"])
+            return {
+                "entries": _marshal(core.catalog(binding, tuple(payload["visible_ids"]), request=request))
+            }
         return {"entries": _marshal(core.catalog(binding, tuple(payload["visible_ids"])))}
     raise _refuse("rpc_method_denied")
 

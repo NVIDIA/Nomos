@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -19,6 +20,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from guard_scope import exact_guard_scope
 from host_watch import hold_host_watch
 
 
@@ -116,6 +118,23 @@ def inspect_client(name, image, expected):
     }
 
 
+def mark_interrupted(audit):
+    """Cases are single-use. Record an interrupted epoch without reopening its authority."""
+    journal = audit / "native.sqlite"
+    marker = audit / "interrupted.json"
+    if not journal.is_file() or marker.exists():
+        return
+    try:
+        with contextlib.closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute("SELECT id FROM native_state WHERE kind='activation' AND state!='CLOSED'")
+            stale = [row[0] for row in rows]
+    except sqlite3.Error:
+        # A killed supervisor may have left an unreadable journal. No reuse is safe.
+        stale = None
+    if stale is None or stale:
+        save(marker, {"state": "INTERRUPTED", "activation_ids": stale})
+
+
 def workspace_mount(value):
     guest = Path(value)
     if guest == Path("/case/work"):
@@ -179,6 +198,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--case", required=True)
     ap.add_argument("--agent-env")
+    ap.add_argument(
+        "--guard-tools",
+        help="Comma-separated exact Claude names to guard; other tools retain native permissions. Defaults to the reviewed scope.",
+    )
     ap.add_argument(
         "--workdir", default="/case/work", help="Absolute container path for this new case directory"
     )
@@ -294,6 +317,16 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
         close.callback(cleanup, cname)
         run(*client, image, "/kit/runtime/bridge.py", "client", stdout=subprocess.DEVNULL)
         trace = inspect_client(cname, image, mounts)
+        requested = exact_guard_scope(args.guard_tools.split(",") if args.guard_tools is not None else None)
+        selected = requested
+        if not args.inspect:
+            acceptance = private_file(root / "private/launcher-acceptance.json")
+            record = json.loads(acceptance.read_text())
+            selected = exact_guard_scope(record.get("guarded_tool_names"))
+            if requested is not None and selected != requested:
+                raise ValueError("requested guard scope differs from the reviewed scope")
+        if selected is not None:
+            trace["guarded_tool_names"] = selected
         probe = "import os,json; s=os.stat(__import__('sys').argv[1],follow_symlinks=False); print(json.dumps(dict(device=s.st_dev,inode=s.st_ino,owner_uid=s.st_uid)))"
         trace["workspace_root"] = json.loads(
             run(
@@ -307,8 +340,6 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
         if args.inspect:
             print(json.dumps(trace, indent=2))
             return 0
-        acceptance = private_file(root / "private/launcher-acceptance.json")
-        record = json.loads(acceptance.read_text())
         if (
             record.get("accepted") is not True
             or record.get("image_id") != image
@@ -347,6 +378,8 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
                 )
             },
         }
+        if selected is not None:
+            options["guarded_tool_names"] = selected
         options["workdir"] = str(guest)
         options["session_id"] = str(uuid.uuid4())
         options["cli_args"] = ["--model", options["model"]]
@@ -439,6 +472,7 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
                 )
                 if sv.poll() is None:
                     sv.wait(timeout=12)
+                mark_interrupted(audit)
 
             close.callback(stop_supervisor)
             until = time.monotonic() + 600

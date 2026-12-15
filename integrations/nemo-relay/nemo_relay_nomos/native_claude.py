@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from .claude_artifact import ArtifactPolicy, artifact_digest
-from .native_claude_bootstrap import claude_bootstrap_argv, claude_hook_settings
+from .native_claude_bootstrap import claude_bootstrap_argv, claude_hook_matcher, claude_hook_settings
 from .native_contracts import (
     CLAUDE_PROFILE,
     BrokerPort,
@@ -193,6 +193,13 @@ def _binding_check(binding: HookBinding) -> None:
     _digest(binding.runtime.executable_sha256)
     _digest(binding.effective_config_sha256)
     _session(_wire(binding.session))
+    if binding.guarded_tool_names is not None:
+        if not binding.observed_tool_inventory:
+            raise _invalid()
+        try:
+            claude_hook_matcher(binding.guarded_tool_names)
+        except ValueError as exc:
+            raise _invalid() from exc
     if (
         not binding.tool_bindings
         or type(binding.observed_tool_inventory) is not bool
@@ -276,6 +283,8 @@ def _event(event: JsonObject, binding: HookBinding, kind: str) -> NativeToolBind
         raise _invalid()
     for field in ("hook_event_name", "session_id", "tool_name", "tool_use_id"):
         _text(event[field])
+    if binding.guarded_tool_names is not None and event["tool_name"] not in binding.guarded_tool_names:
+        raise _invalid()
     if event["hook_event_name"] != kind or event["session_id"] != binding.session.native_session_id:
         raise _invalid()
     if "agent_id" in event and event["agent_id"] != binding.session.native_agent_id:
@@ -457,6 +466,19 @@ async def claude_pre(
     claim_pending = False
     try:
         tool = _event(event, binding, "PreToolUse")
+        if event["tool_name"] in ("Agent", "Task"):
+            return _deny(
+                binding,
+                {
+                    "stage": "PreToolUse",
+                    "status": "denied",
+                    "code": "child_session_unsupported",
+                    "execution_status": "not_executed",
+                    "decision_id": None,
+                    "message": "Nomos cannot bind a child session to this guarded call.",
+                    "action": "Use foreground tools in the current session.",
+                },
+            )
         resolved = await _resolve(event, binding, broker)
         if resolved.native is not None or resolved.claim_id is not None:
             claim_pending = resolved.claim_id is not None
@@ -474,6 +496,8 @@ async def claude_pre(
             replace(tool.context, cwd=cast(str, event["cwd"])),
         )
         payload: JsonObject = {"invocation": _wire(invocation)}
+        if binding.observed_tool_inventory and "prompt_id" in event:
+            payload["prompt_id"] = _text(event["prompt_id"])
         result = _object(await _rpc(broker, binding, "call.authorize", payload), "decision")
         decision = _object(result["decision"], "status feedback permit_id writ_sha256 guarantee_level")
         if decision["guarantee_level"] != "cooperative" or type(decision["feedback"]) is not dict:
@@ -490,7 +514,10 @@ async def claude_pre(
             verify_readiness()
         claim_pending = True
         claimed = _object(
-            await _rpc(broker, binding, "call.claim", {**payload, "permit_id": permit_id}), "claim"
+            await _rpc(
+                broker, binding, "call.claim", {"invocation": payload["invocation"], "permit_id": permit_id}
+            ),
+            "claim",
         )
         claim = _object(claimed["claim"], "claim_id call native writ_sha256 boundary")
         _text(claim["claim_id"])
@@ -514,13 +541,23 @@ async def claude_pre(
     except Exception as exc:
         # A broker refusal may describe an earlier claim even before this hook attempts one.
         uncertain = claim_pending or (isinstance(exc, NativeError) and exc.execution_status == "unknown")
+        if uncertain:
+            code = "claim_status_unknown"
+            message = "Nomos could not confirm the prior claim. Reconcile execution before retrying."
+        elif isinstance(exc, TimeoutError):
+            code = "native_hook_timeout"
+            message = "Nomos timed out before claiming this call. The tool did not run."
+        else:
+            code, message = "native_governance_unavailable", _UNAVAILABLE
         return _deny(
             binding,
             {
                 "status": "denied",
-                "code": "claim_status_unknown" if uncertain else "native_governance_unavailable",
+                "stage": "PreToolUse",
+                "code": code,
                 "execution_status": "unknown" if uncertain else "not_executed",
-                "message": _UNAVAILABLE,
+                "decision_id": None,
+                "message": message,
             },
         )
 
@@ -559,17 +596,21 @@ async def _observe(
             if "interrupted" in value and value["interrupted"] is not False:
                 outcome = "cancelled" if value["interrupted"] is True else "unknown"
         finality = "unknown" if outcome in ("unknown", "cancelled") else "terminal"
-        if (
-            not failure
-            and type(value) is dict
-            and (
+        if not failure and type(value) is dict:
+            # Only interpret top-level lifecycle fields from the pinned tool that owns them.
+            # A launch may be reported even if the original proposal requested foreground work.
+            bash_launch = event["tool_name"] == "Bash" and (
                 value.get("backgroundTaskId")
                 or value.get("backgroundedByUser") is True
                 or value.get("timedOutAfterMs")
             )
-        ):
-            # Pinned BashOutput can report auto-backgrounding despite foreground input.
-            outcome, finality = "unknown", "launch"
+            child_launch = event["tool_name"] in ("Agent", "Task") and (
+                value.get("isAsync") is True
+                or value.get("status") == "async_launched"
+                or (value.get("agentId") and value.get("status") != "completed" and outcome == "success")
+            )
+            if bash_launch or child_launch:
+                outcome, finality = "unknown", "launch"
         observation: JsonObject = {
             "call": _wire(resolved.call),
             "native": _wire(resolved.native),
@@ -652,11 +693,7 @@ async def claude_failure(event: JsonObject, binding: HookBinding, broker: Broker
     return await _observe(event, binding, broker, failure=True)
 
 
-async def claude_batch(
-    event: JsonObject, binding: HookBinding, broker: BrokerPort, deadline: float
-) -> HookReply:
-    """Report the identities in the native completed batch; tool result text is never evidence here."""
-    _binding_check(binding)
+def _selected_batch_calls(event: JsonObject, binding: HookBinding) -> list[dict]:
     if (
         not binding.observed_tool_inventory
         or event.get("hook_event_name") != "PostToolBatch"
@@ -667,20 +704,37 @@ async def claude_batch(
     calls = event.get("tool_calls")
     if type(calls) is not list or len(calls) > binding.limits.calls_per_response:
         raise _invalid()
-    entries: list[JsonValue] = []
+    selected = []
     for call in calls:
         if not isinstance(call, dict):
             raise _invalid()
+        name = _text(call.get("tool_name"))
+        if binding.guarded_tool_names is not None and name not in binding.guarded_tool_names:
+            continue
+        selected.append(call)
+    return selected
+
+
+async def claude_batch(
+    event: JsonObject, binding: HookBinding, broker: BrokerPort, deadline: float
+) -> HookReply:
+    """Report the identities in the native completed batch; tool result text is never evidence here."""
+    _binding_check(binding)
+    entries: list[JsonValue] = []
+    for call in _selected_batch_calls(event, binding):
+        name = call["tool_name"]
         arguments = call.get("tool_input")
         if not isinstance(arguments, dict):
             raise _invalid()
         entries.append(
             {
                 "tool_use_id": _text(call.get("tool_use_id")),
-                "tool_name": _text(call.get("tool_name")),
+                "tool_name": name,
                 "arguments_sha256": hashlib.sha256(canonical_tool_arguments(arguments)).hexdigest(),
             }
         )
+    if binding.guarded_tool_names is not None and not entries:
+        return HookReply(0, "{}", "", "observed")
     result = await _rpc(
         broker,
         binding,
@@ -697,7 +751,13 @@ async def claude_batch(
 
 
 def _settings_verified(
-    settings: dict[str, Any], timeout: float, names: list[str], *, observed: bool = False
+    settings: dict[str, Any],
+    timeout: float,
+    names: list[str],
+    *,
+    observed: bool = False,
+    guarded_tool_names: tuple[str, ...] | None = None,
+    prompt_capture: bool = False,
 ) -> bool:
     """Check actual platform settings, rather than trusting normalized summary flags."""
     if set(settings) - {"hooks", "permissions", "enabledPlugins"} or settings.get("enabledPlugins"):
@@ -718,6 +778,8 @@ def _settings_verified(
     required = {"PreToolUse": "pre", "PostToolUse": "post", "PostToolUseFailure": "failure"}
     if observed:
         required["PostToolBatch"] = "batch"
+        if prompt_capture:
+            required["UserPromptSubmit"] = "prompt"
     if type(hooks) is not dict or set(hooks) != set(required):
         return False
     for kind, verb in required.items():
@@ -727,10 +789,12 @@ def _settings_verified(
         entry = entries[0]
         if type(entry) is not dict:
             return False
-        if kind == "PostToolBatch":
+        if kind in ("PostToolBatch", "UserPromptSubmit"):
             if set(entry) != {"hooks"}:
                 return False
-        elif set(entry) != {"matcher", "hooks"} or entry["matcher"] != ".*":
+        elif set(entry) != {"matcher", "hooks"} or entry["matcher"] != claude_hook_matcher(
+            guarded_tool_names
+        ):
             return False
         commands = entry["hooks"]
         if type(commands) is not list or len(commands) != 1:
@@ -772,7 +836,9 @@ def claude_capabilities(
         config.content,
         "profile acknowledge_cooperative_limits runtime_sha256 hook_timeout_seconds synchronous on_failure tool_bindings unsupported_reachable relay_gateway_url relay_registration_digest native_settings"
         + (" persisted_artifact" if "persisted_artifact" in config.content else "")
-        + (" observed_tool_inventory" if "observed_tool_inventory" in config.content else ""),
+        + (" observed_tool_inventory" if "observed_tool_inventory" in config.content else "")
+        + (" prompt_capture" if "prompt_capture" in config.content else "")
+        + (" guarded_tool_names" if "guarded_tool_names" in config.content else ""),
     )
     try:
         ArtifactPolicy.from_config(content.get("persisted_artifact"))
@@ -782,6 +848,8 @@ def claude_capabilities(
     _digest(content["relay_registration_digest"])
     if (
         type(content.get("observed_tool_inventory", False)) is not bool
+        or type(content.get("prompt_capture", False)) is not bool
+        or (content.get("prompt_capture") and not content.get("observed_tool_inventory"))
         or type(content["acknowledge_cooperative_limits"]) is not bool
         or type(content["synchronous"]) is not bool
         or type(isolation.verified) is not bool
@@ -791,6 +859,14 @@ def claude_capabilities(
         or type(content["unsupported_reachable"]) is not list
     ):
         raise _invalid()
+    scope = content.get("guarded_tool_names")
+    if scope is not None:
+        if not content.get("observed_tool_inventory") or not isinstance(scope, list):
+            raise _invalid()
+        try:
+            claude_hook_matcher(tuple(scope))
+        except ValueError as exc:
+            raise _invalid() from exc
     profile = _text(content["profile"])
     gateway = urlsplit(_text(content["relay_gateway_url"]))
     if (
@@ -839,6 +915,8 @@ def claude_capabilities(
             content["hook_timeout_seconds"],
             native_names,
             observed=content.get("observed_tool_inventory", False),
+            prompt_capture=content.get("prompt_capture", False),
+            guarded_tool_names=tuple(scope) if scope is not None else None,
         )
     )
     verified: Literal["verified", "unknown"] = "verified" if structural_match else "unknown"
@@ -987,6 +1065,8 @@ def claude_configuration(spec: LaunchSpec) -> NativeConfiguration:
         or spec.activation.profile != CLAUDE_PROFILE
         or spec.binding.profile != CLAUDE_PROFILE
         or spec.binding.observed_tool_inventory != spec.config.content.get("observed_tool_inventory", False)
+        or (list(spec.binding.guarded_tool_names) if spec.binding.guarded_tool_names is not None else None)
+        != spec.config.content.get("guarded_tool_names")
         or spec.config.content["acknowledge_cooperative_limits"] is not True
         or spec.config.content["on_failure"] != "block"
         or any(
@@ -1034,7 +1114,10 @@ def claude_configuration(spec: LaunchSpec) -> NativeConfiguration:
         raise _invalid()
     if spec.binding.observed_tool_inventory:
         expected = claude_hook_settings(
-            spec.hook_command, cast(float, spec.config.content["hook_timeout_seconds"])
+            spec.hook_command,
+            cast(float, spec.config.content["hook_timeout_seconds"]),
+            spec.binding.guarded_tool_names,
+            prompt_capture=spec.config.content.get("prompt_capture") is True,
         )
         if settings != expected:
             raise _invalid()
@@ -1120,9 +1203,24 @@ def claude_configuration(spec: LaunchSpec) -> NativeConfiguration:
         "broker_client_file": {"file": root + "/broker-native-client.json"},
         "readiness_file": {"file": root + "/native-readiness.json"},
     }
+    files = {settings_path: _json(settings)}
+    if spec.binding.observed_tool_inventory and (
+        spec.config.content.get("prompt_capture") or len(_json(manifest).encode()) > 65536
+    ):
+        name = root + "/native-launch-spec.json"
+        material = _json(manifest["launch_spec"])
+        if len(material.encode()) > _LAUNCH_BYTES:
+            raise NativeError("launch_spec_too_large", "not_executed", "Claude launch data exceeds 3 MiB")
+        _check_json(manifest["launch_spec"], budget=_LAUNCH_BYTES)
+        files[name] = material
+        manifest.update(
+            schema_version=2,
+            launch_spec={"file": name, "sha256": hashlib.sha256(material.encode()).hexdigest()},
+        )
     _check_json(manifest, budget=65536)
+    files[root + "/native-manifest.json"] = _json(manifest)
     return NativeConfiguration(
-        {settings_path: _json(settings), root + "/native-manifest.json": _json(manifest)},
+        files,
         argv,
         child_environ,
         spec.config.sha256,
@@ -1139,8 +1237,13 @@ def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return value
 
 
-def _strict_json(raw: bytes, *, post_event: bool = False) -> JsonObject:
-    budget = _POST_EVENT_BYTES if post_event else _CONTROL_BYTES
+_LAUNCH_BYTES = 3 * 1024 * 1024
+_PROMPT_BYTES = 1024 * 1024
+
+
+def _strict_json(raw: bytes, *, post_event: bool = False, budget: int = _CONTROL_BYTES) -> JsonObject:
+    if post_event:
+        budget = _POST_EVENT_BYTES
     if not raw or len(raw) > budget:
         raise _invalid()
     value = json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_pairs)
@@ -1157,7 +1260,7 @@ def _construct(expected: Any, value: Any) -> Any:
     if is_dataclass(expected):
         members = fields(expected)
         if expected is HookBinding and isinstance(value, dict):
-            value = {**{"observed_tool_inventory": False}, **value}
+            value = {**{"observed_tool_inventory": False, "guarded_tool_names": None}, **value}
         record = _object(value, " ".join(member.name for member in members))
         hints = get_type_hints(expected)
         return cast(Any, expected)(
@@ -1192,6 +1295,24 @@ def _construct(expected: Any, value: Any) -> Any:
     raise _invalid()
 
 
+async def _submit_prompt(root: Path, event: JsonObject) -> None:
+    """The submit hook precedes the first offer, so there is no launch manifest yet."""
+    if event.get("hook_event_name") != "UserPromptSubmit" or type(event.get("prompt")) is not str:
+        raise _invalid()
+    record = {key: _text(event[key]) for key in ("session_id", "prompt_id")}
+    record["prompt"] = cast(str, event["prompt"])
+    async with asyncio.timeout(3):
+        reader, writer = await asyncio.open_unix_connection(str(root / "prompt.sock"))
+        try:
+            writer.write(_json(record).encode() + b"\n")
+            await writer.drain()
+            if await reader.readexactly(3) != b"ok\n":
+                raise _invalid()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
 def claude_main(argv: Sequence[str] | None = None) -> int:
     """Interpret protected operator files and dispatch the actual native CLI/hooks."""
 
@@ -1213,7 +1334,7 @@ def claude_main(argv: Sequence[str] | None = None) -> int:
                 if directory == scratch and stat.S_IMODE(info.st_mode) != 0o700:
                     raise _invalid()
 
-    def read_file(name: str, *, scratch: Path | None = None) -> bytes:
+    def read_file(name: str, *, scratch: Path | None = None, limit: int = 65536) -> bytes:
         path = Path(_path(name))
         if scratch is not None and not path.is_relative_to(scratch):
             raise _invalid()
@@ -1227,8 +1348,8 @@ def claude_main(argv: Sequence[str] | None = None) -> int:
                 or stat.S_IMODE(info.st_mode) not in (0o600, 0o400)
             ):
                 raise _invalid()
-            raw = stream.read(65537)
-            if len(raw) > 65536:
+            raw = stream.read(limit + 1)
+            if len(raw) > limit:
                 raise _invalid()
             return raw
 
@@ -1262,7 +1383,7 @@ def claude_main(argv: Sequence[str] | None = None) -> int:
         args = list(sys.argv[1:] if argv is None else argv)
         if args in (["--help"], ["-h"]):
             sys.stdout.write(
-                "Usage: native-claude --manifest /absolute/native-manifest.json configuration|launch|pre|post|failure\n"
+                "Usage: native-claude --manifest /absolute/native-manifest.json configuration|launch|prompt|pre|post|failure|batch\n"
             )
             return 0
         if args and args[0] in ("post", "failure", "batch"):
@@ -1276,22 +1397,46 @@ def claude_main(argv: Sequence[str] | None = None) -> int:
             return diagnostic()
         manifest_path = _path(args[index + 1])
         del args[index : index + 2]
-        if len(args) != 1 or args[0] not in ("configuration", "launch", "pre", "post", "failure", "batch"):
+        if len(args) != 1 or args[0] not in (
+            "configuration",
+            "launch",
+            "prompt",
+            "pre",
+            "post",
+            "failure",
+            "batch",
+        ):
             return diagnostic()
         command = args[0]
         if command != "configuration":
             require_native_host()
+        if command == "prompt":
+            root = Path(manifest_path).parent
+            directories(root, scratch=root)
+            incoming = _strict_json(sys.stdin.buffer.read(_PROMPT_BYTES + 1), budget=_PROMPT_BYTES)
+            asyncio.run(_submit_prompt(root, incoming))
+            return 0
         manifest = _object(
             _strict_json(read_file(manifest_path)),
             "schema_version kind launch_spec broker_client_file readiness_file",
         )
         if (
             type(manifest["schema_version"]) is not int
-            or manifest["schema_version"] != 1
+            or manifest["schema_version"] not in (1, 2)
             or manifest["kind"] != "native-launch"
         ):
             raise _invalid()
-        spec = cast(LaunchSpec, _construct(LaunchSpec, manifest["launch_spec"]))
+        launch = manifest["launch_spec"]
+        if manifest["schema_version"] == 2:
+            ref = _object(launch, "file sha256")
+            root = Path(manifest_path).parent
+            if ref["file"] != str(root / "native-launch-spec.json"):
+                raise _invalid()
+            raw = read_file(ref["file"], scratch=root, limit=_LAUNCH_BYTES)
+            if hashlib.sha256(raw).hexdigest() != _digest(ref["sha256"]):
+                raise _invalid()
+            launch = _strict_json(raw, budget=_LAUNCH_BYTES)
+        spec = cast(LaunchSpec, _construct(LaunchSpec, launch))
         scratch = Path(_path(spec.scratch_root))
         directories(scratch, scratch=scratch)
         if not Path(manifest_path).is_relative_to(scratch):
@@ -1319,14 +1464,32 @@ def claude_main(argv: Sequence[str] | None = None) -> int:
         ):
             raise _invalid()
         for name, content in config.files.items():
-            if name == manifest_path and "observed_tool_inventory" not in manifest["launch_spec"]["binding"]:
-                # Older prepared manifests were serialized before this optional
-                # field existed. Compare all bytes against that original shape.
+            if name == manifest_path and manifest["schema_version"] == 1:
+                # Compare older prepared manifests in their original shape. Present values
+                # (including narrowed scope) must still match their protected binding exactly.
                 expected_manifest = json.loads(content)
-                del expected_manifest["launch_spec"]["binding"]["observed_tool_inventory"]
+                for key in ("observed_tool_inventory", "guarded_tool_names"):
+                    if key not in manifest["launch_spec"]["binding"]:
+                        del expected_manifest["launch_spec"]["binding"][key]
                 content = _json(expected_manifest)
-            if read_file(name, scratch=scratch) != content.encode():
+            limit = _LAUNCH_BYTES if name == str(scratch / "native-launch-spec.json") else 65536
+            if read_file(name, scratch=scratch, limit=limit) != content.encode():
                 raise _invalid()
+
+        event = None
+        if command in ("pre", "post", "failure", "batch"):
+            post_event = command in ("post", "failure", "batch")
+            budget = _POST_EVENT_BYTES if post_event else _CONTROL_BYTES
+            event = _strict_json(sys.stdin.buffer.read(budget + 1), post_event=post_event)
+            if (
+                command == "batch"
+                and spec.binding.guarded_tool_names is not None
+                and not _selected_batch_calls(event, spec.binding)
+            ):
+                # Stock Claude has no tool matcher for PostToolBatch. A batch outside
+                # this authenticated scope has no broker state and needs no RPC or readiness.
+                sys.stdout.write("{}\n")
+                return 0
 
         def current_readiness() -> dict[str, Any]:
             readiness = _object(
@@ -1406,9 +1569,7 @@ def claude_main(argv: Sequence[str] | None = None) -> int:
             raise _invalid()
         client = BrokerClient(str(endpoint), "native", credential, spec.activation, spec.binding.limits)
         if command in ("pre", "post", "failure", "batch"):
-            post_event = command in ("post", "failure", "batch")
-            budget = _POST_EVENT_BYTES if post_event else _CONTROL_BYTES
-            event = _strict_json(sys.stdin.buffer.read(budget + 1), post_event=post_event)
+            assert event is not None
             expires_at = cast(float, readiness["expires_at"])
             if command == "pre":
                 reply = asyncio.run(

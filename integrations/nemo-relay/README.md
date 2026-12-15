@@ -46,11 +46,17 @@ streamed response to the CLI. Authorization happens when the CLI is about to act
 
 [![Wrapped CLI workflow showing capture before release, the pre-tool claim, the post-tool observation and the missing-report path.](docs/figures/wrapped-lifecycle.svg)](docs/figures/wrapped-lifecycle.svg)
 
+The [Claude container](examples/claude-container/README.md) joins each guarded call to the unsigned
+operator prompt by session and prompt ID. It guards all offered local tools by default. A reviewed
+`--guard-tools Bash,Edit,Write` scope leaves Read and other unselected tools under Claude's own
+permissions, without Nomos receipts. Guarded Agent and Task launches are unsupported.
+[Prompt, repair and evidence rules](docs/native-governance-integrator.md#claude-code-response-validation-and-recovery)
+
 For example, when Claude Code is about to run `Bash`, its pre-tool hook presents the actual invocation
 to the broker. The broker matches the session, call ID, tool and arguments, asks the Council, verifies
 the writ, and issues a permit the hook must claim once. On denial, Claude receives bounded feedback,
 including Council guidance when available. A revised proposal needs its own authorization.
-After a successful claim, Claude dispatches the tool. Its post-hook reports what the CLI observed.
+After a successful claim, Claude applies its own permissions before dispatch. Its post-hook reports what the CLI observed.
 With evidence enabled and an accepted observer key, the hook returns a receipt ID for a citable
 success or failure. On a later turn, the model can select visible receipts through `nomos.evidence`.
 The broker verifies the selection and sends those signed observations to the Council. Independent confirmation of execution requires
@@ -372,7 +378,7 @@ A dedicated worker captures proposals and a separately supervised broker holds C
 claims and observation records. Select the cooperative profile for the installed CLI and its supported
 tool inventory. See the [native workflow and harness coverage](#native-cli-mode-for-claude-code-and-codex).
 
-The [Claude container example](examples/claude-container/README.md) starts stock Claude with its normal tool inventory and local permission prompts. When Claude discovers a tool, Relay guards its actual schema on the next request. The model adds intent and selects any certified evidence; the operator types ordinary requests. A Council approval lets Claude continue its own permission check. If the individual outcome is missing, the broker can close the exact claim as indeterminate when Claude reports the completed batch or sends a matching structured error result on its next request. It issues no certificate for that outcome. See the [Claude observer and permission lifecycle](docs/native-governance-integrator.md#stock-claude-tool-discovery-and-native-permissions).
+The [Claude container example](examples/claude-container/README.md) starts stock Claude with its normal tool inventory and local permission prompts. By default, Relay guards every offered local tool, including newly discovered tools. An operator can select exact tool names with the container launcher’s `--guard-tools Bash,Edit,Write` option. With that selection Claude can still use Read and its other tools under its own permissions. Only Bash, Edit and Write go through the Council and can produce certified tool results. The model adds intent and selects any certified evidence; the operator types ordinary requests. A Council approval lets Claude continue its own permission check. If the individual outcome is missing, the broker can close the exact claim as indeterminate when Claude reports the completed batch or sends a matching structured error result on its next request. It issues no certificate for that outcome. See the [Claude observer and permission lifecycle](docs/native-governance-integrator.md#stock-claude-tool-discovery-and-native-permissions).
 
 Enforced profiles refuse activation. Native OpenAI Responses streaming requires a patched
 Relay 0.11.2 binary. Before launch the operator must verify the binary and route, run

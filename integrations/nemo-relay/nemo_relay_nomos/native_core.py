@@ -188,7 +188,12 @@ class NativeCore:
         clock: Callable[[], float],
         random_id: Callable[[], str],
         sensitive_values: tuple[str, ...],
+        *,
+        prompts: Callable[[str, str], str | None] | None = None,
     ) -> None:
+        if prompts is not None and not settings.observed_tool_inventory:
+            raise _error("invalid_native_configuration")
+        self._prompts = prompts
         self._s, self.store, self.council, self.signer = deepcopy(settings), store, council, signer
         self.clock, self.random_id = clock, random_id
         self._sensitive = tuple(sensitive_values)
@@ -215,8 +220,11 @@ class NativeCore:
                 raise ValueError()
             if not _hex(s.policy_digest) or not isinstance(s.tool_bindings, tuple) or not s.tool_bindings:
                 raise ValueError()
-            if type(s.observed_tool_inventory) is not bool or (
-                s.observed_tool_inventory and s.profile != c.CLAUDE_PROFILE
+            if (
+                type(s.observed_tool_inventory) is not bool
+                or (s.observed_tool_inventory and s.profile != c.CLAUDE_PROFILE)
+                or not c.valid_guarded_tool_names(s.guarded_tool_names)
+                or (s.guarded_tool_names is not None and not s.observed_tool_inventory)
             ):
                 raise ValueError()
             providers, native = set(), set()
@@ -506,7 +514,7 @@ class NativeCore:
             if type(schema.guarded) is not bool or name != schema.tool_name:
                 raise _error("native_binding_mismatch")
             if self._s.observed_tool_inventory and (
-                not schema.guarded
+                schema.guarded != (self._s.guarded_tool_names is None or name in self._s.guarded_tool_names)
                 or definition.get("type", "custom") != "custom"
                 or not isinstance(definition.get("input_schema"), dict)
             ):
@@ -523,6 +531,10 @@ class NativeCore:
         if not isinstance(user_context, str) or len(user_context.encode()) > 262144:
             raise _error("invalid_native_json")
         user = {"text": user_context[:800], "truncated": len(user_context) > 800}
+        if self._prompts is not None:
+            user = {"text": "", "truncated": False, "source": "pending_prompt"}
+        elif self._s.observed_tool_inventory:
+            user["source"] = "legacy_messages"
         handle = c.RequestHandle(
             binding,
             self._id("nt_"),
@@ -740,6 +752,10 @@ class NativeCore:
         # establish a prior execution outcome or authorize the same action again.
         if row["value"]["claim"] is not None:
             raise _error("already_claimed", "unknown")
+        # A parent permit cannot authorize calls in an unbound child session.
+        # This check applies to both authorization and claim, even without the hook.
+        if self._s.profile == c.CLAUDE_PROFILE and template.native_name in ("Agent", "Task"):
+            raise _error("child_session_unsupported")
         self._request(
             c.RequestHandle(
                 invocation.call.request, **{k: v for k, v in capture["request"].items() if k != "binding"}
@@ -761,10 +777,30 @@ class NativeCore:
             "decision_ref": self._id("decision_"),
         }
         if code:
-            feedback.update(
-                code=code,
-                action="Review the decision; do not retry uncertain execution without reconciliation",
-            )
+            feedback["code"] = code
+            if self._s.profile == c.CLAUDE_PROFILE:
+                feedback["stage"] = "PreToolUse"
+                if execution == "unknown":
+                    feedback["action"] = "Execution is uncertain. Reconcile the prior claim before retrying."
+                else:
+                    feedback["action"] = {
+                        "native_binding_mismatch": (
+                            "This call did not match the captured proposal or execution context. "
+                            "Check the final arguments and context before submitting a new proposal."
+                        ),
+                        "operator_prompt_unavailable": "Submit a new prompt with the active Claude session.",
+                        "evidence_not_offered": "Select only receipts in this turn's catalog.",
+                        "evidence_duplicate": "Select each relevant receipt once.",
+                        "native_path_expanded": "Use an absolute path in a new proposal.",
+                        "child_session_unsupported": "Use foreground tools in the current session.",
+                        "council_denied": "Review the Council decision and guidance before proceeding.",
+                        "council_timeout": "The Council timed out. Check its availability before retrying.",
+                        "council_unavailable": "Check Council connectivity before retrying.",
+                    }.get(code, "Check the refusal code before submitting a new proposal.")
+            else:
+                feedback["action"] = (
+                    "Review the decision; do not retry uncertain execution without reconciliation"
+                )
         budget = max(1024, self._s.limits.feedback_bytes - 2048)
         while len(canonical(feedback)) > budget:
             candidates = [
@@ -831,7 +867,9 @@ class NativeCore:
             ]
         )
 
-    async def authorize(self, invocation: c.NativeInvocation) -> c.GateDecision:
+    async def authorize(
+        self, invocation: c.NativeInvocation, *, prompt_id: str | None = None
+    ) -> c.GateDecision:
         reservation_key = None
         try:
             row, session = self._actual(invocation)
@@ -862,7 +900,35 @@ class NativeCore:
             operation = StructuredToolCall.build(capture["tool_name"], arguments, self._s.subject)
             request = self._get("request", self._key(invocation.call.request))
             intent = capture["intent"]
-            certified = self._certificates(invocation.native.session, tuple(intent.get("evidence", [])))
+            user_request = request["value"]["user"]["text"]
+            if self._prompts is not None:
+                prompt = (
+                    self._prompts(invocation.native.session.native_session_id, prompt_id)
+                    if prompt_id
+                    else None
+                )
+                if not prompt or not prompt.strip():
+                    return self._deny("operator_prompt_unavailable")
+                truncated = len(prompt) > 800
+                user_request = (
+                    prompt[:380] + " … [operator prompt truncated] … " + prompt[-380:]
+                    if truncated
+                    else prompt
+                )
+                data["operator_context"] = {
+                    "source": "UserPromptSubmit",
+                    "prompt_id": prompt_id,
+                    "sha256": sha256_hex(prompt),
+                    "truncated": truncated,
+                }
+            selected = tuple(intent.get("evidence", []))
+            offered = request["value"].get("offered_evidence")
+            if selected and (self._prompts is not None or offered is not None):
+                if len(set(selected)) != len(selected):
+                    return self._deny("evidence_duplicate")
+                if not offered or not set(selected).issubset(offered):
+                    return self._deny("evidence_not_offered")
+            certified = self._certificates(invocation.native.session, selected)
             requested = self.clock()
             data["invocation"] = _data(invocation)
             state["busy"] = row["key"]
@@ -883,7 +949,7 @@ class NativeCore:
                         tool_call=operation.authorization(),
                         evidence=[],
                         certified_evidence=certified,
-                        user_request=request["value"]["user"]["text"],
+                        user_request=user_request,
                         **{key: intent[key] for key in INTENT_FIELDS},
                     )
             except asyncio.CancelledError:
@@ -895,8 +961,12 @@ class NativeCore:
                     "council_cancelled",
                 )
                 raise
-            except Exception:
-                return self._deny("council_unavailable", call=self._get("call", row["key"]))
+            except Exception as exc:
+                timed_out = self._s.profile == c.CLAUDE_PROFILE and isinstance(exc, TimeoutError)
+                return self._deny(
+                    "council_timeout" if timed_out else "council_unavailable",
+                    call=self._get("call", row["key"]),
+                )
             # No unredacted decision crosses persistence, diagnostic or model boundaries.
             try:
                 _json_bounds(
@@ -1393,7 +1463,13 @@ class NativeCore:
             raise _error("evidence_unavailable")
         return result
 
-    def catalog(self, binding: c.SessionBinding, visible_ids: tuple[str, ...]) -> tuple[c.EvidenceEntry, ...]:
+    def catalog(
+        self,
+        binding: c.SessionBinding,
+        visible_ids: tuple[str, ...],
+        *,
+        request: c.RequestHandle | None = None,
+    ) -> tuple[c.EvidenceEntry, ...]:
         """Suggest eligible visible observations. Authorization strictly rechecks the actual selection."""
         if self._session(binding)["value"]["blocked"]:
             raise _error("session_requires_reconciliation", "unknown")
@@ -1417,6 +1493,19 @@ class NativeCore:
             if size <= remaining:
                 entries.append(c.EvidenceEntry(**entry))
                 remaining -= size
+        if request is not None:
+            if not self._s.observed_tool_inventory or request.binding.session != binding:
+                raise _error("invalid_evidence_selection")
+            held = self._request(request)
+            value = held["value"]
+            offered = [item.evidence_id for item in entries]
+            if not value["evidence_enabled"] or held["state"] != "OPEN":
+                raise _error("invalid_evidence_selection")
+            if "offered_evidence" not in value:
+                value["offered_evidence"] = offered
+                self._commit([self._change("request", held["key"], scope, value, "OPEN", held)])
+            elif value["offered_evidence"] != offered:
+                raise _error("invalid_evidence_selection")
         return tuple(entries)
 
     def cancel_request(
@@ -1443,6 +1532,10 @@ class NativeCore:
             "intent_missing",
             "intent_turn_mismatch",
             "proposal_changed",
+            "edit_replace_all_missing",
+            "evidence_not_offered",
+            "evidence_duplicate",
+            "unverified_provider_attempt",
         ):
             value["cancellation"] = {
                 "stage": stage,

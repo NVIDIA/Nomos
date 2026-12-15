@@ -93,7 +93,7 @@ def durable_store(owner, path):
 
 
 class Session:
-    def __init__(self, options, council, signer, identity, trace, acceptance, offer, store):
+    def __init__(self, options, council, signer, identity, trace, acceptance, offer, store, *, prompts=None):
         self.options = options
         self.identity = identity
         self.route = "route-" + uuid.uuid4().hex
@@ -113,8 +113,18 @@ class Session:
             raise ValueError("Claude artifact mismatch")
         names = tuple(t["name"] for t in offer)
         self.names = names
+        requested = options.get("guarded_tool_names")
+        self.scope = tuple(requested) if requested is not None else None
+        guarded = tuple(name for name in names if self.scope is None or name in self.scope)
+        native_only = tuple(name for name in names if name not in guarded)
         self.policy = c.RelayPolicy(
-            names, (), names, True, ("anthropic_messages",), observed_tool_inventory=True
+            guarded,
+            native_only,
+            names,
+            True,
+            ("anthropic_messages",),
+            observed_tool_inventory=True,
+            guarded_tool_names=self.scope,
         )
         definitions, _ = prepare_tools("anthropic_messages", {"tools": offer}, self.policy, self.limits)
         policy_hash = digest(
@@ -141,7 +151,9 @@ class Session:
         )
         self.tools = json.loads(canonical([dataclasses.asdict(t) for t in bindings]))
         self.reg_hash = digest(dataclasses.asdict(REG))
-        settings_json = claude_hook_settings(HOOK, HOOK_SECONDS)
+        settings_json = claude_hook_settings(
+            HOOK, HOOK_SECONDS, self.scope, prompt_capture=prompts is not None
+        )
         content = {
             "profile": PROFILE,
             "acknowledge_cooperative_limits": True,
@@ -155,7 +167,10 @@ class Session:
             "relay_registration_digest": self.reg_hash,
             "observed_tool_inventory": True,
             "native_settings": settings_json,
+            **({"guarded_tool_names": list(self.scope)} if self.scope is not None else {}),
         }
+        if prompts is not None:
+            content["prompt_capture"] = True
         self.config_hash = digest(content)
         self.trace_hash = digest(trace)
         config = c.EffectiveConfig(content, self.config_hash, names, ())
@@ -196,11 +211,27 @@ class Session:
             policy_hash,
             "local-cooperative",
             observed_tool_inventory=True,
+            guarded_tool_names=self.scope,
         )
         self.store = store
-        self.core = NativeCore(native, self.store, council, signer, time.time, lambda: str(uuid.uuid4()), ())
+        self.core = NativeCore(
+            native, self.store, council, signer, time.time, lambda: str(uuid.uuid4()), (), prompts=prompts
+        )
         spec = c.ActivationSpec(PROFILE, agent, agent, council_id, self.route, self.config_hash, True)
         self.activation = self.core.open_activation(spec, claude_capabilities(runtime, config, isolation))
+        self.closed = False
+        try:
+            self._bind(options, bindings, runtime, config, isolation)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if not self.closed:
+            self.core.close_activation(self.activation.activation_id, "supervisor_shutdown")
+            self.closed = True
+
+    def _bind(self, options, bindings, runtime, config, isolation):
         self.binding = self.core.bind_session(
             self.activation.activation_id, options["session_id"], "root", self.route
         )
@@ -210,9 +241,10 @@ class Session:
             runtime,
             PROFILE,
             self.config_hash,
-            names,
+            self.names,
             self.limits,
             observed_tool_inventory=True,
+            guarded_tool_names=self.scope,
         )
         args = options["cli_args"]
         launch = c.LaunchSpec(
@@ -268,6 +300,8 @@ class Session:
                 },
             },
         }
+        if self.scope is not None:
+            worker["guard"] = {"include": list(self.scope), "exclude": []}
         write(CTRL / "worker.json", worker)
         sdk = importlib.metadata.distribution("nemo-relay-plugin")
         evidence = {
@@ -284,6 +318,7 @@ class Session:
         write(CTRL / "binding-evidence.json", evidence)
         policy = dataclasses.asdict(self.policy)
         policy.pop("observed_tool_inventory")
+        policy.pop("guarded_tool_names")
         write(
             CTRL / "activation.json",
             {
@@ -301,6 +336,7 @@ class Session:
                     else {}
                 ),
                 "observed_tool_inventory": True,
+                **({"guarded_tool_names": list(self.scope)} if self.scope is not None else {}),
                 "broker_client_file": ref(CTRL / "relay-client.json"),
                 "registration_file": ref(CTRL / "registration.json"),
                 "readiness_file": ref(CASE / "native-readiness.json"),

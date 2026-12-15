@@ -1986,7 +1986,10 @@ def test_persisted_codex_launch_accepts_older_hook_binding_and_refuses_claude_ob
     from nemo_relay_nomos.native_contracts import HookBinding, NativeError
 
     legacy = json.loads(canonical(asdict(binding)))
+    del legacy["guarded_tool_names"]
     del legacy["observed_tool_inventory"]
     assert native_codex._decode(HookBinding, legacy) == binding
     with pytest.raises(NativeError):
         native_codex._decode(HookBinding, {**legacy, "observed_tool_inventory": True})
+    with pytest.raises(NativeError):
+        native_codex._decode(HookBinding, {**legacy, "guarded_tool_names": ["Bash"]})

@@ -32,6 +32,16 @@ CLAUDE_PROFILE = "native-claude-2.1.318-cooperative-v1"
 CLAUDE_CWD_SCOPE = "claude_tool_input_cwd_v2"
 
 
+def valid_guarded_tool_names(names: object) -> bool:
+    """Check an optional exact, case-sensitive Claude tool selection."""
+    return names is None or (
+        isinstance(names, tuple)
+        and bool(names)
+        and all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", name) for name in names)
+        and len(set(names)) == len(names)
+    )
+
+
 def valid_working_directory(value: object) -> bool:
     """Recognize an absolute hook-reported cwd without resolving paths on the broker host."""
     if not isinstance(value, str) or not value.startswith("/") or "\x00" in value:
@@ -44,6 +54,7 @@ __all__ = (
     "RESPONSE_DIAGNOSTICS",
     "CLAUDE_PROFILE",
     "CLAUDE_CWD_SCOPE",
+    "valid_guarded_tool_names",
     "valid_working_directory",
     "JsonValue",
     "JsonObject",
@@ -142,6 +153,7 @@ class NativeSettings:
     observer_version: str
     excluded_offers: tuple[ExcludedToolOffer, ...] = ()
     observed_tool_inventory: bool = False
+    guarded_tool_names: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         """Detach caller-owned data before crossing a native boundary."""
@@ -473,6 +485,7 @@ class HookBinding:
     supported_tools: tuple[str, ...]
     limits: NativeLimits
     observed_tool_inventory: bool = False
+    guarded_tool_names: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -571,6 +584,7 @@ class RelayPolicy:
     allowed_apis: tuple[Api, ...]
     excluded_offers: tuple[ExcludedToolOffer, ...] = ()
     observed_tool_inventory: bool = False
+    guarded_tool_names: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "excluded_offers", tuple(self.excluded_offers))
@@ -612,6 +626,9 @@ class NativeToolBinding:
 
 
 RESPONSE_DIAGNOSTICS = (
+    "edit_replace_all_missing",
+    "evidence_not_offered",
+    "evidence_duplicate",
     "broker_protocol_error",
     "duplicate_argument_key",
     "duplicate_tool_schema",

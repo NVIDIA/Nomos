@@ -46,7 +46,13 @@ class FixtureWorker(WorkerPlugin):
             SessionBinding("fixture", "epoch", "subject", "session", "agent"), "req", "attempt", "route"
         )
         policy = RelayPolicy(
-            ("Bash",), (), ("Bash",), True, ("anthropic_messages",), observed_tool_inventory=True
+            ("Bash",),
+            (),
+            ("Bash",),
+            True,
+            ("anthropic_messages",),
+            observed_tool_inventory=True,
+            guarded_tool_names=("Bash",),
         )
         register_native_relay(
             ctx,
@@ -223,6 +229,7 @@ def run_installed(directory, cli, package):
     lifecycle(["plugins", "enable", FixtureWorker.plugin_id])
 
     requests = []
+    preferences = []
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -230,7 +237,11 @@ def run_installed(directory, cli, package):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            requests.append(body)
+            native = body["model"] == "fixture-native"
+            if native:
+                preferences.append(body)
+            else:
+                requests.append(body)
             attempt = len(requests)
             turn = re.search(r"nt_[0-9a-f]{32}", json.dumps(body["system"])).group(0)
             corrected = "no persistent change" in json.dumps(body["system"])
@@ -261,6 +272,9 @@ def run_installed(directory, cli, package):
             }
             args = {"command": "whoami" if corrected and 13 <= attempt <= 16 else "pwd", "nomos": intent}
             call = {"type": "tool_use", "id": f"toolu_{attempt}", "name": "Bash", "input": args}
+            if native:
+                args = {"nomos": "native input"}
+                call = {"type": "tool_use", "id": "toolu_native", "name": "Read", "input": args}
             message = {
                 "type": "message",
                 "id": f"msg_{attempt}",
@@ -358,6 +372,47 @@ def run_installed(directory, cli, package):
                     return reply.status
                 finally:
                     conn.close()
+
+            # Exercise the actual HTTP codec. Native selection must retain the caller's
+            # parallelism flag even when another offered tool is governed.
+            native = {
+                "type": "custom",
+                "name": "Read",
+                "input_schema": {"type": "object", "properties": {"nomos": {"type": "string"}}},
+                "input_examples": [{"nomos": "native input"}],
+            }
+            guarded = {
+                "name": "Bash",
+                "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}},
+                "input_examples": [{"command": "pwd"}],
+            }
+            for mixed in (False, True):
+                for kind in ("auto", "any", "tool"):
+                    for flag in (True, False, None):
+                        choice = {"type": kind}
+                        if kind == "tool":
+                            choice["name"] = "Read"
+                        if flag is not None:
+                            choice["disable_parallel_tool_use"] = flag
+                        req = {
+                            "model": "fixture-native",
+                            "max_tokens": 256,
+                            "stream": mixed,
+                            "messages": [{"role": "user", "content": "Inspect the fixture."}],
+                            "tools": [native, guarded] if mixed else [native],
+                            "tool_choice": choice,
+                        }
+                        chunks = []
+                        assert post(req, chunks) == 200
+                        assert b"toolu_native" in b"".join(chunk for _, chunk in chunks)
+                        forwarded = preferences[-1]
+                        if mixed and kind != "tool":
+                            choice["disable_parallel_tool_use"] = True
+                        assert forwarded["tool_choice"] == choice
+                        assert forwarded["tools"][0] == native
+                        if mixed:
+                            assert "input_examples" not in forwarded["tools"][1]
+            assert len(preferences) == 18 and not journal.exists()
 
             for response_index, stream in enumerate((*((False, True) * 5), False)):
                 strict = response_index >= 4
@@ -460,7 +515,10 @@ def run_installed(directory, cli, package):
                     assert events[1]["at_ns"] <= events[-1]["at_ns"] <= first_ns
                     assert all(e["request"] == events[0]["request"] for e in events)
                     assert events[0]["request"]["binding"]["request_id"] == "req"
-                    assert events[0]["request"]["turn_token"] == f"nt_{response_index + 1:032x}"
+                    assert (
+                        events[0]["request"]["turn_token"]
+                        == f"nt_{response_index + 1 + len(preferences):032x}"
+                    )
                 else:
                     assert not events
                 first, second = deepcopy(requests[-2:])
@@ -488,19 +546,19 @@ def run_installed(directory, cli, package):
                         "evidence",
                     }
                     assert "pwd" not in json.dumps(corrected_tool) and "pwd" not in json.dumps(new)
-                    assert [m["role"] for m in second["messages"]] == [m["role"] for m in first["messages"]]
-                    user_index = -2 if response_index % 2 else -1
-                    before = first["messages"][user_index]["content"]
-                    blocks = [{"type": "text", "text": before}] if isinstance(before, str) else before
-                    assert second["messages"][user_index]["content"][:-1] == blocks
-                    assert "pwd" in json.dumps(second["messages"][user_index]["content"][-1])
-                    # Removing only the appended correction must restore the complete native history,
-                    # including the original assistant call, arguments, tool result and trailing metadata.
-                    restored = deepcopy(second["messages"])
-                    restored[user_index]["content"] = before
-                    assert restored == first["messages"] == req["messages"]
-                    del first["messages"], second["messages"]
+                    # No synthetic user correction, even after native results or trailing metadata.
+                    assert second["messages"] == first["messages"] == req["messages"]
                 assert first == second
+                if withheld or response_index >= 8:
+                    assert b"[Nomos wrapper status]" in raw and b"not_executed" in raw
+                    expected = (
+                        b"unverified_provider_attempt"
+                        if response_index >= 8
+                        else b"proposal_changed"
+                        if response_index >= 6
+                        else b"invalid_native_intent"
+                    )
+                    assert expected in raw
                 if response_index >= 8:
                     assert b"could not verify the model correction" in raw and b"tool_use" not in raw
                     continue

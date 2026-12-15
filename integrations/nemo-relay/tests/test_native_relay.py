@@ -2281,7 +2281,16 @@ class ExecutionCodec:
 
 
 async def registered(
-    profile, *, followup=False, observed=False, strict_recovery=False, tool_free=False, limits=None
+    profile,
+    *,
+    followup=False,
+    observed=False,
+    strict_recovery=False,
+    tool_free=False,
+    limits=None,
+    policy=None,
+    offers=None,
+    choice=None,
 ):
     context = RealisticRegistration()
     broker = CatalogBroker()
@@ -2289,7 +2298,7 @@ async def registered(
         broker,
         Resolver(),
         limits or NativeLimits(),
-        RelayPolicy(("Bash",), (), ("Bash",), True, (API,), observed_tool_inventory=observed),
+        policy or RelayPolicy(("Bash",), (), ("Bash",), True, (API,), observed_tool_inventory=observed),
         lambda: 0.0,
         profile=profile,
         claude_strict_recovery_model="test" if strict_recovery else None,
@@ -2310,6 +2319,10 @@ async def registered(
             ],
         },
     }
+    if choice is not None:
+        request["content"]["tool_choice"] = deepcopy(choice)
+    if offers is not None:
+        request["content"]["tools"] = deepcopy(offers)
     if tool_free:
         del request["content"]["tools"]
     if followup:
@@ -2351,8 +2364,8 @@ class Proposals:
             {
                 "type": "tool_use",
                 "id": f"toolu_{seq}" if index == 0 else f"toolu_{seq}_{index}",
-                "name": "Bash",
-                "input": value,
+                "name": value[0] if isinstance(value, tuple) else "Bash",
+                "input": value[1] if isinstance(value, tuple) else value,
             }
             for index, value in enumerate(entries)
         ]
@@ -2583,7 +2596,7 @@ async def test_observed_claude_strict_repair_only_releases_exact_local_business_
     if strict and case != "changed_model":
         assert only["name"] == "Bash" and only["strict"] is True
         assert set(only["input_schema"]["required"]) == {"command", "nomos"}
-        assert command in json.dumps(retry["messages"][-1])
+        assert retry["messages"] == request["content"]["messages"]
     else:
         assert only.get("strict") is not True
     captures = [p["captures"] for m, p in broker.calls if m == "intent.capture_batch"]
@@ -2638,7 +2651,7 @@ def test_strict_correction_preserves_discovery_transcript_other_tools_and_provid
     assert [message["role"] for message in corrected["messages"]] == ["user", "system"]
     assert corrected["messages"][1] == system
     assert corrected["messages"][0]["content"][0] == reference["content"][0]
-    assert ("private" in json.dumps(corrected["messages"][0]["content"][1:])) == strict
+    assert corrected["messages"] == original["messages"]
     assert corrected["tools"][0] == discovery
     assert corrected["tools"][1]["defer_loading"] is True
     assert (corrected["tools"][1].get("strict") is True) == strict
@@ -2646,8 +2659,14 @@ def test_strict_correction_preserves_discovery_transcript_other_tools_and_provid
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_registered_observed_tool_free_turn_round_trips_with_catalog(stream):
-    context, broker, execution, request = await registered(CLAUDE_PROFILE, observed=True, tool_free=True)
+@pytest.mark.parametrize("selection", [None, ("Bash", "Edit", "Write")])
+async def test_registered_observed_tool_free_turn_round_trips_with_catalog(stream, selection):
+    policy = RelayPolicy(
+        ("Bash",), (), ("Bash",), True, (API,), observed_tool_inventory=True, guarded_tool_names=selection
+    )
+    context, broker, execution, request = await registered(
+        CLAUDE_PROFILE, observed=True, tool_free=True, policy=policy
+    )
     frames = [
         ProviderFrame(API, "message_start", {"message": {"id": "m1"}}),
         ProviderFrame(
@@ -3161,3 +3180,368 @@ async def test_timed_out_claude_stream_does_not_poison_followup_after_confirmed_
         )
         assert "tool_use" in json.dumps(actual)
         assert [m for m, _ in broker.calls].count("request.open") == 2
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "case", ["native", "fixed_native", "mixed", "mixed_repair", "changed_native", "promoted"]
+)
+async def test_exact_claude_scope_owns_only_selected_tools_and_mixed_repairs(stream, case):
+    native = {
+        "name": "McpDeferred",
+        "description": "Previously unknown local tool.",
+        "defer_loading": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {"nomos": {"type": "string"}},
+            "required": ["nomos"],
+        },
+    }
+    guarded = {
+        "name": "Edit",
+        "description": "Newly promoted edit tool.",
+        "input_schema": {"type": "object", "properties": {"filename": {"type": "string"}}},
+    }
+    selected = ("Bash", "Edit", "Write")
+    # Initial offered tool 'Read' is native-only. Neither promoted tool had to exist at launch.
+    policy = RelayPolicy(
+        (), ("Read",), ("Read",), True, (API,), observed_tool_inventory=True, guarded_tool_names=selected
+    )
+    offers = [native] if case == "native" else [native, guarded]
+    context, broker, execution, request = await registered(
+        CLAUDE_PROFILE, strict_recovery=True, policy=policy, offers=offers
+    )
+    native_input = {"nomos": "original-native-business-field"}
+    native_call = ("McpDeferred", native_input)
+    selected_args = {"filename": "demo", "nomos": {**intent(), "evidence": [IDS[0]]}}
+    clean = ("Edit", selected_args)
+    if case == "fixed_native":
+        request["content"]["tool_choice"] = {"type": "tool", "name": "McpDeferred"}
+    plans = {
+        "native": [native_call],
+        "fixed_native": [native_call],
+        "mixed": [[native_call, clean]],
+        "mixed_repair": [[native_call, ("Edit", {"filename": "demo"})], [native_call, clean]],
+        "changed_native": [
+            [native_call, ("Edit", {"filename": "demo"})],
+            [("McpDeferred", {"nomos": "changed"}), clean],
+        ],
+        "promoted": [("Edit", {"filename": "demo"}), clean],
+    }
+    model = Proposals(stream, plans[case])
+    output = json.dumps(await invoke(context, execution, request, model))
+    assert len(model.requests) == len(plans[case])
+    original_offer = model.requests[0]["content"]
+    assert original_offer["tools"][0] == native
+    if case in ("native", "fixed_native"):
+        assert original_offer.get("tool_choice") == request["content"].get("tool_choice")
+    if len(offers) > 1:
+        assert "nomos" in original_offer["tools"][1]["input_schema"]["required"]
+    captures = [
+        call
+        for method, payload in broker.calls
+        if method == "intent.capture_batch"
+        for call in payload["captures"]
+    ]
+    expected = [] if case in ("native", "fixed_native", "changed_native") else ["Edit"]
+    assert [call["tool_name"] for call in captures] == expected
+    if captures:
+        assert captures[0]["intent"]["evidence"] == [IDS[0]] and captures[0]["business_arguments"] == {
+            "filename": "demo"
+        }
+    if case == "changed_native":
+        assert "Nomos withheld" in output and "tool_use" not in output
+    elif case != "promoted":
+        assert native_input["nomos"] in output
+    if case in ("mixed_repair", "changed_native", "promoted"):
+        assert model.requests[1]["content"]["tools"][0] == native
+        assert (model.requests[1]["content"]["tools"][1].get("strict") is True) == (case == "promoted")
+
+
+def stock_edit_tool():
+    strings = ["file_path", "old_string", "new_string"]
+    return {
+        "name": "Edit",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                **{key: {"type": "string"} for key in strings},
+                "replace_all": {"type": "boolean", "default": False},
+            },
+            "required": strings,
+            "additionalProperties": False,
+        },
+    }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "case", ["false", "true", "explicit_true", "omitted", "file", "text", "added", "abstain"]
+)
+async def test_edit_repair_requires_explicit_default_and_exact_arguments(stream, case):
+    offered = stock_edit_tool()
+    context, broker, execution, request = await registered(
+        CLAUDE_PROFILE, observed=True, offers=[offered], strict_recovery=True
+    )
+    (record,) = [p["schemas"][0] for m, p in broker.calls if m == "request.open"]
+    assert record["definition"] == offered
+    assert request["content"]["tools"][0]["input_schema"]["required"] == [
+        "file_path",
+        "old_string",
+        "new_string",
+        "replace_all",
+        "nomos",
+    ]
+    original = {"file_path": "/demo", "old_string": "old", "new_string": "new", "nomos": intent()}
+    if case == "explicit_true":
+        original["replace_all"] = True
+    fixed = {**original, "replace_all": case == "true"}
+    if case == "omitted":
+        del fixed["replace_all"]
+    if case == "file":
+        fixed["file_path"] = "/different"
+    if case == "text":
+        fixed["new_string"] = "different"
+    second = [("Edit", fixed)] * (2 if case == "added" else 1)
+    if case == "abstain":
+        second = []
+
+    class Model(Proposals):
+        def call(self, request):
+            if self.requests and case == "abstain":
+                self.stop = "end_turn"
+            return super().call(request)
+
+    model = Model(stream, [("Edit", original), second])
+    output = json.dumps(await invoke(context, execution, request, model))
+    captures = [p["captures"] for m, p in broker.calls if m == "intent.capture_batch"]
+    assert len(model.requests) == (1 if case == "explicit_true" else 2)
+    if case != "explicit_true":
+        retry = model.requests[1]["content"]
+        assert "replace_all" in retry["tools"][0]["input_schema"]["required"]
+        assert retry["messages"] == request["content"]["messages"]
+        assert "edit_replace_all_missing" in json.dumps(retry["system"])
+    if case in ("false", "explicit_true"):
+        assert "toolu_" in output and "nomos" not in output
+        assert len(captures) == 1 and len(captures[0]) == 1
+        assert captures[0][0]["business_arguments"] == {
+            "file_path": "/demo",
+            "old_string": "old",
+            "new_string": "new",
+            "replace_all": case == "explicit_true",
+        }
+    else:
+        assert not captures and "toolu_" not in output
+        if case == "abstain":
+            assert not any(m == "request.cancel" for m, p in broker.calls)
+        else:
+            diagnostic = "edit_replace_all_missing" if case == "omitted" else "proposal_changed"
+            assert diagnostic in output and "[Nomos wrapper status]" in output and "not_executed" in output
+            assert "proposal_withheld" in output and handle().turn_token not in output
+            assert [p["reason"] for m, p in broker.calls if m == "request.cancel"] == [
+                "proposal_withheld:" + diagnostic
+            ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("case", ["valid", "off_catalog", "duplicate", "repair", "omit"])
+async def test_observed_catalog_frozen_and_enforced_before_first_capture(stream, case):
+    context, broker, execution, request = await registered(CLAUDE_PROFILE, observed=True)
+    catalog = [p for m, p in broker.calls if m == "evidence.catalog"]
+    assert len(catalog) == 1 and catalog[0]["request"] == dataclasses.asdict(handle())
+    ids = {"valid": [IDS[0]], "duplicate": [IDS[1], IDS[1]]}.get(case, ["ev_" + "9" * 32])
+    first = {"command": "pwd", "nomos": {**intent(), "evidence": ids}}
+    second = deepcopy(first)
+    if case == "repair":
+        second["nomos"]["evidence"] = [IDS[0]]
+    if case == "omit":
+        del second["nomos"]["evidence"]
+    model = Proposals(stream, [first, second])
+    output = json.dumps(await invoke(context, execution, request, model))
+    assert len(model.requests) == (1 if case == "valid" else 2)
+    captures = [p["captures"][0] for m, p in broker.calls if m == "intent.capture_batch"]
+    if case in ("duplicate", "off_catalog"):
+        assert not captures and "toolu_" not in output
+        assert ("evidence_duplicate" if case == "duplicate" else "evidence_not_offered") in output
+    else:
+        assert len(captures) == 1 and captures[0]["intent"] == second["nomos"]
+        assert captures[0]["key"]["provider_call_id"] == ("toolu_1" if case == "valid" else "toolu_2")
+
+
+@pytest.mark.parametrize("choice_type", ["auto", "any", "tool"])
+@pytest.mark.parametrize("preference", [True, False, None])
+@pytest.mark.parametrize("mixed", [True, False])
+async def test_sdk_explicit_custom_deferred_offers_and_parallel_preference(choice_type, preference, mixed):
+    native = {
+        "name": "Read",
+        "type": "custom",
+        "defer_loading": True,
+        "input_schema": {"type": "object", "properties": {"nomos": {"type": "string"}}},
+        "input_examples": [{"nomos": "business"}],
+    }
+    edit = {
+        **stock_edit_tool(),
+        "type": "custom",
+        "defer_loading": True,
+        "input_examples": [{"file_path": "/demo"}],
+    }
+    offers = [native, edit] if mixed else [native]
+    policy = RelayPolicy(
+        (), ("Read",), ("Read",), True, (API,), observed_tool_inventory=True, guarded_tool_names=("Edit",)
+    )
+    choice = {"type": choice_type}
+    if choice_type == "tool":
+        choice["name"] = "Read"
+    if preference is not None:
+        choice["disable_parallel_tool_use"] = preference
+    context, broker, execution, request = await registered(
+        CLAUDE_PROFILE, policy=policy, offers=offers, choice=choice
+    )
+    assert [p["schemas"] for m, p in broker.calls if m == "request.open"] == [
+        [{"tool_name": item["name"], "definition": item, "guarded": item is edit} for item in offers]
+    ]
+    model = Proposals(False, [("Read", {"nomos": "business"})])
+    await invoke(context, execution, request, model)
+    outbound = model.requests[0]["content"]
+    assert outbound["tools"][0] == native
+    if mixed:
+        guarded = outbound["tools"][1]
+        assert guarded["type"] == "custom" and guarded["defer_loading"] and "input_examples" not in guarded
+        assert "nomos" in guarded["input_schema"]["required"]
+    if mixed and choice_type != "tool":
+        choice["disable_parallel_tool_use"] = True
+    assert outbound["tool_choice"] == choice
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reason", ["end_turn", "stop_sequence", "max_tokens", None])
+async def test_observed_tool_with_bad_terminal_is_cancelled_before_release(stream, reason):
+    context, broker, execution, request = await registered(CLAUDE_PROFILE, observed=True)
+    model = Proposals(stream, [{"command": "pwd", "nomos": intent()}], stop=reason)
+    output = json.dumps(await invoke(context, execution, request, model))
+    assert "toolu_" not in output and "provider_incomplete" in output
+    assert ("stream_refused" if stream else "response_refused") in output
+    assert "not_executed" in output
+    assert [m for m, _ in broker.calls] == ["request.open", "evidence.catalog", "request.cancel"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "duplicate",
+        "conflict",
+        "premature",
+        "missing",
+        "incomplete",
+        "partial",
+        "early_start",
+        "extra_terminal",
+    ],
+)
+async def test_observed_stream_terminal_requires_one_final_reason_and_closed_blocks(case):
+    class Model(Proposals):
+        def call(self, request):
+            events = super().call(request)
+
+            async def send():
+                async for event in events:
+                    if case == "extra_terminal" and event["type"] == "message_stop":
+                        event["stop_reason"] = "end_turn"
+                    if case == "early_start" and event["type"] == "message_start":
+                        event["message"]["stop_reason"] = "tool_use"
+                    if case == "premature" and event["type"] == "content_block_stop":
+                        yield {"type": "message_delta", "delta": {"stop_reason": "tool_use"}}
+                    if event["type"] == "message_delta":
+                        if case == "missing":
+                            continue
+                        if case in ("duplicate", "partial"):
+                            yield {
+                                "type": "message_delta",
+                                "delta": {"stop_reason": None if case == "partial" else "tool_use"},
+                            }
+                        if case == "conflict":
+                            yield event
+                            yield {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}
+                            continue
+                    if case == "incomplete" and event["type"] == "message_stop":
+                        break
+                    yield event
+
+            return send()
+
+    context, broker, execution, request = await registered(CLAUDE_PROFILE, observed=True)
+    model = Model(True, [{"command": "pwd", "nomos": intent()}])
+    output = json.dumps(await invoke(context, execution, request, model))
+    assert len(model.requests) == 1
+    if case == "partial":
+        assert "toolu_1" in output and broker.calls[-1][0] == "intent.capture_batch"
+    else:
+        assert "toolu_" not in output and "not_executed" in output
+        assert [m for m, _ in broker.calls] == ["request.open", "evidence.catalog", "request.cancel"]
+        # Reuse the same worker for a fresh admission immediately after confirmed cancellation.
+        fresh = {
+            "headers": {},
+            "content": {
+                "model": "test",
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": ", ".join(IDS)}],
+                "tools": [tool(API, "Bash")],
+            },
+        }
+        codec = execution.request_codec
+        effective = await context.hooks["native-intent-h1"][0]("test", fresh, await codec.decode(fresh))
+        encoded = codec.sdk.encode(
+            AnnotatedLLMRequest(**effective.annotated_request), LLMRequest(fresh["headers"], fresh["content"])
+        )
+        good = Proposals(True, [{"command": "pwd", "nomos": intent()}])
+        out = await invoke(context, execution, {"headers": encoded.headers, "content": encoded.content}, good)
+        assert "toolu_1" in json.dumps(out) and broker.calls[-1][0] == "intent.capture_batch"
+
+
+async def test_observed_oversized_messages_keep_full_history_and_bound_legacy_preview():
+    broker = Broker()
+    policy = RelayPolicy(("Bash",), (), ("Bash",), False, (API,), observed_tool_inventory=True)
+    relay = NativeRelayAdapter(
+        broker, Resolver(), NativeLimits(), policy, lambda: 0.0, profile=CLAUDE_PROFILE
+    )
+    large = "a" * 300000
+    body = {"messages": [{"role": "user", "content": large}], "tools": [tool(API, "Bash")]}
+    result = await relay.augment(ModelRequest(binding(), API, body))
+    assert result.body["messages"] == body["messages"]
+    assert broker.calls[0][1]["user_context"] == large[:801]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_observed_read_to_edit_correction_returns_auditable_wrapper_status(stream):
+    from nemo_relay_nomos.wire import canonical, sha256_hex
+
+    context, broker, execution, request = await registered(
+        CLAUDE_PROFILE, observed=True, strict_recovery=True, offers=[tool(API, "Read"), stock_edit_tool()]
+    )
+    read = ("Read", {"value": "private-input"})
+    edit = (
+        "Edit",
+        {
+            "file_path": "/demo",
+            "old_string": "private-input",
+            "new_string": "after",
+            "replace_all": False,
+            "nomos": intent(),
+        },
+    )
+    model = Proposals(stream, [read, edit])
+    result = await invoke(context, execution, request, model)
+    message = result[0]["message"] if stream else result
+    text = result[2]["delta"]["text"] if stream else message["content"][0]["text"]
+    assert message["role"] == "assistant" and message["model"] == "nomos-wrapper"
+    assert text.startswith("[Nomos wrapper status]") and "private-input" not in text
+    assert json.loads(text[text.index("{") :]) == {
+        "code": "proposal_changed",
+        "decision_id": None,
+        "execution_status": "not_executed",
+        "request_id": sha256_hex(canonical(dataclasses.asdict(binding()))),
+        "stage": "proposal_withheld",
+    }
+    assert model.requests[0]["content"]["messages"] == model.requests[1]["content"]["messages"]
+    assert [m for m, _ in broker.calls] == ["request.open", "evidence.catalog", "request.cancel"]
+    assert broker.calls[-1][1]["reason"] == "proposal_withheld:proposal_changed"

@@ -205,6 +205,8 @@ def _record(cls: Any, value: Any) -> Any:
         value["excluded_offers"] = []
     if cls in (c.NativeSettings, c.RelayPolicy):
         value.setdefault("observed_tool_inventory", False)
+    if cls in (c.NativeSettings, c.RelayPolicy, c.HookBinding):
+        value.setdefault("guarded_tool_names", None)
     if cls is c.StoreLimits:
         # Existing native broker manifests predate the LangChain replay reservation.
         value.setdefault("langchain_results", False)

@@ -13,19 +13,20 @@ from urllib.parse import urlsplit
 
 
 class FirstOffer:
-    def __init__(self, counter_url, host_alive):
+    def __init__(self, counter_url, admission):
         # After admission, counts use the provider's counting endpoint directly.
         self.count_port = urlsplit(counter_url).port
         self.offered = threading.Event()
         self.ready = threading.Event()
         self.lock = threading.Lock()
-        self.host_alive = host_alive
+        self.admission = admission
+        self.verify = None
         self.tools = None
         self.port = None
 
     def release(self, port):
         with self.lock:
-            if self.ready.is_set() or self.tools is None or not self.host_alive():
+            if self.ready.is_set() or self.tools is None or not self.admission():
                 raise RuntimeError("Unobserved or previously released Claude activation")
             self.port = port
             self.ready.set()
@@ -41,8 +42,8 @@ class FirstOffer:
                 return None
             if time.time() >= expires_at:
                 raise RuntimeError("native commissioning expired while waiting for the first request")
-            if not self.host_alive():
-                raise RuntimeError("host admission watcher is unavailable")
+            if not self.admission():
+                raise RuntimeError("host admission is unavailable")
             if self.offered.is_set():
                 return self.tools
             await asyncio.sleep(0.05)
@@ -78,10 +79,17 @@ class FirstOffer:
                         # Startup has to finish before even a byte of inference is forwarded.
                         if not owner.ready.wait(480):
                             return self.send_error(503, "Native activation has not completed")
+                        verify = owner.verify
+                        if verify is not None:
+                            body = json.loads(raw)
+                            if not isinstance(body, dict) or not isinstance(body.get("tools", []), list):
+                                return self.send_error(400, "Invalid Messages request")
+                            if not verify(body.get("tools", [])):
+                                return self.send_error(503, "Guarded verification unavailable")
                     # A count can precede the first Messages request. Taking the same admission
                     # snapshot for both paths also closes new forwards before teardown drains.
                     with owner.lock:
-                        admitted = owner.port if owner.port is not None and owner.host_alive() else None
+                        admitted = owner.port if owner.port is not None and owner.admission() else None
                     if admitted is None:
                         self.send_response(503)
                         self.send_header("Retry-After", "1")

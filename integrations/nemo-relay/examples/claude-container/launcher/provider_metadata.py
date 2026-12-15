@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Project provider traffic to schema and call metadata. Never record message or argument values."""
 
+import hashlib
 import json
 import re
 
@@ -128,6 +129,11 @@ def request_metadata(raw):
             tools.append(
                 {
                     "name": name,
+                    "input_schema_sha256": hashlib.sha256(
+                        json.dumps(schema, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+                            "utf-8"
+                        )
+                    ).hexdigest(),
                     "deferred": tool.get("defer_loading") is True,
                     "strict": tool.get("strict") is True,
                     "private_schema": isinstance(schema.get("properties"), dict)

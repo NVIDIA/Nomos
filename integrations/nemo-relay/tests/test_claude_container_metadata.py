@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The container's optional diagnostic projection must not write provider content to its log."""
 
+import hashlib
 import json
 from pathlib import Path
 from runpy import run_path
@@ -51,7 +52,16 @@ def test_metadata_preserves_only_proposal_shape_across_fragment_boundaries():
     result = projection.result()
     assert request["repair_attempt"] is True
     assert request["offer"] == [
-        {"name": "Read", "deferred": False, "strict": False, "private_schema": True, "private_required": True}
+        {
+            "name": "Read",
+            "input_schema_sha256": hashlib.sha256(
+                b'{"properties":{"nomos":{}},"required":["nomos"]}'
+            ).hexdigest(),
+            "deferred": False,
+            "strict": False,
+            "private_schema": True,
+            "private_required": True,
+        }
     ]
     assert result == {
         "metadata_complete": True,

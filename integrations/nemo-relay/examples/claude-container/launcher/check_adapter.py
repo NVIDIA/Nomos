@@ -8,11 +8,17 @@ import subprocess
 import tomllib
 from pathlib import Path
 
-from nemo_relay_nomos import native_claude, native_claude_bootstrap, native_core, worker
+import stock_client
+import supervisor
 
-for module in (native_claude, native_claude_bootstrap, native_core, worker):
-    installed = Path(inspect.getsourcefile(module))
-    packaged = Path("/kit/plugin/nemo_relay_nomos") / installed.name
+from nemo_relay_nomos import worker
+
+# Import both entry points in the assembled image. This also checks that the
+# runtime copy list includes every local dependency, including the scope parser.
+assert callable(stock_client.main) and callable(supervisor.main)
+
+for packaged in Path("/kit/plugin/nemo_relay_nomos").glob("*.py"):
+    installed = Path(inspect.getsourcefile(worker)).with_name(packaged.name)
     assert installed.read_bytes() == packaged.read_bytes()
 registered = tomllib.loads(Path("/kit/plugin/relay-plugin.toml").read_text())["integrity"]["sha256"]
 assert registered == "sha256:" + hashlib.sha256(Path(inspect.getsourcefile(worker)).read_bytes()).hexdigest()
