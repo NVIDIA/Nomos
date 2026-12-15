@@ -4,9 +4,8 @@
 """Council-API ledger source for the monitor.
 
 In PVC-free deployments the monitor holds no database credentials and mounts
-no ledger volume: it reads ledger entries through the council's
-`council_ledger_page` / `council_ledger_get` tools (NAT debug endpoint) and
-renders them through the same view/verification layer as file mode
+no ledger volume. It reads through the Council Service's MCP ledger tools or
+the optional Assurance reader bridge and uses the file-mode verification layer
 (hash re-verification, link checks, redaction).
 """
 
@@ -106,6 +105,10 @@ async def _call_mcp_tool(
     return decoded
 
 
+class LedgerUnavailableError(RuntimeError):
+    """The Council Service or Assurance bridge could not serve the ledger."""
+
+
 async def _call_tool(
     client: httpx.AsyncClient,
     api_url: str,
@@ -114,6 +117,14 @@ async def _call_tool(
 ) -> dict[str, Any]:
     """Invoke a council tool via debug HTTP or Streamable HTTP `/mcp`."""
     base_url = api_url.rstrip("/")
+    agent_token = os.environ.get("MONITOR_LEDGER_AGENT_TOKEN", "")
+    if agent_token:
+        mcp_url = base_url if base_url.endswith("/mcp") else f"{base_url}/mcp"
+        async with asyncio.timeout(_MCP_REQUEST_TIMEOUT):
+            return await _call_mcp_tool(
+                client, mcp_url, tool, {**payload, "auth_token": agent_token}, {}
+            )
+
     # A read-only MCP bridge can provide the /debug HTTP contract while
     # service-mode councils expose /mcp directly. Never reuse management credentials.
     token = os.environ.get("MONITOR_LEDGER_API_TOKEN", "")
@@ -219,6 +230,10 @@ def _fold_page_failures(chain: LedgerChainView, views: list[LedgerEntryView]) ->
     return replace(chain, is_valid=False, broken_at=broken_at)
 
 
+class _LedgerValidationError(ValueError):
+    """The Council replied, but its pages cannot establish a consistent ledger."""
+
+
 async def _validate_whole_chain(
     client: httpx.AsyncClient,
     api_url: str,
@@ -250,19 +265,21 @@ async def _validate_whole_chain(
         if page.get("error"):
             raise ValueError(str(page["error"]))
         if page.get("chain_id") != chain.chain_id:
-            raise ValueError("ledger chain changed during validation")
+            raise _LedgerValidationError("ledger chain changed during validation")
         raw_entries = page.get("entries")
         if not isinstance(raw_entries, list) or not 1 <= len(raw_entries) <= requested_limit:
-            raise ValueError("invalid ledger validation page size")
+            raise _LedgerValidationError("invalid ledger validation page size")
         for raw in raw_entries:
             if not isinstance(raw, dict):
-                raise ValueError("invalid ledger entry")
+                raise _LedgerValidationError("invalid ledger entry")
             sequence = raw.get("sequence")
             if type(sequence) is not int or sequence != expected or expected < 0:
-                raise ValueError("ledger validation requires contiguous descending sequences")
+                raise _LedgerValidationError(
+                    "ledger validation requires contiguous descending sequences"
+                )
             expected -= 1
         if newer is None and raw_entries[0].get("content_hash") != chain.head_hash:
-            raise ValueError("ledger head changed during validation")
+            raise _LedgerValidationError("ledger head changed during validation")
         views = _views_from_page(raw_entries, chain.chain_id, public_keys, newer_than_first=newer)
         if newer is None:
             chain = _chain_view(chain.chain_id, head_sequence, views[0])
@@ -271,7 +288,7 @@ async def _validate_whole_chain(
             displayed_hash = displayed_hashes.get(view.sequence)
             if displayed_hash is not None:
                 if view.content_hash != displayed_hash:
-                    raise ValueError("ledger display page changed during validation")
+                    raise _LedgerValidationError("ledger display page changed during validation")
                 # The earlier read selected the row. Its integrity and
                 # signature metadata must come from the validated walk.
                 validated_display[view.sequence] = view
@@ -281,10 +298,12 @@ async def _validate_whole_chain(
         raw_next = page.get("next_cursor")
         if expected >= 0:
             if type(raw_next) is not int or raw_next != expected or raw_next >= cursor:
-                raise ValueError("ledger cursor does not match the next expected sequence")
+                raise _LedgerValidationError(
+                    "ledger cursor does not match the next expected sequence"
+                )
         else:
             if raw_next is not None:
-                raise ValueError("ledger cursor continues past genesis")
+                raise _LedgerValidationError("ledger cursor continues past genesis")
             # The API's outer chain ID is asserted. The genesis payload is
             # covered by the entry hash and by its signature when keys are set.
             genesis_payload = newer.get("payload")
@@ -295,7 +314,7 @@ async def _validate_whole_chain(
             ):
                 chain = replace(chain, is_valid=False, broken_at=0)
     if len(validated_display) != len(display_views):
-        raise ValueError("ledger display page does not match validated sequences")
+        raise _LedgerValidationError("ledger display page does not match validated sequences")
     return (
         replace(
             chain,
@@ -336,20 +355,20 @@ async def load_ledger_page_from_api(
         council_chain_id = str(head_page.get("chain_id") or "")
         head_sequence = head_page.get("head_sequence")
         if type(head_sequence) is not int or head_sequence < -1:
-            raise ValueError("invalid ledger head sequence")
+            raise _LedgerValidationError("invalid ledger head sequence")
         head_entries = head_page.get("entries")
         if not isinstance(head_entries, list) or len(head_entries) != int(head_sequence >= 0):
-            raise ValueError("ledger head does not match its entries")
+            raise _LedgerValidationError("ledger head does not match its entries")
         head_raw = head_entries[0] if head_entries else None
-        if head_raw is not None and (
+        if head_entries and (
             not isinstance(head_raw, dict)
             or type(head_raw.get("sequence")) is not int
             or head_raw["sequence"] != head_sequence
         ):
-            raise ValueError("invalid ledger head entry")
+            raise _LedgerValidationError("invalid ledger head entry")
 
         if chain_id and council_chain_id != chain_id:
-            return _empty_page(limit, validate, error="")
+            return _empty_page(limit, validate)
 
         head_view = (
             _entry_from_raw(
@@ -381,7 +400,7 @@ async def load_ledger_page_from_api(
                 or not isinstance(raw_entries, list)
                 or len(raw_entries) > fetch_limit
             ):
-                raise ValueError("invalid ledger display page")
+                raise _LedgerValidationError("invalid ledger display page")
             views = _views_from_page(list(raw_entries or []), council_chain_id, public_keys)
             raw_next = page.get("next_cursor")
 
@@ -444,9 +463,13 @@ async def load_ledger_page_from_api(
                 "unsigned_entry_count": max(0, entry_count - signed),
             },
         }
+    except _LedgerValidationError:
+        if validate:
+            return _empty_page(limit, validate, error="ledger snapshot could not be verified")
+        raise LedgerUnavailableError("council ledger API unavailable") from None
     except Exception as exc:
-        logger.warning("council ledger API unavailable: %s", exc)
-        return _empty_page(limit, validate, error="council ledger API unavailable")
+        logger.warning("council ledger API unavailable (%s)", type(exc).__name__)
+        raise LedgerUnavailableError("council ledger API unavailable") from None
 
 
 async def get_ledger_entry_from_api(
@@ -466,7 +489,7 @@ async def get_ledger_entry_from_api(
             {"cursor": sequence + 1, "limit": 2},
         )
         if page.get("error"):
-            return None
+            raise ValueError(str(page["error"]))
         council_chain_id = str(page.get("chain_id") or "")
         if chain_id and council_chain_id != chain_id:
             return None
@@ -477,11 +500,11 @@ async def get_ledger_entry_from_api(
                 return view.detail()
         return None
     except Exception as exc:
-        logger.warning("council ledger API unavailable: %s", exc)
-        return None
+        logger.warning("council ledger API unavailable (%s)", type(exc).__name__)
+        raise LedgerUnavailableError("council ledger API unavailable") from None
 
 
-def _empty_page(limit: int, validate: bool, *, error: str) -> dict[str, Any]:
+def _empty_page(limit: int, validate: bool, *, error: str = "") -> dict[str, Any]:
     page: dict[str, Any] = {
         "chains": [],
         "entries": [],

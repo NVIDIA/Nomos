@@ -1354,3 +1354,12 @@ async def test_ledger_api_full_validation_reports_busy_and_deadline(monkeypatch)
     assert timed_out["error"] == "ledger validation exceeded time budget"
     assert len(calls) == 2
     assert not lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_ledger_api_validation_propagates_unavailable_history():
+    from monitor.server.ledger_api import LedgerUnavailableError
+
+    entries = [_ledger_entry(0, {"chain_id": "ledger-council-test"}, None)]
+    with pytest.raises(LedgerUnavailableError, match=r"^council ledger API unavailable$"):
+        await _load_scripted_ledger(entries, [{"error": "private upstream detail"}], None)
