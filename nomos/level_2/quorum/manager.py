@@ -318,7 +318,14 @@ class QuorumManager:
         allow_pending: bool = False,
         partial_voters: set[str] | None = None,
     ) -> QuorumResult:
-        """Finalize a vote after a batch of ballots has been recorded."""
+        """Tally a review round after the caller has finished collecting ballots.
+
+        A missing ballot contributes no weight. Pass ``partial_voters`` for an
+        incomplete round to discard any earlier ballots from missing reviewers.
+        A conditional majority can close the ballot once the round ends, even
+        though automatic closure keeps it open while active reviewers can vote.
+        Set ``allow_pending`` to defer the decision for another debate round.
+        """
         record = self._records.get(intent_id)
         if record is None:
             return QuorumResult(

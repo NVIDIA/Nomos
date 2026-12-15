@@ -2182,7 +2182,11 @@ class CouncilService:
         *,
         allow_debate: bool,
     ) -> tuple[IntentWorkflow | None, bool]:
-        """Commit a complete round or a decision supported by a partial quorum."""
+        """Tally a round after all member calls have returned or failed.
+
+        A partial quorum can decide the round, including a majority that
+        requires human approval. Only votes from the current round count.
+        """
         result = self._council.finalize_intent_review(
             intent.intent_id,
             allow_pending=review_round.complete

@@ -896,7 +896,12 @@ class SecurityCouncil:
         allow_pending: bool = False,
         partial_voters: set[str] | None = None,
     ) -> SubmitResult:
-        """Finalize a batched council review round and sync workflow state."""
+        """Tally the completed review round and sync its workflow state.
+
+        Call after reviewers have responded or their time to vote has ended.
+        For an incomplete round, pass the member IDs that voted in that round
+        as ``partial_voters`` so older ballots from missing members are excluded.
+        """
         self._prune_terminal_workflows()
         workflow = self._local_workflow(intent_id)
         if workflow is None:

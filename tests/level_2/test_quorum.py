@@ -178,6 +178,22 @@ class TestQuorumManager:
         result = manager.cast_vote("intent-123", "carol", VoteType.APPROVE)
         assert result.status == QuorumStatus.APPROVED
 
+    def test_conditional_ballot_closes_explicitly_after_round_ends(self, manager, members):
+        manager.open_vote("intent-123", required_weight=2)
+        manager.cast_vote("intent-123", "alice", VoteType.APPROVE)
+        queued = manager.cast_vote("intent-123", "bob", VoteType.REQUIRES_HUMAN_APPROVAL)
+        assert queued.status == QuorumStatus.PENDING
+        assert queued.record.closed_at is None
+
+        result = manager.finalize_vote("intent-123", partial_voters={"alice", "bob"})
+
+        assert result.status == QuorumStatus.REQUIRES_HUMAN_APPROVAL
+        assert result.record.closed_at is not None
+        assert set(result.record.votes) == {"alice", "bob"}
+        late_vote = manager.cast_vote("intent-123", "carol", VoteType.APPROVE)
+        assert late_vote.status == QuorumStatus.REQUIRES_HUMAN_APPROVAL
+        assert not late_vote.recorded
+
     def test_missing_debate_ballot_cannot_supply_conditional_quorum(self, manager, members):
         manager.open_vote("intent-123", required_weight=3)
         manager.cast_vote("intent-123", "alice", VoteType.APPROVE, auto_close=False)

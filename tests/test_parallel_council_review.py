@@ -16,7 +16,7 @@ from nomos.auth.permissions import PermissionScope
 from nomos.auth.writ_factory import WritFactory
 from nomos.config.settings import ChairmanConfig, CouncilMemberConfig, CouncilSettings, OPAConfig
 from nomos.level_0.clock import MockClock
-from nomos.level_0.types import CouncilMember, Intent, PackagedFile
+from nomos.level_0.types import CouncilMember, Intent, PackagedFile, ToolCallRequest
 from nomos.level_1.policy import DecisionType, PolicyRule
 from nomos.llm.base import LLMBackend, LLMResponse, LLMTimeoutError
 from nomos.llm.council_agent import (
@@ -121,6 +121,70 @@ def _proposal(tag: str = "parallel") -> ProposeIntentInput:
 
 def _approval(decision: str = "approve") -> IntentEvaluation:
     return IntentEvaluation(decision=decision, reasoning=f"member says {decision}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize(
+    ("threshold", "last_vote", "status"),
+    [
+        ("quorum", "approve", "approved"),
+        ("quorum", "deny", "requires_human_approval"),
+        ("quorum", "timeout", "requires_human_approval"),
+        ("unanimous", "timeout", "error"),
+    ],
+)
+async def test_conditional_majority_waits_until_review_round_ends(
+    parallel, threshold, last_vote, status, tmp_path
+):
+    service = _service(parallel=parallel, council_key_path=str(tmp_path))
+    waiting = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def chairman(_intent: Intent) -> ChairmanDecision:
+        return ChairmanDecision(threshold=threshold)
+
+    async def last_reviewer(_intent: Intent) -> IntentEvaluation:
+        waiting.set()
+        await finish.wait()
+        if last_vote == "timeout":
+            raise LLMTimeoutError("reviewer deadline elapsed")
+        return _approval(last_vote)
+
+    service._chairman = FakeChairman(chairman)  # type: ignore[assignment]
+    _add_member(service, "approve", lambda _: asyncio.sleep(0, result=_approval()))
+    _add_member(
+        service,
+        "conditional",
+        lambda _: asyncio.sleep(0, result=_approval("requires_human_approval")),
+    )
+    _add_member(service, "last", last_reviewer)
+    request = AuthorizeInput(
+        agent_id="agent-1",
+        council_id=service.council_id,
+        tool_call=ToolCallRequest(
+            tool_name="example.inspect", subject="user", arguments={"path": "notes.txt"}
+        ),
+        description="Inspect a requested file in the workspace",
+        justification="Validate the review round boundary",
+    )
+
+    pending = asyncio.create_task(service.authorize(request))
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        assert not pending.done()
+    finally:
+        finish.set()
+        result = await asyncio.wait_for(pending, timeout=5)
+
+    assert result.status == status, result.error
+    assert bool(result.writ) == (status == "approved")
+    expected_voters = {"approve", "conditional"}
+    if last_vote != "timeout":
+        expected_voters.add("last")
+    assert {vote.member_id for vote in result.council_members} == expected_voters
+    if status == "error":
+        assert result.error_code == "review_failed"
 
 
 @pytest.mark.asyncio

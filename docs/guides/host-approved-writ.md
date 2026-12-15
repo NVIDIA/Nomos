@@ -107,6 +107,25 @@ rule, so two unconditional approvals can still outweigh one reviewer who
 identifies a credential concern. Use a hard-deny rule when an independently
 confirmed condition must always block execution.
 
+### When a reviewer times out
+
+While reviewers are still responding, a conditional majority stays open.
+An outstanding reviewer might supply enough outright approval weight for the
+Council to approve the operation without asking a person.
+
+When the round ends, `council_authorize` tallies the valid votes received in that
+round. A timeout contributes zero weight. With three equally weighted reviewers,
+one `approve`, one `requires_human_approval`, and one timeout meet a two-vote
+majority for human approval. If unanimity is required, those two votes fall short
+and the service reports an incomplete review. Independently enforced policy
+denials still stop execution.
+
+Python callers that manage their own round through `SecurityCouncil` can use
+`finalize_intent_review()` after their reviewers respond or the round ends.
+For an incomplete round, pass the IDs of the reviewers who voted in that round
+as `partial_voters`. This excludes ballots left over from an earlier debate
+round. Once an end-of-round tally closes the vote, a later ballot cannot change it.
+
 ### Walkthrough for a package install
 
 1. An application proposes installing dependencies from its project's
