@@ -91,6 +91,7 @@ from nomos.opa import (
     build_intent_filter_input,
 )
 from nomos.opa.client import describe_opa_evaluation
+from nomos.opa.shell_parser import ShellParser
 from nomos.service.audit import (
     _is_duplicate_review_violation,
     _is_unique_constraint_violation,
@@ -345,6 +346,7 @@ class CouncilService:
         self._opa_client: OPAHttpClient | None = (
             OPAHttpClient(settings.opa) if settings.opa.enabled else None
         )
+        self._shell_parser = ShellParser() if settings.opa.shell_parser_fallback else None
         # System one attestation filter runs after OPA, before council deliberation.
         # Construction loads the question catalog. Screening requires a valid
         # catalog at startup, while informational attestation can be disabled.
@@ -463,6 +465,8 @@ class CouncilService:
         await attempt("telemetry", self._telemetry.aclose)
         if self._opa_client is not None:
             await attempt("OPA", self._opa_client.aclose)
+        if self._shell_parser is not None:
+            await attempt("Bash parser", self._shell_parser.aclose)
         if self._system_one_client is not None:
             await attempt("system one", self._system_one_client.aclose)
 
@@ -778,6 +782,8 @@ class CouncilService:
             # Expire rows left by replicas that stopped, without waiting for
             # this replica's first propose/authorize.
             self.start_workflow_maintenance()
+        if self._shell_parser is not None:
+            await self._shell_parser.start()
 
     async def init_redis(self) -> None:
         """Deprecated alias for init_stores()."""
@@ -924,6 +930,7 @@ class CouncilService:
         agent_permissions: set[str],
         agent_councils: set[str],
         required_permissions: set[str],
+        stages: dict[str, float] | None = None,
     ) -> OPAPolicyDecision | None:
         """Evaluate OPA and retain service-derived shell completeness for routing.
 
@@ -932,6 +939,7 @@ class CouncilService:
         agent metadata, so it cannot accidentally qualify for a Writ fast path.
         """
         intent._opa_shell_analysis_complete = None
+        intent._opa_shell_parser_failure = None
         if self._opa_client is None:
             return None
 
@@ -943,10 +951,46 @@ class CouncilService:
             agent_permissions=agent_permissions,
             agent_councils=agent_councils,
             required_permissions=required_permissions,
+            stages=stages,
         )
         analysis = input_doc["intent"].get("shell_analysis")
         if isinstance(analysis, dict):
             intent._opa_shell_analysis_complete = analysis.get("fully_parsed") is True
+            if not intent._opa_shell_analysis_complete and self._shell_parser is not None:
+                material = intent._tool_review_material
+                assert material is not None
+                key = self._settings.opa.shell_command_arguments[material.tool_name]
+                command = input_doc["intent"]["tool_arguments"].get(key)
+                if isinstance(command, str):
+                    start = time.perf_counter()
+                    result = await self._shell_parser.analyze(command)
+                    if result.outcome == "limit_exceeded":
+                        intent._opa_shell_parser_failure = "limit_exceeded"
+                    elif result.outcome in {
+                        "busy",
+                        "unavailable",
+                        "timeout",
+                        "error",
+                    }:
+                        intent._opa_shell_parser_failure = "unavailable"
+                    elapsed = _elapsed_ms(start)
+                    if stages is not None:
+                        stages["shell_parser_fallback"] = elapsed
+                        stages[f"shell_parser_fallback_{result.outcome}"] = elapsed
+                        if result.parse_ms is not None:
+                            stages["shell_parser_parse"] = result.parse_ms
+                    logger.info(
+                        "council_shell_parser intent=%s outcome=%s ms=%.3f",
+                        intent.intent_id,
+                        result.outcome,
+                        elapsed,
+                    )
+                    # Preserve baseline facts and the incomplete flag. Broader
+                    # syntax coverage cannot qualify this request for a Writ shortcut.
+                    commands = analysis["commands"]
+                    for fact in result.commands:
+                        if fact not in commands:
+                            commands.append(fact)
         try:
             return await self._opa_client.evaluate(input_doc)
         except OPAEvaluationError:
@@ -2581,7 +2625,13 @@ class CouncilService:
             "council_id": self.council_id,
             "intent_id": intent_id,
             "outcome": outcome,
-            "stages": {k: round(v, 1) for k, v in stages.items()},
+            "stages": {
+                k: round(
+                    v,
+                    3 if k == "shell_analysis" or k.startswith("shell_parser_") else 1,
+                )
+                for k, v in stages.items()
+            },
             "actors": actors,
             "limiters": [limiter.gauge() for limiter in self._limiters],
         }
@@ -3015,6 +3065,7 @@ class CouncilService:
             agent_permissions=agent_permissions,
             agent_councils=agent_councils,
             required_permissions=required_perms,
+            stages=stages,
         )
         _stage(stages, tool, "opa", stage_start, intent_id=intent.intent_id)
         intent._opa_evaluation = describe_opa_evaluation(
@@ -4495,14 +4546,36 @@ class CouncilService:
             agent_permissions=agent_permissions,
             agent_councils=agent_councils,
             required_permissions={p.value for p in required_perms},
+            stages=stages,
         )
         _stage(stages, tool, "opa", stage_start, intent_id=intent.intent_id)
         intent._opa_evaluation = describe_opa_evaluation(
             opa_decision, policy_id=self._settings.opa.policy_id
         )
-        if input_data.policy_only and (
-            opa_decision is None or opa_decision.evaluation_state != "evaluated"
-        ):
+        inspection_error = ""
+        inspection_error_code = None
+        if input_data.policy_only:
+            if opa_decision is None or opa_decision.evaluation_state != "evaluated":
+                inspection_error = "Policy inspection requires an enabled, healthy OPA decision."
+            elif intent._opa_shell_parser_failure and (
+                opa_decision.allow or opa_decision.decision == "requires_human_approval"
+            ):
+                # An explicit hard denial remains valid on the facts OPA received.
+                # A lesser verdict cannot clear a replay when expected facts were lost.
+                if intent._opa_shell_parser_failure == "limit_exceeded":
+                    inspection_error = (
+                        "Policy inspection could not complete because the Bash parser fallback "
+                        "reached an analysis limit. Submit a simpler operation for fresh "
+                        "authorization."
+                    )
+                    inspection_error_code = "shell_parser_limit_exceeded"
+                else:
+                    inspection_error = (
+                        "Policy inspection could not complete because the Bash parser fallback "
+                        "was unavailable. Retry the policy inspection before execution."
+                    )
+                    inspection_error_code = "shell_parser_unavailable"
+        if inspection_error:
             await self._record_consolidated_review(
                 intent,
                 stages=stages,
@@ -4510,7 +4583,7 @@ class CouncilService:
                 final_state="policy_error",
                 decision="error",
                 opa_decision=opa_decision,
-                denial_reason="Policy inspection requires an enabled, healthy OPA decision.",
+                denial_reason=inspection_error,
             )
             _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
             self._publish_latency(
@@ -4527,7 +4600,9 @@ class CouncilService:
                 council_id=effective_council_id,
                 status="error",
                 decision_id=intent.intent_id,
-                error="Policy inspection requires an enabled, healthy OPA decision.",
+                error=inspection_error,
+                error_code=inspection_error_code,
+                retryable=inspection_error_code == "shell_parser_unavailable",
             )
         attestation_vector = None
         screening_config = self._settings.system_one.screening
