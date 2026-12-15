@@ -501,3 +501,41 @@ def test_profile_only_change_updates_guardrails_pod_checksum(tmp_path):
     config = chart / "files/guardrails/default-council/config.yml"
     config.write_text(config.read_text() + "\n# revised guardrails profile\n")
     assert pod_checksum() != before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", ["allow", "requires_human_approval", "deny"])
+@pytest.mark.parametrize("mode", ["enforce", "shadow"])
+async def test_host_grant_screens_before_claim(tmp_path, monkeypatch, verdict, mode):
+    from tests.test_host_approved_writ import request as host_request
+    from tests.test_host_approved_writ import service as host_service
+
+    svc = host_service(tmp_path, monkeypatch, verdict=verdict)
+    svc._settings.guardrails = GuardrailsConfig(enabled=True, mode=mode)
+    screen = Screen("blocked")
+    svc._guardrails_client = screen
+    monkeypatch.setattr(svc._durable_store, "close", AsyncMock(), raising=False)
+    monkeypatch.setattr(screen, "aclose", AsyncMock(), raising=False)
+    try:
+        req = host_request()
+        inspection = req.model_copy(update={"host_approval": None, "policy_only": True})
+        await svc.authorize(inspection)
+        assert not screen.calls
+        result = await svc.authorize(req)
+        assert screen.calls == ([] if verdict == "deny" else ["guardrails"])
+        issued = mode == "shadow" and verdict != "deny"
+        assert result.status == ("approved" if issued else "denied")
+        assert bool(result.writ) == issued
+        assert len(svc._durable_store.claims) == int(issued)
+        if verdict != "deny":
+            decision_id = result.decision_id
+            if issued:
+                grant = svc.council.ledger.get_review_by_intent(decision_id)
+                decision_id = grant.payload["intent"]["metadata"]["authorization_basis"][
+                    "policy_check_id"
+                ]
+            check = svc.council.ledger.get_review_by_intent(decision_id)
+            assert check.payload["guardrails"]["blocked"] is True
+            assert check.payload["guardrails"]["allow"] == issued
+    finally:
+        await svc.aclose()

@@ -22,6 +22,13 @@ Both `authorize` and `propose_intent`, including parallel-chairman mode, follow:
    full authorization or a proposal, evaluate that council's optional Guardrails screen.
 4. Run the existing policy, model review, approval, and writ pipeline.
 
+A delegated host approval requests execution authority. Council screens the
+request after OPA allows it or requires a human, before consuming the approval.
+An enforced block leaves the approval unclaimed and returns no Writ. Shadow
+mode records the finding on the linked policy check. A hard policy denial
+stops before screening. The host asserts the human decision. Only the Council
+signature grants execution authority.
+
 This feature preserves each route's existing authorization semantics: it does
 not add a permission gate to `propose_intent`. The existing `authorize`
 permission gate still runs before OPA and screening.
