@@ -1,7 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-import json
-
 import httpx
 import pytest
 
@@ -42,120 +40,57 @@ async def test_monitor_propagates_rejected_reader_credential(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "variable", ["MONITOR_COUNCIL_LEDGER_READ_TOKEN", "MONITOR_LEDGER_API_TOKEN"]
-)
-async def test_credentialed_monitor_disables_only_ledger_reads_without_dashboard_auth(
-    monkeypatch, variable
-):
+async def test_monitor_scoped_account_calls_council_over_mcp(monkeypatch):
+    from mcp.server.fastmcp import FastMCP
+
+    monkeypatch.setenv("MONITOR_LEDGER_AGENT_TOKEN", "scoped-monitor")
+    council = FastMCP("fixture", stateless_http=True)
+
+    @council.tool()
+    async def council_ledger_page(limit: int, auth_token: str) -> str:
+        assert (limit, auth_token) == (1, "scoped-monitor")
+        return '{"chain_id":"fixture","head_sequence":1}'
+
+    app = council.streamable_http_app()
+    async with (
+        council.session_manager.run(),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        result = await _call_tool(
+            client, "https://localhost:8000", "council_ledger_page", {"limit": 1}
+        )
+    assert result["chain_id"] == "fixture"
+
+
+def test_monitor_refuses_plaintext_for_scoped_reads(monkeypatch):
     monkeypatch.setenv("MONITOR_LEDGER_SOURCE", "api")
-    monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", "")
-    monkeypatch.setenv(variable, "test-ledger-credential")
-
-    def handle(request):
-        assert request.url.path == "/mcp"
-        assert b"test-ledger-credential" not in request.content
-        return httpx.Response(200, stream=httpx.ByteStream(b'{"proxied": true}'))
-
-    app = build_app(upstream_transport=httpx.MockTransport(handle))
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app), base_url="http://monitor"
-    ) as client:
-        assert (await client.get("/livez")).status_code == 200
-        assert (await client.get("/api/ledger")).status_code == 503
-        assert (await client.get("/api/ledger/chain/0")).status_code == 503
-        assert (await client.post("/mcp", json={})).json() == {"proxied": True}
+    monkeypatch.setenv("MONITOR_LEDGER_AGENT_TOKEN", "scoped-monitor")
+    monkeypatch.setenv("MONITOR_LEDGER_API_URL", "http://council:9901")
+    with pytest.raises(ValueError, match=r"MONITOR_LEDGER_API_URL.*verified HTTPS"):
+        build_app()
 
 
 @pytest.mark.asyncio
-async def test_direct_monitor_sends_ledger_credential_only_on_private_tool_calls(monkeypatch):
+async def test_monitor_distinguishes_unavailable_ledger_from_missing_entry(monkeypatch):
     monkeypatch.setenv("MONITOR_LEDGER_SOURCE", "api")
-    monkeypatch.setenv("MONITOR_LEDGER_API_URL", "http://council")
-    monkeypatch.setenv("MONITOR_COUNCIL_LEDGER_READ_TOKEN", "test-ledger-credential")
-    monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", "test-dashboard")
-    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "test-proxy")
-    calls = []
-
-    def handle(request):
-        assert request.url.path == "/mcp"
-        body = json.loads(request.content)
-        calls.append(body)
-        if body["method"] == "initialize":
-            result = {"protocolVersion": "2025-03-26"}
-        elif body["method"] == "notifications/initialized":
-            return httpx.Response(202)
-        else:
-            assert body["params"] == {
-                "name": "council_ledger_page",
-                "arguments": {
-                    "cursor": None,
-                    "limit": 1,
-                    "ledger_read_token": "test-ledger-credential",
-                },
-            }
-            result = {
-                "content": [{"type": "text", "text": '{"chain_id":"test","head_sequence":-1}'}]
-            }
-        assert "authorization" not in request.headers
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
-
-    app = build_app(upstream_transport=httpx.MockTransport(handle))
+    monkeypatch.delenv("MONITOR_LEDGER_AGENT_TOKEN", raising=False)
+    monkeypatch.delenv("MONITOR_LEDGER_API_TOKEN", raising=False)
+    result = {"error": "private upstream detail"}
+    app = build_app(
+        upstream_transport=httpx.MockTransport(lambda request: httpx.Response(200, json=result))
+    )
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app), base_url="http://monitor"
+        transport=httpx.ASGITransport(app=app), base_url="http://monitor"
     ) as client:
-        assert (await client.get("/api/ledger")).status_code == 401
-        assert not calls
-        response = await client.get("/api/ledger", auth=("admin", "test-dashboard"))
-        assert response.status_code == 200
-        assert response.json()["summary"]["chain_count"] == 1
-        assert response.headers["cache-control"] == "no-store"
-    assert [body["method"] for body in calls] == [
-        "initialize",
-        "notifications/initialized",
-        "tools/call",
-    ]
-    assert all("test-ledger-credential" not in json.dumps(body) for body in calls[:2])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("upstream", "expected_status"),
-    [
-        ({"error": "reader credential rejected"}, 503),
-        ({"unexpected": "response"}, 503),
-        ({"chain_id": "test", "entries": []}, 404),
-        ({"chain_id": "other", "entries": []}, 404),
-    ],
-)
-@pytest.mark.parametrize("direct", [True, False], ids=["private-mcp", "http-bridge"])
-async def test_entry_lookup_distinguishes_unavailable_from_absent(
-    monkeypatch, upstream, expected_status, direct
-):
-    monkeypatch.setenv("MONITOR_LEDGER_SOURCE", "api")
-    monkeypatch.setenv("MONITOR_LEDGER_API_URL", "http://council")
-    monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", "test-dashboard")
-    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "test-proxy")
-    key = "MONITOR_COUNCIL_LEDGER_READ_TOKEN" if direct else "MONITOR_LEDGER_API_TOKEN"
-    monkeypatch.setenv(key, "test-ledger-credential")
-
-    def handle(request):
-        if not direct:
-            return httpx.Response(200, json=upstream)
-        body = json.loads(request.content)
-        if body["method"] == "initialize":
-            result = {"protocolVersion": "2025-03-26"}
-        elif body["method"] == "notifications/initialized":
-            return httpx.Response(202)
-        else:
-            result = {"content": [{"type": "text", "text": json.dumps(upstream)}]}
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
-
-    app = build_app(upstream_transport=httpx.MockTransport(handle))
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app), base_url="http://monitor"
-    ) as client:
-        response = await client.get("/api/ledger/test/1", auth=("admin", "test-dashboard"))
-    assert response.status_code == expected_status
-    assert response.json() == {
-        "error": "ledger_unavailable" if expected_status == 503 else "not_found"
-    }
+        for path in ("/api/ledger", "/api/ledger/test-ledger/0"):
+            response = await client.get(path)
+            assert response.status_code == 503
+            assert response.json() == {"error": "ledger_unavailable"}
+        result.clear()
+        result.update(chain_id="test-ledger", head_sequence=-1, entries=[])
+        empty = await client.get("/api/ledger")
+        assert empty.status_code == 200
+        assert empty.json()["entries"] == []
+        missing = await client.get("/api/ledger/test-ledger/0")
+        assert missing.status_code == 404
+    await app.state.upstream.aclose()

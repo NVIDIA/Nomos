@@ -16,11 +16,7 @@ from mcp import types
 from mcp.server.lowlevel import Server
 from pydantic import BaseModel, ValidationError
 
-from nomos.mcp_server.security import (
-    ledger_read_authorized,
-    redact_validation_error,
-    workflow_max_concurrency,
-)
+from nomos.mcp_server.security import redact_validation_error, workflow_max_concurrency
 from nomos.service.management import CatalogManagementService
 from nomos.service.registry import CouncilRegistry, get_registry
 from nomos.service.schemas import (
@@ -202,10 +198,6 @@ async def _handle_ledger_page(
     spec: ToolSpec,
     registry: CouncilRegistry | None,
 ) -> str:
-    if not ledger_read_authorized(input_data.ledger_read_token.get_secret_value()):
-        return LedgerPageOutput(
-            error="Council ledger read authentication required"
-        ).model_dump_json()
     assert registry is not None
     try:
         service = await registry.get(input_data.council_id)
@@ -214,6 +206,9 @@ async def _handle_ledger_page(
             council_id=input_data.council_id,
             error=str(exc),
         ).model_dump_json()
+    error = await service.ledger_read_error(input_data.auth_token)
+    if error:
+        return LedgerPageOutput(error=error).model_dump_json()
     page = await _read_in_thread(service.get_ledger_page, input_data)
     return str(page.model_dump_json())
 
@@ -224,10 +219,6 @@ async def _handle_ledger_get(
     spec: ToolSpec,
     registry: CouncilRegistry | None,
 ) -> str:
-    if not ledger_read_authorized(input_data.ledger_read_token.get_secret_value()):
-        return LedgerEntryOutput(
-            error="Council ledger read authentication required"
-        ).model_dump_json()
     assert registry is not None
     try:
         service = await registry.get(input_data.council_id)
@@ -236,6 +227,9 @@ async def _handle_ledger_get(
             council_id=input_data.council_id,
             error=str(exc),
         ).model_dump_json()
+    error = await service.ledger_read_error(input_data.auth_token)
+    if error:
+        return LedgerEntryOutput(error=error).model_dump_json()
     entry = await _read_in_thread(service.get_ledger_entry, input_data)
     return str(entry.model_dump_json())
 
@@ -313,13 +307,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="council_ledger_page",
-        description="Read signed ledger entries, newest first, with a dedicated reader credential.",
+        description="Read a page of signed ledger entries (newest first) for audit/monitoring.",
         input_model=LedgerPageInput,
         handler=_handle_ledger_page,
     ),
     ToolSpec(
         name="council_ledger_get",
-        description="Read one signed ledger entry by sequence with a dedicated reader credential.",
+        description="Read one signed ledger entry by sequence number.",
         input_model=LedgerEntryInput,
         handler=_handle_ledger_get,
     ),

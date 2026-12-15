@@ -45,8 +45,8 @@ async with streamablehttp_client(
 | `council_get_public_key` | Get council's Ed25519 public key | optional `council_id` |
 | `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, `auth_token`, optional `council_id` |
 | `council_pending_approvals` | List the authenticated agent’s intents awaiting approval | `auth_token`, optional `council_id` |
-| `council_ledger_page` | Page through original signed ledger entries, newest first | `ledger_read_token`, `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
-| `council_ledger_get` | Get one original signed ledger entry by sequence | `ledger_read_token`, `council_id`, `sequence` |
+| `council_ledger_page` | Page through signed ledger entries, newest first | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
+| `council_ledger_get` | Get one signed ledger entry by sequence | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, `sequence` |
 | `council_list_councils` | List configured dynamic council profiles | optional `management_token` |
 | `council_show_council` | Describe one council profile | `council_id`, optional `management_token` |
 | `council_create_council` | Create a generated profile from a server-side template | `management_token`, `council_id`, optional `template` (default `strict-production`), `enabled` (default `false`) |
@@ -54,23 +54,17 @@ async with streamablehttp_client(
 | `council_set_council_enabled` | Enable or disable a dynamic council | `management_token`, `council_id`, `enabled` |
 | `council_validate_catalog` | Validate the catalog and referenced profiles | optional `management_token` |
 
-Intent status, Writ status and pending approvals require a valid agent token and
-membership in the selected Council. `require_council_membership: false` allows
-nonmembers to submit petitions. A nonmember can therefore submit an intent
-successfully and still receive an authentication error when polling its status.
-If an agent needs to poll, an operator can grant it membership before submission
-or while its intent is pending:
+Intent status and pending approvals require a valid agent token and membership
+in the selected Council. An agent sees only its own intents. Status lookups
+for another agent's intent return the same result as an unknown intent.
+
+A Council with `require_council_membership: false` allows nonmembers to submit
+petitions. An operator can grant the submitting account membership while an
+intent is pending so the account can poll it with its existing token.
 
 ```sh
 python scripts/agent_accounts.py grant-council "$AGENT_ID" "$COUNCIL_ID"
 ```
-
-Once enrolled, the agent can poll its existing intent using the same token.
-Status for another agent's intent or Writ is returned as missing. The shared MCP proxy bearer
-only controls access to the transport. Raw ledger reads require the separate
-operator-provisioned `COUNCIL_LEDGER_READ_TOKEN`. Send it as `ledger_read_token`
-over an authorized ledger reader connection. That credential can read the raw
-ledger of any Council served by the deployment.
 
 Shell authorization accepts optional `target_host`, `target_environment`,
 `target_cluster`, `target_namespace`, `target_container`, and
@@ -156,6 +150,30 @@ that token for `council_list_councils`, `council_show_council`, and
 in the service environment or `server.allow_unauthenticated_management_read: false`
 in the council catalog. In PostgreSQL storage mode the mutating tools
 are refused whatever the token: manage the static catalog instead.
+
+### Audit ledger access
+
+The Council Service requires an authenticated account with an explicit
+`ledger:read` grant and access to the requested Council. Omit `council_id`
+to use the default Council. Both ledger tools check the grant, including for
+direct calls from inside the deployment. A worker's review permissions do not
+grant audit access.
+
+For example, use these `tools/call` parameters to fetch the newest audit record.
+
+```json
+{
+  "name": "council_ledger_page",
+  "arguments": {
+    "council_id": "council-prod",
+    "limit": 1,
+    "auth_token": "<monitor-agent-token>"
+  }
+}
+```
+
+The same request with an ordinary worker credential returns a permission error
+without ledger metadata or entries.
 
 ### Trusted Executor API
 

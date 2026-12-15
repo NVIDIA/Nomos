@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import hmac
 import logging
 import math
 import os
@@ -77,16 +76,6 @@ _REDACTED_LOGGERS: tuple[str, ...] = (
     "nomos.service",
     "nomos.mcp_server",
 )
-
-
-def ledger_read_authorized(token: str) -> bool:
-    expected = os.environ.get("COUNCIL_LEDGER_READ_TOKEN", "")
-    if not expected.strip() or not token:
-        return False
-    try:
-        return hmac.compare_digest(token.encode(), expected.encode())
-    except UnicodeEncodeError:
-        return False
 
 
 def workflow_max_concurrency() -> int:

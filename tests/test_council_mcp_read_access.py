@@ -7,7 +7,7 @@ import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -28,9 +28,6 @@ READER = "alice"
 OTHER_OWNER = "bob"
 AGENT_TOKEN = "fixture-agent-token"
 OUTSIDER_TOKEN = "fixture-outsider-token"
-LEDGER_TOKEN = "fixture-ledger-reader"
-GATEWAY_TOKEN = "fixture-gateway-token"
-MANAGEMENT_TOKEN = "fixture-management-token"
 
 
 @pytest_asyncio.fixture
@@ -57,8 +54,7 @@ async def registered_reads(tmp_path, monkeypatch):
     service._authenticator = SimpleNamespace(authenticate=AsyncMock(side_effect=identities.get))
     catalog_path = str(_write_catalog(tmp_path))
     registry = CouncilRegistry(load_council_catalog(catalog_path))
-    lookup = AsyncMock(return_value=service)
-    monkeypatch.setattr(registry, "get", lookup)
+    monkeypatch.setattr(registry, "get", AsyncMock(return_value=service))
     monkeypatch.setattr(mcp_tools, "get_registry", AsyncMock(return_value=registry))
     server = Server("council-read-test")
     mcp_tools.register_server_handlers(server, config_file=catalog_path)
@@ -74,7 +70,7 @@ async def registered_reads(tmp_path, monkeypatch):
         return response.root.content[0].text
 
     try:
-        yield service, lookup, call
+        yield service, call
     finally:
         await registry.aclose()
         await service.aclose()
@@ -100,7 +96,7 @@ def _pending(agent_id):
 async def test_registered_scoped_reads_require_authentication_and_membership(
     registered_reads, token, operation
 ):
-    service, _, call = registered_reads
+    service, call = registered_reads
     owned = _pending(READER)
     service.council._workflows[owned.intent_id] = owned
     if operation == "status":
@@ -125,7 +121,7 @@ async def test_registered_scoped_reads_require_authentication_and_membership(
 async def test_registered_status_uses_authenticated_owner_and_hides_foreign_existence(
     registered_reads,
 ):
-    service, _, call = registered_reads
+    service, call = registered_reads
     own, foreign = _pending(READER), _pending(OTHER_OWNER)
     service.council._workflows.update({own.intent_id: own, foreign.intent_id: foreign})
     absent_id = "intent-does-not-exist"
@@ -155,7 +151,7 @@ async def test_registered_status_uses_authenticated_owner_and_hides_foreign_exis
 
 @pytest.mark.asyncio
 async def test_petition_only_owner_can_poll_existing_intent_after_enrollment(registered_reads):
-    service, _, call = registered_reads
+    service, call = registered_reads
     intent = _pending(OTHER_OWNER)
     service.council._workflows[intent.intent_id] = intent
     owner, error = await service._resolve_request_agent(OTHER_OWNER, OUTSIDER_TOKEN)
@@ -173,7 +169,7 @@ async def test_petition_only_owner_can_poll_existing_intent_after_enrollment(reg
 async def test_registered_pending_filters_durable_before_limit_and_scopes_local_merge(
     registered_reads,
 ):
-    service, _, call = registered_reads
+    service, call = registered_reads
     foreign_rows = [_pending(OTHER_OWNER) for _ in range(4)]
     remote_owned, local_owned, local_foreign = (
         _pending(READER),
@@ -225,42 +221,3 @@ def test_postgres_pending_query_applies_owner_filter_before_limit():
     store, _ = _store(rows)
     pending = store.list_workflows_by_state(["awaiting_approval"], limit=1, agent_id=READER)
     assert pending == [{"agent": READER}]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "tool,method,fields",
-    [
-        ("council_ledger_page", "get_ledger_page", {"limit": 1}),
-        ("council_ledger_get", "get_ledger_entry", {"sequence": 0}),
-    ],
-)
-async def test_registered_ledger_requires_exact_dedicated_token_before_lookup(
-    registered_reads, monkeypatch, tool, method, fields
-):
-    service, lookup, call = registered_reads
-    monkeypatch.setenv("COUNCIL_MCP_PROXY_TOKEN", GATEWAY_TOKEN)
-    monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", MANAGEMENT_TOKEN)
-    monkeypatch.delenv("COUNCIL_LEDGER_READ_TOKEN", raising=False)
-    original = '{ "fixture" : "ledger response" }'
-    read = Mock(return_value=SimpleNamespace(model_dump_json=lambda: original))
-    monkeypatch.setattr(service, method, read)
-
-    request = {"council_id": COUNCIL_ID, **fields}
-    denied = await call(tool, {**request, "ledger_read_token": LEDGER_TOKEN})
-    assert json.loads(denied)["error"], "an unconfigured reader accepted a token"
-    lookup.assert_not_awaited()
-    read.assert_not_called()
-
-    monkeypatch.setenv("COUNCIL_LEDGER_READ_TOKEN", LEDGER_TOKEN)
-    for token in (None, GATEWAY_TOKEN, AGENT_TOKEN, MANAGEMENT_TOKEN, LEDGER_TOKEN + " "):
-        credential = {} if token is None else {"ledger_read_token": token}
-        denied = await call(tool, {**request, **credential})
-        assert json.loads(denied)["error"], f"{method} accepted alternate token {token!r}"
-    lookup.assert_not_awaited()
-    read.assert_not_called()
-
-    result = await call(tool, {**request, "ledger_read_token": LEDGER_TOKEN})
-    assert result == original
-    lookup.assert_awaited_once()
-    read.assert_called_once()

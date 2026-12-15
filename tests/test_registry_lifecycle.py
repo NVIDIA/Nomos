@@ -13,11 +13,14 @@ import pytest
 import yaml
 from mcp import types
 from mcp.server.lowlevel import Server
+from redis.exceptions import ConnectionError as RedisConnectionError
 
+from nomos.auth.authenticator import AgentIdentity
 from nomos.config.settings import load_council_catalog
 from nomos.mcp_server import app as mcp_app
 from nomos.mcp_server import tools as mcp_tools
 from nomos.service import management as service_management
+from nomos.service.council_service import CouncilService
 from nomos.service.registry import CouncilRegistry
 from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 from tests.test_council_registry import _write_catalog
@@ -64,6 +67,9 @@ class FakeService:
             return SimpleNamespace(model_dump_json=lambda: '{"done":true}')
         finally:
             self.active = False
+
+    async def ledger_read_error(self, auth_token):
+        return None
 
     def get_ledger_page(self, input_data):
         self.active = True
@@ -194,17 +200,12 @@ async def test_multiple_tool_owners_drain_callback_before_shutdown(registry):
 
 
 @pytest.mark.asyncio
-async def test_cancelled_registered_read_keeps_lease_until_thread_returns(registry, monkeypatch):
-    monkeypatch.setenv("COUNCIL_LEDGER_READ_TOKEN", "reader-test")
+async def test_cancelled_registered_read_keeps_lease_until_thread_returns(registry):
     registry.retain_owner()
     server = Server("test-council")
     mcp_tools.register_server_handlers(server, config_file="ignored")
 
-    request = _call_tool_task(
-        server,
-        "council_ledger_page",
-        {"council_id": "council-a", "ledger_read_token": "reader-test"},
-    )
+    request = _call_tool_task(server, "council_ledger_page", {"council_id": "council-a"})
     await _wait_until(lambda: bool(FakeService.instances))
     service = FakeService.instances[0]
     await _wait_until(service.read_entered.is_set)
@@ -219,6 +220,71 @@ async def test_cancelled_registered_read_keeps_lease_until_thread_returns(regist
         await request
     await close
     assert service.closed.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "storage_method"),
+    [
+        ("council_ledger_page", "get_ledger_page"),
+        ("council_ledger_get", "get_ledger_entry"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("identity", "auth_unavailable", "expected_error"),
+    [
+        (None, False, "Ledger authentication required"),
+        (None, True, "Ledger authentication service unavailable"),
+        (
+            AgentIdentity("worker", "", {"tool:write"}, {"council-a"}),
+            False,
+            "Ledger read permission required for this Council",
+        ),
+        (
+            AgentIdentity("reader", "", {"ledger:read"}, {"council-b"}),
+            False,
+            "Ledger read permission required for this Council",
+        ),
+        (AgentIdentity("reader", "", {"ledger:read"}, {"council-a"}), False, ""),
+    ],
+    ids=["missing-identity", "store-unavailable", "missing-grant", "wrong-council", "reader"],
+)
+async def test_registered_ledger_tools_authorize_before_reading(
+    registry, monkeypatch, tool_name, storage_method, identity, auth_unavailable, expected_error
+):
+    reads = []
+
+    async def authenticate(service, token):
+        assert token == "fixture-reader"
+        if auth_unavailable:
+            raise RedisConnectionError("fixture store offline")
+        return identity
+
+    def read(service, request):
+        reads.append(request)
+        return SimpleNamespace(model_dump_json=lambda: '{"read":true}')
+
+    monkeypatch.setattr(FakeService, "_authenticate", authenticate, raising=False)
+    monkeypatch.setattr(FakeService, "council_id", "council-a", raising=False)
+    monkeypatch.setattr(FakeService, "ledger_read_error", CouncilService.ledger_read_error)
+    monkeypatch.setattr(FakeService, storage_method, read, raising=False)
+    args = {"council_id": "council-a", "auth_token": "fixture-reader"}
+    if tool_name == "council_ledger_get":
+        args["sequence"] = 0
+    server = Server("test-council")
+    mcp_tools.register_server_handlers(server, config_file="ignored")
+    try:
+        response = await _call_tool_task(server, tool_name, args)
+        assert not response.root.isError
+        result = json.loads(response.root.content[0].text)
+        if expected_error:
+            assert result["error"] == expected_error
+            assert reads == []
+        else:
+            assert result == {"read": True}
+            assert len(reads) == 1
+    finally:
+        await registry.aclose()
 
 
 @pytest.mark.asyncio
@@ -307,7 +373,7 @@ async def test_every_registered_tool_exposes_metadata_and_dispatch_handler(tmp_p
         ),
         (
             "council_ledger_get",
-            {"council_id": "council-a", "sequence": 0, "ledger_read_token": "reader-test"},
+            {"council_id": "council-a", "sequence": 0},
             "get_ledger_entry",
             False,
         ),
@@ -322,8 +388,6 @@ async def test_every_registered_tool_exposes_metadata_and_dispatch_handler(tmp_p
 async def test_registered_read_status_paths_hold_request_lease(
     registry, monkeypatch, name, arguments, method, asynchronous
 ):
-    monkeypatch.setenv("COUNCIL_LEDGER_READ_TOKEN", "reader-test")
-
     def result(service, *args):
         assert registry._lease_counts[service] == 1
         return SimpleNamespace(model_dump_json=lambda: '{"leased":true}')

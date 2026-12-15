@@ -236,6 +236,7 @@ class PendingApprovalsInput(BaseModel):
 class LedgerPageInput(BaseModel):
     """Input schema for council_ledger_page."""
 
+    auth_token: str = Field(default="", repr=False, description="Credential with ledger:read")
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council whose ledger to read")
     cursor: int | None = Field(
@@ -243,9 +244,6 @@ class LedgerPageInput(BaseModel):
         description="Highest sequence to include (None = chain head); page descends from here",
     )
     limit: int = Field(default=50, ge=1, le=200, description="Maximum entries per page")
-    ledger_read_token: SecretStr = Field(
-        default=SecretStr(""), description="Dedicated Council ledger reader credential"
-    )
 
 
 class LedgerPageOutput(BaseModel):
@@ -267,12 +265,10 @@ class LedgerPageOutput(BaseModel):
 class LedgerEntryInput(BaseModel):
     """Input schema for council_ledger_get."""
 
+    auth_token: str = Field(default="", repr=False, description="Credential with ledger:read")
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council whose ledger to read")
     sequence: int = Field(..., ge=0, description="Entry sequence number")
-    ledger_read_token: SecretStr = Field(
-        default=SecretStr(""), description="Dedicated Council ledger reader credential"
-    )
 
 
 class LedgerEntryOutput(BaseModel):
@@ -552,7 +548,7 @@ class WritStatusInput(BaseModel):
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
     council_id: str = Field(default="", description="Council that issued the writ")
     writ_id: str = Field(..., description="Writ ID to check")
-    auth_token: SecretStr = Field(default=SecretStr(""), description="Agent authentication token")
+    auth_token: str = Field(default="", description="Agent authentication token")
 
 
 class WritStatusOutput(BaseModel):
@@ -562,7 +558,9 @@ class WritStatusOutput(BaseModel):
     status: str = Field(default="unknown", description="'valid', 'expired', 'used', 'not_found'")
     expires_at: float = 0.0
     issued_at: float = 0.0
-    command: str = ""
+    command: str = Field(
+        default="", description="Authorized shell command, visible to the authenticated recipient"
+    )
     error: str = ""
 
 

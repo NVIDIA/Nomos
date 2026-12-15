@@ -78,12 +78,15 @@ def _retryable_errors() -> tuple[type[Exception], ...]:
     )
 
 
-_REVIEW_IDEMPOTENCY_INDEX = "ledger_entries_review_idem_idx"
+_AUDIT_IDEMPOTENCY_INDEXES = {
+    "ledger_entries_review_idem_idx",
+    "ledger_entries_writ_event_idem_idx",
+}
 
 
-def _is_duplicate_review(exc: Exception) -> bool:
+def _is_duplicate_audit_event(exc: Exception) -> bool:
     diag = getattr(exc, "diag", None)
-    return getattr(diag, "constraint_name", None) == _REVIEW_IDEMPOTENCY_INDEX
+    return getattr(diag, "constraint_name", None) in _AUDIT_IDEMPOTENCY_INDEXES
 
 
 class _HeadLinkError(LedgerAppendError):
@@ -134,10 +137,9 @@ class PostgresLedgerStorage(AtomicLedgerStorage):
                 # attempt builds from the head entry itself.
                 last_error = exc
             except retryable as exc:
-                if _is_duplicate_review(exc):
-                    # The review for this intent is already on the chain. That is
-                    # an answer, not a transient fault: retrying re-takes the lock
-                    # and re-signs only to fail the same way.
+                if _is_duplicate_audit_event(exc):
+                    # Return the conflict to the caller for receipt validation.
+                    # A retry would only re-sign and hit the same unique index.
                     raise
                 last_error = exc
                 delay = self._retry.delay_for(attempt)
@@ -298,6 +300,17 @@ class PostgresLedgerStorage(AtomicLedgerStorage):
                 "WHERE chain_id = %s AND entry_type = 'intent_review_recorded' "
                 "AND payload_json ->> 'intent_id' = %s",
                 (self._chain_id, intent_id),
+            ).fetchone()
+        return self._row_to_entry(row) if row is not None else None
+
+    def get_writ_issuance_event(self, event_id: str) -> LedgerEntry | None:
+        """Read the event protected by the Writ issuance unique index."""
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM ledger_entries "  # noqa: S608 # nosec B608 - static cols
+                "WHERE chain_id = %s AND entry_type = 'writ_issuance_recorded' "
+                "AND payload_json ->> 'event_id' = %s",
+                (self._chain_id, event_id),
             ).fetchone()
         return self._row_to_entry(row) if row is not None else None
 

@@ -1119,7 +1119,11 @@ def validate_agent_id(agent_id: str) -> None:
 def permissions_for_role(role: str) -> tuple[str, ...]:
     """Package role lookup, surfaced as this service's HTTP error."""
     try:
-        return _pkg_permissions_for_role(role)
+        return tuple(
+            scope
+            for scope in _pkg_permissions_for_role(role)
+            if scope != PermissionScope.LEDGER_READ
+        )
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
