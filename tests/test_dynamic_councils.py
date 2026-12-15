@@ -188,6 +188,22 @@ def test_invalid_catalog_is_not_committed_by_a_toggle(tmp_path, monkeypatch):
     assert store.catalog_path.read_bytes() == before
 
 
+def test_toggle_reports_invalid_referenced_tool_yaml_before_publishing(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    profile = tmp_path / "template.yaml"
+    profile.write_text("tools: []\ntools: []\n")
+    index_before = store.catalog_path.read_bytes()
+    profile_before = profile.read_bytes()
+
+    with pytest.raises(
+        CouncilCatalogStoreError, match=r"template\.yaml: duplicate YAML mapping key"
+    ):
+        store.set_enabled("council-a", True)
+
+    assert store.catalog_path.read_bytes() == index_before
+    assert profile.read_bytes() == profile_before
+
+
 def test_stale_catalog_snapshot_cannot_overwrite_a_completed_toggle(tmp_path, monkeypatch):
     store = _write_store(tmp_path, monkeypatch)
     stale = store.load_raw_catalog()

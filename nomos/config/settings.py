@@ -13,15 +13,24 @@ import logging
 import math
 import os
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from enum import StrEnum
 from itertools import pairwise
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
-import yaml  # type: ignore[import-untyped]
-from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
+from nomos.config.strict_yaml import strict_safe_load
+from nomos.level_0.tool_catalog import resolve_tool_review_context
+from nomos.level_0.types.tool_definition import TrustedToolDefinition
 from nomos_runtime import BindCheck, SecretCheck, validate_deployment_preflight
 
 logger = logging.getLogger(__name__)
@@ -1467,6 +1476,34 @@ class CouncilSettings(BaseModel):
     def reject_unenforced_council_controls(cls, data: Any) -> Any:
         return _reject_unenforced_keys(data, _UNENFORCED_COUNCIL_KEYS, "council")
 
+    tools: tuple[TrustedToolDefinition, ...] | None = None
+
+    @field_validator("tools", mode="before")
+    @classmethod
+    def validate_tools_presence(cls, value: Any) -> Any:
+        if not isinstance(value, list | tuple) or len(value) > 32:
+            raise ValueError(
+                "tools must be a list of at most 32 definitions; omit it for legacy behavior"
+            )
+        return value
+
+    @field_validator("tools")
+    @classmethod
+    def validate_tool_catalog(
+        cls, value: tuple[TrustedToolDefinition, ...] | None
+    ) -> tuple[TrustedToolDefinition, ...] | None:
+        resolve_tool_review_context(council_id="", tools=value)
+        return value
+
+    @model_serializer(mode="wrap")
+    def serialize_tools(self, handler: Any):
+        # No return annotation: preserve the model's field-level serialization
+        # schema instead of replacing it with an unstructured dict.
+        data: dict[str, Any] = handler(self)
+        if self.tools is None:
+            data.pop("tools", None)
+        return data
+
     @model_validator(mode="before")
     @classmethod
     def reject_obsolete_runtime_trust_config(cls, data: Any) -> Any:
@@ -1849,13 +1886,13 @@ def _override_members_by_id(council_id: str, members: Any, overrides: Any) -> li
     ]
 
 
-def _load_raw_config(path: str) -> dict[str, Any]:
+def _load_raw_config(path: str | Path) -> dict[str, Any]:
     config_path = Path(path)
     if not config_path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
 
     with open(config_path) as f:
-        raw = yaml.safe_load(f)
+        raw = strict_safe_load(f)
     if not isinstance(raw, dict):
         raise ValueError(f"Config file {path} must contain a YAML mapping")
     return raw
@@ -2007,7 +2044,11 @@ def load_council_catalog(path: str) -> CouncilCatalogSettings:
 
 
 def resolve_council_catalog(
-    raw: dict[str, Any], base_dir: Path, *, run_preflight: bool = True
+    raw: dict[str, Any],
+    base_dir: Path,
+    *,
+    run_preflight: bool = True,
+    load_profile: Callable[[Path], dict[str, Any]] = _load_raw_config,
 ) -> CouncilCatalogSettings:
     """Validate and resolve catalog data and its relative profile references."""
     if "councils" not in raw:
@@ -2049,7 +2090,7 @@ def resolve_council_catalog(
             ref_path = Path(config_ref)
             if not ref_path.is_absolute():
                 ref_path = base_dir / ref_path
-            referenced = _load_raw_config(str(ref_path))
+            referenced = load_profile(ref_path)
             validate_referenced_profile(council_id, config_ref, referenced)
             overrides = {key: value for key, value in council_raw.items() if key != "config_file"}
             if "member_overrides" in overrides:

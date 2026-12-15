@@ -332,9 +332,12 @@ def require_secure_url(
     tls: ClientTLSConfig,
     label: str,
     strict: bool,
+    require_verified_https: bool = False,
 ) -> None:
     """Reject a TLS/configuration mismatch before credentials can be sent."""
     scheme = urlparse(url).scheme.lower()
+    if require_verified_https and (scheme != "https" or not tls.verify_hostname):
+        raise TLSConfigurationError(f"{label} must use verified HTTPS for this credential")
     if tls.enabled and scheme != "https":
         raise TLSConfigurationError(f"{label} must use https:// when TLS is enabled")
     if strict and (scheme != "https" or not tls.mutual or not tls.verify_hostname):

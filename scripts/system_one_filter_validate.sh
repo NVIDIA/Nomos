@@ -17,7 +17,7 @@
 #
 # Usage:  scripts/system_one_filter_validate.sh
 # Env:    KIND_CONTEXT (default kind-nomos), KIND_NAMESPACE (default nomos),
-#         ENV_FILE (default deploy/.env; supplies NOMOS_AGENT_ID/NOMOS_AUTH_TOKEN),
+#         ENV_FILE (default deploy/.env; supplies agent identity and NOMOS_LEDGER_READ_TOKEN),
 #         NOMOS_COUNCIL_ID (default council-prod).
 set -Eeuo pipefail
 
@@ -52,11 +52,12 @@ echo
 echo "== Tier 2: end-to-end submit -> ledger attestation slot =="
 # shellcheck disable=SC1090
 set -a; . "$ENV_FILE"; set +a
-kc exec "$POD" -c council -- env \
+: "${NOMOS_LEDGER_READ_TOKEN:?Set NOMOS_LEDGER_READ_TOKEN to a dedicated ledger reader credential}"
+printf '%s' "$NOMOS_LEDGER_READ_TOKEN" | kc exec -i "$POD" -c council -- env \
   NOMOS_AGENT_ID="${NOMOS_AGENT_ID:-agent-developer}" \
   NOMOS_AUTH_TOKEN="${NOMOS_AUTH_TOKEN:-}" \
   NOMOS_COUNCIL_ID="$COUNCIL_ID" \
-  python "$POD_DIR/system_one_filter_e2e.py"
+  python "$POD_DIR/system_one_filter_e2e.py" --ledger-token-stdin
 
 echo
 echo "system one filter validation complete."
