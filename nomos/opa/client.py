@@ -490,7 +490,7 @@ def build_intent_filter_input(
         working_directory=working_directory,
         target_resource=intent.target_resource,
     )
-    return {
+    input_doc: dict[str, Any] = {
         "request": {
             "type": request_type,
             "authenticated": authenticated,
@@ -565,6 +565,13 @@ def build_intent_filter_input(
             ],
         },
     }
+
+    context = intent.trusted_tool_context_for_review()
+    if context is not None:
+        trusted = context.to_public_dict()
+        input_doc["council"]["tools"] = trusted["tools"]
+        input_doc["intent"]["tool_definition"] = trusted["matched_tool"]
+    return input_doc
 
 
 def _string_list(value: Any) -> list[str]:
