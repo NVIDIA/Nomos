@@ -252,7 +252,7 @@ def canary(
             # Valid provider shape, but reserved Nomos metadata must be refused by this worker.
             tool["input_schema"].setdefault("properties", {})["nomos"] = {"type": "integer"}
         else:
-            # A scalar input_schema is normalized to {} by Relay. Keep the
+            # Some gateways accept a scalar input_schema. Keep the
             # envelope valid so the provider actually receives the bad type.
             tool["input_schema"] = {"type": "object", "properties": {"text": {"type": "invalid"}}}
     req = {

@@ -179,3 +179,17 @@ def test_provider_error_diagnostics_discard_unknown_words_values_and_paths():
     assert "cache_control" in fields["terms"]
     assert not any(v in json.dumps(fields) for v in ("token-private", "private/file", "untrusted"))
     assert MODULE["error_metadata"](b"malformed") == {}
+
+
+def test_metadata_tracks_the_actual_system_correction_without_retaining_operator_content():
+    from nemo_relay_nomos.native_relay import _correction_request
+
+    marker = "Nomos wrapper validation (intent_missing)"
+    body = {"messages": [{"role": "user", "content": marker}], "tools": []}
+    original = MODULE["request_metadata"](json.dumps(body))
+    assert original["repair_attempt"] is False
+    corrected = _correction_request({"content": body}, "nt_" + "1" * 32, diagnostic="intent_missing")
+    metadata = MODULE["request_metadata"](json.dumps(corrected["content"]))
+    assert metadata["repair_attempt"] is True
+    assert marker not in json.dumps(metadata)
+    assert corrected["content"]["messages"] == body["messages"]

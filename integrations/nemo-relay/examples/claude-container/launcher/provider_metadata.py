@@ -7,7 +7,7 @@ import json
 import re
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-CORRECTION_PREFIX = "Nomos withheld the entire previous proposal before any tool ran."
+CORRECTION_PREFIX = "Nomos wrapper validation ("
 
 
 MAX_ERROR_BYTES = 8192
