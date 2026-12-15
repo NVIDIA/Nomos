@@ -178,6 +178,24 @@ these fields:
 If the only available release predates screening, keep affected traffic off it
 until an equivalent control is in place.
 
+### Drain requests before tightening a live rule
+
+A reload applies the new profile to new requests. A request already admitted
+by the previous profile can finish under its earlier rules and issue a Writ.
+Successful test requests confirm the new profile is serving those requests.
+Use a separate drain check to confirm the earlier requests have finished.
+
+For a strict cutover:
+
+1. Pause production authorization traffic for the affected Council across
+   all serving instances, including client retries.
+2. Wait for in-flight authorizations under the old profile to finish. If you
+   cannot confirm the drain, keep traffic paused while gracefully stopping
+   and replacing the serving instances.
+3. Apply the tightened profile, validate the catalog, and run representative
+   authorization checks on each serving instance. Resume traffic after the
+   expected screening outcomes are confirmed.
+
 ### Verify which profile Council is serving
 
 Nomos saves a managed replacement as a separate profile file before updating

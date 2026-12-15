@@ -2155,6 +2155,65 @@ async def test_authorize_cancelled_while_storing_a_denial_records_the_denial(par
 
 
 @pytest.mark.asyncio
+async def test_council_telemetry_records_only_dashboard_metadata(monkeypatch):
+    from nomos.mcp_server.app import _RequestSourceMiddleware
+    from nomos.service.telemetry import request_source
+
+    service = _service()
+    records = []
+    monkeypatch.setattr(service._telemetry, "publish_later", records.append)
+
+    async def authenticate(token):
+        assert token == "fixture-private-account-token"
+        return AgentIdentity("verified-agent", "", {PermissionScope.SHELL_READ.value}, set())
+
+    async def chairman(_intent):
+        return ChairmanDecision(
+            threshold="quorum", risk_level="high", reasoning="private reasoning"
+        )
+
+    async def member(_intent):
+        return IntentEvaluation(decision="approve", reasoning="private member response")
+
+    monkeypatch.setattr(service, "_authenticate", authenticate)
+    service._chairman = FakeChairman(chairman)
+    for member_id in ("m1", "m2", "m3"):
+        _add_member(service, member_id, member)
+
+    proposal = _proposal().model_copy(
+        update={
+            "agent_id": "unverified-agent",
+            "auth_token": "fixture-private-account-token",
+        }
+    )
+
+    async def app(_scope, _receive, _send):
+        result = await service.propose_intent(proposal)
+        assert result.state == "approved"
+
+    middleware = _RequestSourceMiddleware(app)
+    await middleware({"type": "http", "headers": [(b"x-council-source", b"demo")]}, None, None)
+
+    assert request_source.get() == "direct"
+    assert len(records) == 1
+    assert "fixture-private-account-token" not in str(records)
+    assert "private reasoning" not in str(records)
+    assert "private member response" not in str(records)
+    assert "unverified-agent" not in str(records)
+    assert records[0]["dashboard"] == {
+        "agent_id": "verified-agent",
+        "source": "demo",
+        "risk_level": "high",
+        "threshold": "quorum",
+        "approval_votes": 3,
+        "denial_votes": 0,
+        "abstain_votes": 0,
+        "changed_votes": 0,
+        "debate_rounds": 0,
+    }
+
+
+@pytest.mark.asyncio
 async def test_parallel_latency_and_interval_telemetry_reflect_overlap():
     service = _service()
     records: list[dict[str, Any]] = []

@@ -131,9 +131,10 @@ mode for local development.
 | Connection | Client prefix | Listener prefix / server control |
 | --- | --- | --- |
 | Assurance reader to Council MCP sidecar | `COUNCIL_SOURCE` | nginx Council sidecar |
+| Council Gateway to Council Service sidecar (Compose) | [Gateway NGINX upstream TLS configuration](../deploy/nginx/council-gateway-upstream-mtls.conf). `MCP_UPSTREAM` selects the upstream URL. | NGINX Council sidecar |
 | Monitor to Council MCP sidecar | `MONITOR_UPSTREAM` | nginx Council sidecar |
-| gRPC proxy to Monitor MCP | `COUNCIL_MCP` | `MONITOR_LISTENER` |
-| Demo to Monitor MCP | `NOMOS_COUNCIL` | `MONITOR_LISTENER` |
+| gRPC proxy to Council Gateway MCP (Compose) | `COUNCIL_MCP` | [Gateway NGINX mTLS listener](../deploy/nginx/council-gateway-listener-mtls.conf) |
+| Demo to Council Gateway MCP (Compose) | `NOMOS_COUNCIL` | [Gateway NGINX mTLS listener](../deploy/nginx/council-gateway-listener-mtls.conf) |
 | Demo to executor | `NOMOS_EXECUTOR` | `EXECUTOR_LISTENER` |
 | Executor to Council key bootstrap | `EXECUTOR_COUNCIL` | Council sidecar |
 | Council telemetry to Monitor | `COUNCIL_TELEMETRY` | `MONITOR_LISTENER` |
@@ -170,7 +171,16 @@ authorization mechanism.
 
 ## Development Compose deployment
 
-Generate throwaway development material and apply the overlay:
+Generate throwaway development material and apply the overlay. When running
+Compose directly, first set the gateway token and separate passwords for the
+Monitor Redis reader and dashboard in your private environment. Reuse the saved
+values when restarting a stack.
+
+```bash
+export MONITOR_MCP_PROXY_TOKEN="$(openssl rand -hex 32)"
+export MONITOR_REDIS_PASSWORD="$(openssl rand -hex 32)"
+export MONITOR_DASHBOARD_PASSWORD="$(openssl rand -hex 24)"
+```
 
 ```bash
 .venv/bin/python scripts/generate_dev_mtls_pki.py deploy/mtls
@@ -218,7 +228,7 @@ For a Compose mTLS deployment, `deploy_stack.sh` prints loopback endpoints becau
 the generated certificates cover `127.0.0.1` but not a detected public host.
 For remote clients, provide certificates with the remote hostname or IP in
 their SANs and use URLs with that same host. Set
-`NOMOS_SIGNUP_COUNCIL_ENDPOINT` to the verified remote Monitor URL when
+`NOMOS_SIGNUP_COUNCIL_ENDPOINT` to the verified remote Council Gateway MCP URL when
 advertising that endpoint through the signup UI.
 
 The overlay is an executable example, not production PKI. It turns Redis and
@@ -230,6 +240,25 @@ plaintext local-development services. Do not combine them with an mTLS security
 claim. Use external TLS-enabled PostgreSQL and Vault endpoints, configure the
 client prefixes above, and enforce client certificates at those servers. The
 Helm chart rejects this unsafe combination at render time.
+
+### Run the downloaded signup example over mTLS
+
+Download the Python example from agent signup after the advertised Council
+endpoint is set to the client-reachable HTTPS URL. This can be the Compose
+Gateway or the direct Council mTLS listener for strict Helm deployments. Point
+these variables to the files supplied by the deployment operator.
+
+```bash
+export COUNCIL_MCP_TLS_CA_FILE=/path/to/council-ca.pem
+export COUNCIL_MCP_TLS_CERT_FILE=/path/to/agent-client.crt
+export COUNCIL_MCP_TLS_KEY_FILE=/path/to/agent-client.key
+```
+
+The CA bundle verifies the server certificate, and the URL host must match it.
+The client certificate and private key authenticate the client during the TLS
+handshake. Use the agent account token for protected Council tools. A client
+that connects through the Gateway also supplies the Gateway bearer token.
+Obtain the client certificate and key from your deployment operator.
 
 ## Kubernetes and private PKI
 
@@ -252,12 +281,16 @@ an enabled mTLS workload whose pod security context omits `fsGroup`. Keep that
 check enabled when supplying your own plain-Kubernetes values. Leave it disabled
 where admission assigns a compatible group, such as OpenShift.
 
-The Helm chart accepts those existing Secrets directly:
+The Helm chart accepts those existing TLS Secrets directly. Use your private
+deployment values to configure the application Secrets, including the
+[Monitor Redis reader password](deployment-setup.md#monitor-telemetry-access)
+when Redis telemetry is enabled.
 
 ```bash
 helm upgrade --install nomos deploy/kubernetes/nomos \
   --namespace nomos --create-namespace \
-  -f deploy/kubernetes/mtls-values.example.yaml
+  -f deploy/kubernetes/mtls-values.example.yaml \
+  -f /absolute/path/private-deployment-values.yaml
 ```
 
 The example enables mTLS but retains the chart's `dev` deployment profile.
@@ -275,6 +308,15 @@ Strict profiles also require `councilGateway.enabled=false`: the gateway's
 incoming listener is plaintext, even when its upstream connection uses mTLS.
 HTTPS termination at an external ingress does not encrypt that internal hop.
 Use the Council mTLS listener directly with a verified client certificate.
+
+With mTLS enabled, Agent Signup advertises the direct Council Service HTTPS
+URL, including in a `dev` deployment that also enables the Gateway. The URL
+is for the enrolled agent's client. If that client runs outside the cluster,
+set `agentSignup.councilEndpoint` to the client-reachable HTTPS MCP URL and
+configure routing and network access for it. The direct listener requires a
+client certificate. A separately configured HTTPS ingress in front of the Helm
+Gateway is available only in a non-strict profile and still uses the Gateway
+bearer for admission.
 
 The chart rejects `mtls.enabled` when either chart-managed development
 PostgreSQL or development Vault is enabled, because those local-only services

@@ -19,7 +19,7 @@ never runs the action itself; your adapter carries the decision between services
 
 | Value | Used for |
 |---|---|
-| `NOMOS_COUNCIL_URL` | MCP endpoint, for example `http://127.0.0.1:9901/mcp` on a local stack |
+| `NOMOS_COUNCIL_URL` | MCP endpoint, for example `http://127.0.0.1:9900/mcp` on a local stack |
 | `MONITOR_MCP_PROXY_TOKEN` | HTTP `Authorization: Bearer` header on every MCP request |
 | `NOMOS_AGENT_ID`, `NOMOS_AUTH_TOKEN` | The agent's identity, sent inside each tool call's arguments |
 | `NOMOS_COUNCIL_ID` | The council to petition (the shipped default is `council-prod`) |
@@ -103,7 +103,7 @@ async def main():
         os.environ["NOMOS_COUNCIL_URL"],
         headers={"Authorization": "Bearer " + os.environ["MONITOR_MCP_PROXY_TOKEN"]},
         timeout=240,
-        sse_read_timeout=240,  # response reads must outlast the monitor proxy
+        sse_read_timeout=240,  # allow time for the Council Service to complete the review
     ) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()

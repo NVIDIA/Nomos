@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import threading
 import urllib.error
+from hashlib import sha256
+from html import unescape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -23,6 +26,24 @@ def _tool(name: str) -> str:
     if path is None:
         pytest.skip(f"{name} is not installed")
     return path
+
+
+def _helm_template_args() -> list[str]:
+    return [
+        _tool("helm"),
+        "template",
+        "nomos",
+        "deploy/kubernetes/nomos",
+        "-f",
+        str(ROOT / "tests/fixtures/helm-render-values.yaml"),
+    ]
+
+
+@pytest.fixture(autouse=True)
+def compose_gateway_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "fixture-gateway-value")
+    monkeypatch.setenv("MONITOR_REDIS_PASSWORD", "fixture-reader-password")
+    monkeypatch.setenv("MONITOR_DASHBOARD_PASSWORD", "fixture-dashboard-value")
 
 
 def test_compose_mtls_overlay_renders_protected_edges() -> None:
@@ -163,7 +184,13 @@ def test_sentinel_startup_refreshes_password_without_erasing_learned_state(
 ) -> None:
     script = yaml.safe_load((ROOT / compose_file).read_text())[anchor][-1]
     config_dir = tmp_path / "sentinel"
-    script = script.replace("$$", "$").replace("/data/sentinel", str(config_dir))
+    script = (
+        script.replace("$$", "$")
+        .replace("/data/sentinel", str(config_dir))
+        .replace(
+            "/run/nomos/monitor-reader.sh", "deploy/kubernetes/nomos/files/redis/monitor-reader.sh"
+        )
+    )
     bindir = tmp_path / "bin"
     bindir.mkdir()
     sentinel = bindir / "redis-sentinel"
@@ -182,11 +209,13 @@ def test_sentinel_startup_refreshes_password_without_erasing_learned_state(
                 **os.environ,
                 "PATH": f"{bindir}:{os.environ['PATH']}",
                 "REDIS_PASSWORD": password,
+                "MONITOR_REDIS_PASSWORD": f"{password}-reader",
                 "REDIS_SENTINEL_SERVICE_NAME": service,
                 "REDIS_SENTINEL_DOWN_AFTER_MS": down_after,
                 "REDIS_SENTINEL_FAILOVER_TIMEOUT_MS": failover,
             },
             check=False,
+            cwd=ROOT,
             capture_output=True,
             text=True,
         )
@@ -200,6 +229,10 @@ def test_sentinel_startup_refreshes_password_without_erasing_learned_state(
     refreshed = conf.read_text()
     assert "requirepass second-password" in refreshed
     assert "sentinel auth-pass nomos-master second-password" in refreshed
+    digest = sha256(b"second-password-reader").hexdigest()
+    assert refreshed.count("user nomos-monitor ") == 1
+    rule = f"user nomos-monitor reset on #{digest} +sentinel|masters +ping"
+    assert rule in refreshed
     assert "first-password" not in refreshed
     assert "sentinel known-replica nomos-master redis-2 6379" in refreshed
     assert "sentinel down-after-milliseconds nomos-master 7000" in refreshed
@@ -263,6 +296,9 @@ def test_redis_cold_start_uses_authoritative_persisted_sentinel_quorum(
         .replace("/run/nomos/sentinel-state", str(tmp_path / "sentinel-state"))
         .replace("/tmp/redis.conf", str(tmp_path / "source.conf"))
         .replace("/tmp/current-master", str(tmp_path / "current-master"))
+        .replace(
+            "/run/nomos/monitor-reader.sh", "deploy/kubernetes/nomos/files/redis/monitor-reader.sh"
+        )
     )
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -284,11 +320,14 @@ def test_redis_cold_start_uses_authoritative_persisted_sentinel_quorum(
                 "PATH": f"{bindir}:{os.environ['PATH']}",
                 "CAPTURE_FILE": str(captured),
                 "REDIS_PASSWORD": "test-password",  # pragma: allowlist secret
+                "MONITOR_REDIS_PASSWORD": "fixture-reader-password",  # pragma: allowlist secret
+                "MONITOR_STATS_STREAM": "test:telemetry",
                 "REDIS_SENTINEL_SERVICE_NAME": "nomos-master",
                 "REDIS_INITIAL_MASTER": "redis",
                 "REDIS_ANNOUNCE_HOST": node,
             },
             check=False,
+            cwd=ROOT,
             capture_output=True,
             text=True,
         )
@@ -299,10 +338,152 @@ def test_redis_cold_start_uses_authoritative_persisted_sentinel_quorum(
             continue
         assert result.returncode == 0, result.stderr
         text = captured.read_text()
+        assert "%R~test:telemetry +xrevrange +ping" in text
         if node == expected_master:
             assert "replicaof " not in text
         else:
             assert f"replicaof {expected_master} 6379" in text
+
+
+def test_helm_monitor_can_reach_sentinel_without_the_gateway() -> None:
+    result = subprocess.run(
+        [
+            *_helm_template_args(),
+            "--set",
+            "networkPolicy.enabled=true",
+            "--set",
+            "councilGateway.enabled=false",
+            "--set",
+            "councilGateway.allowDirectPlaintextClients=true",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    policies = {
+        item["metadata"]["name"]: item["spec"]
+        for item in yaml.safe_load_all(result.stdout)
+        if item and item.get("kind") == "NetworkPolicy"
+    }
+    sentinel_peers = policies["nomos-redis-sentinel"]["ingress"][0]["from"]
+    assert any(
+        peer.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component")
+        == "monitor"
+        for peer in sentinel_peers
+    )
+    assert any(
+        peer.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component")
+        == "redis-sentinel"
+        for rule in policies["nomos-monitor"]["egress"]
+        for peer in rule.get("to", [])
+    )
+
+
+@pytest.mark.parametrize("target", ["council", "monitor"])
+def test_helm_admits_ingress_to_the_explicit_direct_council_route(target: str) -> None:
+    result = subprocess.run(
+        [
+            *_helm_template_args(),
+            "--set",
+            "networkPolicy.enabled=true",
+            "--set",
+            "councilGateway.enabled=false",
+            "--set",
+            "councilGateway.allowDirectPlaintextClients=true",
+            "--set",
+            "ingress.enabled=true",
+            "--set",
+            f"ingress.hosts[0].host=mcp.example.test,ingress.hosts[0].service={target},"
+            "ingress.hosts[0].port=9901,ingress.hosts[0].path=/mcp",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    policy = next(
+        item
+        for item in yaml.safe_load_all(result.stdout)
+        if item and item["kind"] == "NetworkPolicy" and item["metadata"]["name"] == "nomos-council"
+    )
+    peers = policy["spec"]["ingress"][0]["from"]
+    ingress_nginx = {
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}
+    }
+    assert (ingress_nginx in peers) is (target == "council")
+    assert policy["spec"]["ingress"][0]["ports"] == [{"protocol": "TCP", "port": 9901}]
+
+
+@pytest.mark.parametrize("stats_source", ["redis", "inline"])
+def test_helm_monitor_requires_dashboard_auth_for_each_stats_source(stats_source: str) -> None:
+    result = subprocess.run(
+        [
+            *_helm_template_args(),
+            "--set",
+            f"monitor.statsSource={stats_source}",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    monitor = next(
+        item
+        for item in yaml.safe_load_all(result.stdout)
+        if item and (item["kind"], item["metadata"]["name"]) == ("Deployment", "nomos-monitor")
+    )
+    container = monitor["spec"]["template"]["spec"]["containers"][0]
+    env = {entry["name"]: entry for entry in container["env"]}
+    assert env["MONITOR_STATS_SOURCE"]["value"] == stats_source
+    assert env["MONITOR_REQUIRE_DASHBOARD_PASSWORD"]["value"] == "true"
+
+
+def test_helm_defines_a_scoped_monitor_identity_and_mcp_body_limit() -> None:
+    result = subprocess.run(
+        [
+            *_helm_template_args(),
+            "--set",
+            "councilGateway.enabled=true",
+            "--set",
+            "councilGateway.maxRequestBodySize=8m",
+            "--set",
+            "monitor.statsStream=custom:telemetry",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    rendered = {
+        (item["kind"], item["metadata"]["name"]): item
+        for item in yaml.safe_load_all(result.stdout)
+        if item
+    }
+    monitor = rendered["Deployment", "nomos-monitor"]["spec"]["template"]["spec"]["containers"][0]
+    redis = rendered["StatefulSet", "nomos-redis"]["spec"]["template"]["spec"]["containers"][0]
+    sentinel = rendered["Deployment", "nomos-redis-sentinel"]["spec"]["template"]["spec"][
+        "containers"
+    ][0]
+    monitor_env, redis_env, sentinel_env = (
+        {entry["name"]: entry for entry in service["env"]} for service in (monitor, redis, sentinel)
+    )
+    dashboard_secret = monitor_env["MONITOR_DASHBOARD_PASSWORD"]["valueFrom"]["secretKeyRef"]
+    assert rendered["Secret", dashboard_secret["name"]]["stringData"][dashboard_secret["key"]] == ""
+    assert "REDIS_PASSWORD" not in monitor_env
+    assert monitor_env["MONITOR_REDIS_USERNAME"]["value"] == "nomos-monitor"
+    assert (
+        monitor_env["MONITOR_STATS_STREAM"]["value"]
+        == redis_env["MONITOR_STATS_STREAM"]["value"]
+        == "nomos:custom:telemetry"
+    )
+    for env in (monitor_env, redis_env, sentinel_env):
+        assert (
+            env["MONITOR_REDIS_PASSWORD"]["valueFrom"]["secretKeyRef"]["key"]
+            == "MONITOR_REDIS_PASSWORD"
+        )
+    gateway = rendered["ConfigMap", "nomos-council-gateway-config"]["data"]["default.conf.template"]
+    assert gateway.index("client_max_body_size 8m;") < gateway.index("location /mcp")
 
 
 def test_helm_mtls_values_render_sidecar_and_projected_identities() -> None:
@@ -323,7 +504,7 @@ def test_helm_mtls_values_render_sidecar_and_projected_identities() -> None:
         "monitor.service.port=10901",
         "council.mtlsResources.requests.cpu=23m",
     ]
-    args = [_tool("helm"), "template", "nomos", "deploy/kubernetes/nomos"]
+    args = _helm_template_args()
     for setting in settings:
         args.extend(("--set", setting))
     result = subprocess.run(
@@ -441,14 +622,158 @@ def test_helm_mtls_values_render_sidecar_and_projected_identities() -> None:
     assert "scgi_temp_path /tmp/scgi_temp;" in nginx_config
 
 
+@pytest.mark.parametrize(
+    ("mtls", "settings", "endpoint", "grpc_endpoint", "gateway_bearer"),
+    [
+        (
+            False,
+            [],
+            "http://nomos-council-gateway:8080/mcp",
+            "http://nomos-council-gateway:8080/mcp",
+            True,
+        ),
+        (True, [], "https://nomos-council:9901/mcp", "https://nomos-council:9901/mcp", False),
+        (
+            True,
+            ["councilGateway.enabled=true"],
+            "https://nomos-council:9901/mcp",
+            "https://nomos-council:9901/mcp",
+            False,
+        ),
+        (
+            True,
+            [
+                "councilGateway.enabled=true",
+                "agentSignup.councilEndpoint=https://council.example.com/mcp",
+            ],
+            "https://council.example.com/mcp",
+            "https://nomos-council:9901/mcp",
+            False,
+        ),
+        (
+            False,
+            ["councilGateway.enabled=false", "councilGateway.allowDirectPlaintextClients=true"],
+            "http://nomos-council:9901/mcp",
+            "http://nomos-council:9901/mcp",
+            False,
+        ),
+    ],
+)
+def test_helm_routes_signup_and_grpc_through_the_configured_transport(
+    mtls: bool,
+    settings: list[str],
+    endpoint: str,
+    grpc_endpoint: str,
+    gateway_bearer: bool,
+) -> None:
+    args = _helm_template_args()
+    if mtls:
+        args.extend(("-f", "deploy/kubernetes/mtls-values.example.yaml"))
+    for setting in settings:
+        args.extend(("--set", setting))
+    result = subprocess.run(args, cwd=ROOT, check=True, capture_output=True, text=True)
+    env_by_deployment = {
+        item["metadata"]["name"]: {
+            item_env["name"]: item_env
+            for item_env in item["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        for item in yaml.safe_load_all(result.stdout)
+        if item
+        and item.get("kind") == "Deployment"
+        and item["metadata"]["name"] in {"nomos-agent-signup", "nomos-council-grpc"}
+    }
+    signup_env = env_by_deployment["nomos-agent-signup"]
+    grpc_env = env_by_deployment["nomos-council-grpc"]
+    assert signup_env["NOMOS_SIGNUP_COUNCIL_ENDPOINT"]["value"] == endpoint
+    assert grpc_env["COUNCIL_MCP_URL"]["value"] == grpc_endpoint
+    assert ("COUNCIL_MCP_PROXY_TOKEN" in grpc_env) is gateway_bearer
+    assert ("COUNCIL_MCP_TLS_CA_FILE" in grpc_env) is mtls
+
+
+@pytest.mark.parametrize("endpoint", ["http://council.example.com/mcp", "https:///mcp"])
+def test_helm_mtls_rejects_an_insecure_signup_endpoint(endpoint: str) -> None:
+    result = subprocess.run(
+        [
+            *_helm_template_args(),
+            "-f",
+            "deploy/kubernetes/mtls-values.example.yaml",
+            "--set",
+            "councilGateway.enabled=true",
+            "--set",
+            f"agentSignup.councilEndpoint={endpoint}",
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "agentSignup.councilEndpoint must be an absolute HTTPS URL" in result.stderr
+
+
+@pytest.mark.parametrize("disabled_client", ["agentSignup", "councilGrpc"])
+def test_helm_direct_plaintext_requires_dev_opt_in_for_each_client(disabled_client: str) -> None:
+    result = subprocess.run(
+        [
+            *_helm_template_args(),
+            "--set",
+            "councilGateway.enabled=false",
+            "--set",
+            f"{disabled_client}.enabled=false",
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "councilGateway.allowDirectPlaintextClients=true" in result.stderr
+
+
+def test_helm_gateway_shares_grpc_bearer_and_has_no_external_route_by_default() -> None:
+    result = subprocess.run(
+        [
+            *_helm_template_args(),
+            "--set",
+            "monitor.enabled=false",
+            "--set",
+            "secrets.componentSecrets.enabled=true",
+            "--set",
+            "secrets.componentSecrets.monitor=monitor-credentials",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    resources = {
+        (item["kind"], item["metadata"]["name"]): item
+        for item in yaml.safe_load_all(result.stdout)
+        if item
+    }
+    assert resources["Service", "nomos-council-gateway"]["spec"]["type"] == "ClusterIP"
+    gateway_config = resources["ConfigMap", "nomos-council-gateway-config"]["data"]
+    assert "client_max_body_size 1m;" in gateway_config["default.conf.template"]
+    assert not any(kind in {"Ingress", "Route"} for kind, _ in resources)
+    gateway = resources["Deployment", "nomos-council-gateway"]["spec"]["template"]["spec"]
+    grpc = resources["Deployment", "nomos-council-grpc"]["spec"]["template"]["spec"]
+    for pod, token_name in (
+        (gateway, "MCP_PROXY_TOKEN"),
+        (grpc, "COUNCIL_MCP_PROXY_TOKEN"),
+    ):
+        token_ref = next(env for env in pod["containers"][0]["env"] if env["name"] == token_name)
+        assert token_ref["valueFrom"]["secretKeyRef"] == {
+            "name": "monitor-credentials",
+            "key": "MONITOR_MCP_PROXY_TOKEN",
+        }
+    assert gateway["containers"][0]["readinessProbe"]["httpGet"]["path"] == "/healthz"
+
+
 @pytest.mark.parametrize("profile", ["alpha", "production", "prod", "Production"])
 def test_helm_strict_profile_rejects_plaintext_transport(profile: str) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "--set",
             f"deploymentProfile={profile}",
         ],
@@ -461,15 +786,65 @@ def test_helm_strict_profile_rejects_plaintext_transport(profile: str) -> None:
     assert "requires mtls.enabled=true" in result.stderr
 
 
+def test_documented_strict_helm_install_renders_direct_council_mtls() -> None:
+    guide = (ROOT / "docs/guides/01-council-cluster-deployment.html").read_text()
+
+    def documented_command(prefix: str) -> list[str]:
+        snippet = prefix + guide.split(prefix, 1)[1].split("</pre>", 1)[0]
+        return shlex.split(unescape(re.sub(r"<[^>]+>", "", snippet)).replace("\\\n", ""))
+
+    command = documented_command("helm upgrade --install ")
+    command[command.index("/absolute/path/mtls-values.yaml")] = (
+        "deploy/kubernetes/mtls-values.example.yaml"
+    )
+    result = subprocess.run(
+        [_tool("helm"), "template", *command[3:]],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    resources = {
+        (item["kind"], item["metadata"]["name"]): item
+        for item in yaml.safe_load_all(result.stdout)
+        if item
+    }
+    council = resources["Deployment", "nomos-council"]["spec"]["template"]["spec"]
+    assert {"name": "NOMOS_DEPLOY_PROFILE", "value": "alpha"} in council["containers"][0]["env"]
+    (listener,) = resources["Service", "nomos-council"]["spec"]["ports"]
+    assert listener["targetPort"] == "mtls"
+    assert (
+        "ssl_verify_client on;"
+        in resources["ConfigMap", "nomos-council-mtls"]["data"]["nginx.conf"]
+    )
+    assert ("Service", "nomos-council-gateway") not in resources
+    assert ("NetworkPolicy", "nomos-council") in resources
+
+    secret_command = documented_command("kubectl -n nomos create secret generic ")
+    secret_name = secret_command[secret_command.index("generic") + 1]
+    supplied_keys = {
+        argument.split("=", 2)[1]
+        for argument in secret_command
+        if argument.startswith("--from-literal=")
+    }
+    signup = resources["Deployment", "nomos-agent-signup"]["spec"]["template"]["spec"]
+    required_keys = set()
+    for container in [*signup.get("initContainers", []), *signup["containers"]]:
+        for entry in container.get("env", []):
+            ref = entry.get("valueFrom", {}).get("secretKeyRef")
+            if ref and ref["name"] == secret_name and not ref.get("optional", False):
+                required_keys.add(ref["key"])
+    assert required_keys
+    missing_keys = required_keys - supplied_keys
+    assert not missing_keys, f"{secret_name} lacks required Signup keys: {sorted(missing_keys)}"
+
+
 @pytest.mark.parametrize("profile", ["alpha", "production", "prod", "Production"])
 @pytest.mark.parametrize("gateway_enabled", [False, True])
 def test_helm_strict_profile_rejects_plaintext_gateway(profile: str, gateway_enabled: bool) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/mtls-values.example.yaml",
             "--set",
@@ -500,10 +875,7 @@ def test_helm_strict_profile_rejects_plaintext_gateway(profile: str, gateway_ena
 def test_helm_mtls_rejects_plaintext_development_backends(setting: str, message: str) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/mtls-values.example.yaml",
             "--set",
@@ -521,10 +893,7 @@ def test_helm_mtls_rejects_plaintext_development_backends(setting: str, message:
 def test_helm_mtls_service_ledger_and_custom_redis_port_render_securely() -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/mtls-values.example.yaml",
             "--set",
@@ -592,10 +961,7 @@ def test_helm_mtls_service_ledger_and_custom_redis_port_render_securely() -> Non
 def test_helm_plaintext_redis_honors_custom_service_port() -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "--set",
             "redis.service.port=6380",
         ],
@@ -632,10 +998,7 @@ def test_helm_development_profile_allows_plaintext_vault_wait() -> None:
     """
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/kind-values.yaml",
         ],
@@ -661,10 +1024,7 @@ def test_helm_development_profile_allows_plaintext_vault_wait() -> None:
 def test_helm_mtls_accepts_modes_without_world_access(mode: int) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/mtls-values.example.yaml",
             "--set",
@@ -711,10 +1071,7 @@ def test_helm_plain_kubernetes_mtls_requires_group_for_each_workload(
     values_file.write_text(yaml.safe_dump(values))
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             str(values_file),
         ],
@@ -735,10 +1092,7 @@ def test_helm_mtls_allows_admission_assigned_group(tmp_path: Path) -> None:
     values_file.write_text(yaml.safe_dump(values))
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             str(values_file),
         ],
@@ -758,10 +1112,7 @@ def test_helm_mtls_allows_admission_assigned_group(tmp_path: Path) -> None:
 def test_helm_mtls_accepts_explicit_group_zero() -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/mtls-values.example.yaml",
             "--set",
@@ -793,10 +1144,7 @@ def test_helm_mtls_accepts_explicit_group_zero() -> None:
 def test_helm_mtls_rejects_insecure_secret_default_mode(mode: object, message: str) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/mtls-values.example.yaml",
             "--set",
@@ -813,7 +1161,7 @@ def test_helm_mtls_rejects_insecure_secret_default_mode(mode: object, message: s
 
 @pytest.mark.parametrize("mtls", [False, True])
 def test_executor_network_policy_allows_council_egress(mtls: bool) -> None:
-    args = [_tool("helm"), "template", "nomos", "deploy/kubernetes/nomos"]
+    args = _helm_template_args()
     if mtls:
         args.extend(["-f", "deploy/kubernetes/mtls-values.example.yaml"])
     args.extend(
@@ -828,6 +1176,10 @@ def test_executor_network_policy_allows_council_egress(mtls: bool) -> None:
             "demo.enabled=false",
             "--set",
             "councilGateway.enabled=false",
+            "--set",
+            "councilGrpc.enabled=false",
+            "--set",
+            "agentSignup.enabled=false",
         ]
     )
     result = subprocess.run(args, cwd=ROOT, check=True, capture_output=True, text=True)
@@ -868,10 +1220,7 @@ def test_executor_network_policy_allows_council_egress(mtls: bool) -> None:
 def test_rendered_vault_wait_refuses_redirects(monkeypatch, tmp_path, redirect_on, status):
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/kubernetes/kind-values.yaml",
         ],
@@ -948,10 +1297,7 @@ def test_rendered_vault_wait_refuses_redirects(monkeypatch, tmp_path, redirect_o
 def test_helm_assurance_mtls_wires_reader_identity_and_destination_port() -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/assurance/helm-values.yaml",
             "-f",
@@ -993,10 +1339,7 @@ def test_helm_assurance_mtls_wires_reader_identity_and_destination_port() -> Non
 def test_helm_strict_profile_rejects_plaintext_assurance_listeners(profile: str) -> None:
     result = subprocess.run(
         [
-            _tool("helm"),
-            "template",
-            "nomos",
-            "deploy/kubernetes/nomos",
+            *_helm_template_args(),
             "-f",
             "deploy/assurance/helm-values.yaml",
             "-f",

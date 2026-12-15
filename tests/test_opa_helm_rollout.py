@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-CHART = Path(__file__).resolve().parents[1] / "deploy/kubernetes/nomos"
+ROOT = Path(__file__).resolve().parents[1]
+CHART = ROOT / "deploy/kubernetes/nomos"
 
 
 def render(chart: Path, *args: str) -> list[dict]:
@@ -21,7 +22,15 @@ def render(chart: Path, *args: str) -> list[dict]:
     if binary is None:
         pytest.skip("Helm is not installed")
     result = subprocess.run(
-        [binary, "template", "nomos", str(chart), *args],
+        [
+            binary,
+            "template",
+            "nomos",
+            str(chart),
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
+            *args,
+        ],
         capture_output=True,
         text=True,
         check=True,
