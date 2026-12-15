@@ -750,8 +750,8 @@ and from the bridge to the Council Gateway. The existing Compose mTLS overlay
 configures both hops. The base Compose bridge binds its published port to loopback
 and uses HTTP on the private development network. The live gRPC smoke suite uses
 TLS for remote targets and accepts configured CA and client credentials via
-`COUNCIL_GRPC_CLIENT_TLS_*`. Its health RPC checks connectivity; the authenticated
-tool RPCs verify the credential cutover.
+`COUNCIL_GRPC_CLIENT_TLS_*`. Its health RPC checks connectivity. The
+authenticated tool RPCs verify the credential cutover.
 
 The bundled executor reads the Council verification key from a mounted file
 or the Council Service's internal `GET /internal/council-public-key` endpoint

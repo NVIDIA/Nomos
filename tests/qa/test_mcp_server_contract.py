@@ -517,9 +517,10 @@ async def test_council_get_public_key_accepts_query_and_empty_dict(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_stateless_http_sse_wire_contract_no_session_id(tmp_path: Path) -> None:
+async def test_stateless_http_sse_wire_contract_no_session_id(tmp_path: Path, monkeypatch) -> None:
     from nomos.mcp_server.app import create_asgi_app
 
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", "fixture-management")
     catalog_path = _write_multi_council_catalog(tmp_path)
     app = create_asgi_app(config_file=str(catalog_path), host="127.0.0.1")
 
@@ -564,7 +565,10 @@ async def test_stateless_http_sse_wire_contract_no_session_id(tmp_path: Path) ->
                     "jsonrpc": "2.0",
                     "id": 2,
                     "method": "tools/call",
-                    "params": {"name": "council_list_councils", "arguments": {}},
+                    "params": {
+                        "name": "council_list_councils",
+                        "arguments": {"management_token": "fixture-management"},
+                    },
                 },
             )
             assert call_resp.status_code == 200
@@ -647,10 +651,11 @@ async def test_healthz_and_debug_tools_list_and_retired_routes(tmp_path: Path) -
 
 @pytest.mark.asyncio
 async def test_v2_and_management_tools_return_is_error_false_with_structured_content(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ) -> None:
     from nomos.mcp_server.app import create_asgi_app
 
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", "fixture-management")
     catalog_path = _write_multi_council_catalog(tmp_path)
     app = create_asgi_app(config_file=str(catalog_path), host="127.0.0.1")
 
@@ -683,7 +688,9 @@ async def test_v2_and_management_tools_return_is_error_false_with_structured_con
         assert v2_prop_payload["success"] is False
         assert "unknown-council" in v2_prop_payload["error"]
 
-        councils_res = await session.call_tool("council_list_councils", {})
+        councils_res = await session.call_tool(
+            "council_list_councils", {"management_token": "fixture-management"}
+        )
         councils_payload = _assert_success_json_and_structured_content(councils_res)
         assert councils_payload["success"] is True
         council_ids = {entry["council_id"] for entry in councils_payload["councils"]}

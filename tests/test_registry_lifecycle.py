@@ -356,7 +356,7 @@ async def test_every_registered_tool_exposes_metadata_and_dispatch_handler(tmp_p
         (
             "council_check_status",
             {"council_id": "council-a", "intent_id": "intent-test"},
-            "check_intent_status_async",
+            "read_intent_status",
             True,
         ),
         (
