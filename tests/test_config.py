@@ -479,7 +479,9 @@ class TestLoadConfig:
             with pytest.raises(ValueError, match=duplicate_error):
                 load_council_catalog(str(catalog if load_path == "referenced" else profile))
 
-    def test_council_yaml_keeps_explicit_overrides_of_merged_values(self, tmp_path):
+    def test_council_yaml_keeps_explicit_overrides_of_merged_values(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+        monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
         settings_file = tmp_path / "council.yaml"
         settings_file.write_text(
             "defaults: &defaults {package_installation: {threshold: 0.7}}\n"

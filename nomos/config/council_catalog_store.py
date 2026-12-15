@@ -69,12 +69,15 @@ def _read_council_mapping(path: Path) -> dict[str, Any]:
         raise CouncilCatalogStoreError(str(exc)) from exc
 
 
-def _validate_screening_questions(settings: CouncilSettings) -> None:
-    """Check the effective question catalog without initializing a model client."""
+def _validate_screening_profile(settings: CouncilSettings) -> None:
+    """Check screening readiness without initializing a model client."""
     if not settings.system_one.screening.enabled:
         return
     try:
         load_effective_catalog(settings.system_one)
+        settings.require_screening_api_key()
+    except MissingScreeningAPIKeyError as exc:
+        raise CouncilCatalogStoreError(str(exc)) from exc
     except (OSError, SystemOneEvaluationError, yaml.YAMLError) as exc:
         raise CouncilCatalogStoreError(
             f"Council {settings.council_id!r}: "
@@ -82,6 +85,19 @@ def _validate_screening_questions(settings: CouncilSettings) -> None:
         ) from exc
     except ValueError as exc:
         raise CouncilCatalogStoreError(f"Council {settings.council_id!r}: {exc}") from exc
+
+
+def _profile_ref_uses_entry(ref: Path, entry: Path) -> bool:
+    """Check whether reading a profile uses the directory entry replaced by a write."""
+    visited: set[Path] = set()
+    while True:
+        ref = ref.parent.resolve() / ref.name
+        if ref == entry:
+            return True
+        if ref in visited or not ref.is_symlink():
+            return False
+        visited.add(ref)
+        ref = ref.parent / ref.readlink()
 
 
 @dataclass(frozen=True)
@@ -153,10 +169,7 @@ class CouncilCatalogStore:
         return path
 
     def load_catalog(self) -> CouncilCatalogSettings:
-        try:
-            return load_council_catalog(str(self.catalog_path))
-        except MissingScreeningAPIKeyError as exc:
-            raise CouncilCatalogStoreError(str(exc)) from exc
+        return load_council_catalog(str(self.catalog_path))
 
     def load_raw_catalog(self) -> dict[str, Any]:
         if not self.catalog_path.exists():
@@ -265,10 +278,10 @@ class CouncilCatalogStore:
                 settings = CouncilSettings.model_validate(profile)
                 if run_preflight:
                     validate_council_deployment_preflight(settings)
-        except (DeploymentPreflightError, MissingScreeningAPIKeyError) as exc:
+        except DeploymentPreflightError as exc:
             raise CouncilCatalogStoreError(str(exc)) from exc
         if run_preflight:
-            _validate_screening_questions(settings)
+            _validate_screening_profile(settings)
         return settings
 
     def create_council(
@@ -402,7 +415,10 @@ class CouncilCatalogStore:
             profile_ref = Path(str(entry["config_file"]))
             if not profile_ref.is_absolute():
                 profile_ref = self.catalog_dir / profile_ref
-            profile = _read_council_mapping(profile_ref)
+            # Atomic replacement follows directory symlinks and replaces the
+            # final entry itself, including a symlink at that position.
+            profile_entry = profile_ref.parent.resolve() / profile_ref.name
+            profile = _read_council_mapping(profile_entry)
             profile["enabled"] = enabled
             entry_overrides = {k: v for k, v in entry.items() if k != "config_file"}
             settings = self._validate_profile_before_write(
@@ -419,7 +435,6 @@ class CouncilCatalogStore:
                     "update the catalog entry directly"
                 )
             if enabled:
-                resolved_ref = profile_ref.resolve()
                 # A shared profile's flag also enables entries that inherit it.
                 # Check those entries with their own overrides before publication.
                 for other_id, other in raw_catalog["councils"].items():
@@ -428,7 +443,7 @@ class CouncilCatalogStore:
                     other_ref = other.get("config_file")
                     if not isinstance(other_ref, str) or not other_ref:
                         continue
-                    if (self.catalog_dir / other_ref).resolve() != resolved_ref:
+                    if not _profile_ref_uses_entry(self.catalog_dir / other_ref, profile_entry):
                         continue
                     self._validate_profile_before_write(
                         profile,
@@ -436,15 +451,15 @@ class CouncilCatalogStore:
                         council_id=other_id,
                         entry_overrides={k: v for k, v in other.items() if k != "config_file"},
                     )
-            self._atomic_write_yaml(profile_ref, profile)
+            self._atomic_write_yaml(profile_entry, profile)
             return settings
 
     def validate(self) -> CouncilCatalogSettings:
-        """Validate referenced profiles and effective screening questions for enabled councils."""
+        """Check profiles and screening readiness for enabled Councils."""
         catalog = self.load_catalog()
         for settings in catalog.councils.values():
             if settings.enabled:
-                _validate_screening_questions(settings)
+                _validate_screening_profile(settings)
         return catalog
 
     def list_councils(

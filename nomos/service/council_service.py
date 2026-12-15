@@ -291,10 +291,9 @@ class CouncilService:
         limiter_pool: LimiterPool | None = None,
         on_authorize_output: Callable[[AuthorizeOutput], None] | None = None,
     ):
+        settings.require_screening_api_key()
         if settings.llm_fallbacks:
             validate_council_deployment_preflight(settings)
-        else:
-            settings.require_screening_api_key()
         self._settings = settings
         # A held service keeps one operator revision even after registry reload.
         self._tools = deepcopy(settings.tools)

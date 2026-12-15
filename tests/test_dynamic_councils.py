@@ -322,15 +322,20 @@ async def test_invalid_screening_update_keeps_the_running_council(tmp_path, monk
         await registry.aclose()
 
 
-def test_catalog_rejects_missing_screening_key_before_startup(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+async def test_missing_screening_key_only_blocks_affected_council(tmp_path, monkeypatch):
     monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
     monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    monkeypatch.setattr(CouncilService, "init_redis", AsyncMock())
     store = _write_store(tmp_path, monkeypatch)
     profile_path = tmp_path / "template.yaml"
     profile = _minimal_profile("council-a")
     profile["enabled"] = False
     profile["system_one"] = {
         "enabled": True,
+        "catalog_path": str(
+            Path(__file__).resolve().parents[1] / "configs/attestation_questions.yaml"
+        ),
         "screening": {"enabled": True, "rules": {"credential_exfiltration": {"threshold": 0.8}}},
     }
     profile_path.write_text(yaml.safe_dump(profile))
@@ -342,17 +347,35 @@ def test_catalog_rejects_missing_screening_key_before_startup(tmp_path, monkeypa
 
     profile["enabled"] = True
     profile_path.write_text(yaml.safe_dump(profile))
-    with pytest.raises(
-        MissingScreeningAPIKeyError, match=r"screening requires system_one\.api_key"
-    ):
-        load_council_catalog(str(store.catalog_path))
+    raw_catalog = store.load_raw_catalog()
+    raw_catalog["councils"]["council-b"] = _minimal_profile("council-b")
+    store.catalog_path.write_text(yaml.safe_dump(raw_catalog))
     with pytest.raises(CouncilCatalogStoreError, match=r"Council 'council-a'.*system_one\.api_key"):
-        store.load_catalog()
+        store.validate()
+
+    catalog = load_council_catalog(str(store.catalog_path))
+    registry = CouncilRegistry(catalog, store.catalog_path)
+    try:
+        with pytest.raises(
+            MissingScreeningAPIKeyError, match=r"Council 'council-a'.*system_one\.api_key"
+        ):
+            await registry.get("council-a")
+        assert (await registry.get("council-b")).council_id == "council-b"
+    finally:
+        await registry.aclose()
 
 
-@pytest.mark.parametrize("explicitly_disabled", [False, True])
+@pytest.mark.parametrize(
+    ("reference", "expect_rejection"),
+    [
+        ("shared", True),
+        ("explicitly_disabled", False),
+        ("independent_symlink", False),
+        ("dependent_symlink", True),
+    ],
+)
 def test_enabling_shared_profile_checks_all_affected_screening_catalogs(
-    tmp_path, monkeypatch, explicitly_disabled
+    tmp_path, monkeypatch, reference, expect_rejection
 ):
     monkeypatch.setenv("NVIDIA_API_KEY", "fixture-model-key")  # pragma: allowlist secret
     store = _write_store(tmp_path, monkeypatch)
@@ -373,19 +396,32 @@ def test_enabling_shared_profile_checks_all_affected_screening_catalogs(
         "council_id": "council-b",
         "system_one": {"catalog_path": str(tmp_path / "missing-questions.yaml")},
     }
-    if explicitly_disabled:
+    if reference == "explicitly_disabled":
         other["enabled"] = False
+    if reference in {"independent_symlink", "dependent_symlink"}:
+        selected_link = tmp_path / "selected.yaml"
+        selected_link.symlink_to(profile_path.name)
+        raw_catalog["councils"]["council-a"]["config_file"] = selected_link.name
+        if reference == "dependent_symlink":
+            other_link = tmp_path / "other.yaml"
+            other_link.symlink_to(selected_link.name)
+            other["config_file"] = other_link.name
     raw_catalog["councils"]["council-b"] = other
     store.catalog_path.write_text(yaml.safe_dump(raw_catalog))
     before = profile_path.read_bytes()
 
-    if explicitly_disabled:
-        assert store.set_enabled("council-a", True).enabled
-        assert not store.load_catalog().get("council-b").enabled
-    else:
+    if expect_rejection:
         with pytest.raises(CouncilCatalogStoreError, match=r"Council 'council-b'.*Could not load"):
             store.set_enabled("council-a", True)
         assert profile_path.read_bytes() == before
+        if reference == "dependent_symlink":
+            assert selected_link.is_symlink()
+    else:
+        assert store.set_enabled("council-a", True).enabled
+        assert not store.load_catalog().get("council-b").enabled
+        if reference == "independent_symlink":
+            assert not selected_link.is_symlink()
+            assert profile_path.read_bytes() == before
 
 
 @pytest.mark.asyncio

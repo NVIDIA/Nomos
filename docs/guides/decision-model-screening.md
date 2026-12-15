@@ -303,19 +303,24 @@ do **not** select an enforcement action. The rule configuration does that.
 The initial screening contract accepts adverse-framed `noul` questions: high
 means the concerning condition is more likely. Unsupported actions, unknown
 question IDs, incompatible question types, and invalid thresholds are rejected
-during startup. An enabled Council using either screening mode needs a
-configured `system_one.api_key` when the server loads its configuration. The
-Council Service also requires a readable question catalog when it initializes.
+when the configuration is validated or the Council initializes. When the
+server first serves an enabled Council that uses screening, that Council needs
+a provider credential in `system_one.api_key` and a readable question catalog.
+A missing key prevents that Council from serving requests. Other Councils in
+the same catalog can still initialize, subject to the deployment profile's
+own preflight requirements.
 
-Managed profile updates check screening rules against the effective catalog
-before saving. For example, a rule for `certified_evidence_absent` is rejected
+Managed profile updates check the credential for an enabled Council and
+validate screening rules against the effective catalog before saving.
+For example, a rule for `certified_evidence_absent` is rejected
 when `include_evidence` is `false`. A rejected update leaves the previous
 profile and running Council in place.
 
 If several Council entries share a profile file, enabling that profile also
-enables entries that inherit its `enabled` setting. The enable operation checks
-each affected entry with its own overrides before saving. To manage enablement
-independently, give each Council its own profile file.
+enables entries that inherit its `enabled` setting and read through the file
+entry being replaced. The enable operation checks each affected Council with
+its own overrides before saving. If the selected entry is a symlink, the write
+replaces the symlink and leaves its target file intact.
 
 ## Preserve denial precedence
 
@@ -418,7 +423,8 @@ and `results`, even if all questions were answered. The same check applies to
 policy-only replay. In `shadow` mode the failure is recorded and the ordinary
 authorization path continues. Shadow also records duplicate JSON members and
 answers attributed to the wrong batch as screening errors while preserving the
-legacy-decoded vector. A catalog or configuration error stops startup.
+legacy-decoded vector. An invalid screening catalog prevents that Council from
+initializing.
 
 Council warnings for failed screening omit provider error bodies. During ordinary
 authorization, the warning records the intent ID and the exception type.

@@ -1861,13 +1861,12 @@ def validate_council_deployment_preflight(
     *,
     profile: str | None = None,
 ) -> None:
-    """Check active screening credentials and deployment-profile requirements.
+    """Run deployment-profile checks for council settings.
 
-    The screening key check applies in every profile. Alpha adds stricter
-    checks when enabled through NOMOS_DEPLOY_PROFILE.
+    The default profile is development. Operators can opt in to stricter
+    checks with NOMOS_DEPLOY_PROFILE=alpha.
     """
 
-    settings.require_screening_api_key()
     selected_profile = profile if profile is not None else os.environ.get("NOMOS_DEPLOY_PROFILE")
     allow_public_bind = os.environ.get("NOMOS_ALPHA_ALLOW_PUBLIC_BIND", "").lower() in {
         "1",
