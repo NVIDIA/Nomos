@@ -139,6 +139,7 @@ secrets:
     objectStorage: ""
     signer: ""
   stringData:
+    # Replace this development default when Monitor reads Redis and Helm creates the Secret.
     redisPassword: nomos-dev  # pragma: allowlist secret
     nvidiaApiKey: ""
     anthropicApiKey: ""
@@ -147,9 +148,11 @@ secrets:
     councilRedisAccountIntegrityKey: kind-account-integrity-change-me  # pragma: allowlist secret
     councilManagementToken: kind-council-management-change-me  # pragma: allowlist secret
     monitorInternalToken: kind-monitor-internal-change-me  # pragma: allowlist secret
+    # Required when Monitor reads Redis and Helm creates the Secret.
+    monitorRedisPassword: ""
     monitorMcpProxyToken: kind-monitor-mcp-proxy-change-me  # pragma: allowlist secret
     monitorDashboardUser: admin
-    monitorDashboardPassword: admin  # pragma: allowlist secret
+    monitorDashboardPassword: ""
     signupAdminUser: admin
     signupAdminPassword: admin  # pragma: allowlist secret
     signupCouncilAdminUser: council-admin
@@ -174,6 +177,7 @@ secrets:
     councilRedisAccountIntegrityKey: COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY  # pragma: allowlist secret
     councilManagementToken: COUNCIL_MANAGEMENT_TOKEN  # pragma: allowlist secret
     monitorInternalToken: MONITOR_INTERNAL_TOKEN  # pragma: allowlist secret
+    monitorRedisPassword: MONITOR_REDIS_PASSWORD  # pragma: allowlist secret
     monitorMcpProxyToken: MONITOR_MCP_PROXY_TOKEN  # pragma: allowlist secret
     monitorDashboardUser: MONITOR_DASHBOARD_USER
     monitorDashboardPassword: MONITOR_DASHBOARD_PASSWORD  # pragma: allowlist secret
@@ -231,6 +235,7 @@ externalSecrets:
     councilRedisAccountIntegrityKey: COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY  # pragma: allowlist secret
     councilManagementToken: COUNCIL_MANAGEMENT_TOKEN  # pragma: allowlist secret
     monitorInternalToken: MONITOR_INTERNAL_TOKEN  # pragma: allowlist secret
+    monitorRedisPassword: MONITOR_REDIS_PASSWORD  # pragma: allowlist secret
     monitorMcpProxyToken: MONITOR_MCP_PROXY_TOKEN  # pragma: allowlist secret
     monitorDashboardUser: MONITOR_DASHBOARD_USER
     monitorDashboardPassword: MONITOR_DASHBOARD_PASSWORD  # pragma: allowlist secret
@@ -486,10 +491,16 @@ councilGateway:
   # load-balances per request across the council pods (council MCP is stateless,
   # so plain round-robin to the council ClusterIP needs no session affinity).
   # Reuses the monitor's MCP proxy token (secrets.keys.monitorMcpProxyToken).
-  # Disabled by default; the route -> gateway cutover is a separate step.
-  enabled: false
+  # The Gateway Service is ClusterIP. Configure external routing separately.
+  enabled: true
+  # For isolated dev deployments that deliberately use direct HTTP for gRPC's
+  # upstream or Agent Signup's advertised endpoint with the Gateway disabled.
+  allowDirectPlaintextClients: false
   replicas: 2
   upstreamTimeoutSeconds: 3600
+  # Preserve the existing Helm Gateway limit. Set a larger budget for clients
+  # that move from Monitor and send large encoded files in requests.
+  maxRequestBodySize: "1m"
   service:
     port: 8080
   topologySpreadConstraints:
@@ -648,11 +659,9 @@ monitor:
   enabled: true
   # HA target in service mode: 2+.
   replicas: 1
-  # Stats source: "inline" = in-memory registry fed by the monitor's own /mcp
-  # proxy (blind to traffic that enters through the gateway); "redis" = read the
-  # council telemetry stream (sees every request; multi-replica-consistent).
-  # "" picks for you: redis when councilGateway.enabled, inline otherwise.
-  statsSource: ""
+  # Redis provides Council outcomes, throughput and latency. Set "inline" for
+  # the legacy in-process timing sink in deployments without a Redis reader.
+  statsSource: redis
   statsStream: council:telemetry
   # file (default) — read /app/ledger/*.jsonl from the ledger PVC (pvc mode).
   # api            — read via the council ledger API (REQUIRED in service mode;
@@ -729,6 +738,8 @@ agentSignup:
     # When set on OpenShift, the Service is annotated for a generated serving
     # cert and the pod mounts that secret as /app/certs/server.{crt,key}.
     servingCertSecretName: ""
+  # Empty advertises the in-cluster Gateway, or the direct Council Service for
+  # mTLS. Set a client-reachable absolute HTTPS URL for external mTLS clients.
   councilEndpoint: ""
   allowedCouncils: council-prod
   defaultRole: developer

@@ -685,10 +685,10 @@ comments, control constructs, line continuations and malformed syntax can
 produce `fully_parsed: false`. At the first unsupported construct, analysis
 stops collecting later commands and retains only established prefix facts.
 For example, `echo "$TARGET"; sudo id` remains incomplete: the later `sudo`
-is not extracted after that dynamic tail. Quoted script arguments and script
-files are not recursively analyzed. These are analysis limits, not automatic
-human-approval rules. The full proposed command still goes to Council review
-when no explicit denial or human-review rule applies. The character and word
+is not extracted after that dynamic tail. The primary analyzer leaves quoted
+script text and script files unexpanded. The optional Bash fallback can inspect
+one level of a direct literal Bash inline script. The full proposed command still
+goes to Council review when no explicit denial or human-review rule applies. The character and word
 limits apply to the whole list, not separately to each command.
 Fully parsed literal pipelines and background lists may qualify for an optional
 approval fast path only when every other policy and fast-path condition passes;
@@ -797,6 +797,8 @@ opa:
 ```
 
 Set `opa.shell_parser_fallback: false` to turn off the helper for this profile.
+The primary analyzer still marks direct Bash inline invocations as incomplete,
+so they remain ineligible for both approval fast paths.
 
 For example, a conditional file check followed by a literal `rm` can stop
 the original analyzer at the conditional. The helper can identify the later
@@ -826,9 +828,11 @@ reads command text from its input pipe without running Bash or opening script
 files.
 
 **Policy-only rechecks.** OPA checks the available facts, including facts the
-helper collected before reaching a limit. A hard denial still blocks the
-request. If OPA would otherwise allow the operation or request human approval,
-an authenticated `policy_only: true` recheck has these outcomes:
+helper collected before reaching a limit. When the reply hits its byte limit,
+the helper retains the first complete command records that fit. A hard denial
+still blocks the request. If OPA would otherwise allow the operation or request
+human approval, these outcomes apply both to an authenticated `policy_only: true`
+request and to the policy recheck inside signed host approval:
 
 | Helper outcome | Recheck result |
 | --- | --- |

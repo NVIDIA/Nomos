@@ -103,12 +103,14 @@ class CatalogManagementService:
         self._management_token_env = management_token_env
         self._allow_unauthenticated_read = allow_unauthenticated_read
 
-    def _authorize(self, provided_token: str, *, mutating: bool) -> str:
+    def _authorize(
+        self, provided_token: str, *, mutating: bool, require_token: bool = False
+    ) -> str:
         return authorize_management_call(
             provided_token,
             mutating=mutating,
             management_token_env=self._management_token_env,
-            allow_unauthenticated_read=self._allow_unauthenticated_read,
+            allow_unauthenticated_read=False if require_token else self._allow_unauthenticated_read,
         )
 
     def list_councils(self, input_data: CouncilListInput) -> CouncilManagementOutput:
@@ -195,7 +197,10 @@ class CatalogManagementService:
             return _management_error(str(exc), council_id=input_data.council_id)
 
     def validate_catalog(self, input_data: CouncilCatalogValidateInput) -> CouncilManagementOutput:
-        auth_error = self._authorize(input_data.management_token, mutating=False)
+        # Validation can load every enabled screening catalog and return detailed diagnostics.
+        auth_error = self._authorize(
+            input_data.management_token, mutating=False, require_token=True
+        )
         if auth_error:
             return _management_error(auth_error)
         try:

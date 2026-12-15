@@ -219,6 +219,33 @@ def _restrict_process() -> None:
         seccomp.seccomp_release(context)
 
 
+def _encode_reply(result: LiteralParse, parse_ms: float) -> bytes:
+    """Keep a bounded prefix of complete command facts when the reply is too large."""
+    response = {
+        "commands": result.commands,
+        "limit_exceeded": result.limit_exceeded,
+        "parse_ms": parse_ms,
+    }
+    encoded = json.dumps(response).encode() + b"\n"
+    if len(encoded) <= MAX_MESSAGE_BYTES:
+        return encoded
+
+    retained: list[ShellCommand] = []
+    response["commands"] = retained
+    response["limit_exceeded"] = True
+    remaining = MAX_MESSAGE_BYTES - len(json.dumps(response).encode() + b"\n")
+    if remaining < 0:
+        raise ValueError("Bash parser reply limit cannot fit the response envelope")
+    for fact in result.commands:
+        # json.dumps separates list items with a comma and a space.
+        size = len(json.dumps(fact).encode()) + (2 if retained else 0)
+        if size > remaining:
+            break
+        retained.append(fact)
+        remaining -= size
+    return json.dumps(response).encode() + b"\n"
+
+
 def main() -> None:
     parser = make_parser()
     _restrict_process()
@@ -234,17 +261,7 @@ def main() -> None:
         start = time.perf_counter()
         result = parse_literal_commands(parser, source)
         parse_ms = (time.perf_counter() - start) * 1000
-        response = {
-            "commands": result.commands,
-            "limit_exceeded": result.limit_exceeded,
-            "parse_ms": parse_ms,
-        }
-        encoded = json.dumps(response).encode() + b"\n"
-        if len(encoded) > MAX_MESSAGE_BYTES:
-            response["commands"] = []
-            response["limit_exceeded"] = True
-            encoded = json.dumps(response).encode() + b"\n"
-        writer.write(encoded)
+        writer.write(_encode_reply(result, parse_ms))
         writer.flush()
 
 

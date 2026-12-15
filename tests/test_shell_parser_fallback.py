@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -17,6 +18,7 @@ from pydantic import ValidationError
 from nomos.config import settings
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent, ToolCallRequest
+from nomos.level_0.types.tool_definition import TrustedToolReviewContext
 from nomos.opa import shell_parser, shell_parser_worker
 from nomos.opa.shell_parser import ShellParser, ShellParserResult
 from nomos.opa.shell_parser_worker import MAX_COMMANDS, READY, make_parser, parse_literal_commands
@@ -117,6 +119,97 @@ def test_node_limit_is_distinct_from_unsupported_syntax(monkeypatch):
     result = parse_literal_commands(make_parser(), "(first_fixture; second_fixture)")
     assert result.limit_exceeded
     assert result.commands == []
+
+
+@pytest.mark.asyncio
+async def test_bounded_worker_reply_delivers_retained_fact_and_trusted_tool_to_opa(
+    tmp_path, monkeypatch
+):
+    command = "if [ -n fixture ]; then rm -- 'café.txt'; printf done; fi"
+    fact = {"executable": "rm", "name": "rm", "argv": ["--", "café.txt"]}
+    expected_reply = (
+        json.dumps({"commands": [fact], "limit_exceeded": True, "parse_ms": 0.0}).encode() + b"\n"
+    )
+    payload = json.dumps(command).encode() + b"\n"
+    assert len(payload) < len(expected_reply)
+    full = parse_literal_commands(make_parser(), command)
+    assert [item["name"] for item in full.commands] == ["rm", "printf"]
+    assert not full.limit_exceeded
+
+    output = BytesIO()
+    monkeypatch.setattr(shell_parser_worker, "MAX_MESSAGE_BYTES", len(expected_reply))
+    monkeypatch.setattr(shell_parser_worker, "_restrict_process", lambda: None)
+    monkeypatch.setattr(shell_parser_worker, "time", SimpleNamespace(perf_counter=lambda: 0.0))
+    monkeypatch.setattr(
+        shell_parser_worker,
+        "sys",
+        SimpleNamespace(
+            stdin=SimpleNamespace(buffer=BytesIO(payload)), stdout=SimpleNamespace(buffer=output)
+        ),
+    )
+    shell_parser_worker.main()
+    output.seek(0)
+    assert output.readline() == READY
+    reply = output.readline()
+    assert reply == expected_reply
+    result = shell_parser._read_result(reply)
+    assert result.outcome == "limit_exceeded"
+
+    monkeypatch.setattr(settings, "sys", SimpleNamespace(platform="linux"))
+    svc = make_opa_service(tmp_path)
+    svc._settings.opa = OPAConfig(
+        url="https://opa.example",
+        policy_id="local-bash",
+        forward_tool_arguments=True,
+        shell_command_arguments={"shell.run": "command"},
+    )
+    opa = RecordingOPAClient()
+    svc._opa_client = opa
+    svc._shell_parser = AsyncMock(spec=ShellParser)
+    svc._shell_parser.analyze.return_value = result
+    material = ToolCallRequest(
+        tool_name="shell.run", arguments={"command": command}, subject="user"
+    )
+    definition = {
+        "name": material.tool_name,
+        "description": "Run a command in the workspace",
+        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
+    }
+    intent = Intent.create(
+        agent_id="agent",
+        council_id=svc.council_id,
+        description="Remove a disposable fixture",
+        target_resource="café.txt",
+        command_type="api",
+        operation=material.to_operation(),
+    )
+    intent._tool_review_material = material
+    intent._trusted_tool_context = TrustedToolReviewContext(
+        council_id=svc.council_id,
+        catalog_json=json.dumps([definition]),
+        matched_tool_name=material.tool_name,
+        arguments_json=material.canonical_arguments().decode(),
+        operation=material.to_operation(),
+    )
+    stages: dict[str, float] = {}
+    await svc._evaluate_opa_filter(
+        intent,
+        request_type="authorize",
+        authenticated=True,
+        agent_permissions=set(),
+        agent_councils=set(),
+        required_permissions=set(),
+        stages=stages,
+    )
+    (document,) = opa.calls
+    assert document["intent"]["shell_analysis"]["commands"] == [fact]
+    assert document["intent"]["shell_analysis"]["fully_parsed"] is False
+    assert document["council"]["tools"] == [definition]
+    assert document["intent"]["tool_definition"] == definition
+    assert stages["shell_analysis"] >= 0
+    assert stages["shell_parser_fallback_limit_exceeded"] >= 0
+    if os.environ.get("NOMOS_TEST_OPA_BINARY"):
+        assert evaluate_policy_input(document)["decision"] == "requires_human_approval"
 
 
 @pytest.mark.asyncio

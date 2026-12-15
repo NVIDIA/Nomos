@@ -8,9 +8,10 @@ import os
 import textwrap
 from urllib.parse import urlsplit
 
-MCP_URL = os.environ.get(
-    "NOMOS_MCP_URL",
-    os.environ.get("NOMOS_COUNCIL_URL", "http://localhost:9901/mcp"),
+MCP_URL = (
+    os.environ.get("NOMOS_MCP_URL")
+    or os.environ.get("NOMOS_COUNCIL_URL")
+    or f"http://localhost:{os.environ.get('COUNCIL_GATEWAY_PORT') or '9900'}/mcp"
 )
 
 
@@ -22,30 +23,35 @@ def _endpoint(url: str) -> tuple[str, str, int | None]:
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
     if host in _LOOPBACK_HOSTS:
-        host = "loopback"
+        host = "localhost"
     port = parts.port or {"http": 80, "https": 443}.get(parts.scheme.lower())
     return parts.scheme.lower(), host, port
 
 
 def proxy_headers(url: str | None = None) -> dict[str, str]:
-    """Bearer header for the monitor's /mcp proxy, when one is configured.
+    """Build the gateway bearer header for the configured MCP endpoint.
 
-    The deploy scripts generate MONITOR_MCP_PROXY_TOKEN and the monitor rejects
-    unauthenticated requests once it is set, so a live probe that never sends the
-    header cannot reach its own deployment -- it fails with 401 before any product
-    behaviour is exercised. Empty when unset, which keeps an unauthenticated dev
-    proxy working unchanged. deploy/.env carries the token; run_test_suite.py and
-    `uv run --env-file deploy/.env` both load it.
-
-    The header is sent only when ``url`` targets the configured monitor endpoint
-    (MCP_URL: NOMOS_MCP_URL / NOMOS_COUNCIL_URL / localhost:9901). A URL supplied
-    some other way -- test_council.py --url, a typo -- gets no credential, so the
-    token cannot be handed to an unintended host.
+    Direct Council targets and other origins receive no Gateway credential.
+    The configured Gateway must use HTTPS or local loopback HTTP.
     """
-    token = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "").strip()
-    target = MCP_URL if url is None else url
-    if not token or _endpoint(target) != _endpoint(MCP_URL):
+    target_type = os.environ.get("NOMOS_MCP_TARGET", "gateway")
+    if target_type == "direct":
         return {}
+    if target_type != "gateway":
+        raise ValueError("NOMOS_MCP_TARGET must be gateway or direct")
+
+    target = MCP_URL if url is None else url
+    origin = _endpoint(target)
+    if origin != _endpoint(MCP_URL):
+        return {}
+    scheme, host, _ = origin
+    if not host or (scheme != "https" and (scheme, host) != ("http", "localhost")):
+        raise ValueError(
+            "Use HTTPS for a remote Council Gateway or HTTP through a loopback port-forward"
+        )
+    token = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "").strip()
+    if not token:
+        raise ValueError("Set MONITOR_MCP_PROXY_TOKEN to the Council Gateway credential")
     return {"Authorization": f"Bearer {token}"}
 
 

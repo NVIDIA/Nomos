@@ -84,12 +84,15 @@ env -u NVIDIA_API_KEY -u ANTHROPIC_API_KEY -u OPENAI_API_KEY \
   --config deploy/dynamic-config/council.yaml
 ```
 
-For a dynamically created council, pass its profile instead:
+For a dynamically created council, use the `config_file` in its entry in
+`deploy/dynamic-config/local_council_catalog.yaml`. A managed replacement
+can change the filename. Resolve a relative reference from the index's
+directory and pass the resulting path:
 
 ```bash
 env -u NVIDIA_API_KEY -u ANTHROPIC_API_KEY -u OPENAI_API_KEY \
   uv run --extra openai --env-file deploy/.env python scripts/test_public_nim_smoke.py \
-  --config "deploy/dynamic-config/councils/$COUNCIL_ID.yaml"
+  --config "path/to/the/current/council-profile.yaml"
 ```
 
 Save the per-role `requested_model` records, then run the deployed MCP requests
@@ -153,7 +156,7 @@ provisioning and restoring do not.
 
 The validation commands below assume the default local ports:
 
-- MCP through monitor: `http://127.0.0.1:9901/mcp`
+- MCP through the Council Gateway: `http://127.0.0.1:9900/mcp`
 - Monitor health: `http://127.0.0.1:9901/healthz`
 - gRPC proxy: `127.0.0.1:9904`
 - OpenShell executor: `http://127.0.0.1:9907`
@@ -166,7 +169,7 @@ set -a
 . deploy/.env
 set +a
 
-export NOMOS_MCP_LIVE_URL="${NOMOS_MCP_LIVE_URL:-http://127.0.0.1:9901/mcp}"
+export NOMOS_MCP_LIVE_URL="${NOMOS_MCP_LIVE_URL:-http://127.0.0.1:9900/mcp}"
 export NOMOS_GRPC_SMOKE_ADDR="${NOMOS_GRPC_SMOKE_ADDR:-127.0.0.1:9904}"
 export NOMOS_EXECUTOR_URL="${NOMOS_EXECUTOR_URL:-http://127.0.0.1:9907}"
 ```
@@ -180,16 +183,18 @@ export NOMOS_AUTH_TOKEN="$NOMOS_VALIDATION_AUTH_TOKEN"
 test -n "$NOMOS_AGENT_ID" && test -n "$NOMOS_AUTH_TOKEN"
 ```
 
-For a Kind deployment that uses only the Kubernetes Secret, do not source a
-local env file. Read the agent values from `nomos-secrets` and avoid echoing the
-token:
+For a Kind deployment that uses only the Kubernetes Secret, read credentials
+from `nomos-secrets`. The standard bootstrap forwards the Gateway on
+localhost. If you deployed with ingress instead, use the
+[Kind ingress endpoint](../deploy/kubernetes/README.md#access).
 
 ```bash
-export NOMOS_MCP_LIVE_URL=http://127.0.0.1:9901/mcp
+export NOMOS_MCP_LIVE_URL=http://127.0.0.1:9900/mcp
 export NOMOS_GRPC_SMOKE_ADDR=127.0.0.1:9904
 export NOMOS_EXECUTOR_URL=http://127.0.0.1:9907
 export NOMOS_AGENT_ID="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.NOMOS_AGENT_ID}' | base64 -d)"
 export NOMOS_AUTH_TOKEN="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.NOMOS_AUTH_TOKEN}' | base64 -d)"
+export MONITOR_MCP_PROXY_TOKEN="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.MONITOR_MCP_PROXY_TOKEN}' | base64 -d)"
 test -n "$NOMOS_AGENT_ID"
 test -n "$NOMOS_AUTH_TOKEN"
 ```
@@ -309,7 +314,7 @@ AGENT_ROLE=admin AGENT_FORCE_ROTATE=1 ./scripts/deploy_stack.sh
 set -a
 . deploy/.env
 set +a
-export NOMOS_MCP_LIVE_URL="${NOMOS_MCP_LIVE_URL:-http://127.0.0.1:9901/mcp}"
+export NOMOS_MCP_LIVE_URL="${NOMOS_MCP_LIVE_URL:-http://127.0.0.1:9900/mcp}"
 
 NOMOS_MCP_LIVE_URL="$NOMOS_MCP_LIVE_URL" \
 NOMOS_AGENT_ID="$NOMOS_AGENT_ID" \

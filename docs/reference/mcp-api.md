@@ -22,13 +22,13 @@ Connect with any MCP client:
 from mcp.client.streamable_http import streamablehttp_client
 from mcp import ClientSession
 
-# PROXY_TOKEN is MONITOR_MCP_PROXY_TOKEN from deploy/.env. Port 9901 is the
-# monitor's /mcp proxy, which returns 401 without the Bearer header.
+# PROXY_TOKEN is MONITOR_MCP_PROXY_TOKEN from deploy/.env. Port 9900 is the
+# Council Gateway, which returns 401 without the Bearer header.
 async with streamablehttp_client(
-    "http://localhost:9901/mcp",
+    "http://localhost:9900/mcp",
     headers={"Authorization": f"Bearer {PROXY_TOKEN}"},
     timeout=240,
-    sse_read_timeout=240,  # response reads must outlast the monitor proxy
+    sse_read_timeout=240,  # response reads must outlast the upstream review
 ) as (r, w, _):
     async with ClientSession(r, w) as session:
         await session.initialize()
@@ -52,7 +52,7 @@ async with streamablehttp_client(
 | `council_create_council` | Create a generated profile from a server-side template | `management_token`, `council_id`, optional `template` (default `strict-production`), `enabled` (default `false`) |
 | `council_put_council_profile` | Create or replace a full structured profile | `management_token`, `council_id`, `profile`, optional `enabled` |
 | `council_set_council_enabled` | Enable or disable a dynamic council | `management_token`, `council_id`, `enabled` |
-| `council_validate_catalog` | Validate the catalog and referenced profiles | optional `management_token` |
+| `council_validate_catalog` | Validate the catalog, referenced profiles, and effective screening questions for enabled Councils | `management_token` |
 
 Shell authorization accepts optional `target_host`, `target_environment`,
 `target_cluster`, `target_namespace`, `target_container`, and
@@ -131,13 +131,19 @@ application must also:
 The authenticated agent needs the dedicated `tool:write` scope. Existing shell
 requests and trusted-executor writs retain their current command contract.
 
-Mutating dynamic-council tools are fail-closed unless the service environment
-sets `COUNCIL_MANAGEMENT_TOKEN` or `NOMOS_COUNCIL_MANAGEMENT_TOKEN`. To require
-that token for `council_list_councils`, `council_show_council`, and
-`council_validate_catalog`, set `COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ=false`
-in the service environment or `server.allow_unauthenticated_management_read: false`
-in the council catalog. In PostgreSQL storage mode the mutating tools
-are refused whatever the token: manage the static catalog instead.
+A council that declares a `tools` catalog also requires `tool_name` to match a
+catalog entry exactly and `arguments` to satisfy its JSON Schema before OPA or
+review. See [Trusted council tools](../guides/trusted-council-tools.md).
+
+`council_validate_catalog` and the dynamic Council write tools require a
+token configured through `COUNCIL_MANAGEMENT_TOKEN` or
+`NOMOS_COUNCIL_MANAGEMENT_TOKEN`. Catalog validation checks the token before
+loading profiles or screening question files. To also require the token for
+`council_list_councils` and `council_show_council`, set
+`COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ=false` in the service environment
+or `server.allow_unauthenticated_management_read: false` in the Council catalog.
+Token-authenticated catalog validation is available in PostgreSQL storage
+mode. In that mode, manage catalog changes through the static configuration.
 
 ### Audit ledger access
 

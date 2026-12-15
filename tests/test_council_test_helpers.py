@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import runpy
+import sys
 from pathlib import Path
 
 import pytest
@@ -23,25 +25,29 @@ SPEC.loader.exec_module(helpers)
 
 
 def test_proxy_headers_sends_bearer_when_token_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NOMOS_MCP_TARGET", raising=False)
     monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", " proxy-secret ")  # pragma: allowlist secret
     expected = {"Authorization": "Bearer proxy-secret"}  # pragma: allowlist secret
     assert helpers.proxy_headers() == expected
 
 
 @pytest.mark.parametrize("value", [None, "", "   "])
-def test_proxy_headers_empty_without_token(
+def test_proxy_headers_requires_token_for_the_gateway(
     monkeypatch: pytest.MonkeyPatch, value: str | None
 ) -> None:
-    """An unauthenticated dev proxy keeps working: no header at all, not an empty Bearer."""
+    """A missing gateway credential fails before attempting an authenticated probe."""
+    monkeypatch.delenv("NOMOS_MCP_TARGET", raising=False)
     if value is None:
         monkeypatch.delenv("MONITOR_MCP_PROXY_TOKEN", raising=False)
     else:
         monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", value)
-    assert helpers.proxy_headers() == {}
+    with pytest.raises(ValueError, match="MONITOR_MCP_PROXY_TOKEN"):
+        helpers.proxy_headers()
 
 
 def test_proxy_headers_only_for_the_configured_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     """A caller-supplied URL elsewhere (test_council.py --url, a typo) gets no credential."""
+    monkeypatch.delenv("NOMOS_MCP_TARGET", raising=False)
     monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "proxy-secret")  # pragma: allowlist secret
     monkeypatch.setattr(helpers, "MCP_URL", "http://localhost:9901/mcp")
     assert helpers.proxy_headers("http://localhost:9901/mcp")
@@ -53,7 +59,8 @@ def test_proxy_headers_only_for_the_configured_endpoint(monkeypatch: pytest.Monk
     assert helpers.proxy_headers("http://localhost/mcp") == {}  # default port != 9901
 
 
-def test_proxy_headers_follows_the_configured_monitor_url(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_proxy_headers_follows_the_configured_gateway_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NOMOS_MCP_TARGET", raising=False)
     monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "proxy-secret")  # pragma: allowlist secret
     monkeypatch.setattr(helpers, "MCP_URL", "https://mcp.nomos.local/mcp")
     assert helpers.proxy_headers("https://mcp.nomos.local:443/mcp")
@@ -61,6 +68,64 @@ def test_proxy_headers_follows_the_configured_monitor_url(monkeypatch: pytest.Mo
         "Authorization": "Bearer proxy-secret"
     }  # pragma: allowlist secret
     assert helpers.proxy_headers("http://localhost:9901/mcp") == {}
+
+
+@pytest.mark.parametrize("host", ["gateway.example.net", "loopback"])
+def test_proxy_headers_rejects_remote_plaintext_gateway(
+    monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    monkeypatch.delenv("NOMOS_MCP_TARGET", raising=False)
+    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "test-fixture")
+    monkeypatch.setattr(helpers, "MCP_URL", f"http://{host}/mcp")
+    with pytest.raises(ValueError, match="Use HTTPS for a remote Council Gateway"):
+        helpers.proxy_headers()
+
+
+@pytest.mark.parametrize("gateway_token_set", [False, True])
+def test_direct_council_probe_omits_gateway_header_on_gateway_port(
+    monkeypatch: pytest.MonkeyPatch, gateway_token_set: bool
+) -> None:
+    monkeypatch.setenv("NOMOS_MCP_TARGET", "direct")
+    monkeypatch.setattr(helpers, "MCP_URL", "http://localhost:9900/mcp")
+    monkeypatch.delenv("MONITOR_MCP_PROXY_TOKEN", raising=False)
+    if gateway_token_set:
+        monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "unused-fixture")
+
+    assert helpers.proxy_headers("http://127.0.0.1:9900/mcp") == {}
+
+
+@pytest.mark.parametrize(
+    ("live_url", "gateway_url", "expect_gateway_bearer"),
+    [
+        ("http://127.0.0.1:19900/mcp", None, True),
+        ("http://127.0.0.1:19900/mcp", "https://gateway.example.net/mcp", False),
+        ("https://other.example.net/mcp", None, False),
+    ],
+)
+def test_smoke_probe_headers_use_discovered_gateway_origin(
+    monkeypatch: pytest.MonkeyPatch,
+    live_url: str,
+    gateway_url: str | None,
+    expect_gateway_bearer: bool,
+) -> None:
+    monkeypatch.delenv("NOMOS_MCP_URL", raising=False)
+    monkeypatch.delenv("NOMOS_COUNCIL_URL", raising=False)
+    monkeypatch.delenv("NOMOS_MCP_TARGET", raising=False)
+    monkeypatch.setenv("NOMOS_MCP_LIVE_URL", live_url)
+    monkeypatch.setenv("COUNCIL_GATEWAY_PORT", "19900")
+    monkeypatch.setenv("MONITOR_MCP_PROXY_TOKEN", "test-fixture")
+    if gateway_url is not None:
+        monkeypatch.setenv("NOMOS_MCP_URL", gateway_url)
+
+    assert SPEC is not None and SPEC.loader is not None
+    configured_helpers = importlib.util.module_from_spec(SPEC)
+    SPEC.loader.exec_module(configured_helpers)
+    monkeypatch.setitem(sys.modules, "council_test_helpers", configured_helpers)
+    smoke = runpy.run_path(str(SCRIPTS / "test_smoke.py"))
+
+    assert smoke["MCP_URL"] == live_url
+    expected = {"Authorization": "Bearer test-fixture"} if expect_gateway_bearer else {}
+    assert smoke["proxy_headers"](smoke["MCP_URL"]) == expected
 
 
 def test_every_script_mcp_client_authenticates_to_the_proxy() -> None:

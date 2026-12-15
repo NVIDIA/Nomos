@@ -23,6 +23,19 @@ All keys are prefixed with a configurable namespace (default: `nomos:`).
 |-----|------|-------|-----|-------------|
 | `nomos:nonces:{nonce_hex}` | String | `writ_id` | `expires_at - now + 86400` | Atomic single-use claim (SET NX EX) |
 
+## Host approval consumption
+
+Host-approved Writ issuance requires `storage.mode: postgres` and
+`storage.host_approval_claims: enabled`. Redis refuses these claims; the former
+`nomos:host_approvals:{approval_key}` keys are not used for new issuance.
+
+PostgreSQL migration `0009_host_approval_claims.sql` defines a permanent
+`host_approval_claims` row keyed by a hash of the authenticated account, source
+and approval ID. A unique INSERT consumes the approval only after its independent
+transaction commits with `synchronous_commit=on`. Preserve claim history across
+restarts, migration and any failover; claims must not expire with the assertion
+or Writ. See the [deployment requirements and replication examples](../../docs/guides/host-approved-writ.md#enable-durable-approval-claims).
+
 ## Writs
 
 | Key | Type | Value | Description |
@@ -59,4 +72,5 @@ file:delete      — Delete files
 infra:deploy     — Deploy infrastructure
 infra:destroy    — Destroy infrastructure
 tool:write       — Invoke an external application tool
+host_approval:attest — Vouch for verified host human approval; separate from tool permission
 ```
