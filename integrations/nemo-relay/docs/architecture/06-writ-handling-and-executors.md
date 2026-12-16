@@ -111,7 +111,7 @@ the plugin's `certified_result` and `certified: true`):
 
 The `local` executor:
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._local` · lines 225–309](../../nemo_relay_nomos/writs.py#L225-L309)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._local` · lines 225–316](../../nemo_relay_nomos/writs.py#L225-L316)
 
 ```python
 async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
@@ -135,6 +135,8 @@ async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
             and output.get("schema") == RELAY_RESULT_SCHEMA
         ):
             if not valid_continuation(output, call.tool_call_id):
+                if call.host_approval is not None:
+                    return self._unknown_host_result(writ["writ_id"])
                 out, record = self._outcome(
                     call,
                     "execution_unknown",
@@ -147,7 +149,12 @@ async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
             framework_result = output
             output = framework_result["content"]
         try:
-            encoded = canonical(output)
+            # For host approval, bound the entire reply, including host-only framework state.
+            encoded = canonical(
+                framework_result
+                if call.host_approval is not None and framework_result is not None
+                else output
+            )
         except (TypeError, ValueError):  # not JSON: its repr, bounded the same way
             if call.host_approval is not None:
                 return self._unknown_host_result(writ["writ_id"])

@@ -16,8 +16,10 @@ After [H2](02-request-path-h1.md) binds the completed proposal IDs, H3 checks th
 ```mermaid
 flowchart TD
   call[Tool call] --> intent[Validate arguments and review intent]
-  intent --> origin[Resolve Agent UUID + tool-call ID to request snapshot]
-  origin --> journal[T1: journal / replay / quota checks]
+  intent --> replay[Check the Agent's journal for this exact call]
+  replay -->|retained entry| outcome[Return its result or interrupted status]
+  replay -->|no retained entry| origin[Resolve the tool-call ID to a live request snapshot]
+  origin --> journal[T1: reserve space for this call]
   journal --> evidence[Validate citations and denial cap]
   evidence --> council[Ask Council]
   origin -->|missing, expired or ambiguous| refuse[native_context_unavailable: nothing runs]

@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 from .records import CATALOG_KINDS
-from .settings import Limits
+from .settings import LIVE_CALL_BINDING_BYTES, Limits
 from .wire import canonical, sha256_hex
 
 MAX_REFUSAL_RECORDS = 200
@@ -226,7 +226,7 @@ class EvidenceStore:
                 self._check_quota(
                     turn.conversation,
                     extra_calls=0,
-                    extra_bytes=(len(calls) * 1024,) * 2,
+                    extra_bytes=(len(calls) * LIVE_CALL_BINDING_BYTES,) * 2,
                     binding_only=True,
                 )
                 self.db.executemany(
@@ -294,7 +294,10 @@ class EvidenceStore:
             self._check_quota(
                 conversation,
                 extra_calls=0,
-                extra_bytes=((0 if stored else len(blob)) + 1024, len(blob) + 1024),
+                extra_bytes=(
+                    (0 if stored else len(blob)) + LIVE_CALL_BINDING_BYTES,
+                    len(blob) + LIVE_CALL_BINDING_BYTES,
+                ),
             )
         except StoreError:
             return False
@@ -332,10 +335,10 @@ class EvidenceStore:
             raise StoreError("journal_integrity_failure")
         return json.loads(row["outcome"])
 
-    def completed_outcome(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
-        """Read an exact completed outcome without reserving a call or consulting its origin."""
+    def recover_outcome(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
+        """Read a retained result or report an unfinished attempt without opening a new call."""
         row = self.db.execute(
-            "SELECT * FROM calls WHERE conversation=? AND id=? AND state='complete' AND created>?",
+            "SELECT * FROM calls WHERE conversation=? AND id=? AND (state!='complete' OR created>?)",
             (conversation, call_id, time.time() - self.limits.retention_seconds),
         ).fetchone()
         return self._journal_outcome(row, request_hash) if row else None
@@ -514,12 +517,11 @@ class EvidenceStore:
         ``binding_only`` checks bytes, including existing in-flight result reservations,
         without applying guarded-admission count limits or reserving a future guarded result.
         """
-        share = self.limits.conversation_share_percent / 100
         scopes = (
-            ("1", (), 1.0, extra_bytes[0]),
-            ("conversation IS ?", (conversation,), share, extra_bytes[1]),
+            ("1", (), 100, extra_bytes[0]),
+            ("conversation IS ?", (conversation,), self.limits.conversation_share_percent, extra_bytes[1]),
         )
-        for where, params, fraction, extra in scopes:
+        for where, params, share, extra in scopes:
             invocation_limit = self.limits.max_invocations if where == "1" else self._agent_invocation_limit()
             calls, in_flight, journal = self.db.execute(
                 f"SELECT count(*), coalesce(sum(state!='complete'), 0), coalesce(sum(length(outcome)), 0) "
@@ -541,7 +543,7 @@ class EvidenceStore:
                 params,
             ).fetchone()[0]
             native_bytes = self.db.execute(
-                f"SELECT coalesce(sum(CASE WHEN token IS NULL THEN 256 ELSE 1024 END), 0) "
+                f"SELECT coalesce(sum(CASE WHEN token IS NULL THEN 256 ELSE {LIVE_CALL_BINDING_BYTES} END), 0) "
                 f"FROM native_calls WHERE {where}",
                 params,
             ).fetchone()[0]
@@ -551,8 +553,8 @@ class EvidenceStore:
             reserve = self.limits.reserve_bytes * max(0 if binding_only else 1, in_flight + extra_calls)
             if (
                 not binding_only
-                and (calls + extra_calls > invocation_limit or count >= self.limits.max_records * fraction)
-            ) or size + journal + reserve > self.limits.max_storage_bytes * fraction:
+                and (calls + extra_calls > invocation_limit or count * 100 >= self.limits.max_records * share)
+            ) or (size + journal + reserve) * 100 > self.limits.max_storage_bytes * share:
                 raise StoreError("storage_quota_exceeded")
 
     # Native broker state uses this SAME connection, never a per-hook database.

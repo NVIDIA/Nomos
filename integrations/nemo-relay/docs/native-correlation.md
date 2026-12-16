@@ -147,8 +147,8 @@ still apply. Unary calls use their response codec and do not need this streaming
 
 The worker publishes stream bindings only after every observed choice finishes, the stream ends normally, and
 source cleanup succeeds. A choice containing a proposed tool call must finish with `finish_reason: "tool_calls"`.
-Call-name and argument fragments can arrive
-in separate chunks. Cancellation, a broken stream, invalid identities, or cleanup failure publishes no bindings
+Call-name and argument fragments can arrive in separate chunks. A finished choice cannot send further
+content or tool-call deltas. Usage-only chunks and other unfinished choices can still arrive. Cancellation, a broken stream, invalid identities, or cleanup failure publishes no bindings
 for that response. The host must finish consuming the stream before executing its proposed tools.
 
 ## Safety and integration requirements
@@ -161,6 +161,8 @@ for that response. The host must finish consuming the stream before executing it
   Agent, tool name, and full arguments, including the review intent. It contacts neither Council nor the tool.
 - Distinct Agents can use the same provider call ID without sharing snapshots or evidence.
   A second response reusing an ID in the same Agent cannot replace the original binding.
+  A later request preserves the earlier proposal's own context. The host must discard the earlier callback
+  if the user withdraws or replaces that proposal.
 - Snapshots and live bindings expire under the normal retention and count limits. The worker retains
   an Agent-scoped hash of each retired ID for the process lifetime because Relay 1.0 does not provide
   an original request identity or a proven maximum age for delayed callbacks. Retired hashes count
@@ -174,7 +176,9 @@ for that response. The host must finish consuming the stream before executing it
   activation; this change does not make a shared multi-user deployment safe automatically.
 - With `council_context.include_user_request = false`, user-request text is neither retained in snapshots nor
   appended to Council context. Operational context and explicitly configured certified evidence remain separate.
-- Unguarded tools still pass through; this change does not add completion records for unguarded calls.
+- At H3, unguarded tool calls pass through without a completion record. H2 binds every proposed ID
+  because a host can resolve a wrapper to a guarded tool. A reused ID or exhausted binding budget can
+  therefore stop delivery of a response that proposes only unguarded tools.
 
 ## Temporary compatibility for a reconstructed Agent root
 

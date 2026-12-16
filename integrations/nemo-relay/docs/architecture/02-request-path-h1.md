@@ -136,7 +136,7 @@ def bind_native_calls(self, turn: Turn, calls: list[tuple[str, str]]) -> None:
             self._check_quota(
                 turn.conversation,
                 extra_calls=0,
-                extra_bytes=(len(calls) * 1024,) * 2,
+                extra_bytes=(len(calls) * LIVE_CALL_BINDING_BYTES,) * 2,
                 binding_only=True,
             )
             self.db.executemany(

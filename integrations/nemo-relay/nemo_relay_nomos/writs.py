@@ -243,6 +243,8 @@ class DefaultWritHandler:
                 and output.get("schema") == RELAY_RESULT_SCHEMA
             ):
                 if not valid_continuation(output, call.tool_call_id):
+                    if call.host_approval is not None:
+                        return self._unknown_host_result(writ["writ_id"])
                     out, record = self._outcome(
                         call,
                         "execution_unknown",
@@ -255,7 +257,12 @@ class DefaultWritHandler:
                 framework_result = output
                 output = framework_result["content"]
             try:
-                encoded = canonical(output)
+                # For host approval, bound the entire reply, including host-only framework state.
+                encoded = canonical(
+                    framework_result
+                    if call.host_approval is not None and framework_result is not None
+                    else output
+                )
             except (TypeError, ValueError):  # not JSON: its repr, bounded the same way
                 if call.host_approval is not None:
                     return self._unknown_host_result(writ["writ_id"])

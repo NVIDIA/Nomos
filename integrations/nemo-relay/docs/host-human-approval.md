@@ -128,6 +128,10 @@ can return a result without invoking the business callback, so the Writ proves
 authorization and the host's effect record establishes execution. The worker
 preserves the downstream result and does not certify it as an executed effect.
 
+For typed LangChain results, the receipt and journal carry only model-visible
+message content. Relay returns the graph state and artifacts to the host codec.
+A graph command without a tool message passes through without adding a message.
+
 See the [core request, signed basis, durable consumption and no-JWT rationale](../../../docs/guides/host-approved-writ.md).
 The host must still revalidate the saved approval and exact final operation
 immediately before executing the business callback.
@@ -146,7 +150,10 @@ approval ID. A repeated identical approval returns `host_approval_replayed` with
 `execution_status = "not_executed"` and the journal's `prior_execution_status`.
 The replay never invokes the continuation again. A changed payload under the
 same ID conflicts. A cancellation or exception can leave the callback outcome
-unknown and require reconciliation.
+unknown once dispatch has started. In that case the current worker blocks new
+approvals for the same configured source and subject, including approvals for a
+different guarded tool. The application must use its own durable approval and
+effect records to reconcile the outcome, including after a worker restart.
 
 After worker replacement, Council can recognize a consumed approval even
 though the local journal is empty. The worker returns `host_approval_replayed`
@@ -156,9 +163,10 @@ recover its audit reference, the result also includes `prior_decision_id`.
 The host can use it to reconcile the original effect before retrying the
 operation. Further repeats return the same result without dispatch.
 
-An authorization failure also closes that journal attempt without dispatch. Retrying
-requires a fresh host approval ID; the worker does not retry automatically or
-turn a service outage into a request for human approval.
+An authorization failure or cancellation while waiting for Council closes the
+local journal attempt without dispatch. Council may already have consumed the
+approval ID. A fresh attempt requires a new host approval ID. An outage never
+turns into a request for human approval.
 
 ## Decisions before human approval
 

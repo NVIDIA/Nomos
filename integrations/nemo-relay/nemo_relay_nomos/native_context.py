@@ -113,8 +113,8 @@ class ChatStreamCalls:
                 if len(self.choices) >= self.limit:
                     raise NativeContextError("The stream exceeds the choice limit.")
                 self.choices[choice_id] = None
-            if self.choices[choice_id] is not None and delta.get("tool_calls"):
-                raise NativeContextError("A stream continued a finished tool-call proposal.")
+            if self.choices[choice_id] is not None and delta:
+                raise NativeContextError("A stream continued a finished choice.")
             for call in delta.get("tool_calls", []):
                 if not isinstance(call, dict) or type(call.get("index")) is not int or call["index"] < 0:
                     raise NativeContextError("Invalid chat stream tool-call index.")
