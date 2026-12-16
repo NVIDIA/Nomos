@@ -46,6 +46,13 @@ the Writ nonce or invoking the business callback, even if the signature is valid
 [`tests/test_host_approval.py`](../tests/test_host_approval.py) pins that boundary.
 The separate local approval journal fingerprint continues to include runtime.
 
+The worker also validates approval IDs and trusted source identifiers against
+the Council Service's format. Invalid proof fields return
+`host_approval_invalid` with a field-specific message before journal admission.
+The message does not include the submitted value. Pinned by
+`test_invalid_approval_identifiers_report_the_schema_field_before_journaling`
+in [the host approval tests](../tests/test_host_approval.py).
+
 ## Cancelled authorization and typed continuation results
 
 Cancellation while waiting for Council authorization completes the journal entry with

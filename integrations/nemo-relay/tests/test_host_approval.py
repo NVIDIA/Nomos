@@ -286,6 +286,29 @@ async def test_invalid_host_approval_never_calls_council_or_tool(setup, changes)
 
 
 @pytest.mark.parametrize(
+    "field,value",
+    [
+        ("approval_id", "ticket-42\n"),
+        ("approval_id", "ticket\x7f42"),
+        ("source", "9app"),
+        ("source", "private.application\n"),
+        ("source", "a" * 129),
+    ],
+)
+async def test_invalid_approval_identifiers_report_the_schema_field_before_journaling(setup, field, value):
+    plugin, council, _, _ = setup(config=config())
+    nxt = Next()
+    result = await plugin.h3(context(assertion=proof(**{field: value})), nxt)
+
+    assert result.result["status"] == "host_approval_invalid"
+    assert result.result["execution_status"] == "not_executed"
+    assert f"host_approval.{field} must be" in result.result["message"]
+    assert value not in result.result["message"]
+    assert not nxt.calls and not council.calls and not council.host_approval_calls
+    assert plugin.store.db.execute("SELECT count(*) FROM calls").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
     "assertion",
     [
         {"data": {"host_approval": None}},

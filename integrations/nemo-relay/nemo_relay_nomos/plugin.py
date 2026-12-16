@@ -534,7 +534,8 @@ class NomosPlugin(WorkerPlugin):
             await self._council_key()
         except HostApprovalError as exc:
             return response(
-                str(exc), message="The host approval is unavailable or does not match this operation."
+                str(exc),
+                message=exc.message or "The host approval is unavailable or does not match this operation.",
             ), None
         except EvidenceError as exc:
             return response(str(exc), message=TRUST_MESSAGES[str(exc)]), None

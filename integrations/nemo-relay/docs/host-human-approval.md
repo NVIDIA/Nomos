@@ -77,10 +77,24 @@ The schema describes the five required fields and permits additional assertion
 properties. Other application data may coexist alongside `data.host_approval`.
 Extensions never override the trusted source, exact tool or approved arguments.
 
+The worker checks the same identifier format as the Council Service:
+
+| Field | Format | Example |
+| --- | --- | --- |
+| `source` | 1–128 characters. Start with an ASCII letter and use only ASCII letters, digits, underscores, periods, colons, or hyphens. | `example.application` |
+| `approval_id` | 1–256 characters, with no ASCII spaces or control characters. | `ticket-42` |
+
+The worker rejects an invalid configured source during startup. A malformed
+proof returns `host_approval_invalid` before journaling or contacting the
+Council Service. The `message` field can name the invalid field and its
+format without including the submitted value. If an existing approval ID is
+incompatible, request a fresh approval and save it with a valid ID. Rewriting
+the existing ID would change its replay identity.
+
 A valid claim always asserts completed affirmative human approval. The obsolete
 `decision` property is reserved and rejected regardless of value, so a denial
 cannot become an ignored extension on an approval. Use namespaced extension keys
-to reduce collisions. Approval IDs must be nonblank and at most 256 characters.
+to reduce collisions.
 The complete execution context must fit Relay's 16 KiB and 64-container-level
 bounds; the host must refuse an oversized assertion rather than truncate it or
 silently omit it. Schema validation establishes shape, not trust: the operational

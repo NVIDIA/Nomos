@@ -1245,6 +1245,21 @@ def test_native_registration_notification_only_after_all_sdk_registrations(monke
     assert len(notifications) == 1
 
 
+async def test_host_approval_schema_error_reaches_the_caller_without_the_invalid_id(setup):
+    from test_host_approval import config, context, proof
+
+    plugin, council, _, _ = setup(config=config())
+    nxt = Next()
+    result = await plugin.h3(context(assertion=proof(approval_id="ticket 42")), nxt)
+
+    assert result.result["status"] == "host_approval_invalid"
+    assert result.result["execution_status"] == "not_executed"
+    assert "host_approval.approval_id" in result.result["message"]
+    assert "ticket 42" not in result.result["message"]
+    assert not nxt.calls and not council.calls and not council.host_approval_calls
+    assert plugin.store.db.execute("SELECT count(*) FROM calls").fetchone()[0] == 0
+
+
 async def test_host_approval_needs_neither_model_intent_nor_a_native_origin(setup):
     from test_host_approval import ARGS, config, context
 

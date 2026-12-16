@@ -21,14 +21,16 @@
     "source": {
       "type": "string",
       "minLength": 1,
-      "description": "Host application identity that must exactly match the operator-configured trusted source. It is an identifier, not authentication."
+      "maxLength": 128,
+      "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,127}(?![\\s\\S])",
+      "description": "Trusted host identifier starting with an ASCII letter, followed by ASCII letters, digits, underscores, periods, colons, or hyphens. It must exactly match the configured source."
     },
     "approval_id": {
       "type": "string",
       "minLength": 1,
       "maxLength": 256,
-      "pattern": "\\S",
-      "description": "Nonblank opaque human-approval identifier bound to both the activation-scoped journal and Council durable consumption."
+      "not": {"pattern": "[\\u0000-\\u0020\\u007f]"},
+      "description": "Opaque human-approval identifier with no ASCII spaces or control characters. It is bound to the activation-scoped journal and Council durable consumption."
     },
     "tool_name": {
       "type": "string",
