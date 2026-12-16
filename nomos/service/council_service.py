@@ -52,6 +52,7 @@ from nomos.level_0.types import (
 )
 from nomos.level_0.types.host_approval import HostApprovalAttestation, HostApprovalAuthorization
 from nomos.level_0.types.runtime_context import ToolRuntimeContext
+from nomos.level_0.types.tool_call import ToolCallOperation
 from nomos.level_0.types.writ import VoteSummary
 from nomos.level_1.ledger import (
     FileLedgerStorage,
@@ -130,7 +131,7 @@ from nomos.service.schemas import (
 )
 from nomos.service.telemetry import CouncilTelemetryPublisher, request_source
 from nomos.service.workflow_runtime import WorkflowRuntime, drain
-from nomos.store.base import DurableStore, HostApprovalDurabilityError
+from nomos.store.base import DurableStore, HostApprovalDurabilityError, HostApprovalRequestRef
 from nomos.store.postgres_store import PostgresStore
 from nomos.store.redis_store import RedisStore
 from nomos.system_one import (
@@ -159,6 +160,7 @@ request_agent_token: ContextVar[str] = ContextVar("mcp_request_agent_token", def
 # request input, so it is clamped to this bound before being used as a loop
 # limit to prevent an unbounded loop on hostile input (sonar S6680).
 _MAX_DEBATE_ROUNDS = 25
+_HOST_APPROVAL_REQUEST_TTL_SECONDS = 24 * 60 * 60
 _REVIEW_FAILED_MESSAGE = "Council review could not complete"
 
 # The decision recorded for each state a collected review can end in. A review
@@ -2877,15 +2879,89 @@ class CouncilService:
             self._propose_intent(input_data, enable_debate, max_debate_rounds), "propose"
         )
 
+    @staticmethod
+    def _approval_request_ref(
+        decision_id: str,
+        council_id: str,
+        agent_id: str,
+        operation: ToolCallOperation,
+        runtime: ToolRuntimeContext | None,
+    ) -> HostApprovalRequestRef:
+        """Bind a decision to the authenticated operation without storing raw tool arguments."""
+        binding = ContentHasher().hash_json(
+            {
+                "council_id": council_id,
+                "agent_id": agent_id,
+                "operation": operation.model_dump(mode="json"),
+                "runtime": runtime.model_dump(mode="json") if runtime is not None else None,
+            }
+        )
+        return HostApprovalRequestRef(decision_id=decision_id, binding=binding.hex_digest)
+
+    async def _record_host_approval_request(
+        self, result: AuthorizeOutput, request: HostApprovalRequestRef
+    ) -> AuthorizeOutput:
+        """Return the approval prompt only after the matching request is durable."""
+        try:
+            store = self._durable()
+            if store is None:
+                raise HostApprovalDurabilityError("No durable approval store")
+            await store.record_host_approval_request(
+                request, time.time() + _HOST_APPROVAL_REQUEST_TTL_SECONDS
+            )
+        except Exception as exc:
+            logger.warning("Host approval request could not be stored: %s", type(exc).__name__)
+            return AuthorizeOutput(
+                api_version=result.api_version,
+                council_id=result.council_id,
+                decision_id=result.decision_id,
+                status="error",
+                error=(
+                    "The approval request could not be saved. Submit a fresh authorization request."
+                ),
+                error_code="host_approval_request_unavailable",
+                retryable=True,
+                opa_evaluation=result.opa_evaluation,
+            )
+        return result
+
     async def authorize(
         self,
         input_data: AuthorizeInput,
         enable_debate: bool = False,
         max_debate_rounds: int = 1,
     ) -> AuthorizeOutput:
-        result = await self._run_workflow_request(
-            self._authorize(input_data, enable_debate, max_debate_rounds), "authorize"
-        )
+        approval_request: HostApprovalRequestRef | None = None
+
+        def capture_review_binding(
+            intent: Intent, operation: ToolCallOperation, runtime: ToolRuntimeContext | None
+        ) -> None:
+            nonlocal approval_request
+            approval_request = self._approval_request_ref(
+                intent.intent_id, intent.council_id, intent.agent_id, operation, runtime
+            )
+
+        if (
+            self._settings.storage.host_approval_claims == "enabled"
+            and input_data.tool_call is not None
+            and input_data.host_approval is None
+            and not input_data.policy_only
+        ):
+            authorization = self._authorize(
+                input_data,
+                enable_debate,
+                max_debate_rounds,
+                _capture_review_binding=capture_review_binding,
+            )
+        else:
+            authorization = self._authorize(input_data, enable_debate, max_debate_rounds)
+        result = await self._run_workflow_request(authorization, "authorize")
+        if (
+            result.status == "requires_human_approval"
+            and approval_request is not None
+            and approval_request.decision_id == result.decision_id
+        ):
+            result = await self._record_host_approval_request(result, approval_request)
         if result.writ and WritFactory.writ_expired(result.writ):
             # The mint checked the window before the request's final snapshot
             # flush, and that flush can outlast what was left of it. The review
@@ -4007,6 +4083,8 @@ class CouncilService:
             original.authenticated_agent_id != agent_id
             or original.source != approval.source
             or original.approval_id != approval.approval_id
+            or original.origin != approval.origin
+            or original.approval_request_id != approval.approval_request_id
             or original.operation != approval.operation
         ):
             return ""
@@ -4058,6 +4136,20 @@ class CouncilService:
                     error="Authenticated host_approval:attest permission required",
                     missing_permissions=["host_approval:attest"],
                 )
+            # Existing v1 attestations have no origin. Only deployments that
+            # explicitly trust first-time host assertions can accept that format.
+            host_policy_permission = PermissionScope.HOST_POLICY_APPROVAL_ATTEST.value
+            if (
+                approval.origin != "nomos_review"
+                and host_policy_permission not in identity.permissions
+            ):
+                return AuthorizeOutput(
+                    api_version=request.api_version,
+                    council_id=request.council_id,
+                    status="denied",
+                    error="Authenticated host_approval:attest_host_policy permission required",
+                    missing_permissions=[host_policy_permission],
+                )
             store = self._durable()
             approval_key = approval.consumption_key(identity.agent_id)
             # An exact retry can recover an audit reference while OPA is down.
@@ -4084,6 +4176,29 @@ class CouncilService:
                             error="Host approval already consumed. Reconcile the original attempt.",
                             error_code="host_approval_already_consumed",
                         )
+            approval_request = None
+            if approval.approval_request_id is not None:
+                runtime, runtime_error = self._trusted_runtime_context(request, identity)
+                if runtime_error:
+                    raise ValueError("host approval runtime was not admitted")
+                if store is None:
+                    raise HostApprovalDurabilityError("No durable approval store")
+                approval_request = self._approval_request_ref(
+                    approval.approval_request_id,
+                    request.council_id,
+                    identity.agent_id,
+                    approval.operation,
+                    runtime,
+                )
+                if not await store.host_approval_request_matches(approval_request):
+                    return AuthorizeOutput(
+                        api_version=request.api_version,
+                        council_id=self.council_id,
+                        status="denied",
+                        error="No active Nomos approval request matches this operation.",
+                        error_code="host_approval_request_invalid",
+                    )
+
             # The explicit assertion selects authorization; policy_only stays
             # inspection-only, including on older callers and ordinary requests.
             inspection_request = request.model_copy(
@@ -4109,6 +4224,10 @@ class CouncilService:
                 or current is None
                 or current.agent_id != identity.agent_id
                 or PermissionScope.HOST_APPROVAL_ATTEST.value not in current.permissions
+                or (
+                    approval.origin != "nomos_review"
+                    and host_policy_permission not in current.permissions
+                )
             ):
                 raise ValueError("host approval authority changed during policy review")
             approval.validate_for(call, time.time())
@@ -4173,7 +4292,13 @@ class CouncilService:
             signer = self._active_signer()
             if store is None or signer is None:
                 raise ValueError("host approval requires durable consumption and a Council signer")
-            if await store.claim_host_approval(approval_key, intent.intent_id):
+            if approval_request is None:
+                claimed = await store.claim_host_approval(approval_key, intent.intent_id)
+            else:
+                claimed = await store.claim_host_approval(
+                    approval_key, intent.intent_id, request=approval_request
+                )
+            if claimed:
                 # Record why authority is granted, with zero fabricated Council votes.
                 await self._record_consolidated_review(
                     intent,
@@ -4209,6 +4334,21 @@ class CouncilService:
                     opa_evaluation=inspection.opa_evaluation,
                 )
             else:
+                # A request can expire or be used with a different host approval
+                # while policy runs. Report a duplicate host approval only when
+                # its own durable claim exists.
+                if (
+                    approval_request is not None
+                    and await store.get_host_approval_intent_id(approval_key) is None
+                ):
+                    return AuthorizeOutput(
+                        api_version=request.api_version,
+                        council_id=self.council_id,
+                        status="denied",
+                        error="No active Nomos approval request matches this operation.",
+                        error_code="host_approval_request_invalid",
+                        opa_evaluation=inspection.opa_evaluation,
+                    )
                 original_id = await self._recover_host_approval_decision_id(
                     store, approval_key, approval, current.agent_id
                 )
@@ -4267,6 +4407,10 @@ class CouncilService:
         max_debate_rounds: int = 1,
         *,
         _opa_request_type: Literal["authorize", "policy_only"] | None = None,
+        _capture_review_binding: Callable[
+            [Intent, ToolCallOperation, ToolRuntimeContext | None], None
+        ]
+        | None = None,
     ) -> AuthorizeOutput:
         """
         Full authorization flow: authenticate → categorize → pre-auth → evaluate → mint writ.
@@ -4535,6 +4679,17 @@ class CouncilService:
                 decision_id="",
             )
         _stage(stages, tool, "intent_build", stage_start, intent_id=intent.intent_id)
+
+        # Capture the exact admitted operation. Only a final approval requirement
+        # for this decision can cause the public authorize call to persist it.
+        if (
+            _capture_review_binding is not None
+            and not input_data.policy_only
+            and agent_identity is not None
+            and PermissionScope.HOST_APPROVAL_ATTEST.value in agent_permissions
+            and intent.operation is not None
+        ):
+            _capture_review_binding(intent, intent.operation, trusted_runtime)
 
         stage_start = time.perf_counter()
         opa_decision = await self._evaluate_opa_filter(

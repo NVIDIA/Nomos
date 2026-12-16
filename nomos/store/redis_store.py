@@ -34,7 +34,7 @@ import redis.asyncio as aioredis
 
 from nomos.auth.account_integrity import ACCOUNT_INTEGRITY_FIELD, sign_account_record
 from nomos.config.settings import RedisConfig
-from nomos.store.base import HostApprovalDurabilityError
+from nomos.store.base import HostApprovalDurabilityError, HostApprovalRequestRef
 from nomos_runtime import ClientTLSConfig, require_strict_client, strict_transport_profile
 from nomos_runtime.redis_client import RedisConnectionConfig, create_redis_client
 
@@ -517,7 +517,23 @@ class RedisStore:
 
     # ── Intent operations ─────────────────────────────────────────────
 
-    async def claim_host_approval(self, approval_key: str, intent_id: str) -> bool:
+    async def record_host_approval_request(
+        self, request: HostApprovalRequestRef, expires_at: float
+    ) -> None:
+        """Refuse to record a request that Redis cannot consume durably."""
+        raise HostApprovalDurabilityError("Redis does not store durable host approval requests")
+
+    async def host_approval_request_matches(self, request: HostApprovalRequestRef) -> bool:
+        """Refuse request lookup because host-approved issuance requires PostgreSQL."""
+        raise HostApprovalDurabilityError("Redis does not store durable host approval requests")
+
+    async def claim_host_approval(
+        self,
+        approval_key: str,
+        intent_id: str,
+        *,
+        request: HostApprovalRequestRef | None = None,
+    ) -> bool:
         """Refuse delegated issuance without a supported durability barrier.
 
         SET NX is atomic but its acknowledgement is not a disk/failover receipt.

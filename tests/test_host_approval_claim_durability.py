@@ -12,7 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from nomos.config.settings import RedisConfig, StorageConfig
-from nomos.store.base import HostApprovalDurabilityError
+from nomos.store.base import HostApprovalDurabilityError, HostApprovalRequestRef
 from nomos.store.postgres_store import PostgresStore
 from nomos.store.redis_store import RedisStore
 
@@ -35,16 +35,26 @@ def test_claim_profile_is_disabled_by_default_and_rejects_other_modes():
 async def test_redis_refuses_host_claims_without_writing():
     store = RedisStore(RedisConfig())
     store._client = AsyncMock()
+    request = HostApprovalRequestRef("decision", "a" * 64)
     with pytest.raises(HostApprovalDurabilityError, match="durability"):
         await store.claim_host_approval("approval-key", "intent-1")
+    with pytest.raises(HostApprovalDurabilityError, match="requests"):
+        await store.record_host_approval_request(request, 60)
+    with pytest.raises(HostApprovalDurabilityError, match="requests"):
+        await store.host_approval_request_matches(request)
     store._client.set.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_postgres_claims_require_explicit_profile_before_using_pool():
     store = PostgresStore("postgresql://localhost/unused")
+    request = HostApprovalRequestRef("decision", "a" * 64)
     with pytest.raises(HostApprovalDurabilityError, match="enabled"):
         await store.claim_host_approval("approval-key", "intent-1")
+    with pytest.raises(HostApprovalDurabilityError, match="enabled"):
+        await store.record_host_approval_request(request, 60)
+    with pytest.raises(HostApprovalDurabilityError, match="enabled"):
+        await store.host_approval_request_matches(request)
 
 
 class ClaimConnection:

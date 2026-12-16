@@ -10,7 +10,14 @@ import json
 import math
 from typing import Literal
 
-from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from nomos.level_0.types.tool_call import ToolCallOperation, ToolCallRequest
 from nomos.strict_json import DuplicateSafeJsonModel
@@ -32,20 +39,50 @@ class HostApprovalAttestation(DuplicateSafeJsonModel):
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    version: Literal[1]
+    version: Literal[1, 2]
     source: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z][A-Za-z0-9_.:-]*$")
     approval_id: str = Field(min_length=1, max_length=256, pattern=r"^[^\x00-\x20\x7f]+$")
     operation: ToolCallOperation
     attested_at: float
     expires_at: float
+    origin: Literal["host_policy", "nomos_review"] | None = None
+    approval_request_id: str | None = Field(
+        default=None, min_length=1, max_length=256, pattern=r"^[^\x00-\x20\x7f]+$"
+    )
 
     @field_validator("version", mode="before")
     @classmethod
     def strict_version(cls, value: object) -> object:
         """Reject coercions such as the boolean True for version 1."""
-        if type(value) is not int or value != 1:
-            raise ValueError("host approval version must be integer 1")
+        if type(value) is not int or value not in (1, 2):
+            raise ValueError("host approval version must be integer 1 or 2")
         return value
+
+    @field_validator("origin", "approval_request_id", mode="before")
+    @classmethod
+    def omit_unset_provenance(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("absent approval provenance fields must be omitted")
+        return value
+
+    @model_serializer(mode="wrap")
+    def serialize_provenance(self, handler: SerializerFunctionWrapHandler) -> dict:
+        """Keep the v1 assertion and signed Writ bytes unchanged."""
+        data: dict = handler(self)
+        if self.origin is None:
+            data.pop("origin", None)
+        if self.approval_request_id is None:
+            data.pop("approval_request_id", None)
+        return data
+
+    @model_validator(mode="after")
+    def validate_provenance(self) -> HostApprovalAttestation:
+        """An original review ID is meaningful only for a Nomos-issued approval request."""
+        if (self.version == 2) != (self.origin is not None):
+            raise ValueError("host approval version 2 requires origin, version 1 omits it")
+        if (self.origin == "nomos_review") != (self.approval_request_id is not None):
+            raise ValueError("approval_request_id is required exactly for origin nomos_review")
+        return self
 
     @field_validator("attested_at", "expires_at", mode="before")
     @classmethod
