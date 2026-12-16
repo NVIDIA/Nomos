@@ -54,9 +54,22 @@ from nemo_relay import (
     use_scope_stack,
 )
 from nemo_relay.codecs import OpenAIChatCodec
-from starlette.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
-from support import LOCAL_TOOL, TOOL, Council, base_config, call, cite, history, sign_result
+from support import (
+    FIXTURE_ACCOUNT_TOKEN,
+    LOCAL_TOOL,
+    TOOL,
+    TURN,
+    Council,
+    base_config,
+    call,
+    cite,
+    history,
+    observed_user_request,
+    sign_result,
+)
 
 pytestmark = pytest.mark.installed
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -153,10 +166,23 @@ def loopback_certificate(directory: Path) -> tuple[Path, Path]:
     return cert_path, key_path
 
 
-class Services:
-    """A loopback Council and Executor with test-only signing keys and optional TLS."""
+def require_mcp_bearer(app, account_token):
+    """The loopback Council requires its account token starting at MCP initialization."""
 
-    def __init__(self, *, tls: tuple[Path, Path] | None = None):
+    async def authenticate_mcp(request, call_next):
+        if request.url.path.rstrip("/") == "/mcp" and request.headers.getlist("authorization") != [
+            f"Bearer {account_token}"
+        ]:
+            return Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
+        return await call_next(request)
+
+    app.add_middleware(BaseHTTPMiddleware, dispatch=authenticate_mcp)
+
+
+class Services:
+    """A loopback Council (MCP) and Executor (HTTP) with test-only signing keys."""
+
+    def __init__(self, *, account_token: str = FIXTURE_ACCOUNT_TOKEN, tls: tuple[Path, Path] | None = None):
         self.tls = tls
         self.council, self.results = Council(), []
         self.tamper_next = False
@@ -166,7 +192,6 @@ class Services:
         @mcp.tool()
         async def council_authorize(
             agent_id: str,
-            auth_token: str,
             council_id: str,
             description: str = "",
             justification: str = "",
@@ -201,6 +226,7 @@ class Services:
             return JSONResponse(result)
 
         self.app = mcp.streamable_http_app()
+        require_mcp_bearer(self.app, account_token)
         self.app.routes.append(Route("/execute", execute, methods=["POST"]))
 
     async def __aenter__(self):
@@ -272,21 +298,130 @@ async def run(ctx, func=must_not_run):
     return await tools.execute(ctx.tool_name, ctx.args, func, tool_call_id=ctx.tool_call_id)
 
 
+@pytest.mark.parametrize("selector", [{}, {"harnesses": {"active": "direct"}}], ids=["default", "direct"])
+async def test_plain_and_langchain_calls_share_one_installed_worker(tmp_path, monkeypatch, selector):
+    pytest.importorskip("langchain")
+    from langchain.agents.middleware import ModelRequest, ModelResponse, ToolCallRequest
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from nemo_relay.integrations.langchain import NemoRelayMiddleware, _serialization
+
+    class NamedModel(FakeMessagesListChatModel):
+        model_name: str = "fixture"
+
+    middleware = NemoRelayMiddleware()
+    dispatched = []
+    turns = []
+
+    async def model_handler(req):
+        assert all("nomos" in tool["function"]["parameters"]["required"] for tool in req.tools)
+        messages = [msg.content for msg in [req.system_message, *req.messages] if msg is not None]
+        turns.append(TURN.search(str(messages))[0])
+        return ModelResponse(result=[AIMessage(content="Fixture response")])
+
+    async def invoke(ctx):
+        request = ToolCallRequest(
+            tool_call={"id": ctx.tool_call_id, "name": ctx.tool_name, "args": ctx.args, "type": "tool_call"},
+            tool=None,
+            state={},
+            runtime=None,
+        )
+
+        async def handler(req):
+            dispatched.append(req.tool_call["args"])
+            return ToolMessage(
+                content="visible",
+                artifact="host-only",
+                tool_call_id=req.tool_call["id"],
+                status="error" if req.tool_call["id"] == "failed" else "success",
+            )
+
+        return await middleware.awrap_tool_call(request, handler)
+
+    async with Services() as services:
+        cfg = base_config(guard={"include": ["*"]}, **selector)
+        cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)
+        registry = install(tmp_path, cfg, monkeypatch)
+        activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
+        try:
+            await middleware.awrap_model_call(
+                ModelRequest(
+                    model=NamedModel(responses=[]),
+                    messages=[HumanMessage(content="Use the tools")],
+                    tools=[TOOL, LOCAL_TOOL],
+                ),
+                model_handler,
+            )
+            (token,) = turns
+            denied = await invoke(call(turn=token, call_id="denied", command="/bin/rm fixture"))
+            assert denied.status == "error" and denied.tool_call_id == "denied"
+            assert json.loads(denied.content)["status"] == "denied"
+            assert not dispatched and not services.results
+
+            plain = await run(
+                call(name="read_file", turn=token, call_id="plain", path="a"),
+                lambda args: ToolExecutionResult(args["path"]),
+            )
+            assert plain.result["status"] == "executed" and plain.result["output"] == "a"
+
+            local = call(name="read_file", turn=token, call_id="typed", path="b")
+            for reply in (await invoke(local), await invoke(local)):
+                assert reply.tool_call_id == "typed" and reply.artifact == "host-only"
+                receipt = json.loads(reply.content)
+                assert receipt["status"] == "executed" and receipt["output"] == "visible"
+                assert "host-only" not in reply.content
+            assert dispatched == [{"path": "b"}]
+            remote = await invoke(call(turn=token, call_id="remote", command="echo fixture"))
+            assert remote.tool_call_id == "remote" and json.loads(remote.content)["status"] == "executed"
+            assert len(services.results) == 1 and len(dispatched) == 1
+
+            failed_call = call(name="read_file", turn=token, call_id="failed", path="c")
+            for failed in (await invoke(failed_call), await invoke(failed_call)):
+                assert failed.tool_call_id == "failed" and failed.status == "error"
+                assert json.loads(failed.content)["status"] == "execution_failed"
+            assert dispatched.count({"path": "c"}) == 1
+
+            async def inspect_next(req):
+                (message,) = [msg for msg in req.messages if isinstance(msg, ToolMessage)]
+                assert message.tool_call_id == "failed"
+                assert json.loads(message.content)["status"] == "execution_failed"
+                # Stock 0.11.2 drops status here. The documented host patch preserves it.
+                stock = "f40d5bc9f8107d2fed80a0797146a13c18c3d83b414c0679a88449953a7ee923"
+                source_digest = hashlib.sha256(Path(_serialization.__file__).read_bytes()).hexdigest()
+                assert message.status == ("success" if source_digest == stock else "error")
+                return ModelResponse(result=[AIMessage(content="Failure received")])
+
+            await middleware.awrap_model_call(
+                ModelRequest(
+                    model=NamedModel(responses=[]),
+                    messages=[
+                        HumanMessage(content="Read the file"),
+                        AIMessage(
+                            content="",
+                            tool_calls=[{"name": "read_file", "id": "failed", "args": {"path": "c"}}],
+                        ),
+                        failed,
+                    ],
+                    tools=[TOOL, LOCAL_TOOL],
+                ),
+                inspect_next,
+            )
+        finally:
+            await activation.close()
+
+
 async def test_installed_worker_governs_an_uninstrumented_application(tmp_path, monkeypatch):
     """Exercise authorization through an installed worker without application-side Nomos code."""
     cfg = base_config(
-        guard={"include": ["run_shell", "read_file"]},
-        tools={
-            "run_shell": {"executor": "nomos_http", "command_argument": "command"},
-            "read_file": {"executor": "local"},
-        },
+        guard={"include": ["*"], "exclude": ["unguarded"]},
+        tools={"run_shell": {"executor": "nomos_http", "command_argument": "command"}},
         tool_call={"subject": "opaque-test-user"},
     )
     token = tmp_path / "token"
     token.write_text("worker-file-token\n")
     token.chmod(0o600)
     cfg["connection"]["auth_token"] = {"file": str(token)}
-    async with Services() as services:
+    async with Services(account_token="worker-file-token") as services:
         cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)
         registry = install(tmp_path, cfg, monkeypatch)
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
@@ -310,7 +445,7 @@ async def test_installed_worker_governs_an_uninstrumented_application(tmp_path, 
             first = await run(first_call)
             assert first.result["status"] == "executed", first.result
             assert first.result["evidence_status"] == "locally_verified"
-            assert services.council.calls[0]["auth_token"] == "worker-file-token"
+            assert "auth_token" not in services.council.calls[0]
             assert first.annotation["nomos"]["evidence_id"] == first.result["evidence_id"]
             eid = first.result["evidence_id"]
 
@@ -353,13 +488,22 @@ async def test_installed_worker_governs_an_uninstrumented_application(tmp_path, 
             # Citation: the cited record reaches the Council as the full signed original.
             second = await run(cite(t2, eid, call_id="second_new", command="echo next"))
             assert second.result["status"] == "executed"
-            assert services.council.calls[-1]["certified_evidence"] == [services.results[0]]
+            cited, observed_request = services.council.calls[-1]["certified_evidence"]
+            assert cited == services.results[0]
+            observation = json.loads(observed_request["stdout"])
+            assert observation["type"] == "nomos.observed_user_request"
+            assert observation["turn_token"].startswith("rq_")
+            assert observation["text"] == "check and cite"
+            first_observation = json.loads(services.council.calls[0]["certified_evidence"][0]["stdout"])
+            assert observation["turn_token"] != first_observation["turn_token"]
 
             # Replay: the same call id and arguments return the stored outcome; nothing is re-sent.
             replay = await run(first_call)
             assert replay.result["evidence_id"] == eid and len(services.results) == 2
 
-            # Unguarded tools are untouched.
+            # New application tools are governed automatically. Only the explicit exclusion passes through.
+            blocked = await tools.execute("new_app_tool", {}, must_not_run)
+            assert blocked.result["execution_status"] == "not_executed"
             plain = await tools.execute("unguarded", {}, lambda args: ToolExecutionResult({"local": True}))
             assert plain.result == {"local": True}
 
@@ -418,7 +562,7 @@ async def test_installed_worker_keeps_origins_separate_through_agent_scope_forks
             await asyncio.gather(agent("agent-a"), agent("agent-b"))
             assert len(services.council.calls) == 2
             contexts = {
-                request["tool_call"]["arguments"]["path"]: request["context"]
+                request["tool_call"]["arguments"]["path"]: observed_user_request(request)
                 for request in services.council.calls
             }
             for label in ("agent-a", "agent-b"):

@@ -115,7 +115,10 @@ def runtime_context(ctx: Any, arguments: dict, settings: Settings) -> dict | Non
     authenticated issuer policy. Paths describe resolution, not confinement,
     filesystem observations or permission to invoke the continuation.
     """
-    envelope = getattr(ctx, "execution_context", None)
+    try:
+        envelope = ctx.execution_context
+    except AttributeError:
+        envelope = None
     # Leave generic/approval-only envelope errors to the existing host-approval
     # admission path. This parser owns only a supplied runtime_context field.
     if (

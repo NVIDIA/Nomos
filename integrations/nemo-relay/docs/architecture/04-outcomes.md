@@ -72,7 +72,7 @@ stored outcome rather than getting `denial_cap` or `session_requires_reconciliat
 
 `run_shell` without `nomos`; the Council is never asked; the refusal names what to add:
 
-[`nemo_relay_nomos/llm_request.py` · `teach_nomos` · lines 90–92](../../nemo_relay_nomos/llm_request.py#L90-L92)
+[`nemo_relay_nomos/llm_request.py` · `teach_nomos` · lines 113–115](../../nemo_relay_nomos/llm_request.py#L113-L115)
 
 ```python
 def teach_nomos(tool: str, *, evidence: bool = True) -> str:

@@ -156,17 +156,17 @@ for that response. The host must finish consuming the stream before executing it
   deployments must update their schema and worker together.
 - The host must preserve the same native Agent UUID and provider tool-call ID between model execution and H3.
   Missing, expired, foreign-Agent or ambiguous bindings refuse the guarded call before Council authorization.
-- Distinct Agents can use the same provider call ID without sharing snapshots or evidence. A second response
-  reusing an ID inside the same Agent invalidates that existing binding instead of silently replacing it.
-- Native identities select context; they do not grant permission. Guard policy, exact-operation writ checks,
-  signature validation, executor trust, replay protection and Council approval remain required.
-- Bindings expire with their request records and are bounded by global and per-Agent count/storage quotas.
-  Optional tool definitions leave room for a proposal binding. Quota exhaustion blocks publication or execution.
-- Evidence visibility and denial state are isolated by native Agent UUID. A newly created Agent does not inherit
-  another Agent's evidence merely because the host copies its transcript. Stable history across separate Agent
-  lifetimes requires a separate trusted host contract; it is not inferred from model text.
-- A human-approval replay must restore the original native Agent identity and call ID. A replay under a fresh
-  Agent, or after worker restart, cannot reconstruct this association from business arguments. It refuses.
+- Distinct Agents can use the same provider call ID without sharing snapshots or evidence.
+  A second response reusing an ID in the same Agent cannot replace the original binding.
+- Snapshots and live bindings expire under the normal retention and count limits. The worker retains
+  an Agent-scoped hash of each retired ID for the process lifetime because Relay 1.0 does not provide
+  an original request identity or a proven maximum age for delayed callbacks. Retired hashes count
+  toward the same global and per-Agent storage budgets. On exhaustion, new proposals fail closed.
+- Native identities select context. Guard policy, exact-operation writ checks, signature validation,
+  executor trust, replay protection and Council approval remain required.
+- Worker replacement clears this local state. A host must discard pending callbacks or renew the
+  Agent UUID before submitting proposals to a replacement worker. A new Agent inherits no evidence
+  from a copied conversation history.
 - Agent scope is not user identity. A configured static `tool_call.subject` still assumes one subject per worker
   activation; this change does not make a shared multi-user deployment safe automatically.
 - With `council_context.include_user_request = false`, user-request text is neither retained in snapshots nor

@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 [← Architecture index](README.md)
 
-The operator deploys three things; the application deploys nothing.
+Direct mode uses the three components below. The experimental Claude Code and Codex profiles also require a separately supervised broker and native hooks. [Native deployment](../native-governance-integrator.md)
 
 | What | Where |
 |---|---|
@@ -126,8 +126,8 @@ pinned. Details: [`README.md`](../../README.md#operator-configuration).
 ### E4 · Registration · C6, C3
 
 `register()` validates again, opens an empty SQLite `:memory:` store, loads `signing_key` if configured (never
-generates one: no key, no evidence), and registers the hooks. Relay 1.0 can replace a dead worker within the same activation. The replacement
-starts empty, refuses calls whose request bindings were lost, and can review fresh proposals.
+generates one: no key, no evidence), and registers the hooks. Relay 1.0 can replace a dead worker in the same activation. The replacement starts empty.
+The host must discard callbacks from the old worker or renew the Agent identity.
 
 | Hook | Relay API | Priority | Why |
 |---|---|---|---|
@@ -138,3 +138,17 @@ starts empty, refuses calls whose request bindings were lost, and can review fre
 {{code nemo_relay_nomos/plugin.py NomosPlugin.register}}
 
 Next: [model execution (H2)](02-request-path-h1.md).
+
+## Connect to a Council Gateway that requires an agent bearer token
+
+Set `auth_token` in the worker's connection settings to reference its agent
+account token. The worker uses it in the HTTP bearer header on each MCP
+request, including session initialization.
+
+```toml
+[plugins.dynamic.config.connection]
+mcp_url = "https://nomos.example.com/mcp"
+agent_id = "example-agent"
+council_id = "council-prod"
+auth_token = { file = "/run/secrets/nomos-agent-token" }
+```

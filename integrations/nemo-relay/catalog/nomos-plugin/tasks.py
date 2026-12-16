@@ -14,7 +14,17 @@ from scripts.tasks import Context, run, write_attributions, write_runtime_manife
 
 PACKAGE = "nemo_relay_nomos"
 # Everything Relay needs to install the worker; the runtime manifest is rewritten with a fresh digest.
-SOURCE_FILES = ["pyproject.toml", "uv.lock", "LICENSE", "NOTICE", "README.md"]
+SOURCE_FILES = [
+    "pyproject.toml",
+    "uv.lock",
+    "LICENSE",
+    "NOTICE",
+    "docs/native-governance-integrator.md",
+    "docs/native-governance.md",
+    "docs/native-relay-compatibility.md",
+    "patches/relay-0.11.2-responses-eof.patch",
+    "patches/relay-0.11.2-responses-eof-tests.patch",
+]
 
 
 def uv(ctx: Context, *args):
@@ -49,7 +59,10 @@ def package(ctx: Context):
         ctx.source / PACKAGE, ctx.bundle / PACKAGE, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
     )
     for filename in SOURCE_FILES:
-        shutil.copy2(ctx.source / filename, ctx.bundle / filename)
+        destination = ctx.bundle / filename
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ctx.source / filename, destination)
+    shutil.copy2(ctx.plugin / "README.md", ctx.bundle / "README.md")
     manifest = tomllib.loads((ctx.source / "relay-plugin.toml").read_text(encoding="utf-8"))
     write_runtime_manifest(ctx.bundle, manifest)
     write_attributions(ctx)

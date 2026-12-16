@@ -383,7 +383,7 @@ def test_feature_activation_rejects_an_sdk_without_context_support(monkeypatch):
     from support import Context
 
     monkeypatch.setattr("nemo_relay_nomos.plugin.ToolExecutionContext", type("LegacyContext", (), {}))
-    with pytest.raises(ValueError, match="requires a source-matched Relay SDK"):
+    with pytest.raises(ValueError, match="requires the Relay 1.0 SDK"):
         NomosPlugin().register(Context(), config())
 
 

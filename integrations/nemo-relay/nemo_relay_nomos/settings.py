@@ -22,11 +22,11 @@ from urllib.parse import urlsplit
 from jsonschema import Draft202012Validator
 
 from .tool_call import TOOL_ARGUMENTS_MAX_BYTES
-from .values import ConfigReferenceError, resolve_tree
+from .values import ConfigReferenceError, ExcludedToolOffer, checked_excluded_offers, resolve_tree
 
 RESERVED_PREFIX = "nomos_"
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
-SECRET_FIELDS = (("connection", "auth_token"), ("connection", "proxy_token"), (None, "signing_key"))
+SECRET_FIELDS = (("connection", "auth_token"), (None, "signing_key"))
 EXECUTORS = ("nomos_http", "local")
 CLAIMS = ("auto", "executor", "local_ledger", "council")
 COUNCIL_KEY_SOURCES = ("pinned", "council")
@@ -108,6 +108,28 @@ _LIMIT_BOUNDS = {
     "conversation_share_percent": (1, 100),
 }
 
+NATIVE_HARNESSES = {
+    "codex": "native-codex-0.166-cooperative-v1",
+    "claude": "native-claude-2.1.318-cooperative-v1",
+}
+NATIVE_PROFILES = tuple(NATIVE_HARNESSES.values())
+DIRECT_SHELL_TOOLS = {"run_shell": {"executor": "nomos_http", "command_argument": "command"}}
+HARNESS_NAMES = ("direct", *NATIVE_HARNESSES)
+# Configuration caps mirror the frozen public NativeLimits contract. Settings cannot import that higher layer.
+_NATIVE_LIMIT_CAPS = {
+    "rpc_bytes": ("integer", 1_048_576),
+    "schema_bytes": ("integer", 262_144),
+    "response_bytes": ("integer", 2_097_152),
+    "response_seconds": ("number", 30.0),
+    "calls_per_response": ("integer", 64),
+    "council_bytes": ("integer", 262_144),
+    "feedback_bytes": ("integer", 24_576),
+    "observation_bytes": ("integer", 262_144),
+    "rpc_seconds": ("number", 15.0),
+    "council_seconds": ("number", 10.0),
+    "retention_seconds": ("integer", 3600),
+}
+
 SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$comment": (
@@ -141,17 +163,75 @@ SCHEMA: dict[str, Any] = {
         }
     },
     "properties": {
+        "native": _object(
+            "Legacy configuration for the experimental Claude Code and Codex profiles. Select new workers under harnesses. "
+            "Codex cannot guarantee approval and a terminal record for every tool action.",
+            {
+                "enabled": _leaf(
+                    {"type": "boolean"}, "Enable the dedicated native-route worker.", default=False
+                ),
+                "profile": _string(
+                    "Select one native profile when enabling this worker: " + ", ".join(NATIVE_PROFILES)
+                ),
+                "acknowledge_cooperative_limits": _leaf(
+                    {"type": "boolean"},
+                    "Explicitly accept cooperative hooks and a trusted same-UID host. Codex may dispatch if a hook "
+                    "fails, and an approved call may finish without a reported outcome.",
+                    default=False,
+                ),
+                "broker_socket": _string(
+                    "Absolute broker Unix socket path (at most100 UTF-8 bytes).", pattern=r"^/[^\x00]*$"
+                ),
+                "broker_auth": _string(
+                    "Relay capture capability, supplied only by a protected file reference.",
+                    secret=True,
+                    minLength=1,
+                ),
+                "activation_manifest": _string(
+                    "Supervisor activation manifest, supplied only by a protected file reference.",
+                    minLength=1,
+                ),
+                "supported_tools": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "uniqueItems": True,
+                    "description": "Complete reviewed provider tool inventory for this native worker, including control tools.",
+                },
+                "excluded_offers": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": _object(
+                        "Exact full provider tool definition excluded before dispatch; grants no execution.",
+                        {
+                            "api": {"const": "openai_responses"},
+                            "name": {"type": "string", "minLength": 1, "maxLength": 256},
+                            "definition_sha256": {"type": "string", "pattern": HEX64},
+                        },
+                        ("api", "name", "definition_sha256"),
+                    ),
+                    "default": [],
+                },
+                "limits": _object(
+                    "Native bounds; overrides may only lower the frozen hard caps.",
+                    {
+                        name: _number(
+                            "Upper bound for " + name + ".", None, kind, exclusiveMinimum=0, maximum=cap
+                        )
+                        for name, (kind, cap) in _NATIVE_LIMIT_CAPS.items()
+                    },
+                    default={},
+                ),
+            },
+            default={"enabled": False, "acknowledge_cooperative_limits": False},
+        ),
         "connection": _object(
             "How to reach the Nomos Council and trusted Executor, and who this agent is.",
             {
-                "mcp_url": _string("Council MCP endpoint (streamable HTTP).", "http://127.0.0.1:9901/mcp"),
+                "mcp_url": _string("Council MCP endpoint (streamable HTTP).", "http://127.0.0.1:9900/mcp"),
                 "executor_url": _string("Trusted Executor base URL.", "http://127.0.0.1:9907"),
                 "agent_id": _string("Nomos agent account id.", minLength=1),
                 "council_id": _string("Council that authorizes this agent's calls.", minLength=1),
-                "auth_token": _string("Nomos agent token, sent in council_authorize.", "", secret=True),
-                "proxy_token": _string(
-                    "Bearer token for the Monitor MCP proxy, if it requires one.", "", secret=True
-                ),
+                "auth_token": _string("Nomos agent account token.", "", secret=True),
                 "working_directory": _string(
                     "Working directory authorized for commands.", "/workspace", minLength=1
                 ),
@@ -174,8 +254,8 @@ SCHEMA: dict[str, Any] = {
             {
                 "include": {
                     **_PATTERNS,
-                    "description": "Tool names or shell-style patterns.",
-                    "default": ["run_shell"],
+                    "description": "Tool names or shell-style patterns. Defaults to all tools for a CLI profile "
+                    "and run_shell for generic direct dispatch.",
                 },
                 "exclude": {
                     **_PATTERNS,
@@ -183,11 +263,11 @@ SCHEMA: dict[str, Any] = {
                     "default": [],
                 },
             },
-            default={"include": ["run_shell"], "exclude": []},
         ),
         "tools": {
             "type": "object",
-            "description": "Per-tool execution policy. Unlisted guarded tools use default_executor.",
+            "description": "Per-tool execution policy. CLI profiles use default_executor for unlisted "
+            "guarded tools. Generic direct dispatch defaults run_shell to nomos_http when tools is omitted.",
             "additionalProperties": _object(
                 "Execution policy for one tool.",
                 {
@@ -202,7 +282,6 @@ SCHEMA: dict[str, Any] = {
                     ),
                 },
             ),
-            "default": {"run_shell": {"executor": "nomos_http", "command_argument": "command"}},
         },
         "tool_call": _object(
             "Settings for structured local-tool authorization.",
@@ -259,6 +338,11 @@ SCHEMA: dict[str, Any] = {
                 ),
             },
             default={"enabled": True, "max_entries": 20, "max_argument_chars": 400},
+        ),
+        "tool_result_format": _leaf(
+            {"enum": ["auto", "json", "langchain"]},
+            "Direct mode handles plain and Relay-encoded tool results automatically. Pin a format only for a strict consumer.",
+            default="auto",
         ),
         "tool_definitions": _leaf(
             {"enum": list(TOOL_DEFINITIONS)},
@@ -339,7 +423,8 @@ SCHEMA: dict[str, Any] = {
                 ),
                 "executors": {
                     "type": "object",
-                    "description": "Executor id to its trusted public keys (raw, hex); several allow rotation. May be empty for local-only execution.",
+                    "description": "Executor id to its pinned public keys (raw, hex). Required for nomos_http execution.",
+                    "default": {},
                     "additionalProperties": {
                         "type": "array",
                         "minItems": 1,
@@ -347,7 +432,7 @@ SCHEMA: dict[str, Any] = {
                     },
                 },
             },
-            ("policy_version", "valid_until", "executors"),
+            ("policy_version", "valid_until"),
         ),
         "limits": _object(
             "Resource limits.",
@@ -398,6 +483,52 @@ SCHEMA: dict[str, Any] = {
 }
 
 
+def _native_harness_defaults(name: str) -> dict:
+    directory = f"/run/nomos/{name}"
+    return {
+        "mode": "disabled",
+        "broker_socket": f"{directory}/broker.sock",
+        "broker_auth": {"file": f"{directory}/relay-role"},
+        "activation_manifest": {"file": f"{directory}/activation.json"},
+        "supported_tools": [],
+    }
+
+
+def _native_harness_schema(name: str) -> dict:
+    defaults = _native_harness_defaults(name)
+    native = SCHEMA["properties"]["native"]["properties"]
+    properties = {
+        "mode": _leaf(
+            {"enum": ["disabled", "cooperative"]},
+            "Select cooperative to explicitly accept hook delivery and observation limits.",
+            default="disabled",
+        ),
+        **{key: {**native[key], "default": value} for key, value in defaults.items() if key != "mode"},
+        "limits": native["limits"],
+    }
+    if name == "codex":
+        properties["excluded_offers"] = native["excluded_offers"]
+    return _object(
+        f"Experimental cooperative worker for {NATIVE_HARNESSES[name]}.", properties, default=defaults
+    )
+
+
+def _harnesses_schema() -> dict:
+    properties = {
+        "active": _leaf({"enum": list(HARNESS_NAMES)}, "Worker dispatch mode.", default="direct"),
+        **{name: _native_harness_schema(name) for name in NATIVE_HARNESSES},
+    }
+    return _object(
+        "Direct serves Relay-integrated applications. A single CLI section selects that CLI. "
+        "Set active when supplying multiple sections.",
+        properties,
+        default={name: prop["default"] for name, prop in properties.items()},
+    )
+
+
+SCHEMA["properties"]["harnesses"] = _harnesses_schema()
+
+
 class Diagnostic(NamedTuple):
     field: str
     message: str
@@ -413,10 +544,9 @@ class SettingsError(ValueError):
 class Connection:
     agent_id: str
     council_id: str
-    mcp_url: str = "http://127.0.0.1:9901/mcp"
+    mcp_url: str = "http://127.0.0.1:9900/mcp"
     executor_url: str = "http://127.0.0.1:9907"
     auth_token: str = field(default="", repr=False)
-    proxy_token: str = field(default="", repr=False)
     working_directory: str = "/workspace"
     timeout_s: float = 180.0
     allow_insecure_http: bool = False
@@ -471,7 +601,7 @@ class Session:
 class Trust:
     policy_version: str
     valid_until: float
-    executors: dict
+    executors: dict = field(default_factory=dict)
     # None until fetched when the source is "council" (see NomosPlugin._council_key).
     council_public_key_hex: str | None = None
     council_public_key_source: str = "pinned"
@@ -497,6 +627,7 @@ class Limits:
     conversation_share_percent: int = LIMIT_DEFAULTS["conversation_share_percent"]
     # Not configured here: true when a signing_key is set, so local results are certified.
     certified_local_results: bool = False
+    langchain_results: bool = False
 
     @property
     def reserve_bytes(self) -> int:
@@ -510,6 +641,9 @@ class Limits:
         """
         result = self.max_result_bytes + self.max_output_chars * 4
         fixed = 65536 + 8192 + MAX_COUNCIL_RESPONSE_BYTES
+        if self.langchain_results:
+            # A portable continuation result is held once for typed journal replay.
+            fixed += self.max_result_bytes
         if not self.certified_local_results:
             return result + fixed
         arguments = self.max_result_bytes + 3 * min(TOOL_ARGUMENTS_MAX_BYTES, self.max_result_bytes)
@@ -528,6 +662,26 @@ class RuntimeContextSettings:
 
     source: str | None = None
     tools: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class NativeOptions:
+    """Resolved worker configuration, separate from broker-owned NativeSettings authority."""
+
+    enabled: bool = False
+    profile: str = ""
+    acknowledge_cooperative_limits: bool = False
+    broker_socket: str = ""
+    broker_auth: str = field(default="", repr=False)
+    activation_manifest: str = field(default="", repr=False)
+    broker_auth_file: str = field(default="", repr=False)
+    activation_manifest_file: str = field(default="", repr=False)
+    supported_tools: tuple[str, ...] = ()
+    limits: dict = field(default_factory=dict)
+    excluded_offers: tuple[ExcludedToolOffer, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "excluded_offers", tuple(self.excluded_offers))
 
 
 @dataclass(frozen=True)
@@ -550,6 +704,8 @@ class Settings:
     include_user_request: bool = True
     signing_key: str | None = field(default=None, repr=False)
     limits: Limits = Limits()
+    native: NativeOptions = field(default_factory=NativeOptions)
+    tool_result_format: str = "auto"
 
     def policy(self, name: str) -> ToolPolicy:
         return self.tools.get(name) or ToolPolicy(self.default_executor, None)
@@ -561,10 +717,10 @@ class Settings:
 
     @classmethod
     def from_config(cls, raw: dict, *, environ: Mapping[str, str] | None = None) -> Settings:
-        problems, resolved = _check(raw, environ)
+        problems, resolved, native_sources = _check(raw, environ)
         if problems:
             raise SettingsError(problems)
-        return _build(resolved)
+        return _build(resolved, native_sources=native_sources)
 
 
 def diagnostics(raw: Any, *, environ: Mapping[str, str] | None = None) -> list[Diagnostic]:
@@ -620,16 +776,67 @@ def _describe(error: Any) -> str:
     return f"does not satisfy {rule}"
 
 
-def _check(raw: Any, environ: Mapping[str, str] | None) -> tuple[list[Diagnostic], dict]:
+def _select_harness(raw: dict, environ: Mapping[str, str] | None) -> tuple[dict, str]:
+    """Project one named section onto the worker contract before any inactive references are opened."""
+    if "harnesses" not in raw:
+        return raw, ""
+    sections = raw["harnesses"]
+    if "active" not in sections and len(sections) > 1:
+        raise ConfigReferenceError("harnesses.active", "select one harness when supplying multiple sections")
+    selection = sections["active"] if "active" in sections else next(iter(sections), "direct")
+    name = resolve_tree(selection, path="harnesses.active", environ=environ)
+    if name not in HARNESS_NAMES:
+        raise ConfigReferenceError("harnesses.active", "select one of " + ", ".join(HARNESS_NAMES))
+    config = {key: value for key, value in raw.items() if key != "harnesses"}
+    if "native" in config:
+        raise ConfigReferenceError("native", "remove the legacy native table when selecting a harness")
+    if name == "direct":
+        return config, ""
+    config["guard"] = {"include": ["*"], **config.get("guard", {})}
+    config.setdefault("tools", {})
+    section = f"harnesses.{name}"
+    if "tool_result_format" in config:
+        raise ConfigReferenceError("tool_result_format", "result format applies to direct dispatch only")
+    native = {**_native_harness_defaults(name), **sections.get(name, {})}
+    mode = resolve_tree(native.pop("mode"), path=section + ".mode", environ=environ)
+    if mode != "cooperative":
+        raise ConfigReferenceError(
+            section + ".mode", "selected native harness requires explicit cooperative mode"
+        )
+    if not native["supported_tools"]:
+        raise ConfigReferenceError(
+            section + ".supported_tools", "supply the reviewed tool inventory for this activation"
+        )
+    config["native"] = dict(
+        native, enabled=True, profile=NATIVE_HARNESSES[name], acknowledge_cooperative_limits=True
+    )
+    return config, section
+
+
+def _harness_diagnostic(problem: Diagnostic, section: str) -> Diagnostic:
+    if section and problem.field.startswith("native."):
+        return Diagnostic(section + problem.field.removeprefix("native"), problem.message)
+    return problem
+
+
+def _check(raw: Any, environ: Mapping[str, str] | None) -> tuple[list[Diagnostic], dict, dict]:
     errors = _schema_errors(raw)
     if errors:
-        return errors, {}
+        return errors, {}, {}
+    section = ""
     try:
-        resolved = _coerce(resolve_tree(raw, environ=environ), SCHEMA)
+        config, section = _select_harness(raw, environ)
+        native = config.get("native", {})
+        for key in ("broker_auth", "activation_manifest"):
+            if key in native and not (isinstance(native[key], dict) and set(native[key]) == {"file"}):
+                errors.append(Diagnostic("native." + key, "must use a protected file reference"))
+        if errors:
+            return [_harness_diagnostic(error, section) for error in errors], {}, {}
+        resolved = _coerce(resolve_tree(config, environ=environ), SCHEMA)
     except ConfigReferenceError as exc:
-        return [Diagnostic(exc.field, exc.message)], {}
-    errors = _schema_errors(resolved)
-    return (errors or _semantic(resolved)), resolved
+        return [_harness_diagnostic(Diagnostic(exc.field, exc.message), section)], {}, {}
+    errors = _schema_errors(resolved) or _semantic(resolved)
+    return [_harness_diagnostic(error, section) for error in errors], resolved, native
 
 
 def _plain_type(schema: dict) -> str | None:
@@ -664,7 +871,50 @@ def _coerce(value: Any, schema: dict) -> Any:
 
 def _semantic(cfg: dict) -> list[Diagnostic]:
     out: list[Diagnostic] = []
-    tools = cfg.get("tools", SCHEMA["properties"]["tools"]["default"])
+    native = cfg.get("native", {})
+    auth_token = cfg.get("connection", {}).get("auth_token", "")
+    try:
+        exclusions = checked_excluded_offers(
+            tuple(ExcludedToolOffer(**row) for row in native.get("excluded_offers", []))
+        )
+        if exclusions and (
+            native.get("profile") != "native-codex-0.166-cooperative-v1"
+            or {x.name for x in exclusions} & set(native.get("supported_tools", ()))
+        ):
+            raise ValueError()
+    except (TypeError, ValueError, UnicodeError):
+        out.append(
+            Diagnostic("native.excluded_offers", "requires distinct bounded exact Codex offer identities")
+        )
+    if native.get("enabled", False):
+        for key in ("profile", "broker_socket", "broker_auth", "activation_manifest", "supported_tools"):
+            if not native.get(key):
+                out.append(Diagnostic("native." + key, "required when native is enabled"))
+        if native.get("profile") not in NATIVE_PROFILES:
+            out.append(
+                Diagnostic("native.profile", "unsupported native profile; enforced activation is unavailable")
+            )
+        if not native.get("acknowledge_cooperative_limits", False):
+            out.append(
+                Diagnostic("native.acknowledge_cooperative_limits", "cooperative limits must be acknowledged")
+            )
+        socket = native.get("broker_socket", "")
+        if len(socket.encode("utf-8")) > 100:
+            out.append(Diagnostic("native.broker_socket", "Unix socket path exceeds100 UTF-8 bytes"))
+        for key, value in native.get("limits", {}).items():
+            if not math.isfinite(value):
+                out.append(Diagnostic("native.limits." + key, "must be finite"))
+        if auth_token:
+            out.append(
+                Diagnostic(
+                    "connection.auth_token", "native worker cannot hold broker-only Council credentials"
+                )
+            )
+        if cfg.get("signing_key"):
+            out.append(Diagnostic("signing_key", "native worker cannot hold the broker-only signing key"))
+    elif not auth_token.strip():
+        out.append(Diagnostic("connection.auth_token", "a Council account token is required in direct mode"))
+    tools = cfg.get("tools", DIRECT_SHELL_TOOLS)
     guard_cfg = cfg.get("guard", {})
     guard = Guard(tuple(guard_cfg.get("include", ["run_shell"])), tuple(guard_cfg.get("exclude", [])))
     # A glob can select future tool names that are absent from the explicit map.
@@ -721,7 +971,7 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
             )
         )
     connection = cfg.get("connection", {})
-    for key, default in (("mcp_url", "http://127.0.0.1:9901/mcp"), ("executor_url", "http://127.0.0.1:9907")):
+    for key, default in (("mcp_url", "http://127.0.0.1:9900/mcp"), ("executor_url", "http://127.0.0.1:9907")):
         url = urlsplit(connection.get(key, default))
         if url.scheme not in ("https", "http") or not url.hostname:
             out.append(Diagnostic(f"connection.{key}", "must be an http(s) URL with a host"))
@@ -745,7 +995,7 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
                 )
             )
     trust = cfg["trust"]
-    if not trust["executors"] and (
+    if not trust.get("executors") and (
         cfg.get("default_executor", "local") == "nomos_http"
         or any(policy.get("executor", "local") == "nomos_http" for policy in tools.values())
     ):
@@ -766,7 +1016,7 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
                     "'council' fetches the Council's key; remove trust.council_public_key_hex, or pin it instead",
                 )
             )
-        url = urlsplit(connection.get("mcp_url", "http://127.0.0.1:9901/mcp"))
+        url = urlsplit(connection.get("mcp_url", "http://127.0.0.1:9900/mcp"))
         if url.scheme != "https" and url.hostname not in LOOPBACK:
             out.append(
                 Diagnostic(
@@ -792,9 +1042,9 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
     return out
 
 
-def _build(cfg: dict) -> Settings:
-    """Construct immutable settings from resolved, schema-validated operator configuration."""
-    tools_raw = cfg.get("tools", SCHEMA["properties"]["tools"]["default"])
+def _build(cfg: dict, *, native_sources: dict | None = None) -> Settings:
+    native_sources = native_sources or {}
+    tools_raw = cfg.get("tools", DIRECT_SHELL_TOOLS)
     guard = cfg.get("guard", {})
     handler = cfg.get("writ_handler", {})
     return Settings(
@@ -831,14 +1081,33 @@ def _build(cfg: dict) -> Settings:
         stream_format=cfg.get("stream_format", "auto"),
         allow_single_agent_root=cfg.get("correlation", {}).get("allow_single_agent_root", False),
         include_user_request=cfg.get("council_context", {}).get("include_user_request", True),
+        tool_result_format=cfg.get("tool_result_format", "auto"),
         signing_key=cfg.get("signing_key"),
         limits=_limits(cfg),
+        native=NativeOptions(
+            **{
+                **cfg.get("native", {}),
+                "supported_tools": tuple(cfg.get("native", {}).get("supported_tools", ())),
+                "excluded_offers": checked_excluded_offers(
+                    tuple(
+                        ExcludedToolOffer(**row) for row in cfg.get("native", {}).get("excluded_offers", [])
+                    )
+                ),
+                "limits": dict(cfg.get("native", {}).get("limits", {})),
+                "broker_auth_file": native_sources.get("broker_auth", {}).get("file", ""),
+                "activation_manifest_file": native_sources.get("activation_manifest", {}).get("file", ""),
+            }
+        ),
     )
 
 
 def _limits(cfg: dict) -> Limits:
     certified = bool(cfg.get("signing_key"))
-    return Limits(**{**LIMIT_DEFAULTS, **cfg.get("limits", {})}, certified_local_results=certified)
+    return Limits(
+        **{**LIMIT_DEFAULTS, **cfg.get("limits", {})},
+        certified_local_results=certified,
+        langchain_results=cfg.get("tool_result_format") == "langchain",
+    )
 
 
 def schema_text() -> str:

@@ -89,11 +89,14 @@ An unguarded tool passes straight through (`next(args)`, nothing stored). A guar
 
 Every refusal is listed in [every outcome](04-outcomes.md).
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 402–443](../../nemo_relay_nomos/plugin.py#L402-L443)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 447–491](../../nemo_relay_nomos/plugin.py#L447-L491)
 
 ```python
 arguments = json.loads(canonical({k: v for k, v in args.items() if k != "nomos"}))
-context = getattr(ctx, "execution_context", None)
+try:
+    context = ctx.execution_context
+except AttributeError:
+    context = None
 try:
     runtime = runtime_context(ctx, arguments, s)
 except RuntimeContextError as exc:
@@ -136,7 +139,7 @@ finally:
     self._busy.discard(turn.conversation)
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 579–608](../../nemo_relay_nomos/plugin.py#L579-L608)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 627–656](../../nemo_relay_nomos/plugin.py#L627-L656)
 
 ```python
 call_id = ctx.tool_call_id
@@ -188,7 +191,7 @@ The row at the end of the run (at this moment it is still `authorizing`):
 |---|---|---|---|---|---|
 | `cv_40b6cc3fb5be4075af2df…` | `call_9c3f91f102` | `23c8f73be4c3d66a735fd0d7…` | `complete` | `602` | `2026-10-13 19:01:52.96Z` |
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 306–333](../../nemo_relay_nomos/repository.py#L306-L333)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 326–353](../../nemo_relay_nomos/repository.py#L326-L353)
 
 ```python
 def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
@@ -231,7 +234,9 @@ asserted `evidence`, and a refusal or unknown outcome cannot be cited (`evidence
 
 ## E5 · `council_authorize` · C4
 
-Exactly what the Council received (token redacted):
+Exactly what the Council received (token redacted). This call had no signer, and it was recorded before the user
+request moved to one channel: the current plugin sends the same text as `unsigned host observation, latest user
+request: …`, and with a signer sends it only as a certified item (table below).
 
 ```json
 {
@@ -252,13 +257,14 @@ Exactly what the Council received (token redacted):
 
 | Kind | Fields |
 |---|---|
-| **observed** | all calls: `agent_id`, `council_id`, bounded latest-user `context` from the call's own turn (marked when truncated); local: structured `tool_call` with exact business arguments and configured subject; `nomos_http`: `command`, `working_directory` |
+| **observed** | all calls: `agent_id`, `council_id`; `nomos_http` calls: `context` starts `tool=<name>` (a v2 operation names its own tool); without a signer, `context` also carries the bounded latest-user request from the call's own turn, labeled unsigned (marked when truncated); local: structured `tool_call` with exact business arguments and configured subject; `nomos_http`: `command`, `working_directory` |
 | **asserted** | `description`, `justification`, `target_resource`, `blast_radius` |
 | **cited** | `certified_evidence` (signed originals); `evidence` is always empty |
-| **observed, certified** | with [`tool_definitions`](../../DESIGN.md#observed-tool-definitions) on: the last `certified_evidence` item, the tool definitions H2 captured, signed with the plugin's registered key; `context` names its digest |
+| **user request, certified** | with a signer: an automatic bounded observation from the immutable call turn, after selected citations; explicit completeness and ≤4000-character JSON; see [Observed user request](../../DESIGN.md#observed-user-request) |
+| **observed, certified** | with [`tool_definitions`](../../DESIGN.md#observed-tool-definitions) on: the last `certified_evidence` item, the tool definitions H1 saw, signed with the plugin's registered key; without a signer, the same observation goes in `context`, labeled unsigned and cut at 4000 characters |
 | **cited, certified by the plugin** | a cited [local result](../../DESIGN.md#certified-local-results), as the `ExecutionResult` the plugin signed when the tool returned under its verified writ, or a cited [Council decision](../../DESIGN.md#certified-council-decisions), as the one it signed when the answer arrived |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 661–698](../../nemo_relay_nomos/plugin.py#L661-L698)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 723–752](../../nemo_relay_nomos/plugin.py#L723-L752)
 
 ```python
 intent = args["nomos"]
@@ -269,15 +275,7 @@ common_fields = {
     **{k: intent[k] for k in ("description", "justification", "target_resource", "blast_radius")},
     "evidence": [],  # nothing is asserted: every citation is certified
     "certified_evidence": certified,
-    "context": (
-        context
-        + (
-            f"latest user request: {turn.user_request}"
-            + (" [user request truncated to 800 characters]" if turn.user_request_truncated else "")
-            if s.include_user_request
-            else ""
-        )
-    ),
+    "context": "; ".join(context),
 }
 if structured is None:
     fields = {
@@ -465,7 +463,7 @@ from here a lost response is **unknown** and blocks the conversation rather than
 
 The handler: validate, claim, `dispatching`, dispatch.
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 70–123](../../nemo_relay_nomos/writs.py#L70-L123)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 73–126](../../nemo_relay_nomos/writs.py#L73-L126)
 
 ```python
 async def handle(self, call: WritCall, encoded_writ: str, writ: dict) -> HandlerResult:
@@ -581,7 +579,7 @@ whitelist refusal is signed too):
 }
 ```
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._nomos_http` · lines 127–155](../../nemo_relay_nomos/writs.py#L127-L155)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._nomos_http` · lines 130–158](../../nemo_relay_nomos/writs.py#L130-L158)
 
 ```python
     result = await self.executor.execute(encoded_writ, self.s.connection.agent_id)
@@ -722,7 +720,7 @@ outcome is written.
 
 The `records` row and the journal row moving to `complete`:
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 341–352](../../nemo_relay_nomos/repository.py#L341-L352)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 361–372](../../nemo_relay_nomos/repository.py#L361-L372)
 
 ```python
 def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | None = None) -> None:
@@ -815,11 +813,12 @@ the conversation id:
 
 The annotation is split off the result here, so it reaches Relay but never the model:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 983–993](../../nemo_relay_nomos/plugin.py#L983-L993)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 1114–1136](../../nemo_relay_nomos/plugin.py#L1114-L1136)
 
 ```python
-@staticmethod
-def _out(result: dict, *, trace: dict | None = None, extra: Any = None) -> ToolExecutionInterceptOutcome:
+def _out(
+    self, ctx: Any, result: dict, *, trace: dict | None = None, extra: Any = None
+) -> ToolExecutionInterceptOutcome:
     """The tool result plus a host-only ``nomos`` annotation (never shown to the model)."""
     nomos = {k: result[k] for k in _ANNOTATED_KEYS if k in result}
     if trace:
@@ -828,6 +827,17 @@ def _out(result: dict, *, trace: dict | None = None, extra: Any = None) -> ToolE
     annotation = {"nomos": nomos}
     if extra is not None:
         annotation["tool"] = extra
+    if self.settings is not None and self._native_adapter is None:
+        mode = self.settings.tool_result_format
+        if "_langchain_result" in result or mode == "langchain":
+            result = dict(result)
+            original = result.pop("_langchain_result", None)
+            result = project(result, ctx.tool_call_id, ctx.tool_name, original)
+        elif mode == "auto" and "output" not in result:
+            # A successful plain local callback returned its own output. For refusals, remote
+            # execution and exceptions there is no callback value to identify the host's codec.
+            # Retain the JSON receipt fields and add the representation a typed host decodes.
+            result = {**result, **project(result, ctx.tool_call_id, ctx.tool_name, None)}
     return ToolExecutionInterceptOutcome(result, annotation=annotation)
 ```
 

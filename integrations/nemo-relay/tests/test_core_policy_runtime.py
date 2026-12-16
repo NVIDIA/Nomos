@@ -153,6 +153,9 @@ async def test_real_core_policy_routes_ordinary_proposal_without_effect(
         config=base_config(
             guard={"include": [TOOL]},
             tools={TOOL: {"executor": "local"}},
+            # This fixture has no executor trust registry. Exercise real policy
+            # without submitting a signed request observation.
+            council_context={"include_user_request": False},
         ),
     )
     origin = turn(worker)
@@ -162,7 +165,7 @@ async def test_real_core_policy_routes_ordinary_proposal_without_effect(
             pytest.fail("non-allowing policy must not call the continuation")
 
     result = await worker.h3(call(name=TOOL, turn=origin, command=command), NoEffect())
-    assert result.result["status"] == expected
+    assert result.result["status"] == expected, result.result.get("message")
     assert result.result["execution_status"] == "not_executed"
     assert len(council.calls) == 1 and not council.calls[0].get("policy_only")
 

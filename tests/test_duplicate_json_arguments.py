@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from nomos.grpc.server import CouncilGrpcProxy
 from nomos.grpc.v1 import council_pb2
 from nomos.level_0.types.tool_call import ToolCallRequest
-from nomos.nat.functions import AuthorizeInput
+from nomos.service.schemas import AuthorizeInput
 from nomos.strict_json import strict_json_loads
 
 

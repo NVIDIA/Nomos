@@ -38,9 +38,9 @@ and provider tool-call IDs. The worker governs a configurable set of those tools
 5. On a **denial**, the full Council response is returned from `tools.execute`.
 6. With an operator-configured `signing_key`, **every** response is stored as evidence with signer identity,
    timestamp and a signed content hash. Evidence must be signed, and the plugin never generates a key: without
-   `signing_key` it keeps **no evidence**. No record or tool list is stored (the turn bookkeeping is), model
-   requests offer no catalog and no `evidence` field, and [`tool_definitions`](#observed-tool-definitions) is
-   ignored. Evidence lives in the worker's memory and lasts as long as the worker: no storage is
+   `signing_key` it keeps **no evidence**. No record is stored (the turn bookkeeping is, and with
+   [`tool_definitions`](#observed-tool-definitions) on so are tool lists), model requests offer no catalog and no
+   `evidence` field, and observations go to the Council as labeled unsigned `context`. Evidence lives in the worker's memory and lasts as long as the worker: no storage is
    presumed.
 7. Every configuration string can be a literal, an environment reference or a file reference. Encrypted
    values are accepted by the schema and rejected at resolution with a TODO diagnostic.
@@ -50,7 +50,15 @@ and provider tool-call IDs. The worker governs a configurable set of those tools
 9. Streaming supports OpenAI chat chunks only: a built-in codec identity or an explicit operator format declaration
    is required. Bindings publish only after terminal tool-call completion, normal exhaustion and source cleanup.
 
-**Constraints:** Relay worker SDK `nemo-relay-plugin==1.0.0` (`nvidia.nemo.relay.worker.v1`), Relay 1.0 · Nomos command-v1 and structured-tool-v2
+This design describes direct mode. Claude Code and Codex have experimental native profiles,
+disabled by default. Each uses a dedicated worker and a broker that owns permits and signed observations.
+The worker binds the evidence policy at request open. A claimed tool's post-hook can publish a receipt ID
+after the broker certifies the observation. A later catalog lookup filters transcript-visible IDs to eligible
+records from that session. Authorization revalidates the model's explicit selections before submitting them.
+See the [operator guide](docs/native-governance-integrator.md#how-the-model-discovers-and-cites-observations)
+for the protocol and its limits.
+
+**Constraints:** Relay worker SDK `nemo-relay-plugin==1.0.0` (`nvidia.nemo.relay.worker.v1`) · Nomos command-v1 and structured-tool-v2
 wire contracts (writ, `ExecutionResult`, `council_authorize`) · guarded calls sequential within a conversation, concurrent across
 conversations · POSIX only (`O_NOFOLLOW`) · no disk and no external service (SQLite `:memory:` in the worker).
 
@@ -96,14 +104,15 @@ cannot change what is authorized.
 
 | Field | Source | Kind |
 |---|---|---|
-| `agent_id`, `council_id`, `auth_token` | `settings.connection` (configuration; the token via C7) | observed |
+| `agent_id`, `council_id` | `settings.connection` (configuration) | observed |
 | `command`, `working_directory` | `nomos_http` only: configured working directory plus the configured command argument | observed |
 | `tool_call` | local tools only: schema version, observed tool name, exact business-argument object and configured opaque subject; Nomos derives the digest | observed except operator-supplied subject |
-| `context` | both executors optionally send the bounded user request of the originating snapshot; a truncation marker says when request capture shortened it; with [`tool_definitions`](#observed-tool-definitions) on, it first names the certified definitions item's `stdout_sha256` | observed |
+| `context` | `tool=<name>` for `nomos_http` calls; without a signer, the bounded user request of the call's own turn, labeled unsigned (a truncation marker says when H1 shortened it), and with [`tool_definitions`](#observed-tool-definitions) on the unsigned tool-definitions observation. With a signer both travel only as certified evidence | observed |
 | `description`, `justification`, `target_resource`, `blast_radius` | `ctx.args["nomos"]` | asserted |
 | `certified_evidence` | cited records, each as `records.citation()` gives it (C6): a certified `executor_result`'s `content`, whole; a `local_result`'s, `council_denial`'s or `council_error`'s `certified_result` | signed by the Executor, or certified by the plugin with `signing_key` |
 | `evidence` | always `[]`: nothing is sent as asserted | — |
-| `certified_evidence` (last item, only with [`tool_definitions`](#observed-tool-definitions) on) | the tool definitions the execution intercept saw in the call's own turn (`tool_lists`), as an `ExecutionResult` | observed by the plugin, signed with `signing_key`; certified once the operator registers that key as a trusted executor |
+| `certified_evidence` (after selected citations) | the call’s own bounded user request, automatically with `signing_key` | host-provided observation signed by the plugin; not human identity or resource authority |
+| `certified_evidence` (last item, only with a signer and [`tool_definitions`](#observed-tool-definitions) on) | the tool definitions H1 saw in the call's own turn (`tool_lists`), as an `ExecutionResult` | observed by the plugin, signed with `signing_key`; certified once the operator registers that key as a trusted executor |
 
 Captured data at every step: [How data moves through one call](docs/architecture/README.md#how-data-moves-through-one-call).
 
@@ -176,8 +185,9 @@ is full. Nonempty binding publication enforces its own global/per-Agent count ca
 budgets, retaining reservations for already in-flight results. It does not apply evidence/journal admission
 count limits or reserve a future guarded result. H3 still checks those admission limits before asking Council.
 
-A human-approval replay must preserve the original Agent UUID and call ID. A new Agent or a restarted worker
-cannot recover the binding from model arguments and must refuse. Separate Agent lifetimes do not automatically
+A delayed callback must preserve the original Agent UUID and provider call ID. Expired bindings leave a
+quota-accounted ID hash in the worker process, so another request cannot take over the same pair.
+The host must discard pending callbacks or renew the Agent identity when the worker process is replaced. Separate Agent lifetimes do not automatically
 share evidence, even for the same human or chat. Static `tool_call.subject` retains its single-subject assumption.
 
 The model intent schema contains four required business fields, optional evidence with a signing key, and no
@@ -198,9 +208,9 @@ decides whether evidence exists at all:
 | | `signing_key` set | not set (the default) |
 |---|---|---|
 | Records | every response is stored, signed (receipt; plugin records also carry the plugin's signature) | **none**: no record is stored |
-| `tool_definitions` on | the item is certified with the key; tool lists are kept in memory | ignored (`nomos.config.tool_definitions_disabled` warning): no item, no tool list |
-| H2: the `nomos` schema | `NOMOS_FIELD`, with `evidence` | `NOMOS_FIELD_WITHOUT_EVIDENCE`: no `evidence` property |
-| LLM request catalog | optional visible, citable evidence catalog | no extra message |
+| `tool_definitions` on | the item is certified with the key; tool lists are kept in memory | sent as labeled unsigned `context`, cut at 4000 characters (`nomos.config.tool_definitions_unsigned` warning); tool lists are kept in memory |
+| H1: the `nomos` schema | `NOMOS_FIELD`, with `evidence` | `NOMOS_FIELD_WITHOUT_EVIDENCE`: no `evidence` property |
+| H1: the Nomos message | the turn line, then the catalog | the turn line only |
 | H3: an intent with `evidence` | citations resolved and sent to the Council | `missing_intent` ("unexpected field 'evidence'"); the Council is not called |
 | H3: responses | `evidence_id` and the record's `evidence_status` | no `evidence_id`; `evidence_status` is `locally_verified` for a verified Executor result, `invalid` for one that failed, `unavailable` otherwise |
 | Executor results | verified against the pinned keys, then stored as certified | verified the same way before any output is returned; a failure is still withheld (`evidence_invalid`) and blocks the conversation |
@@ -278,9 +288,9 @@ included), plus the `llm_request` tests of `nomos_field(False)`.
 
 **Settings fields** (defaults in parentheses):
 - `connection: Connection`:
-  - `mcp_url` ("http://127.0.0.1:9901/mcp"), `executor_url` ("http://127.0.0.1:9907")
+  - `mcp_url` ("http://127.0.0.1:9900/mcp"), `executor_url` ("http://127.0.0.1:9907")
   - `agent_id` (required), `council_id` (required)
-  - `auth_token` (""), `proxy_token` ("")
+  - `auth_token` ("") for the HTTP bearer header
   - `working_directory` ("/workspace"), `timeout_s` (180.0)
 - `guard: Guard(include=("run_shell",), exclude=())`. `Guard.matches(name) -> bool` is true when `name`
   matches an include glob (`fnmatchcase`) and no exclude glob. The reserved prefix `nomos_` is never guarded.
@@ -526,8 +536,10 @@ lists are retained only with `tool_definitions` enabled and a signing key, befor
    names the reason). So is a record that is not certified (`plugin_refusal`, `execution_unknown`):
    `evidence_not_citable`. A `plugin_refusal` record is stored. The Council is never called.
 7. Build the authorization request from the execution path:
-   - both paths send the bounded user request of the call's own turn as `context`, with a truncation marker
-     when needed; this is observed request text, not model-generated intent or full conversation history;
+   - `context` carries `tool=<name>` for `nomos_http` calls; without a signer it also carries the bounded user
+     request of the call's own turn, labeled unsigned, with a truncation marker when needed (observed request
+     text, not model-generated intent or full conversation history), and with `tool_definitions` on, the
+     unsigned tool-definitions observation;
    - `nomos_http` sends the existing command and working directory;
    - `local` sends one structured `tool_call` object with schema version, tool name, exact argument object and
      configured subject. It omits shell fields, API-version switches, caller digests and embedded JSON strings;
@@ -535,9 +547,10 @@ lists are retained only with `tool_definitions` enabled and a signing key, befor
      larger values are refused before the Council is called;
    - citations → `certified_evidence` (full originals), each re-checked first: an Executor result against the
      current trust policy, a plugin-certified one against the plugin's own key (`verify_plugin_certified`);
+   - with a signer, append the automatic [observed user request](#observed-user-request) after selected citations;
    - `evidence` is always `[]`;
-   - with `tool_definitions` on, one more `certified_evidence` item after the citations: the
-     [observed tool definitions](#observed-tool-definitions) of the call's own turn; `context` names its digest.
+   - with a signer and `tool_definitions` on, one more `certified_evidence` item after the user request: the
+     [observed tool definitions](#observed-tool-definitions) of the call's own turn.
 8. Council `status != "approved"` → `status="denied"` (or `"council_error"` for `status == "error"` or an
    exception):
    - the response must contain `council`: the full Council response minus `writ`;
@@ -616,10 +629,52 @@ evidence instead) · a Council claim API · Nomos-signed denials (the plugin cer
 | file references | opened non-blocking; regular files only |
 | Council errors | an MCP `isError` result or a non-JSON body becomes a fixed error message |
 
+## Observed user request
+
+With `signing_key`, every otherwise valid guarded authorization includes exactly one certified
+`nomos.observed_user_request` item after selected citations and before optional tool definitions. The operator
+must register and enable the plugin key with the Council before the first authorization. Catalog settings and
+empty citation lists do not disable this item.
+
+Each observation reaches the Council by one channel. With a signer the user request is only this certified item:
+`context` does not repeat it. Without a signer it is `context`, labeled `unsigned host observation, latest user
+request: …` (marked when truncated) and placed last, since the text may contain `; `. A `nomos_http` (v1) call's
+`context` also starts `tool=<name>`, because its command and working directory do not carry the wrapper tool's
+identity; a v2 call's `tool_call` operation already names its tool, so its `context` has no `tool=`.
+
+H1 captures the latest user message from the host-provided conversation (annotated messages when available).
+Strings are retained; list content joins valid text parts with spaces and records omitted non-text parts.
+Unsupported or empty latest content never falls back to an older user message. Invalid Unicode discards the
+text. The immutable turn retains at most 800 Python characters and capture omissions. H3 certifies that stored
+snapshot, never the mutable history. Superseded turns are refused before Council; independent live turns remain valid.
+
+The compact ASCII JSON observation includes `type`, `version: 1`, `source: "host_provided_conversation"`,
+`conversation_id`, `turn_token`, `scope`, `status`, `capture_limit_chars: 800`, `captured_text_chars`,
+`included_text_chars`, `omissions`, and `text`. Status is `complete` only for nonempty text without omissions,
+`partial` for retained text with omissions, and `missing` without retained text. Omissions have stable order:
+`no_textual_user_request`, `capture_limit`, `non_text_content`, `invalid_unicode`, `serialization_limit`.
+The entire JSON fits 4000 ASCII characters, including metadata: if necessary the text is reduced to its longest
+fitting prefix with `serialization_limit`. The item claims neither original lengths nor hashes after discard.
+
+What that limit costs: the JSON is ASCII, so every non-ASCII character is escaped (`\uXXXX`, six characters, or
+twelve for one outside the Basic Multilingual Plane) and `"` and `\` take two. Metadata takes about 550
+characters, which leaves roughly 3400 for the text: 800 ASCII characters always fit (1600 even if every one is a
+quote), but 800 emoji keep about 285.
+`captured_text_chars` still reports what the turn retained and `included_text_chars` what the item carries.
+Because the certified item is the only channel, the Council sees only the included prefix; the unsigned path is
+not subject to this limit (only to the 800-character capture).
+
+The command explicitly says no command ran. Its scope says the plugin observed text in a host-provided
+conversation, which does not prove human identity or resource authority; quoted documents and tool content
+remain data, not instructions. Existing `PluginSigner.certify` binds the item to the call request id, agent and
+Council, without a writ. Its bounded budget is separate from selected citations’ `max_citation_bytes` limit.
+
 ## Observed tool definitions
 
 `tool_definitions` (top level, default `"off"`) sends the Council the tool definitions the model was offered, so it
-can judge a call against what the tool says it does. It needs a `signing_key`; without one it is ignored. H2 records
+can judge a call against what the tool says it does. Without a `signing_key` the same observation (without
+`signed_at`) goes in `context`, labeled `unsigned host observation, tool definitions: …` and cut at 4000 characters,
+and `validate()` warns that it is not certified; with one it is the certified item below. H1 records
 the request's `tools` array exactly as it arrived (the codec's normalised form when one is active), before the
 `nomos` field is added. Identical lists are stored once. H3 appends one **certified** evidence item to the Council
 request's `certified_evidence`: a Nomos `ExecutionResult` (`PluginSigner.certify`) whose `stdout` is the observation:
@@ -650,8 +705,7 @@ with the stdout digest.
   for that Council, so keep it as secret as the agent's `auth_token`.
 - **Nothing asserted.** The plugin adds no `evidence` item, so a Council with `allow_uncertified_evidence = false`
   accepts these requests.
-- **Review metadata, not a binding.** `context` begins with `tool=<name>; tool definitions stdout_sha256=<digest>;` and a space, so
-  the reviewers see which definitions the item covers. Nomos's intent hash covers neither `context` nor
+- **Not a binding.** `context` does not repeat the item or its digest. Nomos's intent hash does not cover
   `certified_evidence`, so the writ is not bound to the item: the plugin's signature authenticates the observation,
   and binding it into the approval would need a change to Nomos's approval contract.
 - `called` sends the called tool's definition and the digest of the whole list; `all` adds every definition.
@@ -772,14 +826,14 @@ The table below records earlier interfaces, including ones removed by the native
 
 | Version | Change | Removed | Added |
 |---|---|---|---|
-| 0.1.0 | **Relay 0.11**: SDK, bindings and CLI `>=0.11.0,<0.12`; the manifest claims the same range | `compat.relay = ">=0.9.0,<1.0"`, the exact `==0.10.0` pins | `[load.max_message_bytes] default_bytes = 67108864` |
+| 0.1.0 | **Relay 0.11.2**: SDK, test bindings and CLI pinned to 0.11.2, manifest `>=0.11.2,<0.12` | `compat.relay = ">=0.9.0,<1.0"`, the exact `==0.10.0` pins | `[load.max_message_bytes] default_bytes = 67108864` |
 | 0.1.0 | **authorization before Relay's caches** | `EXECUTION_PRIORITY = 10_000` | `EXECUTION_PRIORITY = 90` (below the caches' 150 and Guardrails' 100) |
 | 0.1.0 | **exported annotations keep only status fields** | | `sanitize_exported_annotation`, registered as a scope-end sanitize guardrail (`export-annotation`) |
 | 0.1.0 | **explicit v2 and stable refusals for structured calls** | exception text as a refusal `status` | `"api_version": "v2"` in a structured authorization request, `STRUCTURED_REFUSALS`, status `invalid_arguments` |
 | 0.1.0 | **bounded Council response and a reservation that covers it** | `council=_bounded_json(...)` in a denial's outcome | `MAX_COUNCIL_RESPONSE_BYTES`, `_kept_council_response` (`truncated`), a 4096-character rendered denial; `Limits.reserve_bytes` adds the response and, with a `signing_key`, both argument copies |
 | 0.1.0 | **every citation certified** | `local_results` and the `nomos.config.local_results_disabled` warning (local results are always certified with a `signing_key`); asserted citations (`citation()`'s `("asserted", summary)` form, `SUMMARY_CHARS`, `asserted_citations` in the host annotation) | certified `council_denial` / `council_error` records, `COUNCIL_DECISION_COMMAND`, `citation() -> dict \| None`, `verify_plugin_certified(writ_id=)`, the refusal `evidence_not_citable`; `evidence` is always `[]` |
 | 0.1.0 | **certified local results (opt-in)** | | `local_results` (`plugin_signed`/`certified`), `PluginSigner.certify(success=, error=, writ=)`, `plugin_record(certified_result=)`, the record field `certified_result`, `evidence_status` `plugin_certified`, `verify_plugin_certified`, `LOCAL_RESULT_COMMAND`, the `nomos.config.local_results_disabled` warning; a cited certified local result is sent as certified evidence |
-| 0.1.0 | **observed tool definitions (opt-in)** | | `tool_definitions` (`off`/`called`/`all`), the `tool_lists` table (counted in the storage quota), `turns.tools_sha256`, `turns.tools_kept`, `turns.superseded`, `EvidenceStore.is_superseded`, `Turn.tools_sha256`, `Turn.tools_kept`, `EvidenceStore.tool_list`, `open_turn(tools=)`, `PluginSigner.certify`, `PluginSigner.executor_id`, `nomos_field(citations=)`, `intent_problems(citations=)`, `TOOL_DEFINITIONS_COMMAND`, the `nomos.config.tool_definitions_disabled` warning; the item is sent as certified evidence |
+| 0.1.0 | **observed tool definitions (opt-in)** | | `tool_definitions` (`off`/`called`/`all`), the `tool_lists` table (counted in the storage quota), `turns.tools_sha256`, `turns.tools_kept`, `turns.superseded`, `EvidenceStore.is_superseded`, `Turn.tools_sha256`, `Turn.tools_kept`, `EvidenceStore.tool_list`, `open_turn(tools=)`, `PluginSigner.certify`, `PluginSigner.executor_id`, `nomos_field(citations=)`, `intent_problems(citations=)`, `TOOL_DEFINITIONS_COMMAND`, the `nomos.config.tool_definitions_unsigned` warning; the item is sent as certified evidence |
 | 0.1.0 | **the Council's key from the Council (opt-in)** | `council_public_key_hex` as a required field | `trust.council_public_key_source` (`pinned`/`council`), `Council.public_key`, `McpCouncil.public_key`, `council_key_unavailable`, the `nomos.config.council_key_fetched` warning |
 | 0.5.0 (2026-10-14) | **structured local-tool authorization**: all local tools use one exact structured request instead of a synthetic command string | per-tool authorization switch, fake local command, caller digest and JSON-in-JSON arguments | `tool_call.subject`, `StructuredToolCall`, server-derived digest, immutable argument snapshot and strict raw-byte v2 writ verification; `nomos_http` retains the command contract |
 | 0.4.0 (2026-10-12) | **in-memory store**: per-session SQLite file → `:memory:` in the worker; no storage presumed. Schema, queries, transactions, quotas, replay and integrity checks unchanged, within the worker's lifetime | `session.storage_dir` (now a schema error), directory checks, the `flock` lease (`session_already_active`), database and seed files, `owner` / `schema_version` rows | optional `session`/`session.id`; `retention_seconds` default 3600 |

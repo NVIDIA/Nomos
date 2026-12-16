@@ -4,8 +4,8 @@
 """The only code that talks to Nomos over the network.
 
 - Council: ``council_authorize`` (and, when the operator opts in,
-  ``council_get_public_key``) over the Monitor's MCP endpoint (streamable HTTP),
-  with the Monitor proxy bearer token when one is configured.
+  ``council_get_public_key``) over Streamable HTTP. The agent account bearer
+  authenticates the MCP session starting with initialization.
 - Executor: ``POST /execute`` with the base64 writ; the response body is read
   with a byte bound.
 
@@ -53,18 +53,17 @@ class McpCouncil:
         self.c = connection
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.c.proxy_token}"} if self.c.proxy_token else {}
+        if not self.c.auth_token:
+            raise ValueError("A Council agent account token is required")
+        return {"Authorization": f"Bearer {self.c.auth_token}"}
 
     async def _call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         from mcp import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
+        from mcp.client.streamable_http import streamable_http_client
 
         async with (
-            streamablehttp_client(self.c.mcp_url, headers=self._headers(), timeout=self.c.timeout_s) as (
-                r,
-                w,
-                _,
-            ),
+            httpx.AsyncClient(headers=self._headers(), timeout=self.c.timeout_s) as client,
+            streamable_http_client(self.c.mcp_url, http_client=client) as (r, w, _),
             ClientSession(r, w) as session,
         ):
             await session.initialize()
@@ -72,6 +71,7 @@ class McpCouncil:
         return _parse_tool_result(result)
 
     async def authorize(self, **fields: Any) -> dict[str, Any]:
+        fields.pop("auth_token", None)
         return await self._call("council_authorize", fields)
 
     async def public_key(self, council_id: str) -> dict[str, Any]:

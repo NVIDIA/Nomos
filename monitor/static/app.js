@@ -277,9 +277,6 @@ async function tick() {
     safely("council latency", () => renderCouncilLatency(metrics));
     safely("decision insights", () => renderDecisionInsights(metrics));
     if (globalThis.nomosPipeline) globalThis.nomosPipeline.update(metrics);
-    if (activeTab === "ledger" && ledgerEntries.length === 0 && !ledgerLoading) {
-      resetAndLoadLedger();
-    }
     safely("history", () => pushHistory(metrics));
     safely("charts", drawCharts);
     const ms = Math.round(performance.now() - t0);
@@ -290,7 +287,7 @@ async function tick() {
     els.lastPollPill.classList.remove("pill-bad");
     els.lastPollPill.classList.add("pill-meta");
   } catch (err) {
-    els.lastPollPill.textContent = "last poll: failed";
+    els.lastPollPill.textContent = err.status === 503 ? "telemetry unavailable" : "last poll: failed";
     els.lastPollPill.classList.remove("pill-meta", "pill-ok");
     els.lastPollPill.classList.add("pill-bad");
     console.error("poll failed:", err);
@@ -299,6 +296,9 @@ async function tick() {
   }
   // Side channels never gate the metrics render above.
   if (activeTab === "requests") pollRecent();
+  if (activeTab === "ledger" && ledgerEntries.length === 0 && !ledgerLoading) {
+    resetAndLoadLedger();
+  }
 }
 
 function safely(name, fn) {
@@ -331,7 +331,11 @@ async function pollHealth() {
 
 async function fetchJson(url) {
   const r = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-  if (!r.ok) throw new Error(`${url} → ${r.status}`);
+  if (!r.ok) {
+    const error = new Error(`${url} → ${r.status}`);
+    error.status = r.status;
+    throw error;
+  }
   return r.json();
 }
 
@@ -674,6 +678,11 @@ async function fetchLedgerPage({ cursor, pageIndex }) {
     renderLedgerPage(page, pageIndex);
   } catch (err) {
     if (els.ledgerSub) els.ledgerSub.textContent = "ledger unavailable";
+    els.ledgerChainCount.textContent = "—";
+    els.ledgerEntryCount.textContent = "—";
+    els.ledgerIntegrity.textContent = "unavailable";
+    els.ledgerIntegrity.className = "";
+    els.ledgerSignedCount.textContent = "—";
     if (els.ledgerList) {
       els.ledgerList.innerHTML = '<div class="ledger-empty">ledger unavailable</div>';
     }
@@ -819,7 +828,8 @@ async function loadLedgerDetail(key) {
   } catch (err) {
     if (selectedLedgerKey === key) {
       renderedLedgerDetailKey = "";
-      els.ledgerDetail.innerHTML = '<div class="ledger-empty">entry detail unavailable</div>';
+      const message = err.status === 404 ? "ledger entry not found" : "ledger entry unavailable";
+      els.ledgerDetail.innerHTML = `<div class="ledger-empty">${message}</div>`;
     }
     console.error("ledger detail fetch failed:", err);
   } finally {

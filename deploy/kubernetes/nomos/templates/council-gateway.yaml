@@ -50,8 +50,11 @@ spec:
       annotations:
         # Roll pods whenever the rendered nginx ConfigMap changes.
         checksum/config: {{ include (print $.Template.BasePath "/council-gateway-config.yaml") . | sha256sum }}
+        {{- with .Values.global.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
-      {{- include "nomos.commonPodFields" . | nindent 6 }}
+      {{- include "nomos.commonPodFields" (dict "root" . "component" "council-gateway") | nindent 6 }}
       {{- with include "nomos.topologySpread" (dict "root" . "component" "council-gateway" "config" .Values.councilGateway.topologySpreadConstraints "replicas" .Values.councilGateway.replicas) }}
       {{- . | nindent 6 }}
       {{- end }}
@@ -63,14 +66,6 @@ spec:
           imagePullPolicy: {{ include "nomos.pullPolicy" (dict "root" . "name" "gateway") }}
           securityContext:
             {{- toYaml .Values.councilGateway.securityContext | nindent 12 }}
-          env:
-            # Reuse the monitor's MCP proxy token so existing clients are unchanged.
-            - name: MCP_PROXY_TOKEN
-              valueFrom:
-                {{- include "nomos.secretKeyRef" (dict "root" . "component" "monitor" "key" .Values.secrets.keys.monitorMcpProxyToken) | nindent 16 }}
-            # Only substitute our token; leave nginx $variables untouched.
-            - name: NGINX_ENVSUBST_FILTER
-              value: "MCP_PROXY_TOKEN"
           ports:
             - name: http
               containerPort: {{ .Values.councilGateway.service.port }}
@@ -99,6 +94,7 @@ spec:
               mountPath: /var/cache/nginx
             - name: tmp
               mountPath: /tmp
+            {{- include "nomos.mtlsVolumeMount" . | nindent 12 }}
           {{- with .Values.councilGateway.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -107,10 +103,14 @@ spec:
         - name: config-template
           configMap:
             name: {{ include "nomos.fullname" . }}-council-gateway-config
+            items:
+              - key: default.conf.template
+                path: default.conf.template
         - name: conf-d
           emptyDir: {}
         - name: cache
           emptyDir: {}
         - name: tmp
           emptyDir: {}
+        {{- include "nomos.mtlsVolume" (dict "root" . "component" "councilGateway") | nindent 8 }}
 {{- end }}

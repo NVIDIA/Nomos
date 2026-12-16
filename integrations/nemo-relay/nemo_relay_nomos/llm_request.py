@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import json
 import re
+from collections import OrderedDict
 from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
 
 INTENT_FIELDS = ("description", "justification", "target_resource", "blast_radius")
 EVIDENCE_ID_PATTERN = "^ev_[0-9a-f]{32}$"
+TURN_PATTERN = "^nt_[0-9a-f]{32}$"
+_TURN_TOKENS = re.compile(TURN_PATTERN)
 _EVIDENCE_IDS = re.compile(r"ev_[0-9a-f]{32}")
 MAX_INTENT_CHARS = 4096
 MAX_CITATIONS = 20
@@ -65,6 +68,11 @@ TEACH_NOMOS = (
     "The field is removed before the tool runs."
 )
 
+TURN_LINE = (
+    "Nomos turn: {turn}. Put this exact value in nomos.turn on every governed tool call you make in reply "
+    "to this request."
+)
+
 CATALOG_HEADER = (
     "Nomos evidence catalog. Each line is an earlier governed tool call whose result is stored and signed. "
     "To support a new call with one, put its evidence_id in that call's nomos.evidence; the full signed "
@@ -73,9 +81,24 @@ CATALOG_HEADER = (
 )
 
 
-def nomos_field(evidence: bool, citations: int = MAX_CITATIONS) -> dict[str, Any]:
+def nomos_field(
+    evidence: bool, citations: int = MAX_CITATIONS, *, require_turn: bool = False
+) -> dict[str, Any]:
     """Return the fixed intent schema, with bounded citations only when evidence is kept."""
     base = NOMOS_FIELD if evidence else NOMOS_FIELD_WITHOUT_EVIDENCE
+    if require_turn:
+        base = {
+            **base,
+            "properties": {
+                "turn": {
+                    "type": "string",
+                    "pattern": TURN_PATTERN,
+                    "description": "The turn value from the latest Nomos message, copied exactly.",
+                },
+                **base["properties"],
+            },
+            "required": ["turn", *INTENT_FIELDS],
+        }
     if not evidence or citations == MAX_CITATIONS:
         return base
     return {
@@ -114,10 +137,15 @@ def inject_intent(
     return out, changed
 
 
-def intent_problems(intent: Any, *, evidence: bool = True, citations: int = MAX_CITATIONS) -> list[str]:
+def intent_problems(
+    intent: Any, *, evidence: bool = True, citations: int = MAX_CITATIONS, require_turn: bool = False
+) -> list[str]:
     if not isinstance(intent, dict):
         return ["nomos must be an object"]
-    problems = [f"unexpected field {k!r}" for k in intent if k not in nomos_field(evidence)["properties"]]
+    properties = nomos_field(evidence, citations, require_turn=require_turn)["properties"]
+    problems = [f"unexpected field {k!r}" for k in intent if k not in properties]
+    if require_turn and not (isinstance(intent.get("turn"), str) and _TURN_TOKENS.fullmatch(intent["turn"])):
+        problems.append("turn must be the turn value from the latest Nomos message (nt_ + 32 hex)")
     for key in INTENT_FIELDS:
         value = intent.get(key)
         if not isinstance(value, str) or not value.strip():
@@ -144,9 +172,22 @@ def visible_evidence_ids(messages: list) -> list[str]:
     return list(dict.fromkeys(_EVIDENCE_IDS.findall(text)))
 
 
-def render_message(entries: list[dict]) -> str:
-    """Render only the evidence catalog, returning empty text when there is none."""
-    lines = []
+def recent_evidence_ids(messages: list) -> list[str]:
+    """The most recently mentioned distinct IDs first, bounded even when a transcript repeats old IDs."""
+    recent: OrderedDict[str, None] = OrderedDict()
+    for message in messages:
+        for match in _EVIDENCE_IDS.finditer(json.dumps(message, ensure_ascii=True)):
+            evidence_id = match[0]
+            recent.pop(evidence_id, None)
+            recent[evidence_id] = None
+            if len(recent) > MAX_CITATIONS:
+                recent.popitem(last=False)
+    return list(reversed(recent))
+
+
+def render_message(entries: list[dict], *, turn: str | None = None) -> str:
+    """Render owned evidence, with the turn line reserved for the dedicated CLI harness."""
+    lines = [TURN_LINE.format(turn=turn)] if turn is not None else []
     if entries:
         lines.append(CATALOG_HEADER)
     for e in entries:

@@ -7,10 +7,10 @@ SPDX-License-Identifier: Apache-2.0
 
 [← Architecture index](README.md) · previous: [Writ handling and executors](06-writ-handling-and-executors.md)
 
-The plugin's evidence and call journal live in **one SQLite `:memory:` database per worker process**
-([`repository.py`](../../nemo_relay_nomos/repository.py) `EvidenceStore`). Relay 1.0 can replace that
-process in the same activation. The replacement starts empty, rejects old model proposals, and
-can review fresh proposals when ready. Every local store access is **C6**.
+The plugin's memory and audit trail: **one SQLite `:memory:` database in the worker**
+([`repository.py`](../../nemo_relay_nomos/repository.py) `EvidenceStore`). No file, no service;
+it lives as long as the worker process. A Relay 1.0 replacement starts empty. Everything but the nonce
+ledger and the (opt-in) tool lists belongs to one conversation. Every access is **C6**.
 
 [Host-approved replay](../host-human-approval.md) keeps a process-local approval journal
 scoped to the configured source and subject. It records `continuation_returned` with
@@ -51,6 +51,7 @@ erDiagram
     TEXT conversation FK
     TEXT citable "conversations whose evidence it may cite (JSON)"
     TEXT user_request "latest user text, at most 800 chars"
+    TEXT user_request_omissions "JSON capture omissions"
     REAL created
     REAL expires "created + retention"
     TEXT tools_sha256 FK "NULL unless tool_definitions is on"
@@ -58,7 +59,7 @@ erDiagram
   }
   native_calls {
     TEXT conversation PK "native Agent UUID"
-    TEXT id PK "provider tool_call_id"
+    TEXT id_sha256 PK "hash of provider tool_call_id"
     TEXT token FK "originating request snapshot"
     TEXT name "model-facing tool name"
     INTEGER ambiguous "1 when an ID is reused"
@@ -110,6 +111,8 @@ methods describe the current implementation.
 A conversation is keyed by the native Agent UUID. Each `turns` row is an immutable request snapshot with an
 internal `rq_` key. `native_calls` binds `(conversation, provider tool_call_id)` to that snapshot; its `name`
 column records the model-facing tool name, and `ambiguous` invalidates reused IDs within the same Agent.
+On expiry the worker keeps the Agent and ID hash, and clears the snapshot reference and tool name.
+This reuse history is charged to the storage budget for the life of the worker process.
 
 {{code nemo_relay_nomos/repository.py EvidenceStore.open_native_turn}}
 
@@ -172,7 +175,7 @@ tool result showed) can still be cited from a turn that may cite its conversatio
 T1, T2 (two writes: the nonce claim, then `dispatching`) and T3, the network only between them; marking cited
 records and counting denials are separate writes of their own. While the worker lives, any failure leaves a state
 the next call can act on: a lost answer after dispatch blocks the conversation rather than risk running twice. If the
-worker dies, the call fails closed and the next activation starts empty.
+worker dies, Relay can replace it with a process that starts empty.
 
 ![When the call journal is written, time running left to right: T1 (step 13) checks, then writes the row authorizing; the Council is asked (16) and answers (17); a denial or Council error skips T2 from the decision (17), straight to T3; the writ is verified (18), and a refused writ also skips T2; T2 (19) claims the nonce, then moves the row to dispatching; the Executor is called (20) and answers (21), or for a local tool next_ runs through Relay; T3 (23) writes record and row complete at once; then the result is returned (24). Shaded: window 1, after T1 and before T2, and window 2, after T2 and before T3; what a failure in each leaves behind is in the table under the figure](../figures/journal.png)
 
@@ -200,7 +203,7 @@ worker dies, the call fails closed and the next activation starts empty.
 | Same id, journal `dispatching` (the answer was lost after dispatch) | `execution_unknown` for that id |
 | Any new call id that reaches T1 in a conversation with a `dispatching` entry, or after an `unknown` outcome or a quarantine in it | `session_requires_reconciliation` (checks before T1 still answer first; other conversations proceed) |
 | SQLite failure (for example, out of memory) | `storage_unavailable`, `execution_status: unknown`; no detail is exposed |
-| The worker dies | Relay can replace it in the same activation. The replacement starts empty, rejects old proposals and evidence IDs, and can review fresh proposals. |
+| The worker dies | Relay can replace it in the same activation. Old evidence IDs read `evidence_not_found`; fresh proposals can be reviewed after recovery. |
 
 | Why | |
 |---|---|

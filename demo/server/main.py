@@ -19,6 +19,7 @@ import os
 import secrets
 import time
 from base64 import b64decode
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -41,8 +42,7 @@ logger = logging.getLogger("council-chamber")
 
 # ── Config (all overridable by env) ──────────────────────────────────
 
-COUNCIL_URL = os.environ.get("NOMOS_COUNCIL_URL", "http://localhost:9901/mcp")
-COUNCIL_PROXY_TOKEN = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "")
+COUNCIL_URL = os.environ.get("NOMOS_COUNCIL_URL", "http://localhost:9900/mcp")
 EXECUTOR_URL = os.environ.get("NOMOS_EXECUTOR_URL", "http://localhost:9907")
 WORKSPACE = os.environ.get("NOMOS_WORKSPACE", "/workspace")
 DEMO_AUTH_USER = os.environ.get("DEMO_AUTH_USER", "demo") or "demo"
@@ -86,9 +86,6 @@ if not _configured_agents:
 else:
     logger.info("Configured agents: %s (default: %s)", _configured_agents, DEFAULT_AGENT_ID)
 
-council = CouncilClient(COUNCIL_URL, proxy_token=COUNCIL_PROXY_TOKEN)
-executor = ExecutorClient(EXECUTOR_URL)
-
 
 def _validate_demo_deployment_preflight(*, auth_password: str) -> None:
     validate_deployment_preflight(
@@ -100,6 +97,11 @@ def _validate_demo_deployment_preflight(*, auth_password: str) -> None:
 
 
 _validate_demo_deployment_preflight(auth_password=DEMO_AUTH_PASSWORD)
+
+# Validate deployment-wide secrets before constructing downstream clients. This
+# keeps startup errors deterministic when more than one strict setting is absent.
+council = CouncilClient(COUNCIL_URL)
+executor = ExecutorClient(EXECUTOR_URL)
 
 
 def _scrub(value: object) -> str:
@@ -240,7 +242,16 @@ class ExecuteRequest(BaseModel):
 
 # ── App ──────────────────────────────────────────────────────────────
 
-app = FastAPI(title="Council Chamber", docs_url=None, redoc_url=None)
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        await council.aclose()
+
+
+app = FastAPI(title="Council Chamber", docs_url=None, redoc_url=None, lifespan=_lifespan)
 
 
 class DemoAuthMiddleware(BaseHTTPMiddleware):
@@ -360,8 +371,8 @@ async def health() -> dict[str, Any]:
     """Best-effort liveness check for council + executor."""
     out: dict[str, Any] = {"council": {"ok": False}, "executor": {"ok": False}}
     try:
-        pk = await council.get_public_key()
-        out["council"] = {"ok": True, "public_key_prefix": (pk.get("public_key") or "")[:16]}
+        await council.check_connectivity()
+        out["council"] = {"ok": True}
     except Exception as exc:
         out["council"] = {"ok": False, "error": str(exc)}
     try:

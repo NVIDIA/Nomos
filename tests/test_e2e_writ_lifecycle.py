@@ -36,7 +36,8 @@ from nomos.level_0.types import Intent, PackagedFile
 from nomos.level_0.types.writ import VoteSummary
 from nomos.llm.base import LLMBackend, LLMResponse
 from nomos.llm.council_agent import CouncilMemberAgent
-from nomos.nat.functions import AuthorizeInput, CouncilService, ProposeIntentInput
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
 # ── Fixtures ──────────────────────────────────────────────────────────
 
