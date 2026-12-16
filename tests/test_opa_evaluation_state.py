@@ -20,7 +20,7 @@ from nomos.opa import OPAEvaluationError
 from nomos.opa.client import describe_opa_evaluation, parse_opa_decision
 from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 from nomos.system_one.router import FastPathResult
-from tests.opa_test_support import RecordingOPAClient, make_opa_service
+from tests.opa_test_support import RecordingOPAClient, make_fast_path_attestation, make_opa_service
 
 _PRIVATE_ERROR = "https://opa.example.invalid/sensitive-error-detail"
 _CASES = {
@@ -275,12 +275,9 @@ async def test_policy_metadata_error_marker_still_attributes_an_actual_policy_de
 @pytest.mark.parametrize("mutation", [False, True])
 async def test_fast_path_approval_keeps_completed_opa_summary(tmp_path, monkeypatch, mutation):
     service, reviewed = _service(tmp_path, "allow")
-
-    async def model_stage(intent):
-        # Only the model classification is a fixture; routing, signing and audit are real.
-        return intent, object()
-
-    monkeypatch.setattr(service, "_run_pre_council_filter", model_stage)
+    service._system_one_client = SimpleNamespace(
+        evaluate=AsyncMock(return_value=make_fast_path_attestation(read_only=not mutation))
+    )
     monkeypatch.setattr(
         service,
         "_evaluate_fast_path",

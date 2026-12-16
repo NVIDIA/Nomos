@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from nomos.config.settings import CouncilSettings, OPAConfig
-from nomos.level_0.types import Intent, ToolCallRequest
+from nomos.level_0.types import Attestation, AttestationVector, Intent, ToolCallRequest
 from nomos.opa import OPAPolicyDecision, build_intent_filter_input
 from nomos.service.council_service import CouncilService
 
@@ -46,6 +46,25 @@ def make_opa_service(tmp_path, *, fail_closed: bool = True) -> CouncilService:
         opa=OPAConfig(enabled=True, fail_closed=fail_closed),
     )
     return CouncilService(settings)
+
+
+def make_fast_path_attestation(*, read_only: bool) -> AttestationVector:
+    """Return a complete response for a synthetic catalog with one question."""
+    return AttestationVector(
+        model_version="decision-model-fixture",
+        catalog_version="fast-path-fixture",
+        attestations=[
+            Attestation(
+                question_id="read_only_operation",
+                category="risk",
+                qtype="noul",
+                value=0.99 if read_only else 0.01,
+                confidence=0.98,
+                tier="triage",
+                polarity="safe",
+            )
+        ],
+    )
 
 
 def evaluate_shell_policy(
