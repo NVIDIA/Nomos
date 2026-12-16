@@ -163,6 +163,39 @@ class TestSecurityCouncil:
             assert record.to_dict() == before
             assert council.ledger.length() == ledger_length
 
+    def test_invalid_vote_revision_preserves_existing_ballot_and_audit(self, council, members):
+        intent = Intent.create(
+            agent_id="agent-1",
+            action_type="secrets.read",
+            description="Read the requested artifact",
+            target_resource="notes.txt",
+            justification="Test vote revision",
+        )
+        submitted = council.submit_intent(intent)
+        assert submitted.requires_approval
+        voter = members[0].member_id
+        initial = council.cast_member_vote(
+            intent.intent_id, voter, VoteType.APPROVE, finalize=False
+        )
+        assert initial.success
+        record = initial.workflow.vote_record
+        previous = record.to_dict()
+        ledger_length = council.ledger.length()
+
+        invalid = council.revise_vote(intent.intent_id, voter, "garbage", finalize=False)
+
+        assert not invalid.success
+        assert invalid.error == "Invalid vote type"
+        assert record.to_dict() == previous
+        assert council.ledger.length() == ledger_length
+
+        abstain = council.revise_vote(intent.intent_id, voter, "abstain", finalize=False)
+
+        assert abstain.success
+        assert record.votes[voter].vote_type == VoteType.ABSTAIN
+        assert record.approve_weight == record.deny_weight == 0
+        assert council.ledger.length() == ledger_length + 1
+
     def test_finalize_full_review_with_legacy_quorum_adapter(self, council, members, monkeypatch):
         intent = Intent.create(
             agent_id="agent-1",

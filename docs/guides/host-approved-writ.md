@@ -144,9 +144,17 @@ denials still stop execution.
 
 Python callers that manage their own round through `SecurityCouncil` can use
 `finalize_intent_review()` after their reviewers respond or the round ends.
+Call it explicitly to close a conditional outcome after revising ballots.
 For an incomplete round, pass the IDs of the reviewers who voted in that round
 as `partial_voters`. This excludes ballots left over from an earlier debate
 round. Once an end-of-round tally closes the vote, a later ballot cannot change it.
+
+The Council Service commits the consolidated vote audit before returning a
+conditional outcome or publishing it to the shared workflow store. If the
+append fails, the service retries the original audit while the process is alive.
+If that process stops before commit, the shared workflow can still show its
+earlier pending state. That pending review supplies no human-approval handoff
+or Writ.
 
 ### Walkthrough for a package install
 

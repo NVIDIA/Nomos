@@ -241,6 +241,8 @@ class QuorumManager:
         Unlike ``cast_vote``, this allows a member who already voted to
         change their position.  The revised vote is recorded as a
         ``DEBATE_VOTE`` ledger entry so the audit trail shows the change.
+        A conditional outcome requires explicit finalization because existing
+        ballots may belong to an earlier round.
         """
         record = self._records.get(intent_id)
         if record is None:
@@ -297,10 +299,7 @@ class QuorumManager:
 
         if auto_close:
             outcome = record.get_outcome()
-            if outcome is not None and (
-                outcome != VoteType.REQUIRES_HUMAN_APPROVAL
-                or self._all_active_members_voted(record)
-            ):
+            if outcome is not None and outcome != VoteType.REQUIRES_HUMAN_APPROVAL:
                 return self._close_vote(record, outcome=outcome, recorded=True)
 
         return QuorumResult(

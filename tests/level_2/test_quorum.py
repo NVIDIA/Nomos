@@ -207,6 +207,27 @@ class TestQuorumManager:
         assert result.status == QuorumStatus.PENDING
         assert result.record.human_approval_weight == 1
 
+    @pytest.mark.parametrize("outcome", [QuorumStatus.APPROVED, QuorumStatus.DENIED])
+    def test_conditional_revision_leaves_debate_open_for_unconditional_quorum(
+        self, manager, members, outcome
+    ):
+        manager.open_vote("intent-123", required_weight=3)
+        manager.cast_vote("intent-123", "alice", VoteType.APPROVE, auto_close=False)
+        manager.cast_vote("intent-123", "bob", VoteType.DENY, auto_close=False)
+        manager.cast_vote("intent-123", "carol", VoteType.REQUIRES_HUMAN_APPROVAL, auto_close=False)
+
+        pending = manager.revise_vote(
+            "intent-123", "alice", VoteType.REQUIRES_HUMAN_APPROVAL, debate_round=1
+        )
+        assert pending.status == QuorumStatus.PENDING
+        assert pending.record.closed_at is None
+
+        vote = VoteType.APPROVE if outcome == QuorumStatus.APPROVED else VoteType.DENY
+        manager.revise_vote("intent-123", "bob", vote, debate_round=1)
+        decided = manager.revise_vote("intent-123", "carol", vote, debate_round=1)
+        assert decided.status == outcome
+        assert decided.record.closed_at is not None
+
     def test_cannot_revise_closed_vote(self, manager, members):
         manager.open_vote("intent-123", required_weight=2)
         manager.cast_vote("intent-123", "alice", VoteType.APPROVE)

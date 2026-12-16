@@ -245,12 +245,27 @@ class SecurityCouncil:
             return workflow.submitted_at + timedelta(seconds=self._config.default_token_ttl_seconds)
         return None
 
+    def conditional_audit_pending(self, workflow: IntentWorkflow) -> bool:
+        """Whether a conditional ballot's terminal outcome still owes its audit."""
+        return (
+            self._config.consolidated_review_audit
+            and workflow.is_terminal
+            and workflow.vote_record is not None
+            and workflow.vote_record.outcome == VoteType.REQUIRES_HUMAN_APPROVAL
+            and not workflow.metadata.get("audit_committed")
+        )
+
     def _persist_workflow(self, workflow: IntentWorkflow) -> None:
         """Capture status, which is distinct from the authoritative audit receipt.
 
         Loop-owned mode only captures immutable JSON here. The service awaits
         the asynchronous write attempt before releasing its request lease.
         """
+        if self.conditional_audit_pending(workflow):
+            # The durable snapshot omits the ballots. Publish the terminal
+            # state only after the service records the complete audit.
+            return
+
         if self._config.loop_owned_workflows:
             from nomos.level_0.types.workflow_snapshot import WorkflowSnapshot
 
@@ -861,6 +876,8 @@ class SecurityCouncil:
         Unlike ``approve_intent``/``deny_intent``, this allows a member
         who already voted to change their position and records the change
         as a ``DEBATE_VOTE`` ledger entry.
+        Call ``finalize_intent_review()`` to settle a conditional outcome
+        after collecting revisions for the round.
         """
         self._prune_terminal_workflows()
         workflow = self._local_workflow(intent_id)

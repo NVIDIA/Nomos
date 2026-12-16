@@ -27,7 +27,7 @@ from nomos.opa import OPAEvaluationError, OPAPolicyDecision
 from nomos.opa.client import parse_opa_decision
 from nomos.opa.shell_parser import ShellParser, ShellParserResult
 from nomos.service.errors import DependencyUnavailableError
-from nomos.service.schemas import AuthorizeInput
+from nomos.service.schemas import AuthorizeInput, IntentStatusInput
 from tests.opa_test_support import RecordingOPAClient, make_opa_service
 
 
@@ -345,6 +345,13 @@ async def test_failed_conditional_audit_retries_original_ballot(
         ),
     )
     monkeypatch.setattr(svc, "start_workflow_maintenance", lambda: None)
+    snapshots = {}
+
+    def store_snapshot(snapshot):
+        snapshots[snapshot.intent_id] = snapshot.data()
+        return True
+
+    svc._workflow_runtime.store = SimpleNamespace(upsert_snapshot=store_snapshot)
     original_append = svc._append_review_entry
     attempts = []
 
@@ -364,15 +371,28 @@ async def test_failed_conditional_audit_retries_original_ballot(
         workflow = svc.council.get_workflow(intent_id)
         assert workflow.state.value == ("requires_human_approval" if signed_ready else "denied")
         assert svc.council.ledger.get_review_by_intent(intent_id) is None
+        # This is the last snapshot a replacement could read after a crash.
+        assert snapshots[intent_id]["state"] == "awaiting_approval"
+        status_input = IntentStatusInput(intent_id=intent_id)
+        for status in (
+            svc.check_intent_status(status_input),
+            await svc.check_intent_status_async(status_input),
+        ):
+            assert status.found and not status.state
+            assert status.error == "Review audit is pending"
 
         await svc._record_expired_reviews()
         await svc._record_expired_reviews()
+        assert await svc._workflow_runtime.flush(intent_id, workflow.logical_version)
 
         assert attempts == [(original_payload, intent_id)] * 2
         assert attempts[1][0] is original_payload
         assert workflow.metadata["audit_committed"]
         assert intent_id not in svc.council._record_owed
         assert intent_id not in svc._undecided_reviews
+        assert snapshots[intent_id]["state"] == workflow.state.value
+        assert snapshots[intent_id]["metadata"]["audit_committed"]
+        assert (await svc.check_intent_status_async(status_input)).state == workflow.state.value
         record = svc.council.ledger.get_review_by_intent(intent_id).payload
         assert record == original_payload
         assert record["final"]["decision"] == (

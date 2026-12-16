@@ -3882,20 +3882,7 @@ class CouncilService:
                     and self._council._clock.now() >= expiry
                 ):
                     workflow.transition_to(WorkflowState.EXPIRED)
-        if workflow is None:
-            return IntentStatusOutput(
-                found=False, intent_id=input_data.intent_id, error=read_error or "Intent not found"
-            )
-        return IntentStatusOutput(
-            found=True,
-            intent_id=input_data.intent_id,
-            state=workflow.state.value,
-            decision=(
-                workflow.evaluation_result.decision.decision.value
-                if workflow.evaluation_result
-                else ""
-            ),
-        )
+        return self._intent_status_output(input_data.intent_id, workflow, read_error=read_error)
 
     async def _council_read_error(self, operation: str) -> str:
         """Require an authenticated MCP account with access to this Council."""
@@ -3978,22 +3965,29 @@ class CouncilService:
     def check_intent_status(self, input_data: IntentStatusInput) -> IntentStatusOutput:
         """Check the current status of an intent."""
         workflow = self._council.get_workflow(input_data.intent_id)
+        return self._intent_status_output(input_data.intent_id, workflow)
+
+    def _intent_status_output(
+        self, intent_id: str, workflow: IntentWorkflow | None, *, read_error: str = ""
+    ) -> IntentStatusOutput:
         if workflow is None:
             return IntentStatusOutput(
-                found=False,
-                intent_id=input_data.intent_id,
-                error="Intent not found",
+                found=False, intent_id=intent_id, error=read_error or "Intent not found"
             )
-
-        decision = ""
-        if workflow.evaluation_result:
-            decision = workflow.evaluation_result.decision.decision.value
+        if self._council.conditional_audit_pending(workflow):
+            return IntentStatusOutput(
+                found=True, intent_id=intent_id, error="Review audit is pending"
+            )
 
         return IntentStatusOutput(
             found=True,
-            intent_id=input_data.intent_id,
+            intent_id=intent_id,
             state=workflow.state.value,
-            decision=decision,
+            decision=(
+                workflow.evaluation_result.decision.decision.value
+                if workflow.evaluation_result
+                else ""
+            ),
         )
 
     def get_pending_approvals(self) -> PendingApprovalsOutput:
