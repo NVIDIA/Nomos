@@ -56,11 +56,14 @@ LOCAL_TOOL = {
 }
 
 
+FIXTURE_ACCOUNT_TOKEN = "test-secret"
+
+
 def base_config(**overrides):
     return {
         "session": {"id": "session-a"},
         "signing_key": SIGNING_KEY,
-        "connection": {"agent_id": "agent", "council_id": "council", "auth_token": "test-secret"},
+        "connection": {"agent_id": "agent", "council_id": "council", "auth_token": FIXTURE_ACCOUNT_TOKEN},
         "tool_call": {"subject": "opaque-test-user"},
         "trust": {
             "policy_version": "test-v1",
@@ -107,10 +110,10 @@ def make_writ(fields):
     return writ
 
 
-def make_tool_call_writ(fields):
+def make_tool_call_writ(fields, *, now=None, lifetime=300.0):
     """Mint the strict v2 envelope used by structured local-tool tests."""
 
-    now = time.time()
+    now = time.time() if now is None else now
     request = fields["tool_call"]
     operation = {
         "kind": TOOL_CALL_KIND,
@@ -127,7 +130,7 @@ def make_tool_call_writ(fields):
         "operation": operation,
         "target_agent_id": fields["agent_id"],
         "issued_at": now,
-        "expires_at": now + 300.0,
+        "expires_at": now + lifetime,
         "max_executions": 1,
         "nonce": uuid.uuid4().hex + uuid.uuid4().hex,
         "council_id": fields["council_id"],
@@ -374,6 +377,21 @@ def cite(turn, *ids, **kw):
 
 
 TURN = re.compile(r"nt_[0-9a-f]{32}")  # internal fixture handles only
+
+
+def observed_user_request(fields):
+    """The text of the one certified user-request observation in a Council request."""
+    found = []
+    for item in fields["certified_evidence"]:
+        # Cited results carry whatever their command printed; only a JSON object can be the observation.
+        try:
+            body = json.loads(item["stdout"])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(body, dict) and body.get("type") == "nomos.observed_user_request":
+            found.append(body)
+    assert len(found) == 1, found
+    return found[0]["text"]
 
 
 def nomos_message(outcome):

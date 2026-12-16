@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 from nemo_relay_plugin import ScopeStackEntry, ScopeStackSnapshot, ScopeType
-from support import INTENT, LOCAL_TOOL, Context, Council, Next, base_config, call
+from support import INTENT, LOCAL_TOOL, Context, Council, Next, base_config, call, observed_user_request
 
 from nemo_relay_nomos import NomosPlugin
 from nemo_relay_nomos.native_context import NativeContextError
@@ -247,7 +247,7 @@ async def test_overlapping_requests_are_bound_by_response_ids_not_completion_ord
         for label in ["A", "B"]:
             result, _ = await execute(plugin, "call_" + label)
             assert result["status"] == "executed"
-            assert "request " + label in council.calls[-1]["context"]
+            assert "request " + label in observed_user_request(council.calls[-1])
 
 
 async def test_multiple_calls_from_one_response_share_its_snapshot(native):
@@ -260,7 +260,7 @@ async def test_multiple_calls_from_one_response_share_its_snapshot(native):
         for call_id in ["call_a", "call_b"]:
             result, _ = await execute(plugin, call_id)
             assert result["status"] == "executed"
-            assert "one request" in council.calls[-1]["context"]
+            assert "one request" in observed_user_request(council.calls[-1])
 
 
 async def test_host_resolved_wrapper_keeps_origin_and_reviews_actual_leaf(native):
@@ -283,7 +283,7 @@ async def test_host_resolved_wrapper_keeps_origin_and_reviews_actual_leaf(native
         result, continuation = await execute(plugin, "wrapper_call")
     assert result["status"] == "executed"
     assert council.calls[0]["tool_call"]["tool_name"] == TOOL
-    assert "wrapped request" in council.calls[0]["context"]
+    assert "wrapped request" in observed_user_request(council.calls[0])
     assert continuation.calls == [{"path": "a"}]
 
 
@@ -299,7 +299,7 @@ async def test_same_call_id_in_distinct_agents_is_isolated(native):
         with runtime.bind(agent):
             result, _ = await execute(plugin)
             assert result["status"] == "executed"
-            assert f"agent {i}" in council.calls[-1]["context"]
+            assert f"agent {i}" in observed_user_request(council.calls[-1])
 
 
 @pytest.mark.parametrize("native", [False, True], indirect=True)
@@ -313,6 +313,26 @@ async def test_reused_call_id_in_one_agent_invalidates_the_binding(native):
         result, continuation = await execute(plugin)
     assert result["status"] == "native_context_unavailable"
     assert not council.calls and not continuation.calls
+
+
+async def test_expired_call_id_cannot_bind_a_later_request(native, monkeypatch):
+    plugin, council, runtime, _ = native
+    clock = [1000.0]
+    monkeypatch.setattr("nemo_relay_nomos.repository.time.time", lambda: clock[0])
+    with runtime.bind(str(uuid.uuid4())):
+        await propose(plugin, text="old request")
+        clock[0] += plugin.store.limits.retention_seconds + 1
+        with pytest.raises(StoreError, match="native_call_id_reused"):
+            await propose(plugin, text="unrelated request reusing the ID")
+        result, continuation = await execute(plugin)
+        assert result["status"] == "native_context_unavailable"
+        assert not council.calls and not continuation.calls
+
+        await plugin.native_unary("fixture", request("new request"), codecs(), Model(response("fresh")))
+        result, continuation = await execute(plugin, "fresh")
+        assert result["status"] == "executed"
+        assert observed_user_request(council.calls[0]) == "new request"
+        assert continuation.calls == [{"path": "a"}]
 
 
 @pytest.mark.parametrize("native", [False, True], indirect=True)

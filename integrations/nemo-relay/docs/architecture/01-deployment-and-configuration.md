@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 
 [← Architecture index](README.md)
 
-The operator deploys three things; the application deploys nothing.
+Direct mode uses the three components below. The experimental Claude Code and Codex profiles also require a separately supervised broker and native hooks. [Native deployment](../native-governance-integrator.md)
 
 | What | Where |
 |---|---|
@@ -81,7 +81,7 @@ manifest_root = "."
 artifact = "nemo_relay_nomos/worker.py"
 
 [integrity]
-sha256 = "sha256:55a3196f49690b3ba17d8e975043b47d7b0c39a0111c2e06211dd97675618e5d"
+sha256 = "sha256:9a9bbed5732b15dac649bac8a9d1a13d4394674fd05ad9b0197cf433bfa87a44"
 
 [load]
 runtime = "python"
@@ -175,7 +175,7 @@ flowchart LR
   enc --> todo([⛔ &quot;not supported yet&quot; · TODO])
 ```
 
-[`nemo_relay_nomos/values.py` · `_from_file` · lines 76–100](../../nemo_relay_nomos/values.py#L76-L100)
+[`nemo_relay_nomos/values.py` · `_from_file` · lines 77–101](../../nemo_relay_nomos/values.py#L77-L101)
 
 ```python
 def _from_file(path: Any, field: str) -> str:
@@ -242,8 +242,8 @@ pinned. Details: [`README.md`](../../README.md#operator-configuration).
 ### E4 · Registration · C6, C3
 
 `register()` validates again, opens an empty SQLite `:memory:` store, loads `signing_key` if configured (never
-generates one: no key, no evidence), and registers the hooks. Relay never respawns the worker; if it dies, guarded calls
-fail closed until the host initializes again.
+generates one: no key, no evidence), and registers the hooks. Relay 1.0 can replace a dead worker in the same activation. The replacement starts empty.
+The host must discard callbacks from the old worker or renew the Agent identity.
 
 | Hook | Relay API | Priority | Why |
 |---|---|---|---|
@@ -251,7 +251,7 @@ fail closed until the host initializes again.
 | `correlate-stream` (H2) | LLM stream execution intercept | 10 | captures the request and binds tool-call IDs after successful stream completion |
 | `authorize-execution` | tool execution intercept | 90 | before Relay caches and guardrails: a cache hit must not skip Council review |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 196–221](../../nemo_relay_nomos/plugin.py#L196-L221)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 217–256](../../nemo_relay_nomos/plugin.py#L217-L256)
 
 ```python
 def register(self, context: Any, plugin_config: dict) -> None:
@@ -260,6 +260,20 @@ def register(self, context: Any, plugin_config: dict) -> None:
     if problems:
         raise ValueError(f"{problems[0].field}: {problems[0].message}")
     s = self.settings = Settings.from_config(plugin_config, environ=self.environ)
+    if s.native.enabled:
+        if self._native_adapter_factory is None:
+            raise ValueError("native adapter factory is required for dedicated native worker")
+        if self.store is not None or self._council is not None or self._executor is not None:
+            raise ValueError("native worker cannot share direct execution state")
+        self._native_adapter = self._native_adapter_factory(s)
+        registration = register_native_relay(context, self._native_adapter)
+        context.register_tool_execution_intercept(
+            "authorize-execution", self.h3, priority=EXECUTION_PRIORITY
+        )
+        context.register_scope_sanitize_end_guardrail("export-annotation", sanitize_exported_annotation)
+        if self._native_registration_callback is not None:
+            self._native_registration_callback(s, registration)
+        return
     owner = (s.connection.agent_id, s.connection.council_id, s.session.id)
     if self.store is None:
         self.store = EvidenceStore(owner, s.limits)
@@ -283,3 +297,17 @@ def register(self, context: Any, plugin_config: dict) -> None:
 ```
 
 Next: [model execution (H2)](02-request-path-h1.md).
+
+## Connect to a Council Gateway that requires an agent bearer token
+
+Set `auth_token` in the worker's connection settings to reference its agent
+account token. The worker uses it in the HTTP bearer header on each MCP
+request, including session initialization.
+
+```toml
+[plugins.dynamic.config.connection]
+mcp_url = "https://nomos.example.com/mcp"
+agent_id = "example-agent"
+council_id = "council-prod"
+auth_token = { file = "/run/secrets/nomos-agent-token" }
+```

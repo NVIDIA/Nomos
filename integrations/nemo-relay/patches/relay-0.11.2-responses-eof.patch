@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+--- a/src/codec/openai_responses.rs
++++ b/src/codec/openai_responses.rs
+@@ -1630,7 +1630,7 @@
+     fn validate_stream(&self, stream: LlmJsonStream) -> LlmJsonStream {
+         LlmJsonStream::from_closeable(ResponsesCompletionStream {
+             inner: stream,
+-            state: std::sync::Arc::clone(&self.state),
++            terminal_seen: false,
+             ended: false,
+         })
+     }
+@@ -1673,7 +1673,8 @@
+ /// Checks completion for the paired Responses collector while preserving producer cleanup.
+ struct ResponsesCompletionStream {
+     inner: LlmJsonStream,
+-    state: std::sync::Arc<std::sync::Mutex<OpenAIResponsesStreamingState>>,
++    // This wrapper observes source completion before outer middleware collects it.
++    terminal_seen: bool,
+     ended: bool,
+ }
+ 
+@@ -1689,12 +1690,7 @@
+         match Pin::new(&mut this.inner).poll_next(cx) {
+             Poll::Ready(None) => {
+                 this.ended = true;
+-                let completed = this
+-                    .state
+-                    .lock()
+-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+-                    .terminal_response_received;
+-                if completed {
++                if this.terminal_seen {
+                     Poll::Ready(None)
+                 } else {
+                     log::warn!(
+@@ -1711,6 +1707,10 @@
+             Poll::Ready(Some(Err(error))) => {
+                 this.ended = true;
+                 Poll::Ready(Some(Err(error)))
++            }
++            Poll::Ready(Some(Ok(event))) => {
++                this.terminal_seen |= is_terminal_response_event(&event);
++                Poll::Ready(Some(Ok(event)))
+             }
+             result => result,
+         }

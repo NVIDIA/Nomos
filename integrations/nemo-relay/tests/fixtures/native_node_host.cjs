@@ -4,7 +4,7 @@
 const assert = require('node:assert/strict');
 const api = require(process.env.NOMOS_TEST_NODE_RELAY_MODULE);
 const relayVersion = require(process.env.NOMOS_TEST_NODE_RELAY_MODULE + '/package.json').version;
-assert.equal(relayVersion, '0.11.1');
+assert.equal(relayVersion, '1.0.0');
 const fs = require('node:fs');
 const fixture = JSON.parse(fs.readFileSync(process.env.PROBE_FIXTURE, 'utf8'));
 async function main() {
@@ -13,6 +13,11 @@ async function main() {
   let result;
   try { result = await api.withScopeStack(stack, async () => {
     const owner = api.pushScope('synthetic-agent', api.ScopeType.Agent);
+    const scopes = api.currentScopeStackSnapshot().scopes;
+    const operation = callback => api.withScopeStack(api.forkScopeStack(), () => {
+      assert.deepEqual(api.currentScopeStackSnapshot().scopes, scopes);
+      return callback(api.getHandle());
+    });
     const codec = new api.OpenAIChatCodec();
     const decode = value => codec.decode(value);
     const encode = value => codec.encode(value.annotated, value.original);
@@ -27,14 +32,14 @@ async function main() {
     }
     try {
       const raw = {id:'fixture',model:'fixture',choices:[{index:0,message:{role:'assistant',content:null,tool_calls:[{id:'call_node',type:'function',function:{name:'read_file',arguments:JSON.stringify({path:'a',nomos:fixture.intent})}}]},finish_reason:'tool_calls'}]};
-      await api.llmCallExecuteAsync('fixture', request('node unary'), async value => {
+      await operation(parent => api.llmCallExecuteAsync('fixture', request('node unary'), async value => {
         prepared.push(value);
         return raw;
-      },owner,null,null,null,'fixture',decode,encode,decodeResponse);
-      const unary = await api.toolCallExecuteAsync('read_file',{path:'a',nomos:fixture.intent},local,owner,null,null,null,'call_node');
+      },parent,null,null,null,'fixture',decode,encode,decodeResponse));
+      const unary = await operation(parent => api.toolCallExecuteAsync('read_file',{path:'a',nomos:fixture.intent},local,parent,null,null,null,'call_node'));
       assert.equal(unary.result.status,'executed',JSON.stringify(unary));
       let providerEntered = false;
-      const openStream = () => api.llmStreamCallExecute('fixture',request('node stream'),async received => {
+      const openStream = () => operation(parent => api.llmStreamCallExecute('fixture',request('node stream'),async received => {
         providerEntered = true;
         prepared.push(received);
         return (async function* () {
@@ -43,7 +48,7 @@ async function main() {
           yield {id:'stream',model:'fixture',choices:[{index:0,delta:{tool_calls:[{index:0,function:{name:'file',arguments:argumentText.slice(8)}}]},finish_reason:'tool_calls'}]};
           yield {id:'stream',model:'fixture',choices:[],usage:{completion_tokens:10}};
         })();
-      },()=>{},()=>({choices:[]}),owner,null,null,null,'fixture',decode,encode,decodeResponse);
+      },()=>{},()=>({choices:[]}),parent,null,null,null,'fixture',decode,encode,decodeResponse));
       if (process.env.PROBE_EXPECT_STREAM_REJECTION === '1') {
         let rejected = false;
         try {
@@ -61,7 +66,7 @@ async function main() {
       const stream = await openStream();
       try { while (await stream.next() !== null) {} }
       finally { await stream.close(); }
-      const streamed = await api.toolCallExecuteAsync('read_file',{path:'a',nomos:fixture.intent},local,owner,null,null,null,'call_node_stream');
+      const streamed = await operation(parent => api.toolCallExecuteAsync('read_file',{path:'a',nomos:fixture.intent},local,parent,null,null,null,'call_node_stream'));
       assert.equal(streamed.result.status,'executed',JSON.stringify(streamed));
       for (const value of prepared) {
         const schema=value.content.tools[0].function.parameters.properties.nomos;

@@ -38,7 +38,7 @@ digraph NomosContainerTopology {
     color="#b8d8ff";
     style="rounded";
     redis [label="redis\nappend-only data\naccounts, nonces, writs", fillcolor="#fff8e8"];
-    council [label="council\nNAT MCP server\ninternal :9901", fillcolor="#f0f7ff"];
+    council [label="council\nMCP server\ninternal :9901", fillcolor="#f0f7ff"];
     monitor [label="monitor\nreverse proxy + dashboard\nmetrics in memory", fillcolor="#efffed"];
     grpc [label="council-grpc\nMCP bridge\nsource=grpc", fillcolor="#efffed"];
     signup [label="agent-signup\naccount UI/API", fillcolor="#efffed"];

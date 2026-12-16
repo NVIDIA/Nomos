@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="291" viewBox="0 0 840 291" role="img" aria-labelledby="title description">
+  <!-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION &amp; AFFILIATES. All rights reserved. -->
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="title">Native mode: the coding CLI dispatches the tool</title>
+  <desc id="description">Follow the top row from left to right, then the bottom row from right to left. Relay captures the proposal. The CLI's pre-hook requests authorization. After a one-use claim, the CLI runs its tool. The post-hook reports what happened.</desc>
+  <defs>
+    <style>
+      :root { color-scheme: light dark; --page: #ffffff; --panel: #f5f7fa; --edge: #9daaba; --ink: #16283c; --secondary: #364c61; --line: #455e74; --relay: #23558b; --nomos: #166340; --cli: #5a4089; }
+      @media (prefers-color-scheme: dark) {
+        :root { --page: #101823; --panel: #1b2838; --edge: #61778e; --ink: #f1f5fc; --secondary: #c1cede; --line: #a9bed2; --relay: #9fceff; --nomos: #90deaf; --cli: #d8bafa; }
+      }
+      text { font-family: sans-serif; fill: var(--ink); }
+      .page { fill: var(--page); }
+      .card { fill: var(--panel); stroke: var(--edge); }
+      .role { font-size: 12px; font-weight: 700; letter-spacing: .7px; }
+      .relay .role { fill: var(--relay); }
+      .nomos .role { fill: var(--nomos); }
+      .cli .role { fill: var(--cli); }
+      .step { font-size: 19px; font-weight: 700; }
+      .detail, .note { font-size: 15px; fill: var(--secondary); }
+      .connector { fill: none; stroke: var(--line); stroke-width: 2; }
+      .tip { fill: var(--line); }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path class="tip" d="M0 0 10 5 0 10Z"/>
+    </marker>
+  </defs>
+  <rect class="page" width="840" height="291" rx="12"/>
+  <path class="connector" d="M252 63H300" marker-end="url(#arrow)"/>
+  <path class="connector" d="M538 63H586" marker-end="url(#arrow)"/>
+  <path class="connector" d="M706 110V146" marker-end="url(#arrow)"/>
+  <path class="connector" d="M588 195H540" marker-end="url(#arrow)"/>
+  <path class="connector" d="M302 195H254" marker-end="url(#arrow)"/>
+  <g class="relay" transform="translate(16 16)">
+    <rect class="card" width="236" height="94" rx="8"/>
+    <text class="role" x="14" y="24">RELAY REQUEST HOOK · H1</text>
+    <text class="step" x="14" y="51">Bind the request</text>
+    <text class="detail" x="14" y="76">Session and guarded tools</text>
+  </g>
+  <g class="relay" transform="translate(302 16)">
+    <rect class="card" width="236" height="94" rx="8"/>
+    <text class="role" x="14" y="24">RELAY RESPONSE HOOK · H2</text>
+    <text class="step" x="14" y="51">Capture the proposal</text>
+    <text class="detail" x="14" y="76">Provider call ID and arguments</text>
+  </g>
+  <g class="cli" transform="translate(588 16)">
+    <rect class="card" width="236" height="94" rx="8"/>
+    <text class="role" x="14" y="24">CLI PRE-TOOL HOOK</text>
+    <text class="step" x="14" y="51">Ask before dispatch</text>
+    <text class="detail" x="14" y="76">Send actual invocation</text>
+  </g>
+  <g class="nomos" transform="translate(588 148)">
+    <rect class="card" width="236" height="94" rx="8"/>
+    <text class="role" x="14" y="24">BROKER AND COUNCIL</text>
+    <text class="step" x="14" y="51">Authorize exact call</text>
+    <text class="detail" x="14" y="76">Verify writ and claim permit</text>
+  </g>
+  <g class="cli" transform="translate(302 148)">
+    <rect class="card" width="236" height="94" rx="8"/>
+    <text class="role" x="14" y="24">CODING CLI</text>
+    <text class="step" x="14" y="51">Run the tool</text>
+    <text class="detail" x="14" y="76">After the single-use claim</text>
+  </g>
+  <g class="relay" transform="translate(16 148)">
+    <rect class="card" width="236" height="94" rx="8"/>
+    <text class="role" x="14" y="24">POST-TOOL HOOK AND BROKER</text>
+    <text class="step" x="14" y="51">Record observation</text>
+    <text class="detail" x="14" y="76">Sign what the CLI reported</text>
+  </g>
+  <text class="note" x="420" y="272" text-anchor="middle">If the post-hook never reports, the claim has no terminal outcome.</text>
+</svg>

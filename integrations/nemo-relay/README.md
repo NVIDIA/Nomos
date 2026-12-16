@@ -5,9 +5,125 @@ SPDX-License-Identifier: Apache-2.0
 
 # Nomos plugin for NeMo Relay (`nomos.council`)
 
-`nemo_relay_nomos` is a NeMo Relay **worker plugin** that puts tool calls under a [Nomos](https://github.com/NVIDIA/Nomos)
-council. Applications route model and tool execution through Relay and preserve native Agent ownership and
-provider tool-call IDs. Install the bundle and configure one `plugins.toml` entry.
+The `nemo_relay_nomos` worker plugin asks a [Nomos Council](https://github.com/NVIDIA/Nomos) whether a
+guarded tool call may run. On approval, the Council signs a **writ** authorizing that call.
+The plugin has two ways to apply that decision. **Who dispatches the tool?** If the application calls
+Relay’s `tools.execute`, use direct mode. If a coding CLI receives the model response through Relay
+and runs its own tools, Nomos needs a native adapter for that CLI and version.
+
+Hermes and LangChain use direct mode with no harness-specific settings. **Claude Code and Codex support is experimental, Linux-only and disabled by default.** [Harness defaults](#choose-a-harness) · [Copyable TOML sections](nemo_relay_nomos/harnesses.example.toml)
+
+## Direct mode for Hermes and LangChain
+
+Hermes has built-in Relay support. Enable `nomos.council` in the Relay `plugins.toml` that Hermes loads.
+LangChain applications use the middleware shipped with Relay 0.11.2. Include `NemoRelayMiddleware()` in
+`create_agent(..., middleware=[...])` and activate the plugin in Relay. Both integrations route managed
+model and tool calls through Relay. [Hermes integration](https://hermes-agent.nousresearch.com/docs/integrations/nemo-relay) · [LangChain integration](https://docs.nvidia.com/nemo/relay/v0.11.2/supported-integrations/langchain)
+
+On `llm.execute`, the request hook (H1) adds intent fields to guarded
+tool definitions and gives the model a fresh turn token to include in its call. When the model proposes a tool, the framework calls
+`tools.execute`. The execution hook (H3) now holds the actual dispatch. It can return a Council denial
+directly to the framework before the tool runs.
+
+[![Direct workflow from model request to Council decision, verified dispatch, evidence citation and replay.](docs/figures/direct-lifecycle.svg)](docs/figures/direct-lifecycle.svg)
+
+For example, an application can expose an `echo` tool two ways.
+A `local` binding resumes the application’s implementation through Relay and can produce a plugin-signed
+record. A `nomos_http` binding sends the writ to the Executor, which runs the command and signs the result.
+H3 returns the outcome through the original tool call. LangChain wraps it in a correlated tool message.
+
+[Direct dispatch and evidence](docs/architecture/06-writ-handling-and-executors.md) · [LangChain result format](docs/langchain-relay-compatibility.md)
+
+## Native CLI mode for Claude Code and Codex
+
+**The Claude Code and Codex profiles are experimental and disabled by default.**
+These CLIs send model traffic through the Relay gateway and dispatch their own tools. Before the
+provider sees the request, H1 adds intent fields to each guarded tool schema and gives the model
+a session-bound turn token. With evidence enabled, it also lists eligible receipts visible in the
+transcript. The model supplies its intent and chooses any citations in the tool call. H2 captures
+the proposal and provider call ID, then strips the Nomos fields before releasing the complete or
+streamed response to the CLI. Authorization happens when the CLI is about to act.
+
+[![Wrapped CLI workflow showing capture before release, the pre-tool claim, the post-tool observation and the missing-report path.](docs/figures/wrapped-lifecycle.svg)](docs/figures/wrapped-lifecycle.svg)
+
+For example, when Claude Code is about to run `Bash`, its pre-tool hook presents the actual invocation
+to the broker. The broker matches the session, call ID, tool and arguments, asks the Council, verifies
+the writ, and issues a permit the hook must claim once. On denial, Claude receives bounded feedback,
+including Council guidance when available. A revised proposal needs its own authorization.
+After a successful claim, Claude dispatches the tool. Its post-hook reports what the CLI observed.
+With evidence enabled and an accepted observer key, the hook returns a receipt ID for a citable
+success or failure. On a later turn, the model can select visible receipts through `nomos.evidence`.
+The broker verifies the selection and sends those signed observations to the Council. Independent confirmation of execution requires
+a separate trusted source. A native worker receiving an ordinary H3 call returns `unsupported_native_path`.
+
+Claude can supply an inline preview of large Bash output. An optional supervisor setting also
+includes the digest and size of the complete saved result file in the signed observation.
+[Configure Claude persisted-output evidence](docs/native-governance-integrator.md#claude-bash-persisted-output)
+
+The control branch applies only to the reviewed inventory. Tool names in the figure illustrate the protocol.
+The Codex profile supports reviewed MCP tools. An execution with no terminal report remains uncertain.
+
+[Worker registration](nemo_relay_nomos/plugin.py) · [Broker authorization and claims](nemo_relay_nomos/native_core.py)
+
+### Native CLI deployment
+
+Relay starts the Nomos worker as a separate gRPC process. The operator starts the broker separately.
+Arrows show which component initiates each connection or invokes a hook.
+
+```mermaid
+flowchart TB
+    accTitle: Native CLI deployment for Claude Code and Codex
+    accDescr: The CLI sends model traffic to Relay and invokes native tool hooks. The Relay gateway calls the model provider and the Nomos worker. The worker and hooks connect to the same broker over a Unix socket. The broker owns an in-memory SQLite database and asks the Council for authorization through the Monitor.
+    subgraph host["Operator's Linux host"]
+        cli["Claude Code or Codex CLI<br/>Dispatches the tool"]
+        gateway["Relay gateway"]
+        worker["Nomos gRPC worker<br/>nomos.council"]
+        hooks["Native pre- and post-tool hooks"]
+        subgraph broker["Nomos broker process"]
+            core["Authorization, claims and observations"]
+            db[("In-memory SQLite")]
+            core --> db
+        end
+        cli -->|Model API| gateway
+        cli -->|Invokes| hooks
+        gateway -->|gRPC request and response hooks| worker
+        worker -->|Capture via Unix socket| core
+        hooks -->|Authorize, claim and report via Unix socket| core
+    end
+    gateway -->|Model API| provider["Model provider"]
+    core -->|MCP over HTTP via the Monitor| council["Nomos Council"]
+```
+
+The Council returns a signed writ or a denial. The broker verifies the writ and records claims and
+observations in its own SQLite database. Stopping the broker discards that state.
+
+### Harness coverage in Relay 0.11.2
+
+If policy requires Council approval
+before every tool action and a terminal record for each one, leave the Codex profile disabled.
+Enabling the direct-mode worker governs guarded calls routed through `tools.execute`. Pointing
+Codex’s model traffic at that worker alone leaves Codex in control of local tool dispatch.
+
+| Integration | Nomos coverage |
+|---|---|
+| Hermes | Built-in Relay dispatch. Hermes can continue after Relay initialization fails, and can skip middleware for overlapping turns or calls nested inside a managed callback. [Hermes coverage](https://hermes-agent.nousresearch.com/docs/integrations/nemo-relay) |
+| LangChain | Relay’s `NemoRelayMiddleware` wraps the agent’s model and tool calls. Nomos decides whether the wrapped tool handler may run. |
+| Claude Code 2.1.318 on Linux | Experimental cooperative profile for Anthropic Messages. The adapter handles `PreToolUse`, `PostToolUse` and `PostToolUseFailure`. |
+| Codex CLI 0.166.0 on Linux | Experimental cooperative profile for OpenAI Responses, including supported namespaced MCP tools. The adapter uses `PreToolUse` and `PostToolUse`. Responses streaming requires the patched gateway. |
+| Pi and other CLI versions | Relay 0.11.2 includes a Pi launcher. Nomos has no Pi native profile. Each native profile admits its configured runtime version and tool inventory. |
+
+The two native adapters share the broker and authorization workflow. Coverage depends on the CLI delivering
+the hooks for the selected tools. Codex can continue if a hook crashes or times out. When an approved
+Codex call has no post-hook observation, its result remains unknown and the broker blocks further
+governed work in that session. In the live Council trials, Claude cited signed reads on later calls.
+Twelve of 26 authorization requests exceeded the broker's 10-second deadline. No proposed edit or
+deletion ran in those trials. The two-harness container tests also exercised successful and failed
+tool execution with a mock Council.
+[Claude trials with a real Council](docs/native-testing.md#hosted-claude-with-a-real-council) · [Container evaluation by harness](docs/native-testing.md#container-evaluation-with-relay-0112) · [Native setup](docs/native-governance-integrator.md) · [Codex streaming patch](docs/native-relay-compatibility.md)
+
+## How it works
+
+The following diagrams and connection tables trace **direct mode**.
 
 **H2: LLM execution interceptor** prepares the required `nomos` intent schema and captures the request. When the model
 response completes, it associates the proposed tool-call IDs with that request inside the worker. **H3**, the tool
@@ -44,8 +160,6 @@ flowchart LR
 More: [architecture](docs/architecture/README.md) (step by step, real data) · [`DESIGN.md`](DESIGN.md) (the contract the tests hold) ·
 [findings](docs/findings.md) (Relay and Nomos behaviour it depends on) · [security audit](docs/security-audit.md) ·
 [changelog](CHANGELOG.md).
-
-## How it works
 
 ### What the plugin is connected to
 
@@ -144,71 +258,83 @@ run `nemo-relay plugins enable nomos.council`.
 
 ## Operator configuration
 
-The `config` table of the plugin's `[[plugins.dynamic]]` entry. A complete example:
+Add these tables to the `nomos.council` entry created by `nemo-relay plugins add`.
+The same direct-mode configuration works for a single-subject Hermes or LangChain application.
+Supply your deployment’s identity, Council endpoint and trust files.
+`trust_expiry` contains the Unix timestamp when the trust policy expires.
 
 ```toml
-[[plugins.dynamic]]
-manifest = "/opt/relay/relay-plugin.toml"
+[plugins.dynamic.config]
+tools = {}  # use the application’s handlers
+
+[plugins.dynamic.config.guard]
+include = ["*"]
 
 [plugins.dynamic.config.connection]
 mcp_url = "https://nomos.example.com/mcp"
-executor_url = "https://executor.example.com"
 agent_id = "agent-ops"
 council_id = "council-prod"
-working_directory = "/workspace"
 auth_token = { file = "/run/secrets/nomos/auth_token" }
-proxy_token = { file = "/run/secrets/nomos/proxy_token" }
-
-[plugins.dynamic.config.guard]
-include = ["*"]                 # every tool …
-exclude = ["read_*", "search"]  # … except these
-
-[plugins.dynamic.config.tools.run_shell]
-executor = "nomos_http"          # the trusted Executor runs it; the app's function never does
-command_argument = "command"
-
-# Application-owned local tools automatically use structured authorization.
-[plugins.dynamic.config.tools."slack--send_message"]
-executor = "local"
 
 [plugins.dynamic.config.tool_call]
-# Host/operator-derived, never copied from model arguments. A static subject is
-# suitable only when this worker activation serves one subject.
 subject = { file = "/run/secrets/nomos/opaque_subject" }
 
-[plugins.dynamic.config]
-signing_key = { file = "/run/secrets/nomos/signing_key" }  # optional; without it no evidence is kept
-
-[plugins.dynamic.config.session]
-id = "ops-agent-2026-10-12"      # optional label; evidence is held in the worker's memory
-
 [plugins.dynamic.config.trust]
-policy_version = "ops-trust-2026-10"
-valid_until = 1792022400
-council_public_key_hex = "<64 hex: the Council's Ed25519 public key>"
-[plugins.dynamic.config.trust.executors]
-"openshell:939bbd39d2c6fffa" = ["<64 hex: the Executor's Ed25519 public key>"]
+policy_version = "ops-v1"
+valid_until = { file = "/run/secrets/nomos/trust_expiry" }
+council_public_key_hex = { file = "/run/secrets/nomos/council_public_key" }
 ```
+
+This worker guards all routed application tools. After Council approval, the framework runs its own
+handler. To keep signed evidence, also supply a registered `signing_key`. The worker sends `connection.auth_token` as the HTTP bearer on every MCP request. See the [connection example](docs/architecture/01-deployment-and-configuration.md#connect-to-a-council-gateway-that-requires-an-agent-bearer-token).
+To run a tool on the trusted Executor, configure its `tools.<name>` route,
+`connection.executor_url`, and the corresponding `trust.executors` key.
+
+### Choose a harness
+
+Hermes and LangChain both use `direct`. Omit the harness table for direct dispatch, or set
+`harnesses.active = "direct"` when keeping the optional CLI sections in the same file. The worker
+opens broker credentials and activation files only for the selected CLI. [Starter configuration](nemo_relay_nomos/harnesses.example.toml)
+
+| Selection | Defaults |
+|---|---|
+| `direct` (default) | Hermes, LangChain and other Relay SDK callers share the same guard and tool routes. The starter guards all routed application tools and uses their local handlers. |
+| `codex` | Experimental, disabled by default. Cooperative mode selects Codex CLI 0.166.0 and uses the broker files under `/run/nomos/codex/`. |
+| `claude` | Experimental, disabled by default. Cooperative mode selects Claude Code 2.1.318 and uses the broker files under `/run/nomos/claude/`. |
+
+For Hermes and LangChain, supply the host-derived `tool_call.subject` used for local authorization.
+Use the shared `guard` to narrow coverage or `tools` to route individual calls to the trusted Executor.
+
+For a dedicated native worker, select the CLI, set its section’s `mode = "cooperative"` to accept its
+hook limitations, and supply `supported_tools` from your reviewed activation. An empty inventory or a
+disabled selected CLI refuses startup. The worker guards the whole inventory by default. Set the shared
+`guard` explicitly for an activation that also has control tools. Keep Council credentials and the signing
+key on the broker. [Native setup and example](docs/native-governance-integrator.md)
+
+Existing direct guard and executor policies still apply. Without an explicit policy, the historical
+default guards `run_shell` and routes it to the trusted Executor. If you copied an earlier draft
+with a `hermes` or `langchain` harness section, replace it with the shared direct example above.
+The legacy `native` table remains supported for dedicated CLI workers.
 
 **Connection, identity and session:**
 
 | Field | Default | Meaning |
 |---|---|---|
-| `connection.mcp_url` | `http://127.0.0.1:9901/mcp` | Council MCP endpoint (streamable HTTP) |
+| `connection.mcp_url` | `http://127.0.0.1:9900/mcp` | Council MCP endpoint (streamable HTTP) |
 | `connection.executor_url` | `http://127.0.0.1:9907` | Trusted Executor base URL |
 | `connection.agent_id`, `connection.council_id` | required | The agent's Nomos identity; never taken from the model |
-| `connection.auth_token`, `connection.proxy_token` | `""` | Nomos agent token; Monitor proxy bearer token. **Use file references.** |
+| `connection.auth_token` | Required in direct mode | Nomos agent account token for the MCP HTTP bearer header. **Use a file reference.** Native workers leave it unset because the broker owns the account credential. |
 | `connection.working_directory` | `/workspace` | Directory the Council authorizes |
-| `connection.timeout_s` | `180` | Per request to the Council or Executor |
+| `connection.timeout_s` | `180` | HTTP/client deadline for a Council or Executor request. Native authorization also has a [separate broker deadline](docs/native-governance-integrator.md#council-authorization-deadline). |
 | `connection.allow_insecure_http` | `false` | Required for `http://` to a non-loopback Council or Executor (tokens and evidence would travel in clear) |
 | `session.id` | `activation-<random>` | A label for this activation's store. Evidence is held in memory and lasts as long as the worker. |
-| `signing_key` | none | The plugin's Ed25519 seed (64 hex), normally a `{"file": …}` reference. Evidence is kept only with one: if omitted, no record or tool list is stored, the model is offered no catalog and no `evidence` field, `tool_definitions` is ignored, and `validate()` warns. The Executor's results are still verified before they are returned. With one, the key also certifies each local result and Council decision it stores, which is how they are cited: **register it with the Council as a trusted executor** (`nomos-relay-plugin:<fp16>`), or the Council refuses calls that cite them. |
+| `signing_key` | none | The plugin's Ed25519 seed (64 hex), normally a `{"file": …}` reference. Evidence is kept only with one: if omitted, no record is stored, the model is offered no catalog and no `evidence` field, the user request (and, with `tool_definitions` on, the tool definitions) goes to the Council as `context` labeled unsigned, and `validate()` warns. The Executor's results are still verified before they are returned. With one, the key also certifies each local result and Council decision it stores, which is how they are cited: **register it with the Council as a trusted executor** (`nomos-relay-plugin:<fp16>`), or the Council refuses even initial authorizations: every guarded call automatically includes a certified observation of its turn’s bounded user request. This observes host-provided text and does not prove human identity or resource authority. |
 
 **Guarding and execution:**
 
 | Field | Default | Meaning |
 |---|---|---|
-| `guard.include`, `guard.exclude` | `["run_shell"]`, `[]` | Shell-style patterns. A tool is guarded if it matches an include and no exclude. `nomos_*` is never guarded. |
+| `guard.include`, `guard.exclude` | `["*"]` in the starter and CLI profiles, `["run_shell"]` for direct dispatch with no guard policy. Exclusions default to `[]`. | Shell-style patterns. A tool is guarded if it matches an include and no exclude. `nomos_*` is never guarded. |
 | `tools.<name>.executor` | `local` | `nomos_http` (the Executor runs it) or `local` (the app's function runs after approval) |
 | `tools.<name>.command_argument` | — | For `nomos_http`: the single argument holding the command |
 | `tool_call.subject` | — | Required for local tools. An opaque identity supplied by the host/operator, not the model. The static setting is safe only for a single-subject worker activation. |
@@ -217,7 +343,11 @@ council_public_key_hex = "<64 hex: the Council's Ed25519 public key>"
 | `writ_handler.claim` | `auto` | The plugin's ledger always records each writ's nonce before dispatch; for `nomos_http` the Executor also claims it. `council` is reserved. |
 | `max_denials` | `3` | Consecutive denials before the plugin stops asking |
 | `catalog.enabled`, `catalog.max_entries`, `catalog.max_argument_chars` | `true`, `20`, `400` | The evidence catalog in model requests |
-| `tool_definitions` | `"off"` | Send the Council the tool definitions the model was offered, as one **certified** evidence item signed with `signing_key`: `"called"` (the called tool's definition and a digest of the list) or `"all"` (every definition; the Council shows the first 4000 characters). Register the key with the Council as a trusted executor first (`nomos-relay-plugin:<fp16>`), or the Council refuses the call. Needs `signing_key`. When on, the model may cite 19 ids, not 20. Tool lists count toward `limits.max_storage_bytes`; one over `limits.max_citation_bytes` is not kept and is reported unavailable. See [DESIGN](DESIGN.md#observed-tool-definitions) |
+| `tool_result_format` | `"auto"` | Direct dispatch accepts JSON and Relay’s typed tool results. Explicit `"json"` and `"langchain"` overrides remain available for strict consumers. Guarded calls return the Nomos outcome as JSON text in a correlated LangChain tool message. Approvals preserve tool artifacts and graph updates. A graph command with no matching tool message carries its outcome in Relay's host annotation. A repeated call reuses the original framework result when Relay marks it replayable and it fits both the result-size limit and the journal reservation. Otherwise the journal returns the recorded Nomos receipt as a tool message. Relay 0.11.2 rebuilds tool messages when preparing the next model request and drops LangChain’s error flag. Read the receipt’s `status` and `execution_status` from the message content on that request. The graph receives the correct `ToolMessage.status` on delivery. |
+| `tool_definitions` | `"off"` | Send the Council the tool definitions the model was offered, as one **certified** evidence item signed with `signing_key`: `"called"` (the called tool's definition and a digest of the list) or `"all"` (every definition; the Council shows the first 4000 characters). Register the key with the Council as a trusted executor first (`nomos-relay-plugin:<fp16>`), or the Council refuses the call. Without `signing_key` the same observation goes in `context`, labeled unsigned and cut at 4000 characters, and reserves no evidence slot. With a signing key, the automatic user request reserves one evidence slot: the model may cite 19 ids with this option off, or 18 with it on. Tool lists count toward `limits.max_storage_bytes`; one over `limits.max_citation_bytes` is not kept and is reported unavailable. See [DESIGN](DESIGN.md#observed-tool-definitions) |
+
+For ChatAnthropic's provider-level error flag, see the
+[LangChain host compatibility guide](docs/langchain-relay-compatibility.md).
 
 **Trust and limits:**
 
@@ -240,12 +370,10 @@ council_public_key_hex = "<64 hex: the Council's Ed25519 public key>"
 Executor id to its keys (several allow rotation). After `valid_until` (Unix time) nothing is trusted and nothing runs.
 Provision keys yourself, never from a service's reply; restart the worker to rotate (its store starts empty).
 
-For local-only execution, explicitly set `tools` to your local tool policies (or `{}` to use
-`default_executor = "local"`) and supply an empty `[plugins.dynamic.config.trust.executors]` table.
-Local calls still require Council authorization; they run through the application's callback, without a separate
-Executor service. A nonempty executor key map is required if any configured tool or `default_executor` uses
-`nomos_http`, including the built-in `run_shell` policy when `tools` is omitted. This does not change the separate
-requirement to register the plugin's signing key with the Council when citing plugin-certified evidence.
+The starter selects local execution for both frameworks with `tools = {}`. After Council authorization, the application runs its own callback. Local-only workers
+can omit `trust.executors`. Every `nomos_http` route requires pinned executor keys, including the generic
+direct worker’s default `run_shell` route. Register the plugin’s signing key with the Council to cite
+plugin-certified evidence.
 
 **Fetching the Council's key instead** (opt-in): set `council_public_key_source = "council"` and leave
 `council_public_key_hex` out. On the first guarded call the plugin asks `council_get_public_key` at `mcp_url`, checks the
@@ -265,19 +393,31 @@ council_public_key_source = "council"   # no council_public_key_hex
 
 ## What the application sees
 
-Every governed result: `contract_version: "nomos-plugin/v1"`, `status`, `execution_status`, `evidence_status`, and
+Every direct-mode governed result carries `contract_version: "nomos-plugin/v1"`, `status`, `execution_status`, `evidence_status`, and
 `evidence_id` when a record was stored; denials add `council` (the full response). The host alone also gets
 `{"nomos": {...}}`: decision, votes, the submitted command or structured operation, citations, and timings. All outcomes:
 [04 · outcomes](docs/architecture/04-outcomes.md).
 
+## Optional native CLI governance
+
+A dedicated worker captures proposals and a separately supervised broker holds Council credentials,
+claims and observation records. Select the cooperative profile for the installed CLI and its supported
+tool inventory. See the [native workflow and harness coverage](#native-cli-mode-for-claude-code-and-codex).
+
+Enforced profiles refuse activation. Use the published Relay 1.0.0 gateway for OpenAI Responses streaming. Before launch the operator must verify the binary and route, run
+gateway and worker canaries, and establish native path coverage and Council acceptance.
+See the [operator guide](docs/native-governance-integrator.md) and
+[Relay compatibility notes](docs/native-relay-compatibility.md).
+
 ## Requirements and limits
 
 - NeMo Relay `>=1.0.0,<1.1` (Python runtime, CLI and worker SDK pinned to 1.0.0); Python 3.11+; Linux or macOS.
-- No disk or extra service: evidence lives in the worker's memory and is lost if the worker dies.
+- Direct-mode evidence lives in the worker process. Relay can replace a dead worker and the replacement starts empty.
 - Guarded calls are sequential within a native Agent; different Agents may run at once. The host must preserve
   native Agent ownership and provider call IDs between model and tool execution; missing origins refuse.
 - Streaming supports OpenAI chat chunks only. Callback-based codecs require an explicit
-  `stream_format = "openai_chat"` declaration. Human-approval replay must preserve the original native ancestry.
+  `stream_format = "openai_chat"` declaration. Older callbacks require their original Agent and tool-call ID.
+  When a worker is replaced, the host must discard pending callbacks or renew the Agent identity.
 - Strict correlation rejects a lone Agent root. Verified hosts may opt in to
   `correlation.allow_single_agent_root = true` as a temporary operator assertion; see the
   [reconstructed-root contract and risks](docs/native-correlation.md#temporary-compatibility-for-a-reconstructed-agent-root).
@@ -325,4 +465,14 @@ The 35 s slow-Council regression is skipped by default, including ordinary CI ru
 
 `NOMOS_TEST_LIVE_CONFIG=<operator config> make test-live` runs
 the live tier against a real Council and Executor. The tiers, and what each one simulates: [testing](docs/architecture/09-testing.md).
+
+For the bounded local Kind checks, point the live config at loopback port forwards for the Monitor
+and Executor and pin both signing keys. The fixture sends read-only echo requests. It checks the
+Council key, signed execution, two overlapping approvals, and citation of a real Executor receipt
+through the installed Relay worker. Each measured phase reports elapsed time and fails at the
+configured `connection.timeout_s` deadline.
+
+```sh
+NOMOS_TEST_LIVE_CONFIG=/path/to/operator-config.json scripts/test.sh tests/test_live_kind.py -s
+```
 How to change things: [`CONTRIBUTING.md`](CONTRIBUTING.md).

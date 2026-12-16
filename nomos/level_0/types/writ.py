@@ -13,11 +13,21 @@ import base64
 import binascii
 import json
 import time
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
+from .host_approval import HostApprovalAuthorization
 from .packaged_file import PackagedFile
+from .runtime_context import ToolRuntimeContext
 from .tool_call import ToolCallOperation
 
 
@@ -190,7 +200,11 @@ class WritOfExecution(BaseModel):
 
 
 class ToolCallWritPayload(BaseModel):
-    """Exact bytes signed for a structured application tool authorization."""
+    """Exact bytes signed for a structured application tool authorization.
+
+    Admitted host runtime facts are signed beside the unchanged operation
+    digest. No-context calls retain their existing payload shape and bytes.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -198,6 +212,14 @@ class ToolCallWritPayload(BaseModel):
     writ_id: str = Field(..., description="UUIDv7 identifier")
     intent_hash: str = Field(..., description="SHA-256 hex of canonical Intent")
     operation: ToolCallOperation
+    runtime_context: ToolRuntimeContext | None = Field(
+        default=None,
+        description="Admitted host runtime facts covered by the signature; omitted when absent",
+    )
+    authorization_basis: HostApprovalAuthorization | None = Field(
+        default=None,
+        description="Signed host-approval provenance; omitted for ordinary Council grants",
+    )
     target_agent_id: str
     issued_at: float
     expires_at: float
@@ -217,6 +239,55 @@ class ToolCallWritPayload(BaseModel):
         if type(value) is not int or value != expected:
             raise ValueError(f"{info.field_name} must be integer {expected}")
         return value
+
+    @field_validator("runtime_context", mode="before")
+    @classmethod
+    def snapshot_runtime_context(cls, value: object) -> ToolRuntimeContext:
+        """Require supplied context to be complete and detach mutable mappings.
+
+        Omission preserves the old contract. Explicit null cannot stand in for
+        a supplied context, and a frozen model's nested lists are revalidated.
+        """
+        if value is None:
+            raise ValueError("runtime_context must be omitted rather than null")
+        if isinstance(value, ToolRuntimeContext):
+            value = value.model_dump(mode="json")
+        return ToolRuntimeContext.model_validate(value)
+
+    @field_validator("authorization_basis", mode="before")
+    @classmethod
+    def snapshot_authorization_basis(cls, value: object) -> HostApprovalAuthorization:
+        """Never accept null or a mutated prevalidated approval as signed provenance."""
+        if value is None:
+            raise ValueError("authorization_basis must be omitted rather than null")
+        if isinstance(value, HostApprovalAuthorization):
+            value = value.model_dump(mode="json")
+        return HostApprovalAuthorization.model_validate(value)
+
+    @model_validator(mode="after")
+    def bind_host_authorization(self) -> "ToolCallWritPayload":
+        """Cross-check provenance with the operation and validity actually signed."""
+        basis = self.authorization_basis
+        if (self.threshold_used == "host_human_approval") != (basis is not None):
+            raise ValueError("host approval authorization requires its signed basis")
+        if basis is not None and (
+            basis.operation != self.operation
+            or basis.authenticated_agent_id != self.target_agent_id
+            or self.issued_at < basis.attested_at - 5
+            or self.expires_at > basis.expires_at
+        ):
+            raise ValueError("host approval basis does not cover this writ")
+        return self
+
+    @model_serializer(mode="wrap")
+    def omit_absent_runtime_context(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Keep older context-free signed and stored payloads byte-compatible."""
+        data: dict[str, Any] = handler(self)
+        if self.runtime_context is None:
+            data.pop("runtime_context", None)
+        if self.authorization_basis is None:
+            data.pop("authorization_basis", None)
+        return data
 
     def canonical_bytes(self) -> bytes:
         """Serialize the payload once for signing and transport."""

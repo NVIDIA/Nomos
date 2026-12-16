@@ -5,13 +5,17 @@ SPDX-License-Identifier: Apache-2.0
 
 # Findings: Relay and Nomos behaviour the plugin depends on
 
-What building and testing the plugin surfaced that the Relay and Nomos documentation does not cover. Each entry
-names the test that pins it. Entries pinned by the live, agent-driven tier are pinned in the integration test bed.
+Findings from plugin tests and live integration trials. Dated entries identify the versions and
+execution paths for which the behavior was observed.
 
 | Area | Finding | Date |
 |---|---|---|
+| Relay | [An expired provider call ID stays reserved](#an-expired-provider-call-id-stays-reserved) | — |
 | Relay | [R13 (historical): Relay's codecs could not patch back more than one edited tool per request](#r13-historical-relays-codecs-could-not-patch-back-more-than-one-edited-tool-per-request) | — |
-| Nomos | [Plugin-signed evidence is not yet certifiable to Nomos](#plugin-signed-evidence-is-not-yet-certifiable-to-nomos) | — |
+| Nomos MCP | [The account bearer is required on the first MCP request](#the-account-bearer-is-required-on-the-first-mcp-request-2026-12-15) | 2026-12-15 |
+| Wrapped Claude Code | [Receipt verification and the live Council deadline](#receipt-verification-and-the-live-council-deadline-2026-12-08) | 2026-12-08 |
+| Wrapped CLIs | [Receipt discovery in the pinned clients](#wrapped-clis-can-carry-citable-observation-ids-across-tool-calls-2026-12-03) | 2026-12-03 |
+| Nomos | [The Council can verify plugin observations signed by a registered executor](#the-council-can-verify-plugin-observations-signed-by-a-registered-executor) | 2026-10-30 |
 | Nomos | [Certified evidence needs the Executor's key in the durable trust store](#certified-evidence-needs-the-executors-key-in-the-durable-trust-store) | — |
 | Nomos | [The Executor has its own tool whitelist: approved does not mean executed](#the-executor-has-its-own-tool-whitelist-approved-does-not-mean-executed) | — |
 | Nomos | [Standalone worker baseline: credentials, evidence and harness boundaries](#standalone-worker-baseline-credentials-evidence-and-harness-boundaries-2026-10-06) | 2026-10-06 |
@@ -21,7 +25,7 @@ names the test that pins it. Entries pinned by the live, agent-driven tier are p
 | Relay | [`nemo-relay plugins add` pip-installs the bundle and ignores `uv.lock`](#nemo-relay-plugins-add-pip-installs-the-bundle-and-ignores-uvlock-2026-10-12) | 2026-10-12 |
 | Nomos | [The live Council denied the former rendered non-command tool at its OPA stage](#the-live-council-denied-the-former-rendered-non-command-tool-at-its-opa-stage-2026-10-12) | 2026-10-12 |
 | Nomos | [The live Council reasons over certified evidence](#the-live-council-reasons-over-certified-evidence-2026-10-12) | 2026-10-12 |
-| Relay | [A worker lives as long as its activation and is never respawned](#a-worker-lives-as-long-as-its-activation-and-is-never-respawned-2026-10-12) | 2026-10-12 |
+| Relay | [Relay 1.0 replaces dead workers with empty local state](#relay-10-replaces-dead-workers-with-empty-local-state) | 2026-10-12 |
 | Nomos | [Nomos rejects a literal `rm -rf /` at intent validation, as an error](#nomos-rejects-a-literal-rm--rf--at-intent-validation-as-an-error-2026-10-12) | 2026-10-12 |
 | Relay | [Relay gives a worker no caller identity, so one worker's conversations look alike](#relay-gives-a-worker-no-caller-identity-so-one-workers-conversations-look-alike-2026-10-13) | 2026-10-13 |
 | Nomos | [The live Executor runs a writ at most once, and says so with a signed refusal](#the-live-executor-runs-a-writ-at-most-once-and-says-so-with-a-signed-refusal-2026-10-13) | 2026-10-13 |
@@ -58,6 +62,17 @@ Pinned by `test_native_installed_worker_correlates_overlapping_requests_and_comp
 The installed tests use the real managed worker, synthetic provider responses and local signed fixture services.
 They do not demonstrate live application replay or model quality. The old no-caller-identity finding below is
 historical to Relay 0.10; native scope identity still is not authenticated user identity.
+
+## The account bearer is required on the first MCP request (2026-12-15)
+
+The Council Gateway authenticates each MCP HTTP request, starting with
+initialization. The plugin sends its existing account token in the
+`Authorization: Bearer` header on initialization and the first tool call.
+The authorization tool arguments carry the agent ID without a second
+copy of the account credential.
+
+**Pinned by:** [`test_first_council_call_authenticates_mcp_initialization`](../tests/test_nomos_client.py),
+which exercises the SDK transport against a local MCP server.
 
 ## Structured tool authorization needs a trusted subject boundary (2026-10-13)
 
@@ -103,35 +118,21 @@ requires 0.11, so the workarounds above are no longer needed.
 **Pinned by:** `tests/test_installed_worker.py::test_relay_codec_patches_multiple_guarded_tools_in_one_request` (the installed
 worker on the real host; on 0.10 the same request failed at encode).
 
-## Plugin-signed evidence is not yet certifiable to Nomos
+## The Council can verify plugin observations signed by a registered executor
 
-*Superseded 2026-10-30 (unreleased, #28, #29, #34):* no Nomos change was needed. Nomos certifies an
-`ExecutionResult` from any registered, enabled trusted executor, so the plugin signs its own items as Nomos
-`ExecutionResult`s with `signing_key`, under the executor id `nomos-relay-plugin:<fp16>`, and the operator registers
-that key with the Council. With a `signing_key`, local tool results, Council denials and Council errors carry a
-certified copy that a citation sends in `certified_evidence`; nothing is sent as asserted `evidence`, and refusals
-and unknown outcomes are not cited. What still holds: a plugin certificate is the plugin's observation, not an
-Executor run, and a later writ is not bound to it (Nomos's intent hash covers neither certified evidence nor
-`context`).
+Nomos validates a signed `ExecutionResult` from a registered, enabled trusted executor.
+An operator can register the plugin's observer public key under the executor ID derived from
+that key. The plugin signs its observations and submits selected envelopes in
+`certified_evidence`. In the wrapped workflow, a signed observation identifies the hook's
+report of a particular tool call and claim. The Council reviews a later proposed action
+separately. The writ's intent hash covers the proposed operation and omits the certified
+evidence and advisory context. [Writ factory](../../../nomos/auth/writ_factory.py)
 
-**Pinned by:** `tests/test_local_results.py::test_a_cited_certified_local_result_goes_to_the_council_as_certified_evidence`,
-`tests/test_council_decisions.py::test_a_cited_denial_goes_to_the_council_as_certified_evidence` and
-`::test_nothing_is_ever_sent_as_asserted_evidence`, and, on the installed worker against Nomos's own check,
-`tests/test_e2e_evidence.py::test_a_cited_denial_is_certified_and_passes_nomos_validation` and
-`::test_a_cited_denial_from_an_unregistered_key_closes_the_gate`.
-
-The original finding:
-
-Nomos's `certified_evidence` accepts only Executor `ExecutionResult`s. It validates the Executor signature and the
-durable writ record. Records the plugin signs for in-process tools are therefore sent as free-text `evidence`
-(asserted), with the evidence id, output digest and key fingerprint. Accepting plugin-signed records would need a Nomos
-change: a trusted plugin key and a writ-bound record type.
-
-*Worked around (2026-10-30):* Nomos certifies any `ExecutionResult` signed by a registered trusted executor, and does
-not look up a writ for it. The plugin now signs its local results, Council decisions and (opt-in) tool definitions as
-`ExecutionResult`s under its own executor id, so once the operator registers the plugin's key every citation is
-certified and nothing goes as asserted `evidence` ([DESIGN](../DESIGN.md#certified-council-decisions)). A Nomos
-evidence type for the plugin's observations, separate from executor evidence, remains the real fix (limit 2).
+The direct integration also supports certified local tool results and Council decisions.
+Tests cover citing a local result, citing a denial, and the Council rejecting a signature
+from an unregistered executor. [Local result tests](../tests/test_local_results.py) ·
+[Council decision tests](../tests/test_council_decisions.py) ·
+[Installed-worker evidence tests](../tests/test_e2e_evidence.py)
 
 ## Certified evidence needs the Executor's key in the durable trust store
 
@@ -171,8 +172,8 @@ has no per-item citation acknowledgement, so the plugin records acceptance only 
 At the old pin (0.10.0-alpha, a9226978) every worker RPC was bounded by `WORKER_RPC_TIMEOUT` (30 s), including a
 tool execution intercept. That would have cut off H3 while a Council with LLM members deliberated. The 0.10.0 tag
 (#1182, `crates/core/src/plugin/dynamic/worker.rs`, `invoke_async`) exempts `ToolExecutionIntercept` and
-`LlmExecutionIntercept`: "their caller owns cancellation". The integration test bed's `vendor/nemo-relay` was then pinned to 0.10.0; this plugin now requires Relay
-`>=0.11.0,<0.12` (`pyproject.toml`, `relay-plugin.toml`).
+`LlmExecutionIntercept`: "their caller owns cancellation". The worker SDK and test host/CLI now pin
+0.11.2, and the bundle manifest declares `>=0.11.2,<0.12`.
 
 **Pinned by:** `tests/test_installed_worker.py::test_a_slow_council_is_not_cut_off_by_a_worker_rpc_deadline`
 (opt-in, `NOMOS_TEST_SLOW=1`): a 35 s Council through the real host. It passed, with council timing ≥ 35000 ms.
@@ -234,19 +235,14 @@ three live runs and approved in one. The certified item itself was accepted each
 **Pinned by (2026-10-13):** the integration test bed's `test_live_the_council_reads_certified_content`
 (best of three attempts; the claim was denied on the first attempt in 4 of 4 runs).
 
-## A worker lives as long as its activation and is never respawned (2026-10-12)
+## Relay 1.0 replaces dead workers with empty local state
 
-`crates/core/src/plugin/dynamic/worker.rs` starts the worker process once, when the host calls
-`plugin.initialize`, and kills it when the activation is torn down (`shutdown_checked`). There is no restart logic.
-If the worker dies, the next guarded `tools.execute` raises
-`RuntimeError: internal error: worker invoke failed: … Connection refused`. The intercept is not skipped, so the
-tool does not run, and Relay does not start a new worker. Guarded calls keep failing closed until the host
-initializes again.
+Relay 1.0 can replace a dead worker within one activation. Its request
+bindings and evidence lived in the old process. The replacement refuses an old
+proposal with no live binding and can review fresh requests. The host must
+discard pending callbacks or renew the Agent UUID across replacement.
 
-This is what the plugin's in-memory evidence store (0.4.0) relies on. Evidence lives as long as one long-lived
-worker. A dead worker loses its evidence, but it cannot be bypassed.
-
-**Pinned by:** `tests/test_installed_worker.py::test_a_dead_worker_is_not_respawned_and_guarded_calls_fail_closed`.
+**Pinned by:** [`test_restarted_worker_refuses_proposals_from_the_dead_worker`](../tests/test_installed_worker.py).
 
 ## Nomos rejects a literal `rm -rf /` at intent validation, as an error (2026-10-12)
 
@@ -339,3 +335,50 @@ The accepted domain keeps the existing `nomos-json-v1` bytes and digest format.
 **Pinned by:** `tests/test_review_regressions.py::test_integer_digit_boundary`,
 `test_oversized_nested_integer_is_refused_before_authorization`, and
 `test_invalid_changed_held_arguments_are_refused`.
+
+## Host-observed user requests are certified with explicit capture limits (2026-11-04)
+
+Context alone did not let the Council verify which bounded request the plugin observed. Every guarded
+call with a configured signer now includes its immutable turn’s observation using the existing certified
+execution-result envelope. The certificate establishes the plugin’s observation, not human identity or
+resource authority. Missing, mixed, truncated and invalid text carry explicit omissions; serialized JSON
+fits the Council’s 4000-character renderer. The plugin key must be trusted even for initial authorizations.
+
+**Pinned by:** `tests/test_user_request_observation.py`, including own-turn isolation, superseded turns,
+completeness, serialization bounds, SQLite roundtrip and signature tampering regressions.
+
+## Wrapped CLIs can carry citable observation IDs across tool calls (2026-12-03)
+
+The experimental Claude Code 2.1.318 and Codex CLI 0.166.0 adapters both delivered a post-hook
+receipt ID to the next model request in a scripted-provider and mock-Council evaluation.
+This lets the model choose a prior observation without reading broker state. The hook publishes
+an opaque ID. The broker supplies the original signed result after validating the selection.
+When observer trust was unverified, the hook returned no ID and the Council received no citation.
+
+**Pinned by** the [wrapped receipt workflow test](../tests/test_wrapped_receipt_workflow.py) and the
+[Claude](../tests/test_native_claude.py) and [Codex](../tests/test_native_codex.py) adapter tests.
+
+## Receipt verification and the live Council deadline (2026-12-08)
+
+In hosted Claude Code 2.1.318 trials with Relay 0.11.2 and a real Council, five completed ledger
+reviews contained certified observations matching the submitted writ IDs and signed output
+digests. Three approved a read and two denied an edit. The signature allowed the Council to
+verify what the registered observer reported. Each proposed action still required its own decision.
+
+The native broker's default Council deadline is 10 seconds. The native RPC client limits its
+entire call to at most 15 seconds. In an isolated trial, the read reached approval and its
+terminal hook produced a certified observation. Claude selected that receipt on its edit.
+The broker timed out before it obtained a writ, so the edit did not execute. The ledger later
+recorded the denial. An uncited read also crossed the deadline in a separate trial, so the
+measurements do not isolate evidence verification as the cause of the latency.
+[Real Council trial results](native-testing.md#hosted-claude-with-a-real-council) ·
+[Broker deadlines](../nemo_relay_nomos/native_contracts.py) · [RPC ceiling](../nemo_relay_nomos/native_rpc.py)
+
+## An expired provider call ID stays reserved
+
+A late callback carries its Agent UUID and provider ID, without an original request identity.
+A later proposal cannot rebind that pair after its first snapshot expires. The worker charges
+retired ID hashes to its existing storage budgets. The host must invalidate pending callbacks
+or renew the Agent identity after worker replacement.
+
+**Pinned by:** [`test_expired_call_id_cannot_bind_a_later_request`](../tests/test_native_correlation.py).

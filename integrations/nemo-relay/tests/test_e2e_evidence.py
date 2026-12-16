@@ -63,6 +63,7 @@ from starlette.routing import Route  # noqa: E402
 from support import (  # noqa: E402
     COUNCIL_KEY,
     EXECUTOR_KEY,
+    FIXTURE_ACCOUNT_TOKEN,
     SIGNING_KEY,
     TOOL,
     Council,
@@ -72,7 +73,7 @@ from support import (  # noqa: E402
     history,
     public,
 )
-from test_installed_worker import ask_model, install, run, write_config  # noqa: E402
+from test_installed_worker import ask_model, install, require_mcp_bearer, run, write_config  # noqa: E402
 from trusted_executor_contract.models import ExecutionResult, WritOfExecution  # noqa: E402
 
 from nemo_relay_nomos.signing import PluginSigner  # noqa: E402
@@ -155,7 +156,6 @@ class NomosServices:
         @mcp.tool()
         async def council_authorize(
             agent_id: str,
-            auth_token: str,
             council_id: str,
             command: str,
             working_directory: str,
@@ -225,6 +225,7 @@ class NomosServices:
             return JSONResponse(signed)
 
         self.app = mcp.streamable_http_app()
+        require_mcp_bearer(self.app, FIXTURE_ACCOUNT_TOKEN)
         self.app.routes.append(Route("/execute", execute, methods=["POST"]))
 
     async def __aenter__(self):
@@ -313,6 +314,8 @@ async def worker(registry: Path, *, drop: tuple[str, ...] = (), **overrides):
     for key in drop:
         del cfg[key]
     async with NomosServices() as services:
+        if "signing_key" in cfg:
+            register_plugin_key(services)
         cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)
         write_config(registry, cfg)
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
@@ -359,7 +362,7 @@ async def test_a_cited_certified_result_reaches_the_council_whole_and_passes_nom
         await c.ask()
         second = await c.run("/bin/echo two", stored(first.result))
         assert second.result["status"] == "executed", second.result
-        assert services.certified_sent() == [services.results[0]], (
+        assert services.certified_sent()[:-1] == [services.results[0]], (
             "the Council must receive the Executor's exact result"
         )
         assert services.checked[-1][0]["error"] == "", services.checked[-1][0]["error"]
@@ -375,8 +378,8 @@ async def test_two_certified_citations_are_sent_in_order_and_both_validate(insta
         await c.ask()
         out = await c.run("/bin/echo both", stored(b.result), stored(a.result))
         assert out.result["status"] == "executed", out.result
-        assert services.certified_sent() == [services.results[1], services.results[0]]
-        assert [v["error"] for v in services.checked[-1]] == ["", ""]
+        assert services.certified_sent()[:-1] == [services.results[1], services.results[0]]
+        assert [v["error"] for v in services.checked[-1]] == ["", "", ""]
 
 
 async def test_a_cited_denial_is_certified_and_passes_nomos_validation(installation):
@@ -390,7 +393,7 @@ async def test_a_cited_denial_is_certified_and_passes_nomos_validation(installat
         await c.ask()
         out = await c.run("/bin/echo after", stored(ok.result), stored(denied.result))
         assert out.result["status"] == "executed", out.result
-        assert [v["error"] for v in services.checked[-1]] == ["", ""], "Nomos's own check accepts both"
+        assert [v["error"] for v in services.checked[-1]] == ["", "", ""], "Nomos's own check accepts both"
         assert services.checked[-1][0]["item"] == services.results[0]
         decision = services.checked[-1][1]["item"]
         assert decision["executor_id"] == executor_id and decision["writ_id"] == ""
@@ -403,6 +406,7 @@ async def test_a_cited_denial_from_an_unregistered_key_closes_the_gate(installat
         c = Conversation()
         await c.ask()
         denied = await c.run("/bin/rm -rf /tmp/x")
+        del services.registry[PluginSigner(bytes.fromhex(SIGNING_KEY)).key_fingerprint]
         await c.ask()
         out = await c.run("/bin/echo after", stored(denied.result))
         assert out.result["status"] == "council_error" and "not registered" in out.result["message"], (
@@ -435,7 +439,9 @@ async def test_a_signed_refusal_or_failed_run_is_certified_and_citable(
         assert f"{stored(out.result)} | run_shell | {outcome} | certified |" in listed
         cited = await c.run("/bin/echo noted", stored(out.result))
         assert cited.result["status"] == "executed"
-        assert services.certified_sent() == [services.results[0]] and services.checked[-1][0]["error"] == ""
+        assert (
+            services.certified_sent()[:-1] == [services.results[0]] and services.checked[-1][0]["error"] == ""
+        )
 
 
 # ── 4: results that fail verification ────────────────────────────────────
@@ -535,7 +541,7 @@ async def test_a_council_that_does_not_trust_the_executor_key_is_a_closed_gate(i
         c = Conversation()
         await c.ask()
         first = await c.run("/bin/echo pinned-but-unregistered")
-        services.registry.clear()
+        del services.registry[hashlib.sha256(bytes.fromhex(public(EXECUTOR_KEY))).hexdigest()]
         await c.ask()
         out = await c.run("/bin/echo cite-it", stored(first.result))
         assert out.result["status"] == "council_error" and "not registered" in out.result["message"], (
@@ -582,7 +588,8 @@ async def test_tool_definitions_reach_the_council_certified_and_pass_nomos_valid
         await c.ask()
         out = await c.run("/bin/echo with-definitions")
         assert out.result["status"] == "executed", out.result
-        [verdict] = services.checked[-1]
+        [request_verdict, verdict] = services.checked[-1]
+        assert request_verdict["error"] == ""
         assert verdict["error"] == "", "Nomos's own certified-evidence check accepts it"
         item = verdict["item"]
         assert item["executor_id"] == executor_id and item["writ_id"] == ""
@@ -590,12 +597,13 @@ async def test_tool_definitions_reach_the_council_certified_and_pass_nomos_valid
         assert observed["called"] == TOOL and observed["tool_count"] == 2, "as the application offered it"
         sent = services.council.calls[-1]
         assert sent["evidence"] == [], "nothing asserted, so allow_uncertified_evidence = false accepts it"
-        digest = item["evidence"]["payload"]["result"]["stdout_sha256"]
-        assert f"tool definitions stdout_sha256={digest}" in sent["context"]
+        assert "tool definitions" not in sent["context"], "the definitions travel once, as the certified item"
 
 
-async def test_tool_definitions_from_an_unregistered_key_close_the_gate(installation):
-    async with worker(installation, tool_definitions="called") as services:
+@pytest.mark.parametrize("mode", ["off", "called"])
+async def test_automatic_observations_from_an_unregistered_key_close_the_gate(installation, mode):
+    async with worker(installation, tool_definitions=mode) as services:
+        del services.registry[PluginSigner(bytes.fromhex(SIGNING_KEY)).key_fingerprint]
         c = Conversation()
         await c.ask()
         out = await c.run("/bin/echo not-registered")

@@ -4,10 +4,14 @@
 from __future__ import annotations
 
 import asyncio
+import urllib.error
+from io import BytesIO
+from pathlib import Path
 
 import pytest
 
 from executors.docker import main as docker_main
+from nomos_runtime import TLSConfigurationError
 
 
 class FakeNonceStore:
@@ -74,3 +78,61 @@ def test_connect_nonce_store_raises_after_retry_limit(monkeypatch: pytest.Monkey
 
     assert nonce_store.connect_calls == 2
     assert nonce_store.close_calls == 2
+
+
+def test_council_key_fetch_rejects_plaintext_before_network_in_strict_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "production")
+
+    def fail_network(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("plaintext key bootstrap attempted network access")
+
+    monkeypatch.setattr(docker_main, "urlopen_no_redirect", fail_network)
+
+    with pytest.raises(TLSConfigurationError, match="explicitly configured mTLS"):
+        docker_main._fetch_key_from_council("http://council:9901")
+
+
+def test_council_key_fetch_rejects_plaintext_before_network_when_tls_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    ca_file = tmp_path / "ca.pem"
+    ca_file.write_text("test CA")
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+    monkeypatch.setenv("EXECUTOR_COUNCIL_TLS_ENABLED", "true")
+    monkeypatch.setenv("EXECUTOR_COUNCIL_TLS_CA_FILE", str(ca_file))
+
+    def fail_network(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("plaintext key bootstrap attempted network access")
+
+    monkeypatch.setattr(docker_main, "urlopen_no_redirect", fail_network)
+
+    with pytest.raises(TLSConfigurationError, match="must use https://"):
+        docker_main._fetch_key_from_council("http://council:9901")
+
+
+def test_executor_loads_the_key_from_the_internal_bootstrap_route(monkeypatch):
+    def get_public_key(request, **_kwargs):
+        assert request.full_url == "http://council:9901/internal/council-public-key"
+        return BytesIO(b'{"public_key_hex": "' + b"ab" * 32 + b'"}')
+
+    monkeypatch.setattr(docker_main, "urlopen_no_redirect", get_public_key)
+    assert docker_main._fetch_key_from_council("http://council:9901") == bytes.fromhex("ab" * 32)
+
+
+def test_public_key_bootstrap_rejects_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: list[str] = []
+
+    def reject_redirect(request, **_kwargs):
+        requests.append(request.full_url)
+        raise urllib.error.HTTPError(request.full_url, 302, "Found", {}, None)
+
+    monkeypatch.setattr(docker_main, "urlopen_no_redirect", reject_redirect)
+    monkeypatch.setattr(docker_main, "KEY_FETCH_MAX_RETRIES", 1)
+
+    with pytest.raises(RuntimeError, match="Failed to fetch council public key"):
+        docker_main._fetch_key_from_council("http://council:9901")
+
+    assert requests == ["http://council:9901/internal/council-public-key"]

@@ -33,6 +33,12 @@ def _run_service_compose_config(
     *,
     password: str | None,
     encoded_password: str | None,
+    reader_password: str = "fixture-reader-password",  # noqa: S107
+    dashboard_password: str = "fixture-dashboard-value",  # noqa: S107
+    redis_prefix: str = "nomos:",
+    monitor_stream: str = "",
+    gateway_body_size: str = "",
+    gateway_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     docker = shutil.which("docker")
     if docker is None:
@@ -49,7 +55,15 @@ def _run_service_compose_config(
 
     env_file = tmp_path / "compose.env"
     env_file.write_text("")
-    env = os.environ.copy()
+    env = {
+        **os.environ,
+        "MONITOR_REDIS_PASSWORD": reader_password,
+        "MONITOR_DASHBOARD_PASSWORD": dashboard_password,
+        "COUNCIL_GATEWAY_MAX_BODY_SIZE": gateway_body_size,
+        "NOMOS_REDIS_PREFIX": redis_prefix,
+        "MONITOR_STATS_STREAM": monitor_stream,
+        **(gateway_env or {}),
+    }
     env.pop("POSTGRES_PASSWORD", None)  # pragma: allowlist secret
     env.pop("POSTGRES_PASSWORD_URLENCODED", None)  # pragma: allowlist secret
     if password is not None:
@@ -77,6 +91,250 @@ def _run_service_compose_config(
     )
 
 
+def test_compose_requires_a_telemetry_reader_password(tmp_path: Path) -> None:
+    fixture_db = "fixture-db"
+    result = _run_service_compose_config(
+        tmp_path, password=fixture_db, encoded_password=fixture_db, reader_password=""
+    )
+    assert result.returncode != 0
+    assert "MONITOR_REDIS_PASSWORD" in result.stderr
+
+
+def test_compose_requires_a_dashboard_password(tmp_path: Path) -> None:
+    fixture_db = "fixture-db"
+    result = _run_service_compose_config(
+        tmp_path, password=fixture_db, encoded_password=fixture_db, dashboard_password=""
+    )
+    assert result.returncode != 0
+    assert "MONITOR_DASHBOARD_PASSWORD" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("key", "password", "success", "error"),
+    [
+        ("test:*", "fixture-reader", True, "Monitor telemetry disabled"),
+        ("test:{review}", "fixture-reader", True, "Monitor telemetry disabled"),
+        (
+            "test:telemetry",
+            "fixture-admin",
+            False,
+            "must differ from the Redis default-user password",
+        ),
+        ("test:telemetry", "", False, "MONITOR_REDIS_PASSWORD"),
+    ],
+)
+def test_monitor_acl_refuses_unsafe_configuration(
+    key: str, password: str, success: bool, error: str
+) -> None:
+    path = ROOT / "deploy" / "kubernetes" / "nomos" / "files" / "redis" / "monitor-reader.sh"
+    result = subprocess.run(
+        ["sh", "-c", '. "$1"; monitor_reader_rule stream', "sh", str(path)],
+        env={
+            **os.environ,
+            "REDIS_PASSWORD": "fixture-admin",  # pragma: allowlist secret
+            "MONITOR_REDIS_PASSWORD": password,
+            "MONITOR_STATS_STREAM": key,
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) is success
+    assert result.stdout == ""
+    assert error in result.stderr
+
+
+def test_helm_rejects_an_unsupported_bundled_monitor_stream_before_rollout() -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the chart")
+    result = subprocess.run(
+        [
+            helm,
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
+            "--set-string",
+            r"monitor.statsStream=council:{telemetry}",
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "monitor.statsStream must use only" in result.stderr
+
+
+@pytest.mark.parametrize("value", ["", "kind-monitor-redis-change-me"])  # pragma: allowlist secret
+def test_helm_rejects_missing_or_bundled_monitor_reader_password(value: str) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the chart")
+    result = subprocess.run(
+        [
+            helm,
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "--set-string",
+            f"secrets.stringData.monitorRedisPassword={value}",
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "Set a deployment-specific secrets.stringData.monitorRedisPassword" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "", "   ", " nomos-dev "],  # pragma: allowlist secret
+    ids=["bundled-default", "empty", "whitespace", "padded-default"],
+)
+def test_helm_requires_a_redis_admin_password_for_monitor_telemetry(value: str | None) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the chart")
+    overrides = (
+        ["--set-string", f"secrets.stringData.redisPassword={value}"] if value is not None else []
+    )
+    result = subprocess.run(
+        [
+            helm,
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "--set-string",
+            "secrets.stringData.monitorRedisPassword=fixture-reader",  # pragma: allowlist secret
+            *overrides,
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "Set a deployment-specific secrets.stringData.redisPassword" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        ["-f", "tests/fixtures/helm-render-values.yaml"],
+        ["--set", "monitor.enabled=false"],
+        ["--set", "monitor.statsSource=inline"],
+        ["--set", "secrets.create=false,secrets.existingSecret=operator-secret"],
+        ["--set", "externalSecrets.enabled=true"],
+    ],
+    ids=[
+        "custom-passwords",
+        "monitor-disabled",
+        "inline-telemetry",
+        "existing-secret",
+        "external-secret",
+    ],
+)
+def test_helm_renders_supported_monitor_credential_configurations(overrides: list[str]) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the chart")
+    result = subprocess.run(
+        [helm, "template", "nomos", "deploy/kubernetes/nomos", *overrides],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(("configured", "expected"), [("", "0"), ("8m", "8m")])
+def test_compose_configures_the_mcp_request_budget(
+    tmp_path: Path, configured: str, expected: str
+) -> None:
+    fixture_db = "fixture-db"
+    result = _run_service_compose_config(
+        tmp_path, password=fixture_db, encoded_password=fixture_db, gateway_body_size=configured
+    )
+    assert result.returncode == 0, result.stderr
+    gateway = yaml.safe_load(result.stdout)["services"]["council-gateway"]["environment"]
+    assert gateway["MCP_CLIENT_MAX_BODY_SIZE"] == expected
+    assert "MCP_CLIENT_MAX_BODY_SIZE" in gateway["NGINX_ENVSUBST_FILTER"].split("|")
+    template = (ROOT / "deploy" / "nginx" / "council-gateway.conf.template").read_text()
+    assert template.index("client_max_body_size ${MCP_CLIENT_MAX_BODY_SIZE};") < template.index(
+        "location /mcp"
+    )
+
+
+def test_base_compose_publishes_mcp_on_loopback_and_advertises_that_url(tmp_path: Path) -> None:
+    fixture_db = "fixture-db"
+    result = _run_service_compose_config(
+        tmp_path,
+        password=fixture_db,
+        encoded_password=fixture_db,
+        gateway_env={
+            "NOMOS_PUBLIC_HOST": "nomos.example.com",
+            "NOMOS_SIGNUP_COUNCIL_ENDPOINT": "",
+            "COUNCIL_GATEWAY_PORT": "19900",
+            "COUNCIL_GATEWAY_TLS_BIND_ADDR": "192.0.2.10",
+            "COUNCIL_GATEWAY_AUTH_REQUESTS_PER_SECOND": "250",
+            "COUNCIL_GATEWAY_AUTH_BURST": "500",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    services = yaml.safe_load(result.stdout)["services"]
+    (port,) = services["council-gateway"]["ports"]
+    assert port["host_ip"] == "127.0.0.1"
+    assert port["published"] == "19900"
+    assert services["agent-signup"]["environment"]["NOMOS_SIGNUP_COUNCIL_ENDPOINT"] == (
+        "http://127.0.0.1:19900/mcp"
+    )
+    gateway = services["council-gateway"]["environment"]
+    assert gateway["MCP_AUTH_REQUESTS_PER_SECOND"] == "250"
+    assert gateway["MCP_AUTH_BURST"] == "500"
+    for key in ("MCP_AUTH_REQUESTS_PER_SECOND", "MCP_AUTH_BURST"):
+        assert key in gateway["NGINX_ENVSUBST_FILTER"].split("|")
+    template = (ROOT / "deploy" / "nginx" / "council-gateway.conf.template").read_text()
+    mcp_location = template.split("location /mcp {", 1)[1]
+    assert "rate=${MCP_AUTH_REQUESTS_PER_SECOND}r/s" in template
+    assert "limit_req zone=nomos_mcp_admission burst=${MCP_AUTH_BURST} nodelay;" in mcp_location
+    assert "limit_req_status 429;" in mcp_location
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [("", "nomos:council:telemetry"), ("custom:reviews", "custom:reviews")],
+)
+def test_compose_monitor_stream_uses_the_council_default_or_override(
+    tmp_path: Path, override: str, expected: str
+) -> None:
+    db_fixture = "fixture-db-value"
+    result = _run_service_compose_config(
+        tmp_path,
+        password=db_fixture,
+        encoded_password=db_fixture,
+        redis_prefix="unrelated-sandbox:",
+        monitor_stream=override,
+    )
+    assert result.returncode == 0, result.stderr
+    services = yaml.safe_load(result.stdout)["services"]
+    monitor_env = services["monitor"]["environment"]
+    assert (
+        monitor_env["MONITOR_STATS_STREAM"]
+        == services["redis"]["environment"]["MONITOR_STATS_STREAM"]
+        == expected
+    )
+    assert monitor_env["MONITOR_REDIS_USERNAME"] == "nomos-monitor"
+    assert (
+        monitor_env["MONITOR_REDIS_PASSWORD"] != services["redis"]["environment"]["REDIS_PASSWORD"]
+    )
+
+
 def test_service_compose_requires_an_explicit_postgres_password() -> None:
     compose = _compose_service_text()
 
@@ -88,6 +346,28 @@ def test_service_compose_requires_an_explicit_postgres_password() -> None:
         )
         == 2
     )
+
+
+def test_council_entrypoints_use_native_mcp_server() -> None:
+    """Council image, Compose mTLS override, and Helm chart must launch nomos.mcp_server."""
+    native_tokens = ("nomos.mcp_server", "nomos-mcp-server")
+    dockerfile = (ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+    assert "--extra nat" not in dockerfile
+    entrypoints = [
+        line.strip() for line in dockerfile.splitlines() if line.strip().startswith("ENTRYPOINT ")
+    ]
+    assert entrypoints, "deploy/Dockerfile must declare an ENTRYPOINT"
+    effective_entrypoint = entrypoints[-1]
+    assert any(token in effective_entrypoint for token in native_tokens)
+    assert "nomos.nat" not in effective_entrypoint and "nat " not in effective_entrypoint
+
+    mtls_compose = (ROOT / "deploy" / "docker-compose.mtls.yml").read_text(encoding="utf-8")
+    assert any(token in mtls_compose for token in native_tokens)
+
+    helm_council = (
+        ROOT / "deploy" / "kubernetes" / "nomos" / "templates" / "council.yaml"
+    ).read_text(encoding="utf-8")
+    assert any(token in helm_council for token in native_tokens)
 
 
 @pytest.mark.parametrize(
@@ -197,6 +477,51 @@ def test_council_exports_public_key_to_executor_volume() -> None:
     assert "council-public-keys" in compose["volumes"]
 
 
+def test_council_receives_workflow_concurrency_setting() -> None:
+    council = _compose()["services"]["council"]
+
+    assert (
+        "COUNCIL_WORKFLOW_MAX_CONCURRENCY=${COUNCIL_WORKFLOW_MAX_CONCURRENCY:-}"
+        in council["environment"]
+    )
+
+
+def test_council_reads_the_system_one_catalog_from_a_path_the_image_has() -> None:
+    """The profile's default catalog path is the Helm mount, which Compose does not have."""
+    council = _compose()["services"]["council"]
+    environment = dict(item.split("=", 1) for item in council["environment"])
+    profile = yaml.safe_load((ROOT / "configs" / "council.yaml").read_text())
+    default = re.fullmatch(
+        r"\$\{COUNCIL_SYSTEM_ONE_CATALOG_PATH:-(.+)\}", profile["system_one"]["catalog_path"]
+    ).group(1)
+    override = re.fullmatch(
+        r"\$\{COUNCIL_SYSTEM_ONE_CATALOG_PATH:-(.+)\}",
+        environment.get("COUNCIL_SYSTEM_ONE_CATALOG_PATH", ""),
+    )
+    catalog = Path(override.group(1) if override else default)
+
+    # The image copies configs/ to /app/configs; nothing mounts the profile default.
+    assert "COPY configs/ ./configs/" in (ROOT / "deploy" / "Dockerfile").read_text()
+    assert catalog.parent == Path("/app/configs"), catalog
+    assert (ROOT / "configs" / catalog.name).is_file()
+
+
+def test_council_receives_every_system_one_setting_the_profile_reads() -> None:
+    """A variable the profile reads but Compose does not pass keeps its default
+    whatever the operator sets, as the system one timeout did."""
+    council = _compose()["services"]["council"]
+    forwarded = {item.split("=", 1)[0] for item in council["environment"]}
+    profile = (ROOT / "configs" / "council.yaml").read_text()
+    read = set(re.findall(r"\$\{(COUNCIL_SYSTEM_ONE_[A-Z_]+)", profile))
+
+    assert "COUNCIL_SYSTEM_ONE_TIMEOUT_MS" in read
+    assert read <= forwarded, sorted(read - forwarded)
+    # Empty when unset, which leaves the profile's own default in force.
+    assert (
+        "COUNCIL_SYSTEM_ONE_TIMEOUT_MS=${COUNCIL_SYSTEM_ONE_TIMEOUT_MS:-}" in council["environment"]
+    )
+
+
 def test_openshell_profile_builds_runtime_backend() -> None:
     compose = _compose()
     openshell = compose["services"]["openshell"]
@@ -242,8 +567,15 @@ def test_compose_sentinel_override_defines_redis_quorum() -> None:
 
     assert {"redis", "redis-1", "redis-2"}.issubset(services)
     assert {"redis-sentinel-1", "redis-sentinel-2", "redis-sentinel-3"}.issubset(services)
-    assert services["redis-1"]["volumes"] == ["redis-data-1:/data"]
-    assert services["redis-2"]["volumes"] == ["redis-data-2:/data"]
+    sentinel_states = [
+        f"redis-sentinel-{index}-data:/run/nomos/sentinel-state-{index}:ro" for index in (1, 2, 3)
+    ]
+    assert services["redis"]["volumes"] == ["redis-data:/data", *sentinel_states]
+    reader_script = (
+        "./kubernetes/nomos/files/redis/monitor-reader.sh:/run/nomos/monitor-reader.sh:ro"
+    )
+    assert services["redis-1"]["volumes"] == ["redis-data-1:/data", reader_script, *sentinel_states]
+    assert services["redis-2"]["volumes"] == ["redis-data-2:/data", reader_script, *sentinel_states]
     assert "redis-data-1" in compose["volumes"]
     assert "redis-data-2" in compose["volumes"]
 
@@ -320,7 +652,7 @@ def test_council_image_installs_backends_the_default_config_needs() -> None:
     call failed and executors never started.
 
     This is the third dependency-drift defect of the same shape (psycopg,
-    nvidia-nat-mcp, openai), so the check is written against the *config*
+    mcp extras, openai), so the check is written against the *config*
     rather than pinning one extra: whatever providers the default config
     selects, the image must install the matching extras.
     """
@@ -363,40 +695,9 @@ def test_council_image_installs_backends_the_default_config_needs() -> None:
     )
 
 
-def test_grpc_proxy_receives_the_monitor_mcp_bearer_token() -> None:
-    """The gRPC proxy must be able to authenticate to the monitor's /mcp proxy.
-
-    COUNCIL_MCP_URL points the gRPC proxy at the monitor, whose /mcp route
-    requires a Bearer token once MONITOR_MCP_PROXY_TOKEN is set (which the chart
-    does). Without COUNCIL_MCP_PROXY_TOKEN the proxy 401s on every call and gRPC
-    is entirely non-functional:
-
-        httpx.HTTPStatusError: Client error '401 Unauthorized'
-          for url 'http://nomos-monitor:9901/mcp'
-
-    docker-compose.yml already wires it; the Helm chart did not.
-    """
-    grpc_template = (
-        ROOT / "deploy" / "kubernetes" / "nomos" / "templates" / "council-grpc.yaml"
-    ).read_text(encoding="utf-8")
-
-    assert "COUNCIL_MCP_URL" in grpc_template
-    assert "COUNCIL_MCP_PROXY_TOKEN" in grpc_template, (
-        "council-grpc must receive the monitor /mcp bearer token or every gRPC call 401s"
-    )
-    assert "monitorMcpProxyToken" in grpc_template, (
-        "the token must come from the same secret key the monitor uses"
-    )
-
-    compose = (ROOT / "deploy" / "docker-compose.yml").read_text(encoding="utf-8")
-    assert "COUNCIL_MCP_PROXY_TOKEN" in compose, "compose parity check"
-
-
-def test_demo_receives_the_monitor_mcp_bearer_token() -> None:
-    """The demo must authenticate when it routes MCP calls through the monitor."""
+def test_demo_receives_an_agent_account_token() -> None:
     demo_environment = _compose()["services"]["demo"]["environment"]
-
-    assert "MONITOR_MCP_PROXY_TOKEN=${MONITOR_MCP_PROXY_TOKEN:-}" in demo_environment
+    assert "NOMOS_AUTH_TOKEN=${NOMOS_AUTH_TOKEN:-}" in demo_environment
 
 
 def _duration_seconds(value: str) -> int:
@@ -800,40 +1101,18 @@ def test_register_manifest_is_built_without_running_stray_commands() -> None:
     )
 
 
-def test_grpc_and_monitor_read_the_proxy_token_from_one_secret() -> None:
-    """Both pods must resolve the MCP proxy token to the same Secret object.
-
-    `nomos.componentSecretName` returns a per-component Secret when
-    `secrets.componentSecrets.enabled` is set and that component has an entry.
-    Reading this key under the `council-grpc` component therefore let a
-    monitor-only override point the two pods at different Secrets, giving them
-    different tokens and reintroducing the 401-on-every-gRPC-call failure that
-    wiring the token was meant to fix. The token belongs to the monitor, so both
-    consumers resolve it under the monitor component.
-    """
-    templates = ROOT / "deploy/kubernetes/nomos/templates"
-    grpc = (templates / "council-grpc.yaml").read_text(encoding="utf-8")
-    monitor = (templates / "monitor.yaml").read_text(encoding="utf-8")
-    gateway = (templates / "council-gateway.yaml").read_text(encoding="utf-8")
-
-    def proxy_token_component(template: str) -> str | None:
-        for line in template.splitlines():
-            if "monitorMcpProxyToken" not in line or "secretKeyRef" not in line:
-                continue
-            match = re.search(r'"component"\s+"([^"]+)"', line)
-            return match.group(1) if match else None
-        return None
-
-    grpc_component = proxy_token_component(grpc)
-    assert grpc_component is not None, "council-grpc no longer wires the proxy token"
-    assert grpc_component == proxy_token_component(monitor), (
-        "council-grpc resolves the MCP proxy token under a different component than "
-        f"the monitor ({grpc_component!r}); a componentSecrets override would give "
-        "them different tokens and every gRPC call would 401"
-    )
-    assert grpc_component == proxy_token_component(gateway), (
-        "council-gateway and council-grpc disagree on the proxy token's component"
-    )
+def test_gateway_always_requires_agent_authentication() -> None:
+    deploy = ROOT / "deploy"
+    for path in (
+        deploy / "nginx/council-gateway.conf.template",
+        deploy / "kubernetes/nomos/templates/council-gateway-config.yaml",
+    ):
+        config = path.read_text()
+        assert "auth_request /__nomos_agent_auth;" in config
+        assert "/internal/mcp/auth" in config
+        assert "/internal/council-public-key" not in config
+        assert "MCP_PROXY_TOKEN" not in config
+        assert "authMode" not in config
 
 
 def _dc_files_for(script: str, env: dict[str, str], args: tuple[str, ...] = ()) -> list[str]:

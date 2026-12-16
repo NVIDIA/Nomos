@@ -21,7 +21,39 @@ byte-identical against either backend.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
+
+
+class HostApprovalDurabilityError(RuntimeError):
+    """Approval consumption cannot satisfy the supported durability contract."""
+
+
+@dataclass(frozen=True)
+class AccountAuthSnapshot:
+    """Owned account data from one backend read; no shared mutable state."""
+
+    agent_id: str
+    account: Mapping[str, str]
+    permissions: frozenset[str]
+    councils: frozenset[str]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "account", MappingProxyType(dict(self.account)))
+        object.__setattr__(self, "permissions", frozenset(self.permissions))
+        object.__setattr__(self, "councils", frozenset(self.councils))
+
+
+class AuthSnapshotStore(Protocol):
+    """Optional coherent authentication read, independent of DurableStore.
+
+    Backends without this capability retain their existing read sequence.
+    RedisStore deliberately does not advertise an atomic multi-key snapshot.
+    """
+
+    async def get_auth_snapshot(self, token_hash: str) -> AccountAuthSnapshot | None: ...
 
 
 @runtime_checkable
@@ -98,6 +130,18 @@ class DurableStore(Protocol):
     async def get_trusted_executor(self, key_fingerprint: str) -> dict[str, str] | None: ...
 
     async def list_trusted_executors(self) -> list[dict[str, str]]: ...
+
+    async def claim_host_approval(self, approval_key: str, intent_id: str) -> bool:
+        """Consume approval only after the configured durability barrier completes.
+
+        Unsupported deployments raise HostApprovalDurabilityError. An ambiguous
+        commit must propagate without reporting success or automatically retrying.
+        """
+        ...
+
+    async def get_host_approval_intent_id(self, approval_key: str) -> str | None:
+        """Find the original intent for a consumed approval key."""
+        ...
 
     # ── writs / outcomes / intents ────────────────────────────────────
     async def store_writ(self, writ_id: str, writ_data: dict[str, Any]) -> None: ...

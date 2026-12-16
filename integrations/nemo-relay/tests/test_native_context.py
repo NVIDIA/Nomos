@@ -31,6 +31,7 @@ def snapshot(*entries):
         snapshot(entry()),
         snapshot(entry(), entry(kind="function")),
         snapshot(entry("bad"), entry()),
+        snapshot(entry(), SimpleNamespace(scope_id=str(uuid.uuid4()))),
         snapshot(*[entry()] * 2),
         snapshot(*[entry() for _ in range(129)]),
     ],

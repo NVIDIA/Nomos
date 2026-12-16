@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="297" viewBox="0 0 840 297" role="img" aria-labelledby="title description">
+  <!-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION &amp; AFFILIATES. All rights reserved. -->
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="title">Direct mode: Relay holds tool dispatch</title>
+  <desc id="description">Read left to right. The application calls llm.execute and then tools.execute. H3 asks the Council. If approved, H3 verifies and claims the writ, then dispatches through one of the two branches below.</desc>
+  <defs>
+    <style>
+      :root { color-scheme: light dark; --page: #ffffff; --panel: #f5f7fa; --edge: #9daaba; --ink: #16283c; --secondary: #364c61; --line: #455e74; --relay: #23558b; --nomos: #166340; --cli: #5a4089; }
+      @media (prefers-color-scheme: dark) {
+        :root { --page: #101823; --panel: #1b2838; --edge: #61778e; --ink: #f1f5fc; --secondary: #c1cede; --line: #a9bed2; --relay: #9fceff; --nomos: #90deaf; --cli: #d8bafa; }
+      }
+      text { font-family: sans-serif; fill: var(--ink); }
+      .page { fill: var(--page); }
+      .card { fill: var(--panel); stroke: var(--edge); }
+      .role { font-size: 12px; font-weight: 700; letter-spacing: .7px; }
+      .relay .role { fill: var(--relay); }
+      .nomos .role { fill: var(--nomos); }
+      .cli .role { fill: var(--cli); }
+      .step { font-size: 19px; font-weight: 700; }
+      .detail, .note { font-size: 15px; fill: var(--secondary); }
+      .connector { fill: none; stroke: var(--line); stroke-width: 2; }
+      .tip { fill: var(--line); }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path class="tip" d="M0 0 10 5 0 10Z"/>
+    </marker>
+  </defs>
+  <rect class="page" width="840" height="297" rx="12"/>
+  <path class="connector" d="M252 63H300" marker-end="url(#arrow)"/>
+  <path class="connector" d="M538 53H586" marker-end="url(#arrow)"/>
+  <path class="connector" d="M588 71H540" marker-end="url(#arrow)"/>
+  <path class="connector" d="M420 110V130"/>
+  <path class="connector" d="M420 158V171H235V186" marker-end="url(#arrow)"/>
+  <path class="connector" d="M420 171H605V186" marker-end="url(#arrow)"/>
+  <text class="note" x="420" y="150" text-anchor="middle">On approval, H3 verifies the writ and claims its nonce.</text>
+  <g class="relay" transform="translate(16 16)">
+    <rect class="card" width="236" height="94" rx="8"/>
+    <text class="role" x="14" y="24">RELAY REQUEST HOOK · H1</text>
+    <text class="step" x="14" y="51">llm.execute</text>
+    <text class="detail" x="14" y="76">Add intent and turn token</text>
+  </g>
+  <g class="relay" transform="translate(302 16)">
+    <rect class="card" width="236" height="94" rx="8"/>
+    <text class="role" x="14" y="24">RELAY TOOL HOOK · H3</text>
+    <text class="step" x="14" y="51">tools.execute</text>
+    <text class="detail" x="14" y="76">Hold the actual tool call</text>
+  </g>
+  <g class="nomos" transform="translate(588 16)">
+    <rect class="card" width="236" height="94" rx="8"/>
+    <text class="role" x="14" y="24">NOMOS COUNCIL</text>
+    <text class="step" x="14" y="51">Decide on the call</text>
+    <text class="detail" x="14" y="76">Return a writ or denial</text>
+  </g>
+  <g class="cli" transform="translate(84 187)">
+    <rect class="card" width="302" height="94" rx="8"/>
+    <text class="role" x="14" y="24">LOCAL · APPLICATION VIA RELAY</text>
+    <text class="step" x="14" y="51">Resume the local tool</text>
+    <text class="detail" x="14" y="76">Result returns to the worker</text>
+  </g>
+  <g class="nomos" transform="translate(454 187)">
+    <rect class="card" width="302" height="94" rx="8"/>
+    <text class="role" x="14" y="24">NOMOS_HTTP · EXECUTOR</text>
+    <text class="step" x="14" y="51">Run the signed command</text>
+    <text class="detail" x="14" y="76">Executor signs the result</text>
+  </g>
+</svg>

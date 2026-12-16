@@ -276,7 +276,7 @@ def trust_dict(*, valid_for_s: float = 3600.0, executors: dict | None = None) ->
 def raw_config(**overrides: Any) -> dict:
     """Minimal valid raw config per DESIGN.md's settings fields."""
     cfg: dict[str, Any] = {
-        "connection": {"agent_id": AGENT_ID, "council_id": COUNCIL_ID},
+        "connection": {"agent_id": AGENT_ID, "council_id": COUNCIL_ID, "auth_token": "fixture-qa-agent"},
         "session": {"id": SESSION_ID},
         "tool_call": {"subject": "opaque-qa-user"},
         "trust": trust_dict(),
