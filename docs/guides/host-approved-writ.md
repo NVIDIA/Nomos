@@ -279,15 +279,21 @@ This distinction matters for custom policies that allow inspection but prohibit
 execution. For example, a deletion denied for `request.type: authorize` must not receive
 a Writ just because inspecting that deletion is permitted.
 
-OPA must be enabled and return a real usable verdict. A fail-open error, undefined
-result or disabled OPA cannot authorize this path. If decision-model screening is
-installed and configured, its hard-denial checks also apply; questions used only to
-request human approval are not asked again.
+The Council Service runs the same replay checks for both approval origins.
+It evaluates the exact operation against current policy without reopening
+Council voting.
 
-An OPA `requires_human_approval` requirement can be satisfied by the accepted assertion.
-A hard deny still stops the operation. Existing deterministic Council hard denials,
-multi-party/quorum requirements, escalation requirements and additional policy
-conditions also cannot be waived by a single host approval.
+| Check | What passes and what stops replay |
+| --- | --- |
+| **OPA execution policy** | OPA must evaluate the operation and return `allow` or `requires_human_approval`. The verified approval satisfies the latter. An OPA denial, an undefined decision, or an unavailable or disabled OPA check prevents Writ issuance. |
+| **Decision-model screening** | Once OPA allows or asks for approval, enabled screening asks only the questions under `system_one.screening.rules` whose effective action is `deny`. An omitted rule action inherits `default_action`, which defaults to `deny`. In enforce mode, a score at or above the rule's threshold denies replay, and a missing or invalid required answer stops it with an error. Shadow mode records the result and leaves enforcement to the other checks. Questions whose action is `requires_human_approval` are skipped on replay. |
+| **Native Council policy** | A single verified host approval can satisfy a single-approver rule with no additional conditions. A native denial, explicit quorum, escalation, requirement for multiple approvers or more than one unit of quorum weight, or an additional policy condition prevents Writ issuance. |
+
+For example, if a credential-disclosure question is configured with
+`action: deny` and a package-installation question with
+`action: requires_human_approval`, replay evaluates the credential-disclosure
+question using its current threshold. That question can still deny an operation
+the user approved.
 
 Before signing, the Council service must also commit an approval claim, as explained in
 [approval-claim storage](#enable-durable-approval-claims). Policy acceptance alone is
