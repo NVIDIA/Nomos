@@ -141,7 +141,7 @@ class ChatStreamCalls:
                 entry["name"] += name
             finish = choice.get("finish_reason")
             if finish is not None:
-                if not isinstance(finish, str) or not finish:
+                if not isinstance(finish, str) or not 1 <= len(finish) <= 128:
                     raise NativeContextError("Invalid chat stream finish reason.")
                 if self.choices[choice_id] not in (None, finish):
                     raise NativeContextError("A chat stream choice changed its finish reason.")
