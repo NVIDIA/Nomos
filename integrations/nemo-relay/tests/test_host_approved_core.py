@@ -35,11 +35,28 @@ class Policy:
         return OPAPolicyDecision(allow=self.decision == "allow", decision=self.decision)
 
 
+class RecordedClaims(DurableClaims):
+    def __init__(self, recover_reference):
+        super().__init__()
+        self.recover_reference = recover_reference
+        self.intent_ids = {}
+
+    async def claim_host_approval(self, key, intent_id):
+        claimed = await super().claim_host_approval(key, intent_id)
+        if claimed:
+            self.intent_ids[key] = intent_id
+        return claimed
+
+    async def get_host_approval_intent_id(self, key):
+        return self.intent_ids.get(key) if self.recover_reference else None
+
+
 @pytest.mark.parametrize("verdict", ["allow", "requires_human_approval", "deny"])
 @pytest.mark.parametrize("permitted", [False, True])
 @pytest.mark.parametrize("runtime", [False, True])
+@pytest.mark.parametrize("recover_reference", [False, True])
 async def test_actual_signed_grant_is_required_for_continuation(
-    setup, tmp_path, monkeypatch, verdict, permitted, runtime
+    setup, tmp_path, monkeypatch, verdict, permitted, runtime, recover_reference
 ):
     service = CouncilService(
         CouncilSettings(
@@ -60,7 +77,8 @@ async def test_actual_signed_grant_is_required_for_continuation(
         {"council"},
     )
     monkeypatch.setattr(service, "_resolve_pre_intent_agent", AsyncMock(return_value=(identity, None)))
-    service._durable_store = DurableClaims()
+    durable_store = RecordedClaims(recover_reference)
+    service._durable_store = durable_store
     service._opa_client = Policy(verdict)
 
     class CouncilClient:
@@ -109,10 +127,20 @@ async def test_actual_signed_grant_is_required_for_continuation(
             replay = Next()
             replay_result = await fresh.h3(host_context(), replay)
             assert not replay.calls
-            assert replay_result.result["status"] == "policy_unavailable"
-            claims = service._durable_store.attempts
-            assert len(claims) == 2
-            assert claims == [(claims[0][0], True), (claims[0][0], False)]
+            assert replay_result.result["status"] == "host_approval_replayed"
+            assert replay_result.result["execution_status"] == "not_executed"
+            assert replay_result.result["prior_execution_status"] == "unknown"
+            claims = durable_store.attempts
+            assert claims[0][1] is True
+            if recover_reference:
+                assert replay_result.result["prior_decision_id"] == durable_store.intent_ids[claims[0][0]]
+                # The Council can return the audit reference before trying another claim.
+                assert len(claims) == 1
+            else:
+                assert "prior_decision_id" not in replay_result.result
+                assert claims == [(claims[0][0], True), (claims[0][0], False)]
+            assert (await fresh.h3(host_context(), replay)).result == replay_result.result
+            assert not replay.calls
             assert len(service._durable_store.writs) == 1
     finally:
         await service.aclose()

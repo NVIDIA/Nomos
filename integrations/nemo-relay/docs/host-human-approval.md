@@ -148,6 +148,14 @@ The replay never invokes the continuation again. A changed payload under the
 same ID conflicts. A cancellation or exception can leave the callback outcome
 unknown and require reconciliation.
 
+After worker replacement, Council can recognize a consumed approval even
+though the local journal is empty. The worker returns `host_approval_replayed`
+with `execution_status: not_executed` for this attempt and
+`prior_execution_status: unknown` for the original attempt. If Council can
+recover its audit reference, the result also includes `prior_decision_id`.
+The host can use it to reconcile the original effect before retrying the
+operation. Further repeats return the same result without dispatch.
+
 An authorization failure also closes that journal attempt without dispatch. Retrying
 requires a fresh host approval ID; the worker does not retry automatically or
 turn a service outage into a request for human approval.

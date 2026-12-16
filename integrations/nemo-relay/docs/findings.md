@@ -60,6 +60,13 @@ validation. The combined core-policy tier separately uses real OPA and the
 Council Service. The application's durable approval and effect records remain
 necessary for replay protection across worker replacements.
 
+Council can return `host_approval_already_consumed` with an audit reference
+after worker replacement. The worker reports that this attempt did not dispatch
+and that the original outcome is unknown. The actual-Council test
+`test_actual_signed_grant_is_required_for_continuation` covers both an available
+reference and an unavailable reference, including a repeat against the new
+worker's local journal.
+
 ## Response binding must not gate ordinary model replies (2026-11-09)
 
 A completed response with no tool calls requires no origin binding. Applying snapshot-expiry or guarded-tool

@@ -537,6 +537,10 @@ class NomosPlugin(WorkerPlugin):
                 ),
             )
             if previous is not None:
+                if previous["status"] == "host_approval_replayed":
+                    # A fresh worker may have learned of the prior claim from Council.
+                    # Keep that result, including the unresolved original outcome.
+                    return previous, None
                 return response(
                     "host_approval_replayed",
                     authorization_source="host_human_approval",
@@ -570,6 +574,30 @@ class NomosPlugin(WorkerPlugin):
                     out = response(
                         "denied", council=_kept_council_response(decision), message=_render_denial(decision)
                     )
+                    store.finish(conversation, identity, out)
+                    return out, None
+                if (
+                    decision.get("status") == "error"
+                    and decision.get("error_code") == "host_approval_already_consumed"
+                ):
+                    out = response(
+                        "host_approval_replayed",
+                        authorization_source="host_human_approval",
+                        prior_execution_status="unknown",
+                        message=(
+                            "This attempt did not dispatch. Council already consumed this approval. "
+                            "Reconcile the original attempt before retrying the operation."
+                        ),
+                    )
+                    reference = decision.get("decision_id")
+                    # An audit reference is useful only if it can be used as returned.
+                    if (
+                        isinstance(reference, str)
+                        and 1 <= len(reference) <= 256
+                        and reference.isprintable()
+                        and reference == reference.strip()
+                    ):
+                        out["prior_decision_id"] = reference
                     store.finish(conversation, identity, out)
                     return out, None
                 if decision.get("status") != "approved":

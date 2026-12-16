@@ -130,7 +130,11 @@ reviewed normally when the replacement is ready.
 
 The worker loses its local journal and nonce claims on restart. The Council Service keeps its
 durable host-approval claims in shared storage, so the same approval cannot get a second Writ.
-After an interrupted dispatch, check the original operation's outcome before attempting it again.
+If Council reports that an approval was consumed, the worker returns
+`host_approval_replayed` without dispatching. This attempt is `not_executed`.
+The original outcome is `unknown` unless known from the local journal. When
+Council provides a usable audit reference, the worker preserves it as
+`prior_decision_id` for reconciliation.
 
 Records are kept only with a [`signing_key`](#the-plugins-signing-key). Every table except
 `writ_claims` and `tool_lists` is per [conversation](#conversations-sharing-one-worker).

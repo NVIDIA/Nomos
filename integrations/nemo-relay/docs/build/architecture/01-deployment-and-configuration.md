@@ -128,7 +128,9 @@ pinned. Details: [`README.md`](../../README.md#operator-configuration).
 `register()` validates the configuration again, opens an empty SQLite `:memory:` store, loads `signing_key` if
 configured, and registers the hooks. Relay 1.0 can replace a dead worker in the same activation. The
 replacement opens a new store and rejects proposals whose bindings were held by the previous process.
-Fresh proposals can be reviewed after it registers. See [storage and recovery](07-storage-and-recovery.md).
+The host must discard pending callbacks from the previous process or renew the Agent UUID before
+submitting proposals to a replacement. Fresh proposals can be reviewed after it registers.
+See [storage and recovery](07-storage-and-recovery.md).
 
 | Hook | Relay API | Priority | Why |
 |---|---|---|---|

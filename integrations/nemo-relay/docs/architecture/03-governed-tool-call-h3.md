@@ -141,7 +141,7 @@ finally:
     self._busy.discard(turn.conversation)
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 623–652](../../nemo_relay_nomos/plugin.py#L623-L652)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 651–680](../../nemo_relay_nomos/plugin.py#L651-L680)
 
 ```python
 call_id = ctx.tool_call_id
@@ -266,7 +266,7 @@ request: …`, and with a signer sends it only as a certified item (table below)
 | **observed, certified** | with [`tool_definitions`](../../DESIGN.md#observed-tool-definitions) on: the last `certified_evidence` item, the tool definitions H1 saw, signed with the plugin's registered key; without a signer, the same observation goes in `context`, labeled unsigned and cut at 4000 characters |
 | **cited, certified by the plugin** | a cited [local result](../../DESIGN.md#certified-local-results), as the `ExecutionResult` the plugin signed when the tool returned under its verified writ, or a cited [Council decision](../../DESIGN.md#certified-council-decisions), as the one it signed when the answer arrived |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 719–748](../../nemo_relay_nomos/plugin.py#L719-L748)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 747–776](../../nemo_relay_nomos/plugin.py#L747-L776)
 
 ```python
 intent = args["nomos"]
@@ -817,7 +817,7 @@ the conversation id:
 
 The annotation is split off the result here, so it reaches Relay but never the model:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 1110–1132](../../nemo_relay_nomos/plugin.py#L1110-L1132)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 1138–1160](../../nemo_relay_nomos/plugin.py#L1138-L1160)
 
 ```python
 def _out(

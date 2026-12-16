@@ -158,6 +158,27 @@ async def test_policy_inspection_failure_consumes_no_effect_and_cannot_auto_retr
     assert not nxt.calls and len(council.host_approval_calls) == 1
 
 
+@pytest.mark.parametrize("reference", ["intent-prior", "", "   ", None, "x" * 257, "intent-\nother"])
+async def test_consumed_approval_preserves_unresolved_outcome_across_local_replay(setup, reference):
+    plugin, council, _, _ = setup(config=config())
+    council.host_approval_reply = {
+        "status": "error",
+        "error_code": "host_approval_already_consumed",
+        "decision_id": reference,
+    }
+    nxt = Next()
+    first = await plugin.h3(context(), nxt)
+    replay = await plugin.h3(context(), nxt)
+
+    assert first.result["status"] == "host_approval_replayed"
+    assert first.result["execution_status"] == "not_executed"
+    assert first.result["prior_execution_status"] == "unknown"
+    assert first.result.get("prior_decision_id") == ("intent-prior" if reference == "intent-prior" else None)
+    assert "Reconcile the original attempt" in first.result["message"]
+    assert replay.result == first.result
+    assert not nxt.calls and len(council.host_approval_calls) == 1
+
+
 async def test_operator_trust_must_still_be_current_after_remote_policy_inspection(setup, monkeypatch):
     import time
 

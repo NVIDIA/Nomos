@@ -201,11 +201,12 @@ payloads rather than silently ignore their execution condition. A runtime-aware
 worker rejects a response from an older core that omits the expected condition;
 it never falls back to running without it.
 
-The signature establishes what Council approved, not independent evidence that
-the host's reported paths are true. The trusted application must enforce the
-same actual runtime and folder grants immediately before execution. Human
-approval remains separate: the `policy_only` replay path rechecks current
-policy but does not issue a writ or add a signed runtime approval.
+The signature establishes what Council approved. The trusted application must
+still verify the reported runtime and folder grants immediately before execution.
+For a host-approved replay, the worker sends the approval assertion and runtime
+facts to Council. Council rechecks policy and issues a signed Writ that binds the
+runtime context when supplied. The worker verifies that binding before it
+continues. The separate `policy_only` inspection does not grant execution.
 
 ## Boundaries and privacy
 
