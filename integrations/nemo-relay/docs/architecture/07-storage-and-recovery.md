@@ -227,7 +227,7 @@ def native_turn(self, agent: str, call_id: str) -> Turn | None:
 
 Refusals are a ring of the latest 200 per conversation, so they can never exhaust the quota.
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.put` · lines 388–402](../../nemo_relay_nomos/repository.py#L388-L402)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.put` · lines 387–401](../../nemo_relay_nomos/repository.py#L387-L401)
 
 ```python
 def put(self, record: dict, conversation: str | None = None) -> None:
@@ -270,7 +270,7 @@ repeat. Four rows for five calls: the missing-intent call was refused before the
 
 Three approvals, three claims; every writ is claimed here before dispatch (and by the Executor for `nomos_http`).
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.claim_writ` · lines 450–455](../../nemo_relay_nomos/repository.py#L450-L455)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.claim_writ` · lines 449–454](../../nemo_relay_nomos/repository.py#L449-L454)
 
 ```python
 def claim_writ(self, writ_id: str, nonce: str) -> bool:
@@ -286,7 +286,7 @@ def claim_writ(self, writ_id: str, nonce: str) -> bool:
 The catalog takes the newest valid records among the ids the messages show and the turn's citable conversations;
 each passes `get` (expiry, row digest) and the receipt check. A citation reads through the same `get`.
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.catalog` · lines 422–441](../../nemo_relay_nomos/repository.py#L422-L441)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.catalog` · lines 421–440](../../nemo_relay_nomos/repository.py#L421-L440)
 
 ```python
 def catalog(self, visible: list[str], citable: frozenset[str], limit: int) -> list[dict]:
@@ -311,7 +311,7 @@ def catalog(self, visible: list[str], citable: frozenset[str], limit: int) -> li
     return out
 ```
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.get` · lines 404–420](../../nemo_relay_nomos/repository.py#L404-L420)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.get` · lines 403–419](../../nemo_relay_nomos/repository.py#L403-L419)
 
 ```python
 def get(self, evidence_id: str, citable: frozenset[str] | None = None) -> dict:
@@ -363,7 +363,7 @@ worker dies, Relay can replace it with a process that starts empty.
 **T1** before C4: `begin` ([shown in H3, E3](03-governed-tool-call-h3.md#e3--the-journal-entry--c6-transaction-t1)).
 **T2** before C5: claim, then `dispatching`:
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.dispatch` · lines 367–371](../../nemo_relay_nomos/repository.py#L367-L371)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.dispatch` · lines 366–370](../../nemo_relay_nomos/repository.py#L366-L370)
 
 ```python
 def dispatch(self, conversation: str, call_id: str) -> None:
@@ -375,7 +375,7 @@ def dispatch(self, conversation: str, call_id: str) -> None:
 
 **T3** before the model sees anything: record + outcome together (an unknown outcome also sets `blocked`):
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 373–384](../../nemo_relay_nomos/repository.py#L373-L384)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 372–383](../../nemo_relay_nomos/repository.py#L372-L383)
 
 ```python
 def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | None = None) -> None:
@@ -430,7 +430,7 @@ clears the whole store. Trimming a transcript leaves Agent state in place.
 | an Agent conversation | when unblocked, with no live request snapshot and no unfinished call |
 | a writ claim | never, while the worker lives |
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore._purge` · lines 476–501](../../nemo_relay_nomos/repository.py#L476-L501)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore._purge` · lines 475–500](../../nemo_relay_nomos/repository.py#L475-L500)
 
 ```python
 def _purge(self, now: float) -> None:

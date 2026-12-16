@@ -210,14 +210,12 @@ The row at the end of the run (at this moment it is still `authorizing`):
 |---|---|---|---|---|---|
 | `cv_40b6cc3fb5be4075af2df…` | `call_9c3f91f102` | `23c8f73be4c3d66a735fd0d7…` | `complete` | `602` | `2026-10-13 19:01:52.96Z` |
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 343–365](../../nemo_relay_nomos/repository.py#L343-L365)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 343–364](../../nemo_relay_nomos/repository.py#L343-L364)
 
 ```python
 def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
     """Reserve capacity before any network request. None means a new call."""
     with self.db:
-        now = time.time()
-        self._purge(now)
         row = self.db.execute(
             "SELECT * FROM calls WHERE conversation=? AND id=?", (conversation, call_id)
         ).fetchone()
@@ -230,10 +228,11 @@ def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | No
             "SELECT 1 FROM calls WHERE conversation=? AND state='dispatching' LIMIT 1", (conversation,)
         ).fetchone():
             raise StoreError("session_requires_reconciliation")
+        self._purge(time.time())
         self._check_quota(conversation, extra_calls=1)
         self.db.execute(
             "INSERT INTO calls VALUES (?, ?, ?, 'authorizing', NULL, NULL, ?)",
-            (conversation, call_id, request_hash, now),
+            (conversation, call_id, request_hash, time.time()),
         )
     return None
 ```
@@ -736,7 +735,7 @@ outcome is written.
 
 The `records` row and the journal row moving to `complete`:
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 373–384](../../nemo_relay_nomos/repository.py#L373-L384)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 372–383](../../nemo_relay_nomos/repository.py#L372-L383)
 
 ```python
 def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | None = None) -> None:
