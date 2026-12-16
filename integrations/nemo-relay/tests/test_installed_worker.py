@@ -6,10 +6,9 @@
 An application with no Nomos code makes ordinary ``llm.execute`` / ``tools.execute``
 calls. Loopback MCP (Council) and HTTP (Executor) services sign with test-only keys.
 
-Set NOMOS_TEST_RELAY_BIN to the Relay CLI matching the installed ``nemo-relay``
-binding (the draft pins Python packages to a matching Relay 1.0 source revision). ``plugins add`` pip-installs the
-bundle into a fresh environment; set NOMOS_TEST_WHEELHOUSE to a directory of wheels
-(``scripts/wheelhouse.sh``) to install offline.
+Set NOMOS_TEST_RELAY_BIN to the Relay 1.0 CLI matching the installed ``nemo-relay``
+binding. ``plugins install`` verifies and installs the bundle into a fresh environment.
+Set NOMOS_TEST_WHEELHOUSE to a directory of wheels (``scripts/wheelhouse.sh``) to install offline.
 """
 
 import asyncio
@@ -564,7 +563,7 @@ def live_worker_pids() -> list[int]:
 
 @pytest.mark.skipif(not Path("/proc").is_dir(), reason="needs /proc")
 async def test_restarted_worker_refuses_proposals_from_the_dead_worker(tmp_path, monkeypatch):
-    """Relay restarts the worker. Its activation-local proposal bindings must disappear."""
+    """Relay replaces the worker. Its process-local proposal bindings must disappear."""
     cfg = base_config()
     async with Services() as services:
         cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)

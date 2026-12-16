@@ -61,8 +61,6 @@ docs = ["matplotlib>=3.11"]
 default-groups = ["test", "lint"]
 prerelease = "disallow"
 
-# Draft source pins: execution context is not in a published Relay release yet.
-# Replace these with published packages after validating the matching 1.0 release.
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
