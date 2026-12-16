@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import time
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -208,8 +209,6 @@ async def test_policy_inspection_failure_consumes_no_effect_and_cannot_auto_retr
 
 
 async def test_operator_trust_must_still_be_current_after_remote_policy_inspection(setup, monkeypatch):
-    import time
-
     plugin, council, _, _ = setup(config=config())
     now = time.time()
 
@@ -437,8 +436,10 @@ def test_feature_activation_rejects_an_sdk_without_context_support(monkeypatch):
         NomosPlugin().register(Context(), config())
 
 
-async def test_cancelled_host_policy_inspection_completes_without_dispatch(setup):
-    plugin, council, _, _ = setup(config=config())
+async def test_cancelled_host_policy_inspection_completes_without_dispatch(setup, monkeypatch):
+    plugin, council, _, _ = setup(config=config(limits={"max_invocations": 1, "retention_seconds": 60}))
+    now = time.time()
+    monkeypatch.setattr("nemo_relay_nomos.repository.time.time", lambda: now)
     original_authorize = council.authorize
     started = asyncio.Event()
     paused = asyncio.Event()
@@ -463,8 +464,15 @@ async def test_cancelled_host_policy_inspection_completes_without_dispatch(setup
     assert replay.result["status"] == "host_approval_replayed"
     assert replay.result["prior_execution_status"] == "not_executed"
     assert not nxt.calls and not council.policy_calls
-    fresh = await plugin.h3(context(assertion=proof(approval_id="new-approval")), nxt)
+    fresh_context = context(assertion=proof(approval_id="new-approval"))
+    at_capacity = await plugin.h3(fresh_context, nxt)
+    assert at_capacity.result["status"] == "storage_quota_exceeded"
+    assert not nxt.calls and not council.policy_calls
+
+    now += plugin.store.limits.retention_seconds + 1
+    fresh = await plugin.h3(fresh_context, nxt)
     assert fresh.result["status"] == "continuation_returned"
+    assert [row[0] for row in plugin.store.db.execute("SELECT id FROM calls")] == ["new-approval"]
     assert len(nxt.calls) == len(council.policy_calls) == 1
 
 
