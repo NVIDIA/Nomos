@@ -117,7 +117,7 @@ cannot change what is authorized.
 | `certified_evidence` | cited records, each as `records.citation()` gives it (C6): a certified `executor_result`'s `content`, whole; a `local_result`'s, `council_denial`'s or `council_error`'s `certified_result` | signed by the Executor, or certified by the plugin with `signing_key` |
 | `evidence` | always `[]`: nothing is sent as asserted | — |
 | `certified_evidence` (after selected citations) | the call’s own bounded user request, automatically with `signing_key` | host-provided observation signed by the plugin; not human identity or resource authority |
-| `certified_evidence` (last item, only with a signer and [`tool_definitions`](#observed-tool-definitions) on) | the tool definitions H1 saw in the call's own turn (`tool_lists`), as an `ExecutionResult` | observed by the plugin, signed with `signing_key`; certified once the operator registers that key as a trusted executor |
+| `certified_evidence` (last item, only with a signer and [`tool_definitions`](#observed-tool-definitions) on) | the tool definitions H2 captured for the originating request (`tool_lists`), as an `ExecutionResult` | observed by the plugin, signed with `signing_key`; certified once the operator registers that key as a trusted executor |
 
 Captured data at every step: [How data moves through one call](docs/architecture/README.md#how-data-moves-through-one-call).
 
