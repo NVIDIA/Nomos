@@ -21,7 +21,7 @@ names the test that pins it. Entries pinned by the live, agent-driven tier are p
 | Relay | [`nemo-relay plugins add` pip-installs the bundle and ignores `uv.lock`](#nemo-relay-plugins-add-pip-installs-the-bundle-and-ignores-uvlock-2026-10-12) | 2026-10-12 |
 | Nomos | [The live Council denied the former rendered non-command tool at its OPA stage](#the-live-council-denied-the-former-rendered-non-command-tool-at-its-opa-stage-2026-10-12) | 2026-10-12 |
 | Nomos | [The live Council reasons over certified evidence](#the-live-council-reasons-over-certified-evidence-2026-10-12) | 2026-10-12 |
-| Relay | [A worker lives as long as its activation and is never respawned](#a-worker-lives-as-long-as-its-activation-and-is-never-respawned-2026-10-12) | 2026-10-12 |
+| Relay | [Relay 1.0 replaces dead workers with empty local state](#relay-10-replaces-dead-workers-with-empty-local-state-2026-12-15) | 2026-12-15 |
 | Nomos | [Nomos rejects a literal `rm -rf /` at intent validation, as an error](#nomos-rejects-a-literal-rm--rf--at-intent-validation-as-an-error-2026-10-12) | 2026-10-12 |
 | Relay | [Relay gives a worker no caller identity, so one worker's conversations look alike](#relay-gives-a-worker-no-caller-identity-so-one-workers-conversations-look-alike-2026-10-13) | 2026-10-13 |
 | Nomos | [The live Executor runs a writ at most once, and says so with a signed refusal](#the-live-executor-runs-a-writ-at-most-once-and-says-so-with-a-signed-refusal-2026-10-13) | 2026-10-13 |
@@ -263,19 +263,18 @@ three live runs and approved in one. The certified item itself was accepted each
 **Pinned by (2026-10-13):** the integration test bed's `test_live_the_council_reads_certified_content`
 (best of three attempts; the claim was denied on the first attempt in 4 of 4 runs).
 
-## A worker lives as long as its activation and is never respawned (2026-10-12)
+## Relay 1.0 replaces dead workers with empty local state (2026-12-15)
 
-`crates/core/src/plugin/dynamic/worker.rs` starts the worker process once, when the host calls
-`plugin.initialize`, and kills it when the activation is torn down (`shutdown_checked`). There is no restart logic.
-If the worker dies, the next guarded `tools.execute` raises
-`RuntimeError: internal error: worker invoke failed: … Connection refused`. The intercept is not skipped, so the
-tool does not run, and Relay does not start a new worker. Guarded calls keep failing closed until the host
-initializes again.
+Relay 1.0 can replace a dead Python worker within the same activation. The replacement starts with an empty
+in-memory store. When the worker is ready, a proposal bound by the old process returns
+`native_context_unavailable`. A fresh proposal can be reviewed and authorized normally.
 
-This is what the plugin's in-memory evidence store (0.4.0) relies on. Evidence lives as long as one long-lived
-worker. A dead worker loses its evidence, but it cannot be bypassed.
+Request bindings, evidence, the local call journal, and local nonce claims are process-local.
+Council Service's durable host-approval claims remain available across worker restarts. If a tool's
+outcome is uncertain, reconcile the original operation before trying it again.
 
-**Pinned by:** `tests/test_installed_worker.py::test_a_dead_worker_is_not_respawned_and_guarded_calls_fail_closed`.
+**Pinned by:** [`test_restarted_worker_refuses_proposals_from_the_dead_worker`](../tests/test_installed_worker.py).
+The Linux test kills the installed worker and verifies both stale-proposal refusal and fresh authorization.
 
 ## Nomos rejects a literal `rm -rf /` at intent validation, as an error (2026-10-12)
 

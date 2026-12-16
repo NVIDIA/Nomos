@@ -114,11 +114,18 @@ Captured data at every step: [How data moves through one call](docs/architecture
 
 ## The evidence store
 
-One SQLite `:memory:` database per activation, inside the worker, living exactly as long as it. Relay never
-respawns a worker, so a new activation starts empty and older ids read `evidence_not_found`. Records are kept only
-with a [`signing_key`](#the-plugins-signing-key). Every table except `writ_claims` and `tool_lists` is per
-[conversation](#conversations-sharing-one-worker); a tool list is stored once and charged to each conversation whose
-turns keep it.
+One SQLite `:memory:` database lives inside each worker process. Relay 1.0 can replace a dead worker
+within the same activation. The replacement starts with an empty store. Old model proposals lose their
+request bindings, and older evidence IDs read `evidence_not_found`. Fresh model proposals can be
+reviewed normally when the replacement is ready.
+
+The worker loses its local journal and nonce claims on restart. The Council Service keeps its
+durable host-approval claims in shared storage, so the same approval cannot get a second Writ.
+After an interrupted dispatch, check the original operation's outcome before attempting it again.
+
+Records are kept only with a [`signing_key`](#the-plugins-signing-key). Every table except
+`writ_claims` and `tool_lists` is per [conversation](#conversations-sharing-one-worker).
+A tool list is stored once and charged to each conversation whose turns keep it.
 
 | Table | Columns | Written by | Read by |
 |---|---|---|---|
@@ -174,9 +181,11 @@ is full. Nonempty binding publication enforces its own global/per-Agent count ca
 budgets, retaining reservations for already in-flight results. It does not apply evidence/journal admission
 count limits or reserve a future guarded result. H3 still checks those admission limits before asking Council.
 
-A human-approval replay must preserve the original Agent UUID and call ID. A new Agent or a restarted worker
-cannot recover the binding from model arguments and must refuse. Separate Agent lifetimes do not automatically
-share evidence, even for the same human or chat. Static `tool_call.subject` retains its single-subject assumption.
+An ordinary retry of a model proposal needs its original Agent UUID, tool-call ID, and live request binding.
+A new Agent or a replacement worker refuses an old proposal whose binding it cannot recover.
+The separate host-approval path uses the host's verified approval assertion and the Council Service's
+durable claim. Separate Agent lifetimes keep separate evidence, even for the same human or chat.
+Static `tool_call.subject` retains its single-subject assumption.
 
 The model intent schema contains four required business fields, optional evidence with a signing key, and no
 `turn`. Extra fields are refused. No legacy model-turn mode, token-copy note, transcript-token merge or token

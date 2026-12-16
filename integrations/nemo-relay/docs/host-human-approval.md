@@ -203,10 +203,10 @@ room for their outcome. Without result signing, no certified result records are 
 native-binding accounting still applies. This feature does not bypass those
 limits or silently discard evidence to admit another call.
 
-The journal is bounded by the existing retention and quota settings and lives
-only for the worker activation. It is not durable or distributed exactly-once
-execution. The application's durable approval consumption and effect ledger
-remain necessary across worker restarts and retention expiry.
+The journal is bounded by the retention and quota settings and lives in the worker process.
+A Relay 1.0 replacement loses the journal even within the same activation. Council Service's
+durable claim still prevents another Writ for the same host approval. The application
+keeps its approval and effect records to reconcile interrupted or uncertain executions.
 
 Authorization runs at priority 90, before Relay's default cache priority 150.
 Operators must not place caches before it or allow downstream middleware to

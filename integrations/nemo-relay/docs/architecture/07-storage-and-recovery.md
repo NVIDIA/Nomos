@@ -9,15 +9,16 @@ SPDX-License-Identifier: Apache-2.0
 [← Architecture index](README.md) · previous: [Writ handling and executors](06-writ-handling-and-executors.md)
 
 The plugin's memory and audit trail: **one SQLite `:memory:` database in the worker**
-([`repository.py`](../../nemo_relay_nomos/repository.py) `EvidenceStore`). No file, no service;
-it lives as long as the worker (Relay never respawns one; a new activation starts empty). Everything but the nonce
-ledger and the (opt-in) tool lists belongs to one conversation. Every access is **C6**.
+([`repository.py`](../../nemo_relay_nomos/repository.py) `EvidenceStore`). The store lives in the worker
+process. Relay 1.0 can replace that process within the same activation. A replacement starts with an
+empty store and rejects proposals bound by the previous process. Fresh proposals can go through review
+when the replacement is ready. The nonce ledger and optional tool lists can be shared across
+conversations in one worker process. Every local store access is **C6**.
 
-The optional [host-approval prototype](../host-human-approval.md) also stores
-operator-source/subject journal scopes in `host_scopes`. They retain approval-ID
-replay protection during ordinary turn cleanup. They have bounded retention in
-this activation's memory, not durable or cross-replica exactly-once guarantees.
-The host must retain its own durable approval consumption and effect ledger.
+[Host-approved execution](../host-human-approval.md) also uses a process-local journal scoped
+to the configured source and subject. Council Service persists a separate approval claim in shared
+storage before issuing a Writ. The claim prevents another Writ for the same host approval after a
+restart. The host's durable approval and effect records are still needed to reconcile an uncertain outcome.
 
 ## Where it lives, and who touches what
 
@@ -378,12 +379,12 @@ def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | 
 | Same id, journal `dispatching` (the answer was lost after dispatch) | `execution_unknown` for that id |
 | Any new call id that reaches T1 in a conversation with a `dispatching` entry, or after an `unknown` outcome or a quarantine in it | `session_requires_reconciliation` (checks before T1 still answer first; other conversations proceed) |
 | SQLite failure (for example, out of memory) | `storage_unavailable`, `execution_status: unknown`; no detail is exposed |
-| The worker dies | the store is gone; the call fails closed; the next activation starts empty, so old evidence ids read `evidence_not_found` |
+| The worker dies | Relay can replace it in the same activation. The replacement rejects old proposals and evidence IDs. Fresh proposals can be reviewed after recovery. |
 
-| Why | |
-|---|---|
-| strict | the pinned Nomos cannot report a writ's fate after a lost response, and a new writ could run the action twice; reconciling is an operator action (today: restart the worker); trimming model messages does not change native Agent ownership or clear the block |
-| a dead worker | its evidence is lost and re-created through the Council; a call retried after dying mid-dispatch gets a new writ (the Executor's nonce stops only the same one). Accepted ([limits](10-limits-and-open-items.md)) |
+A worker restart clears the local reconciliation block. If dispatch was interrupted, determine
+the original operation's outcome before requesting fresh authorization. A new Writ for an ordinary
+proposal can execute the operation again. For host-approved calls, Council Service's durable
+claim still prevents issuing another Writ for the same approval. See [limits](10-limits-and-open-items.md).
 
 ## Retention
 
