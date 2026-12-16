@@ -152,9 +152,10 @@ round. Once an end-of-round tally closes the vote, a later ballot cannot change 
 The Council Service commits the consolidated vote audit before returning a
 conditional outcome or publishing it to the shared workflow store. If the
 append fails, the service retries the original audit while the process is alive.
-If that process stops before commit, the shared workflow can still show its
-earlier pending state. That pending review supplies no human-approval handoff
-or Writ.
+If the append is delayed or the process stops before commit, the shared
+workflow cache can continue to show the earlier pending state or expire it.
+Use the Council response or consolidated ledger record for the review outcome.
+The service returns a human-approval handoff only after the audit commits.
 
 ### Walkthrough for a package install
 
