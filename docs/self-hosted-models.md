@@ -134,12 +134,12 @@ by the generated profile path. Use the matching MCP endpoint:
 
 | Target | MCP URL | HTTP authorization |
 |---|---|---|
-| Compose service mode | `http://localhost:9900/mcp` | `Authorization: Bearer <MONITOR_MCP_PROXY_TOKEN>` |
-| Kind | `http://mcp.nomos.local/mcp` | `Authorization: Bearer <MONITOR_MCP_PROXY_TOKEN>` |
+| Compose service mode | `http://localhost:9900/mcp` | `Authorization: Bearer <NOMOS_AUTH_TOKEN>` |
+| Kind | `http://mcp.nomos.local/mcp` | `Authorization: Bearer <NOMOS_AUTH_TOKEN>` |
 
-Read `MONITOR_MCP_PROXY_TOKEN` from the private `deploy/.env`. The launcher also
-saves the demo account's `NOMOS_AGENT_ID` and `NOMOS_AUTH_TOKEN` there; supply
-that pair when calling council tools that require agent identity. For Kind,
+Read the demo account's `NOMOS_AUTH_TOKEN` and `NOMOS_AGENT_ID` from the
+private `deploy/.env`. Use the token in the HTTP header and include the agent
+ID in tool arguments that take it. For Kind,
 add `127.0.0.1 mcp.nomos.local` to `/etc/hosts` as described in the
 [Kind connection guide](../deploy/kubernetes/README.md). Continue with the
 [end-to-end agent request](getting-started.md#6-make-an-end-to-end-request), using the

@@ -236,14 +236,16 @@ def test_encrypted_reference_error_never_contains_the_key_value(tmp_path):
 def test_resolve_tree_resolves_references_anywhere_in_the_tree(tmp_path):
     path = _secret_file(tmp_path)
     tree = {
-        "connection": {"auth_token": {"env": "QA_TOKEN"}, "proxy_token": {"file": str(path)}},
+        "connection": {"auth_token": {"env": "QA_TOKEN"}},
+        "signing_key": {"file": str(path)},
         "max_denials": {"value": 5},
         "list": [{"value": "a"}, "b"],
         "plain": "unchanged",
     }
     got = values.resolve_tree(tree, environ={"QA_TOKEN": "tok"})
     want = {
-        "connection": {"auth_token": "tok", "proxy_token": SECRET},
+        "connection": {"auth_token": "tok"},
+        "signing_key": SECRET,
         "max_denials": 5,
         "list": ["a", "b"],
         "plain": "unchanged",

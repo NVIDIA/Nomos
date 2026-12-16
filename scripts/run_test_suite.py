@@ -140,6 +140,7 @@ SUITES: dict[str, SuiteSpec] = {
             "tests/test_opa_policy.py",
             "tests/test_grpc_mcp_client.py",
             "tests/test_grpc_proxy.py",
+            "tests/test_mcp_agent_auth.py",
             "tests/test_monitor_api.py",
             "tests/test_monitor_metrics.py",
             "tests/test_monitor_ledger.py",
@@ -172,10 +173,10 @@ SUITES: dict[str, SuiteSpec] = {
         "grpc-live",
         "Live gRPC Smoke",
         ["tests/test_grpc_live_smoke.py"],
-        ("gRPC proxy", "MCP"),
+        ("gRPC proxy", "Council Service", "MCP"),
         "Deployed gRPC proxy smoke tests against the running Council MCP service.",
         deployed=True,
-        needs_env=("NOMOS_GRPC_SMOKE_ADDR",),
+        needs_env=("NOMOS_GRPC_SMOKE_ADDR", "NOMOS_AUTH_TOKEN"),
     ),
     "mcp-live": _pytest_suite(
         "mcp-live",
@@ -184,7 +185,7 @@ SUITES: dict[str, SuiteSpec] = {
         ("MCP", "Dynamic councils", "CouncilRegistry"),
         "Deployed MCP tool discovery, catalog read APIs, and v2 routing validation.",
         deployed=True,
-        needs_env=("NOMOS_MCP_LIVE_URL",),
+        needs_env=("NOMOS_MCP_LIVE_URL", "NOMOS_AUTH_TOKEN", "NOMOS_COUNCIL_MANAGEMENT_TOKEN"),
     ),
     "mcp-live-council": _pytest_suite(
         "mcp-live-council",
@@ -202,7 +203,12 @@ SUITES: dict[str, SuiteSpec] = {
         ("MCP", "Dynamic councils", "Hot reload"),
         "Opt-in live MCP mutation and hot-reload test for a temporary disabled profile.",
         deployed=True,
-        needs_env=("NOMOS_MCP_LIVE_URL", "NOMOS_COUNCIL_MANAGEMENT_TOKEN", "NOMOS_MCP_LIVE_MUTATE"),
+        needs_env=(
+            "NOMOS_MCP_LIVE_URL",
+            "NOMOS_AUTH_TOKEN",
+            "NOMOS_COUNCIL_MANAGEMENT_TOKEN",
+            "NOMOS_MCP_LIVE_MUTATE",
+        ),
     ),
     "smoke-script": SuiteSpec(
         "smoke-script",
@@ -448,8 +454,15 @@ def _run_suite(
         suite_env.setdefault("NOMOS_MCP_LIVE_MUTATE", "1")
 
     missing_env = [key for key in spec.needs_env if not suite_env.get(key)]
-    if spec.deployed and missing_env and not require_deployed:
-        return SuiteResult(spec=spec, status="skipped", reason="missing " + ", ".join(missing_env))
+    if spec.deployed and missing_env:
+        reason = "missing " + ", ".join(missing_env)
+        if require_deployed:
+            print(f"{spec.label}: {reason}", file=sys.stderr)
+        return SuiteResult(
+            spec=spec,
+            status="failed" if require_deployed else "skipped",
+            reason=reason,
+        )
 
     command = list(spec.command)
     junit_path: Path | None = None

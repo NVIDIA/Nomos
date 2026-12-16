@@ -105,8 +105,8 @@ NVIDIA_API_KEY=nvapi-... DEPLOY_TARGET=compose WITH_DEMO=1 ./scripts/deploy_stac
 ```
 
 The script keeps `deploy/.env` at mode `600`. It creates the file if needed
-and, on every run, generates any missing Redis, Monitor Redis reader, dashboard, shared gateway
-(`MONITOR_MCP_PROXY_TOKEN`), signup, account-integrity, telemetry,
+and, on every run, generates any missing Redis, Monitor Redis reader,
+dashboard, signup, account-integrity, telemetry,
 council-management and demo secrets. If the agent account is new, it stores
 `NOMOS_AGENT_ID` and `NOMOS_AUTH_TOKEN` in `deploy/.env`.
 
@@ -185,8 +185,8 @@ The deploy script prints the active URLs at the end.
 | Service | Kind default | Compose default |
 |---|---|---|
 | Monitor UI | `http://127.0.0.1:9901/` | `http://$NOMOS_PUBLIC_HOST:9901/` |
-| Council MCP | `http://127.0.0.1:9900/mcp` | `http://$NOMOS_PUBLIC_HOST:9900/mcp` |
-| Council gRPC | `127.0.0.1:9904` | `$NOMOS_PUBLIC_HOST:9904` |
+| Council MCP | `http://127.0.0.1:9900/mcp` | `http://127.0.0.1:9900/mcp` |
+| Council gRPC | `127.0.0.1:9904` | `127.0.0.1:9904` |
 | Agent signup | `https://127.0.0.1:9905/` | `https://$NOMOS_PUBLIC_HOST:9905/` |
 | Demo UI | not deployed (the Kind chart has no demo) | `https://$NOMOS_PUBLIC_HOST:8000/` when `WITH_DEMO=1` |
 | Executor | `http://127.0.0.1:9907` | `http://$NOMOS_PUBLIC_HOST:9907` |
@@ -197,9 +197,9 @@ With `KIND_USE_EXISTING_SECRET_ONLY=1`, the password lives in the
 `nomos/nomos-secrets` Secret under `DEMO_AUTH_PASSWORD`; the username defaults
 to `demo` through `DEMO_AUTH_USER`.
 
-Compose publishes host ports by default. On a remote machine, set
-`NOMOS_PUBLIC_HOST=<reachable-ip-or-dns>` before deploy and put firewall or
-reverse-proxy policy around exposed ports.
+The base Compose MCP and gRPC endpoints listen on loopback. For remote MCP
+clients and authenticated demo tool calls, use the [Compose mTLS setup](mtls.md#development-compose-deployment).
+`NOMOS_PUBLIC_HOST` still sets the host advertised for browser endpoints.
 
 ## 4. Verify the Stack
 
@@ -229,7 +229,6 @@ export NOMOS_MCP_LIVE_URL=http://127.0.0.1:9900/mcp
 export NOMOS_GRPC_SMOKE_ADDR=127.0.0.1:9904
 export NOMOS_AGENT_ID="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.NOMOS_AGENT_ID}' | base64 -d)"
 export NOMOS_AUTH_TOKEN="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.NOMOS_AUTH_TOKEN}' | base64 -d)"
-export MONITOR_MCP_PROXY_TOKEN="$(kubectl --context "${KIND_CONTEXT:-kind-${KIND_CLUSTER_NAME:-nomos}}" -n "${KIND_NAMESPACE:-nomos}" get secret nomos-secrets -o jsonpath='{.data.MONITOR_MCP_PROXY_TOKEN}' | base64 -d)"
 ```
 
 For Compose or a file-backed deployment, export its protected values first:
@@ -307,7 +306,6 @@ from mcp.client.streamable_http import streamablehttp_client
 from mcp import ClientSession
 
 AUTH_TOKEN  = os.environ["NOMOS_AUTH_TOKEN"]
-PROXY_TOKEN = os.environ["MONITOR_MCP_PROXY_TOKEN"]
 AGENT_ID    = os.environ["NOMOS_AGENT_ID"]  # the account that owns AUTH_TOKEN
 MCP_URL     = os.environ.get("NOMOS_MCP_LIVE_URL", "http://127.0.0.1:9900/mcp")
 
@@ -316,7 +314,7 @@ async def authorize_and_execute():
     # Use the credentials exported in step 4, including the Secret-only Kind path.
     async with streamablehttp_client(
         MCP_URL,
-        headers={"Authorization": f"Bearer {PROXY_TOKEN}"},
+        headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
         # Allow time for configured Council reviews and model retries.
         timeout=240,
         sse_read_timeout=240,
@@ -325,7 +323,6 @@ async def authorize_and_execute():
             await session.initialize()
 
             result = await session.call_tool("council_authorize", arguments={
-                "auth_token": AUTH_TOKEN,
                 "agent_id": AGENT_ID,
                 # Exclusive creation: `write_text` would overwrite an existing
                 # file and would follow a symlink, either of which makes the

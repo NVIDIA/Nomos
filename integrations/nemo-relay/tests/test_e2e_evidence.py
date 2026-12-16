@@ -62,6 +62,7 @@ from starlette.routing import Route  # noqa: E402
 from support import (  # noqa: E402
     COUNCIL_KEY,
     EXECUTOR_KEY,
+    FIXTURE_ACCOUNT_TOKEN,
     SIGNING_KEY,
     TOOL,
     TURN,
@@ -72,7 +73,7 @@ from support import (  # noqa: E402
     history,
     public,
 )
-from test_installed_worker import ask_model, install, run, write_config  # noqa: E402
+from test_installed_worker import ask_model, install, require_mcp_bearer, run, write_config  # noqa: E402
 from trusted_executor_contract.models import ExecutionResult, WritOfExecution  # noqa: E402
 
 from nemo_relay_nomos.signing import PluginSigner  # noqa: E402
@@ -155,7 +156,6 @@ class NomosServices:
         @mcp.tool()
         async def council_authorize(
             agent_id: str,
-            auth_token: str,
             council_id: str,
             command: str,
             working_directory: str,
@@ -225,6 +225,7 @@ class NomosServices:
             return JSONResponse(signed)
 
         self.app = mcp.streamable_http_app()
+        require_mcp_bearer(self.app, FIXTURE_ACCOUNT_TOKEN)
         self.app.routes.append(Route("/execute", execute, methods=["POST"]))
 
     async def __aenter__(self):

@@ -1,12 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Council MCP gateway for docker-compose (mirrors the Kind chart's gateway).
-# The nginx image renders the token and upstream/listener settings. The
-# entrypoint validates the token before envsubst, which leaves nginx variables intact.
-map $http_authorization $mcp_bearer {
-    default "";
-    "~*^Bearer +(?<mcp_token>[A-Za-z0-9_-]+)$" $mcp_token;
-}
+# Bound the aggregate load on the account store before the auth subrequest.
+limit_req_zone $server_name zone=nomos_mcp_admission:1m rate=${MCP_AUTH_REQUESTS_PER_SECOND}r/s;
+
 server {
     listen 127.0.0.1:8081;
     server_name _;
@@ -25,11 +22,26 @@ server {
 
     location = /healthz { return 200 "ok\n"; }
 
+    # The gRPC bridge uses this to check connectivity to the Council Service.
+    location = /health {
+        proxy_pass ${MCP_UPSTREAM}/health;
+        include /etc/nginx/gateway-upstream/*.conf;
+    }
+
+    location = /__nomos_agent_auth {
+        internal;
+        proxy_pass ${MCP_UPSTREAM}/internal/mcp/auth;
+        include /etc/nginx/gateway-upstream/*.conf;
+        proxy_method GET;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Authorization $http_authorization;
+    }
+
     location /mcp {
-        # NGINX map literals ignore case. Compare the extracted token byte for byte.
-        if ($mcp_bearer != "${MCP_PROXY_TOKEN}") {
-            return 401;
-        }
+        limit_req zone=nomos_mcp_admission burst=${MCP_AUTH_BURST} nodelay;
+        limit_req_status 429;
+        auth_request /__nomos_agent_auth;
         proxy_pass ${MCP_UPSTREAM};
         include /etc/nginx/gateway-upstream/*.conf;
         proxy_http_version 1.1;

@@ -137,12 +137,14 @@ framework has to change.
   <img alt="Adapting an agent: 1 intercept the tool call and map it and the agent's task to fields; 2 call council_authorize; 3 decide: if denied, return the guidance to the agent, if approved take the Writ; 4 POST the Writ to the executor with X-Agent-ID and check success; 5 keep the signed ExecutionResult and attach it as certified_evidence to the next request." src="docs/assets/diagrams/agent-adapter.svg">
 </picture>
 
-The core of the adapter, given an open MCP session to the council:
+Open the MCP session with the HTTP header `Authorization: Bearer <agent-account-token>`.
+The adapter uses that session to request a Council decision and passes the Writ
+to the executor on approval.
 
 ```python
 async def run_through_nomos(session, action):
     reply = await session.call_tool("council_authorize", arguments={
-        **action, "agent_id": AGENT_ID, "auth_token": AUTH_TOKEN, "council_id": "council-prod",
+        **action, "agent_id": AGENT_ID, "council_id": "council-prod",
     })
     if reply.isError:
         raise RuntimeError(reply.content)  # a tool error carries plain text, not JSON

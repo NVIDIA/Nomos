@@ -64,11 +64,6 @@ spec:
               value: {{ printf "%s://%s-%s:%v/mcp" (ternary "https" "http" .Values.mtls.enabled) (include "nomos.fullname" .) (ternary "council-gateway" "council" $viaGateway) (ternary .Values.councilGateway.service.port .Values.council.service.port $viaGateway) | quote }}
             {{- include "nomos.mtlsClientEnv" (dict "root" . "prefix" "COUNCIL_MCP") | nindent 12 }}
             {{- include "nomos.mtlsListenerEnv" (dict "root" . "prefix" "COUNCIL_GRPC") | nindent 12 }}
-            {{- if $viaGateway }}
-            - name: COUNCIL_MCP_PROXY_TOKEN
-              valueFrom:
-                {{- include "nomos.secretKeyRef" (dict "root" . "component" "monitor" "key" .Values.secrets.keys.monitorMcpProxyToken) | nindent 16 }}
-            {{- end }}
             - name: COUNCIL_GRPC_HOST
               value: 0.0.0.0
             - name: COUNCIL_GRPC_PORT

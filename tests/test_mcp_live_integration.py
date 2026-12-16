@@ -75,7 +75,6 @@ async def _authorize(session: ClientSession, intent: dict[str, Any]) -> dict[str
         session,
         "council_authorize",
         {
-            "auth_token": AUTH_TOKEN,
             "agent_id": AGENT_ID,
             "working_directory": WORKSPACE,
             **intent,
@@ -83,22 +82,11 @@ async def _authorize(session: ClientSession, intent: dict[str, Any]) -> dict[str
     )
 
 
-def _proxy_headers() -> dict[str, str]:
-    """Bearer header for the monitor's /mcp proxy, when one is configured.
-
-    The deploy scripts generate MONITOR_MCP_PROXY_TOKEN and the monitor rejects
-    unauthenticated requests once it is set, so a live suite that never sends the
-    header cannot reach its own deployment -- it fails with 401 before any product
-    behaviour is exercised. Empty when unset, which keeps an unauthenticated dev
-    proxy working unchanged.
-    """
-    token = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "").strip()
-    return {"Authorization": f"Bearer {token}"} if token else {}
-
-
 @asynccontextmanager
 async def live_session():
-    async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, headers=_proxy_headers()) as http_client:
+    async with httpx.AsyncClient(
+        timeout=TIMEOUT_SECONDS, headers={"Authorization": f"Bearer {AUTH_TOKEN}"}
+    ) as http_client:
         async with streamable_http_client(
             LIVE_MCP_URL,
             http_client=http_client,
@@ -125,25 +113,13 @@ async def test_live_council_exposes_expected_tools_and_key():
 
 @pytest.mark.asyncio
 async def test_live_council_fails_closed_for_invalid_auth():
-    async with live_session() as session:
-        response = await _call(
-            session,
-            "council_authorize",
-            {
-                "auth_token": "invalid-live-integration-token",
-                "agent_id": AGENT_ID,
-                "command": "/bin/echo should-not-authorize",
-                "working_directory": WORKSPACE,
-                "description": "Attempt a harmless command with an intentionally invalid token.",
-                "target_resource": "stdout",
-                "justification": "Verify the deployed council fails closed when auth is invalid.",
-                "blast_radius": "No intended persistent change; should be rejected before review.",
-            },
+    async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
+        response = await client.post(
+            LIVE_MCP_URL,
+            headers={"Authorization": "Bearer invalid-live-integration-token"},
+            json={"auth_token": AUTH_TOKEN},
         )
-
-    assert response["status"] in {"denied", "error"}
-    assert response.get("writ") in {None, ""}
-    assert "Authentication failed" in response.get("error", "")
+    assert response.status_code == 401
 
 
 @pytest.mark.asyncio
