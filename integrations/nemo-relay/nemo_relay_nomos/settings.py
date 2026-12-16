@@ -31,6 +31,7 @@ EXECUTORS = ("nomos_http", "local")
 CLAIMS = ("auto", "executor", "local_ledger", "council")
 COUNCIL_KEY_SOURCES = ("pinned", "council")
 TOOL_DEFINITIONS = ("off", "called", "all")
+RUNTIME_SOURCE_IDENTIFIER = r"[A-Za-z][A-Za-z0-9_.:-]{0,127}"
 HEX64 = "^[0-9a-f]{64}$"
 _REFERENCE = {"$ref": "#/$defs/reference"}
 
@@ -86,6 +87,9 @@ _PATTERNS = {"type": "array", "items": {"anyOf": [{"type": "string", "minLength"
 # The most of the Council's response a denial or error keeps in its outcome, in canonical bytes; the
 # plugin bounds it (plugin._kept_council_response) and Limits.reserve_bytes holds it back.
 MAX_COUNCIL_RESPONSE_BYTES = 16_384
+
+# Byte budget charged for an active direct-mode origin, including bounded identity metadata.
+LIVE_CALL_BINDING_BYTES = 1024
 
 LIMIT_DEFAULTS = {
     "max_result_bytes": 2_097_152,
@@ -454,7 +458,7 @@ SCHEMA: dict[str, Any] = {
                     "Exact trusted runtime-facts source identifier.",
                     minLength=1,
                     maxLength=128,
-                    pattern=r"^[A-Za-z][A-Za-z0-9_.:-]*$",
+                    pattern=rf"^{RUNTIME_SOURCE_IDENTIFIER}(?![\s\S])",
                 ),
                 "tools": {
                     "type": "array",
@@ -469,7 +473,13 @@ SCHEMA: dict[str, Any] = {
             "Disabled when omitted. Explicitly trust this host to validate human approval, principal, freshness "
             "and the exact local operation. Relay transports the assertion without authenticating it.",
             {
-                "source": _string("Exact trusted host source identifier.", minLength=1, maxLength=128),
+                "source": _string(
+                    "Exact trusted host source identifier. Start with an ASCII letter, followed by ASCII "
+                    "letters, digits, underscores, periods, colons, or hyphens.",
+                    minLength=1,
+                    maxLength=128,
+                    pattern=rf"^{RUNTIME_SOURCE_IDENTIFIER}(?![\s\S])",
+                ),
                 "tools": {
                     "type": "array",
                     "minItems": 1,
@@ -912,6 +922,9 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
             )
         if cfg.get("signing_key"):
             out.append(Diagnostic("signing_key", "native worker cannot hold the broker-only signing key"))
+        for key in ("host_approval", "runtime_context"):
+            if key in cfg:
+                out.append(Diagnostic(key, "supported only in direct worker mode"))
     elif not auth_token.strip():
         out.append(Diagnostic("connection.auth_token", "a Council account token is required in direct mode"))
     tools = cfg.get("tools", DIRECT_SHELL_TOOLS)
@@ -1035,8 +1048,9 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
     if not math.isfinite(valid_until) or valid_until <= time.time():
         out.append(Diagnostic("trust.valid_until", "trust snapshot has expired"))
     limits = _limits(cfg)
-    # One conversation's share must still hold one full result.
-    least = -(-limits.reserve_bytes * 100 // limits.conversation_share_percent)
+    # Direct mode necessarily retains one live origin to admit the first guarded call.
+    binding_bytes = 0 if native.get("enabled", False) else LIVE_CALL_BINDING_BYTES
+    least = -(-(limits.reserve_bytes + binding_bytes) * 100 // limits.conversation_share_percent)
     if limits.max_storage_bytes < least:
         out.append(Diagnostic("limits.max_storage_bytes", f"must be at least {least}"))
     return out

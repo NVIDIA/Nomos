@@ -402,15 +402,78 @@ async def test_unknown_outcome_blocks_same_agent_past_retention(native, monkeypa
     assert len(council.calls) == 2
 
 
-async def test_origin_must_remain_live_at_journal_admission(native, monkeypatch):
-    """Refuse a proposal whose origin becomes ambiguous during Council key discovery."""
+async def test_cancelled_dispatch_can_recover_unknown_outcome_without_live_origin(native, monkeypatch):
+    """A cancelled continuation leaves a dispatch record that exact retries can still query."""
     plugin, council, runtime, _ = native
+    agent = str(uuid.uuid4())
+    now = [1000.0]
+    monkeypatch.setattr("nemo_relay_nomos.repository.time.time", lambda: now[0])
+    entered = asyncio.Event()
+    calls = []
 
-    async def complete_another_model_request():
+    async def pending_callback(arguments):
+        calls.append(arguments)
+        entered.set()
+        await asyncio.Future()
+
+    with runtime.bind(agent):
+        await propose(plugin)
+        ctx = call(name=TOOL, call_id="call_a", path="a")
+        task = asyncio.create_task(plugin.h3(ctx, SimpleNamespace(call=pending_callback)))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert calls == [{"path": "a"}]
+        assert len(council.calls) == 1
+
         with pytest.raises(StoreError, match="native_call_id_reused"):
-            await propose(plugin, text="another request completed during key discovery")
+            await propose(plugin, text="A separate request")
+        result, continuation = await execute(plugin)
+        assert result["status"] == "execution_unknown"
+        assert result["execution_status"] == "unknown"
+        assert not continuation.calls
 
-    monkeypatch.setattr(plugin, "_council_key", complete_another_model_request)
+        now[0] += plugin.store.limits.retention_seconds + 1
+        await propose(plugin, call_id="fresh")
+        result, continuation = await execute(plugin)
+        assert result["status"] == "execution_unknown"
+        assert result["execution_status"] == "unknown"
+        assert not continuation.calls
+
+        changed = Next()
+        mismatch = await plugin.h3(call(name=TOOL, call_id="call_a", path="different"), changed)
+        assert mismatch.result["status"] == "tool_call_id_conflict"
+        assert not changed.calls
+
+        result, continuation = await execute(plugin, "fresh")
+        assert result["status"] == "session_requires_reconciliation"
+        assert not continuation.calls
+
+    with runtime.bind(str(uuid.uuid4())):
+        foreign, continuation = await execute(plugin)
+        assert foreign["status"] == "native_context_unavailable"
+        assert not continuation.calls
+    assert len(council.calls) == 1
+
+
+@pytest.mark.parametrize("lost_origin", ["collision", "expiry"])
+async def test_origin_must_remain_live_at_journal_admission(native, monkeypatch, lost_origin):
+    """Refuse a proposal that loses its origin during Council key discovery."""
+    plugin, council, runtime, _ = native
+    now = [1000.0]
+    monkeypatch.setattr("nemo_relay_nomos.repository.time.time", lambda: now[0])
+
+    async def lose_origin():
+        if lost_origin == "collision":
+            with pytest.raises(StoreError, match="native_call_id_reused"):
+                await propose(plugin, text="another request completed during key discovery")
+        else:
+            now[0] += plugin.store.limits.retention_seconds + 1
+
+    monkeypatch.setattr(plugin, "_council_key", lose_origin)
     with runtime.bind(str(uuid.uuid4())):
         await propose(plugin)
         result, continuation = await execute(plugin)
@@ -486,6 +549,18 @@ async def test_incomplete_stream_refuses_before_publishing_bindings(native):
     source = Stream(chunks()[:1])
     with runtime.bind(str(uuid.uuid4())):
         with pytest.raises(NativeContextError, match="did not finish"):
+            _ = [chunk async for chunk in plugin.native_stream("fixture", request(), codecs(), source)]
+        result, continuation = await execute(plugin, "call_stream")
+    assert source.closed and result["status"] == "native_context_unavailable"
+    assert not council.calls and not continuation.calls
+
+
+async def test_late_content_prevents_publication_of_an_earlier_finished_tool_proposal(native):
+    plugin, council, runtime, _ = native
+    late = {"choices": [{"index": 0, "delta": {"content": "late text"}}]}
+    source = Stream([*chunks(), late])
+    with runtime.bind(str(uuid.uuid4())):
+        with pytest.raises(NativeContextError, match="continued a finished choice"):
             _ = [chunk async for chunk in plugin.native_stream("fixture", request(), codecs(), source)]
         result, continuation = await execute(plugin, "call_stream")
     assert source.closed and result["status"] == "native_context_unavailable"

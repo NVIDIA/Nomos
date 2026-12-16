@@ -10,6 +10,8 @@ execution paths for which the behavior was observed.
 
 | Area | Finding | Date |
 |---|---|---|
+| Host approval | [Cancelled authorization and typed continuation results](#cancelled-authorization-and-typed-continuation-results) | — |
+| Relay | [A finished chat choice cannot send another delta](#a-finished-chat-choice-cannot-send-another-delta) | — |
 | Relay | [An expired provider call ID stays reserved](#an-expired-provider-call-id-stays-reserved) | — |
 | Relay | [R13 (historical): Relay's codecs could not patch back more than one edited tool per request](#r13-historical-relays-codecs-could-not-patch-back-more-than-one-edited-tool-per-request) | — |
 | Nomos MCP | [The account bearer is required on the first MCP request](#the-account-bearer-is-required-on-the-first-mcp-request-2026-12-15) | 2026-12-15 |
@@ -43,6 +45,24 @@ the Writ nonce or invoking the business callback, even if the signature is valid
 `test_host_approved_grant_runtime_must_match_held_context` in
 [`tests/test_host_approval.py`](../tests/test_host_approval.py) pins that boundary.
 The separate local approval journal fingerprint continues to include runtime.
+
+The worker also validates approval IDs and trusted source identifiers against
+the Council Service's format. Invalid proof fields return
+`host_approval_invalid` with a field-specific message before journal admission.
+The message does not include the submitted value. Pinned by
+`test_invalid_approval_identifiers_report_the_schema_field_before_journaling`
+in [the host approval tests](../tests/test_host_approval.py).
+
+## Cancelled authorization and typed continuation results
+
+Cancellation while waiting for Council authorization completes the journal entry with
+`not_executed`. Once dispatch starts, the same cancellation leaves execution
+uncertain. The host codec receives typed continuation state without storing it
+in the approval journal or copying it into the model-visible receipt.
+
+Pinned by `test_cancelled_host_authorization_completes_without_dispatch`,
+`test_cancelled_dispatch_cannot_be_retried`, and
+`test_host_approval_preserves_typed_results_without_journaling_host_state`.
 
 ## Relay 1.0 worker installation and approval transport (2026-11-19)
 
@@ -447,3 +467,11 @@ an origin before calling the Council Service.
 [the host approval tests](../tests/test_host_approval.py), and
 `test_reusing_host_approval_with_different_provenance_is_a_conflict` in
 [the plugin tests](../tests/test_plugin.py).
+
+## A finished chat choice cannot send another delta
+
+OpenAI Chat chunks can report usage after a choice finishes, and another choice
+can still be streaming. Further content or tool-call fragments for the finished
+choice invalidate the response before H2 publishes any call IDs.
+
+**Pinned by:** [the stream interceptor regression](../tests/test_native_correlation.py).

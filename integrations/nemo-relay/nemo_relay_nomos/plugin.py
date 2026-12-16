@@ -29,7 +29,7 @@ from nemo_relay_plugin import (
     WorkerPlugin,
 )
 
-from .host_approval import HostApprovalError, host_approval_requested, verify_host_approval
+from .host_approval import HostApprovalError, host_approval_requested, journal_arguments, verify_host_approval
 from .langchain_result import project
 from .llm_request import (
     MAX_CITATIONS,
@@ -489,7 +489,7 @@ class NomosPlugin(WorkerPlugin):
                 }
             )
         )
-        previous = store.completed_outcome(agent, call_id, request_hash)
+        previous = store.recover_outcome(agent, call_id, request_hash)
         if previous is not None:
             trace["conversation"] = agent
             try:
@@ -534,7 +534,8 @@ class NomosPlugin(WorkerPlugin):
             await self._council_key()
         except HostApprovalError as exc:
             return response(
-                str(exc), message="The host approval is unavailable or does not match this operation."
+                str(exc),
+                message=exc.message or "The host approval is unavailable or does not match this operation.",
             ), None
         except EvidenceError as exc:
             return response(str(exc), message=TRUST_MESSAGES[str(exc)]), None
@@ -557,7 +558,7 @@ class NomosPlugin(WorkerPlugin):
                     canonical(
                         {
                             "tool": ctx.tool_name,
-                            "args": structured.arguments,
+                            "args": journal_arguments(structured.arguments),
                             "runtime": runtime,
                             **provenance,
                         }
@@ -632,6 +633,17 @@ class NomosPlugin(WorkerPlugin):
                 if decision.get("status") != "approved":
                     raise ValueError("authorization did not return a signed grant")
                 writ = decode_tool_call_writ(decision.get("writ"))
+            except asyncio.CancelledError:
+                store.finish(
+                    conversation,
+                    identity,
+                    response(
+                        "authorization_interrupted",
+                        authorization_source="host_human_approval",
+                        message="Council authorization was cancelled before dispatch.",
+                    ),
+                )
+                raise
             except Exception:
                 out = response(
                     "policy_unavailable",

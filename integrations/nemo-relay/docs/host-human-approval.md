@@ -78,6 +78,20 @@ The schema requires version 2 and an explicit origin. Other application data
 may coexist alongside `data.host_approval`.
 Extensions never override the trusted source, exact tool or approved arguments.
 
+The worker checks the same identifier format as the Council Service:
+
+| Field | Format | Example |
+| --- | --- | --- |
+| `source` | 1–128 characters. Start with an ASCII letter and use only ASCII letters, digits, underscores, periods, colons, or hyphens. | `example.application` |
+| `approval_id` | 1–256 characters, with no ASCII spaces or control characters. | `ticket-42` |
+
+The worker rejects an invalid configured source during startup. A malformed
+proof returns `host_approval_invalid` before journaling or contacting the
+Council Service. The `message` field can name the invalid field and its
+format without including the submitted value. If an existing approval ID is
+incompatible, request a fresh approval and save it with a valid ID. Rewriting
+the existing ID would change its replay identity.
+
 ### Carry the approval request into replay
 
 Save who asked for approval in the application's private approval record when
@@ -115,7 +129,7 @@ the `admin` preset.
 A valid claim always asserts completed affirmative human approval. The obsolete
 `decision` property is reserved and rejected regardless of value, so a denial
 cannot become an ignored extension on an approval. Use namespaced extension keys
-to reduce collisions. Approval IDs must be nonblank and at most 256 characters.
+to reduce collisions.
 The complete execution context must fit Relay's 16 KiB and 64-container-level
 bounds; the host must refuse an oversized assertion rather than truncate it or
 silently omit it. Schema validation establishes shape, not trust: the operational
@@ -131,10 +145,11 @@ avoids imposing a second, incompatible cross-language hashing format.
 
 ### Upgrade with outstanding approval cards
 
-1. Upgrade the Council Service and enable durable approval claims. Upgrade the
-   Relay worker before the application sends version 2 proofs. The updated
-   worker sends a separate version 2 assertion to the Council Service. An older
-   worker rejects a version 2 proof before requesting authorization.
+1. Upgrade every Council Service replica before enabling durable approval
+   claims. Upgrade the Relay worker before the application sends approval proofs.
+   The updated worker sends a separate version 2 assertion to the Council
+   Service. An older worker rejects a version 2 proof before requesting
+   authorization.
 2. For an open Nomos approval card from before the upgrade, submit a fresh review
    of the original operation. If Nomos still returns `requires_human_approval`,
    present a new card and save the new `policy.decision_id`. An old decision ID
@@ -184,6 +199,10 @@ can return a result without invoking the business callback, so the Writ proves
 authorization and the host's effect record establishes execution. The worker
 preserves the downstream result and does not certify it as an executed effect.
 
+For typed LangChain results, the receipt and journal carry only model-visible
+message content. Relay returns the graph state and artifacts to the host codec.
+A graph command without a tool message passes through without adding a message.
+
 See the [core request, signed basis, durable consumption and no-JWT rationale](../../../docs/guides/host-approved-writ.md).
 The host must still revalidate the saved approval and exact final operation
 immediately before executing the business callback.
@@ -201,8 +220,12 @@ records. A separate local journal is scoped to the configured source and subject
 approval ID. A repeated identical approval returns `host_approval_replayed` with
 `execution_status = "not_executed"` and the journal's `prior_execution_status`.
 The replay never invokes the continuation again. Changed arguments, runtime
-facts or origin fields under the same ID conflict. A cancellation or exception can leave the callback outcome
-unknown and require reconciliation.
+facts, or origin fields under the same ID conflict. A cancellation or exception
+can leave the callback outcome unknown once dispatch has started. In that case
+the current worker blocks new approvals for the same configured source and
+subject, including approvals for a different guarded tool. The application
+must use its own durable approval and effect records to reconcile the outcome,
+including after a worker restart.
 
 After worker replacement, Council can recognize a consumed approval even
 though the local journal is empty. The worker returns `host_approval_replayed`
@@ -212,9 +235,10 @@ recover its audit reference, the result also includes `prior_decision_id`.
 The host can use it to reconcile the original effect before retrying the
 operation. Further repeats return the same result without dispatch.
 
-An authorization failure also closes that journal attempt without dispatch. Retrying
-requires a fresh host approval ID; the worker does not retry automatically or
-turn a service outage into a request for human approval.
+An authorization failure or cancellation while waiting for Council closes the
+local journal attempt without dispatch. Council may already have consumed the
+approval ID. A fresh attempt requires a new host approval ID. An outage never
+turns into a request for human approval.
 
 ## Decisions before human approval
 

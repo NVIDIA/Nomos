@@ -3,6 +3,7 @@
 
 """Per-call runtime facts never mint permission or depend on tool argument names."""
 
+import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -188,14 +189,19 @@ async def test_runtime_facts_follow_normal_council_flow_and_do_not_reach_busines
     assert "runtime_context" not in council.calls[0]["tool_call"]["arguments"]
 
 
-async def test_recovering_a_completed_call_after_origin_collision_requires_the_same_runtime(setup):
+@pytest.mark.parametrize("interrupted", [False, True], ids=["completed", "interrupted"])
+async def test_recovery_after_origin_collision_requires_the_same_runtime(setup, interrupted):
     plugin, council, _, _ = setup(config=config())
     origin = turn(plugin)
     context = call(name=TOOL, turn=origin, **ARGS)
     context.execution_context = assertion()
-    callback = Next(result="file")
-    first = await plugin.h3(context, callback)
-    assert first.result["status"] == "executed"
+    callback = Next(result="file", error=asyncio.CancelledError() if interrupted else None)
+    if interrupted:
+        with pytest.raises(asyncio.CancelledError):
+            await plugin.h3(context, callback)
+    else:
+        first = await plugin.h3(context, callback)
+        assert first.result["status"] == "executed"
     assert callback.calls == [ARGS]
 
     later = plugin.store.open_native_turn(origin.snapshot.conversation, "A separate request")
@@ -204,7 +210,11 @@ async def test_recovering_a_completed_call_after_origin_collision_requires_the_s
 
     neither_callback = Next()
     exact = await plugin.h3(context, neither_callback)
-    assert exact.result == first.result
+    if interrupted:
+        assert exact.result["status"] == "execution_unknown"
+        assert exact.result["execution_status"] == "unknown"
+    else:
+        assert exact.result == first.result
 
     runtime = context.execution_context["data"]["runtime_context"]["runtime"]
     runtime["working_directory"] = "/host/demo/subdirectory"

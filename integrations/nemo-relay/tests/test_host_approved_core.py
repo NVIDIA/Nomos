@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from support import DurableClaims, Next
-from test_host_approval import ARGS, SOURCE, TOOL, config, context, sdk_with_execution_context  # noqa: F401
+from test_host_approval import ARGS, SOURCE, TOOL, config, context, proof, sdk_with_execution_context  # noqa: F401
 
 if os.getenv("NOMOS_TEST_HOST_APPROVED_CORE") != "1":
     pytest.skip("requires the matching host-approved core source and dependencies", allow_module_level=True)
@@ -83,13 +83,16 @@ async def test_actual_signed_grant_is_required_for_continuation(
 
     class CouncilClient:
         async def authorize(self, **fields):
-            result = await service.authorize(AuthorizeInput(**fields))
+            request = AuthorizeInput(**fields)
+            assert request.host_approval.source == SOURCE
+            assert request.host_approval.approval_id == "ticket-42"
+            result = await service.authorize(request)
             return result.model_dump(mode="json")
 
     cfg = config(**({"runtime_context": {"source": SOURCE, "tools": [TOOL]}} if runtime else {}))
 
     def host_context(call_id="provider-call"):
-        ctx = context(call_id=call_id)
+        ctx = context(assertion=proof(approval_id="ticket-42"), call_id=call_id)
         if runtime:
             ctx.execution_context["data"]["runtime_context"] = {
                 "version": 1,

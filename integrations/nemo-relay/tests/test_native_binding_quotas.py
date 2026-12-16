@@ -7,9 +7,10 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
+from support import base_config
 
 from nemo_relay_nomos.repository import EvidenceStore, StoreError
-from nemo_relay_nomos.settings import Limits
+from nemo_relay_nomos.settings import Limits, Settings, SettingsError
 
 
 @contextmanager
@@ -123,3 +124,28 @@ def test_expired_origin_still_rejects_tool_proposals(monkeypatch):
         with pytest.raises(StoreError, match="native_context_expired"):
             store.bind_native_calls(origin, [("proposal", "read_file")])
         assert store.native_turn("agent", "proposal") is None
+
+
+@pytest.mark.parametrize(("share", "minimum"), [(100, 93_184), (37, 251_849)])
+def test_first_guarded_call_fits_at_the_validated_storage_minimum(share, minimum):
+    config = base_config(
+        limits={
+            "max_storage_bytes": minimum,
+            "max_result_bytes": 1024,
+            "max_output_chars": 256,
+            "conversation_share_percent": share,
+        },
+    )
+    del config["signing_key"]
+    limits = Settings.from_config(config).limits
+    store = EvidenceStore(("test-agent", "test-council", "test-activation"), limits)
+    try:
+        origin = store.open_native_turn("agent", "request")
+        store.bind_native_calls(origin, [("first", "read_file")])
+        assert store.begin("agent", "first", "hash") is None
+    finally:
+        store.close()
+
+    config["limits"]["max_storage_bytes"] = minimum - 1
+    with pytest.raises(SettingsError, match=f"limits.max_storage_bytes: must be at least {minimum}"):
+        Settings.from_config(config)

@@ -11,7 +11,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 
 from .host_approval import HostApprovalError, host_approval_requested
-from .settings import Settings
+from .settings import RUNTIME_SOURCE_IDENTIFIER, Settings
 from .tool_call import canonical_tool_arguments
 
 
@@ -58,8 +58,7 @@ def normalize_runtime_context(context: Any) -> dict:
         or type(context["version"]) is not int
         or context["version"] != 1
         or not isinstance(context["source"], str)
-        or not 1 <= len(context["source"]) <= 128
-        or re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]*", context["source"]) is None
+        or re.fullmatch(RUNTIME_SOURCE_IDENTIFIER, context["source"]) is None
     ):
         raise RuntimeContextError("runtime_context_invalid")
     runtime = context["runtime"]
