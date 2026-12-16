@@ -109,7 +109,7 @@ def augmented_schemas(original, token):
         params.setdefault("properties", {})
         params.setdefault("required", [])
         if item["guarded"]:
-            params["properties"]["nomos"] = deepcopy(nomos_field(False))
+            params["properties"]["nomos"] = deepcopy(nomos_field(False, require_turn=True))
             params["properties"]["nomos"]["properties"]["turn"]["const"] = token
             params["required"].append("nomos")
     return result
@@ -159,7 +159,9 @@ async def test_worker_equal_schemas_have_distinct_live_bindings():
 async def test_worker_rejects_preinstalled_nomos_before_opening_or_allocating():
     resolver, _, broker = setup_resolver()
     bad = original_schemas()
-    bad[0]["definition"]["function"]["parameters"]["properties"]["nomos"] = nomos_field(False)
+    bad[0]["definition"]["function"]["parameters"]["properties"]["nomos"] = nomos_field(
+        False, require_turn=True
+    )
     with pytest.raises(NativeError):
         await resolver.resolve(scope("request", original_schemas=bad))
     assert broker.calls == []
@@ -575,7 +577,7 @@ async def test_worker_schema_join_is_independent_of_canonical_provider_tool_form
     handle = RequestHandle(binding, "nt_" + "a" * 32, "11" * 32, "22" * 32, "33" * 32)
     augmented = deepcopy(original)
     params = augmented[0]["definition"][key]
-    params["properties"]["nomos"] = deepcopy(nomos_field(False))
+    params["properties"]["nomos"] = deepcopy(nomos_field(False, require_turn=True))
     params["properties"]["nomos"]["properties"]["turn"]["const"] = handle.turn_token
     params["required"].append("nomos")
     await resolver.resolve(
@@ -762,7 +764,7 @@ def operator_files():
                 "schema_version": 1,
                 "kind": "native-binding-evidence",
                 "mode": "h1-token-v1",
-                "sdk_version": "0.11.2",
+                "sdk_version": "1.0.0",
                 **{
                     key: "11" * 32
                     for key in (
@@ -878,7 +880,7 @@ def test_worker_composes_actual_rpc_adapter_and_writes_only_registration(operato
     manifest = RegistrationManifest(
         ("native-intent-h1", "native-intent-h2", "native-intent-stream-h2"),
         ("llm.request", "llm.execute", "llm.stream.execute"),
-        "0.11.2",
+        "1.0.0",
         True,
     )
     factory.registered(parsed, manifest)
@@ -1125,7 +1127,7 @@ def test_worker_registration_failure_never_leaves_partial_record(operator_files,
     good = RegistrationManifest(
         ("native-intent-h1", "native-intent-h2", "native-intent-stream-h2"),
         ("llm.request", "llm.execute", "llm.stream.execute"),
-        "0.11.2",
+        "1.0.0",
         True,
     )
     with pytest.raises(NativeError):

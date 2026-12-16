@@ -79,7 +79,9 @@ def test_durable_journal_is_committed_before_process_exit(tmp_path):
         "import os,sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
         "from native_session import durable_store; os.umask(0o077); "
         "store=durable_store(('test','local','native'),Path(sys.argv[2])); "
-        "store.open_turn([], 'observation'); os._exit(0)"
+        "record=dict(kind='call', key='test-action', scope='session', state='OBSERVED', "
+        "value={'outcome':'success'}, created=1000, expires=1100, critical=True); "
+        "store.native_commit([record], [('call','test-action',None)], now=1000); os._exit(0)"
     )
     subprocess.run(
         [sys.executable, "-c", script, str(RUNTIME), str(journal)],
@@ -88,7 +90,11 @@ def test_durable_journal_is_committed_before_process_exit(tmp_path):
     )
     with sqlite3.connect(journal) as db:
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        assert db.execute("SELECT user_request FROM turns").fetchone() == ("observation",)
+        state, payload = db.execute(
+            "SELECT state, payload FROM native_state WHERE id='test-action'"
+        ).fetchone()
+        assert state == "OBSERVED"
+        assert json.loads(payload) == {"outcome": "success"}
     assert journal.stat().st_mode & 0o777 == 0o600
 
 
@@ -500,6 +506,8 @@ async def test_supervisor_opens_prompt_receiver_first_and_closes_real_activation
 
     def fixture_read(path, *args, **kw):
         if path.parent == Path("/inputs") or path == Path("/kit/claude.sha256"):
+            if path.name == "agent-token":
+                return "fixture-agent-account"
             return key
         if path == Path("/case/claude-config/settings.json"):
             return read_text(tmp_path / "claude-config/settings.json")
@@ -637,9 +645,14 @@ async def test_supervisor_opens_prompt_receiver_first_and_closes_real_activation
 
     monkeypatch.setattr(asyncio, "to_thread", inline)
     monkeypatch.setattr(supervisor, "prompt_receiver", prompts)
-    monkeypatch.setattr(
-        supervisor, "_CredentialCouncil", lambda *a: SimpleNamespace(public_key=transport_key)
-    )
+
+    def transport(connection):
+        assert connection.mcp_url == "http://127.0.0.1:28901/mcp"
+        assert original_client(connection)._headers() == {"Authorization": "Bearer fixture-agent-account"}
+        return SimpleNamespace(public_key=transport_key)
+
+    original_client = supervisor.McpCouncil
+    monkeypatch.setattr(supervisor, "McpCouncil", transport)
     monkeypatch.setattr(supervisor, "tcp_to_unix", bridge)
     monkeypatch.setattr(supervisor, "unix_to_tcp", bridge)
     monkeypatch.setattr(supervisor, "gateway", gateway)

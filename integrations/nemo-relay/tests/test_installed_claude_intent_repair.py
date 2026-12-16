@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Run the installed 0.11.2 HTTP gateway with a deterministic loopback Messages provider.
+"""Run the installed 1.0.0 HTTP gateway with a deterministic loopback Messages provider.
 
 Only the broker and resolver are fixtures. The installed worker uses production registration,
 validation and continuation code. No native tool or Council dispatch is registered.
@@ -193,7 +193,7 @@ def run_installed(directory, cli, package):
     manifest = {
         "manifest_version": 1,
         "plugin": {"id": FixtureWorker.plugin_id, "kind": "worker"},
-        "compat": {"relay": ">=0.11.2,<0.12", "worker_protocol": "grpc-v1"},
+        "compat": {"relay": ">=1.0.0,<1.1", "worker_protocol": "nvidia.nemo.relay.worker.v1"},
         "defaults": {"enabled": False},
         "capabilities": {"items": ["plugin_worker"]},
         "source": {"manifest_root": ".", "artifact": "nemo_relay_nomos/_intent_repair_fixture.py"},

@@ -214,7 +214,9 @@ def tool_schema(
         return name, definition, key
     expected = deepcopy(
         nomos_field(
-            policy.evidence_enabled, CLAUDE_MAX_CITATIONS if policy.observed_tool_inventory else MAX_CITATIONS
+            policy.evidence_enabled,
+            CLAUDE_MAX_CITATIONS if policy.observed_tool_inventory else MAX_CITATIONS,
+            require_turn=True,
         )
     )
     if augmented and "nomos" in props:
@@ -275,7 +277,7 @@ def project_claude_tool(definition: dict, token: str | None, evidence_enabled: b
     required = schema.setdefault("required", [])
     if stock_claude_edit(tool):
         required.append("replace_all")
-    intent = deepcopy(nomos_field(evidence_enabled, CLAUDE_MAX_CITATIONS))
+    intent = deepcopy(nomos_field(evidence_enabled, CLAUDE_MAX_CITATIONS, require_turn=True))
     if token is not None:
         intent["properties"]["turn"]["const"] = token
     schema.setdefault("properties", {})["nomos"] = intent
@@ -317,7 +319,7 @@ def prepare_tools(
         guarded = name in policy.guarded_tools
         clean.append(ToolSchema(name, pinned if pinned is not None else deepcopy(tool), guarded))
         if guarded:
-            schema["properties"]["nomos"] = deepcopy(nomos_field(policy.evidence_enabled))
+            schema["properties"]["nomos"] = deepcopy(nomos_field(policy.evidence_enabled, require_turn=True))
             schema["required"].append("nomos")
     if len(json_bytes(tools)) > limits.schema_bytes:
         raise refuse("schema_size_exceeded")
@@ -765,6 +767,7 @@ class ResponseCodec:
                 elif intent_problems(
                     private,
                     evidence=self.policy.evidence_enabled,
+                    require_turn=True,
                     citations=CLAUDE_MAX_CITATIONS if self.policy.observed_tool_inventory else MAX_CITATIONS,
                 ):
                     evidence = private.get("evidence") if isinstance(private, dict) else None

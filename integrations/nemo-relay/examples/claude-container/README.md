@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 Run the stock Claude Code terminal inside a network-isolated container. A second container runs NeMo Relay, the Nomos native broker and the connection to your Council. Interact with Claude normally, including its directory trust and tool permission prompts. The wrapper learns tool definitions from the actual Anthropic Messages requests in each session. Print mode, interactive mode and deferred tool discovery can offer different tools. The first Messages request must offer at least one local tool to establish the activation. Later requests may be tool-free.
 
-The example uses Linux x86-64, Docker, Python 3.11 or newer on the host, NeMo Relay 0.11.2 and Claude Code 2.1.318. Claude support is experimental. Synchronous hooks mediate cooperative execution by the configured Claude process. A signed post-tool receipt records Claude's reported result. See the [native governance contract](../../docs/native-governance-integrator.md) for the trust model.
+The example uses Linux x86-64, Docker, Python 3.11 or newer on the host, NeMo Relay 1.0.0 and Claude Code 2.1.318. Claude support is experimental. Synchronous hooks mediate cooperative execution by the configured Claude process. A signed post-tool receipt records Claude's reported result. See the [native governance contract](../../docs/native-governance-integrator.md) for the trust model.
 
 ## Interactive review profile
 
@@ -54,15 +54,15 @@ Verify the signed ledger shows ordinary member review. A `chairman.threshold` of
 
 ## Connect an existing deployment
 
-Run as an unprivileged Linux user with Docker access. Set `NOMOS_REPO` to this checkout and `RUN_DIR` to a private directory outside it. Use the Council Monitor's loopback HTTP port-forward. Enroll an agent with the necessary permissions and register the broker's Ed25519 public key using the [account and broker instructions](../../docs/native-governance-integrator.md#configure-the-broker-and-worker). Store these assignments in an owner-only regular file at `$RUN_DIR/private/nomos.env`.
+Run as an unprivileged Linux user with Docker access. Set `NOMOS_REPO` to this checkout and `RUN_DIR` to a private directory outside it. Use the Council MCP loopback endpoint. The supervisor uses the enrolled agent account token for every request, including initialization and public key lookup. Enroll an agent with the necessary permissions and register the broker's Ed25519 public key using the [account and broker instructions](../../docs/native-governance-integrator.md#configure-the-broker-and-worker). Store these assignments in an owner-only regular file at `$RUN_DIR/private/nomos.env`.
 
 | Variable | Value |
 | --- | --- |
-| `NOMOS_BASE_URL` | Loopback Monitor origin, including its port |
+| `NOMOS_BASE_URL` | Loopback Council origin such as `http://127.0.0.1:9900`. The launcher appends `/mcp`. |
 | `NOMOS_COUNCIL_ID`, `NOMOS_AGENT_ID` | Council and enrolled agent identities |
 | `NOMOS_COUNCIL_PUBLIC_KEY_HEX` | Hex-encoded pinned Ed25519 Council public key |
 | `NOMOS_EXECUTOR_ID`, `NOMOS_OBSERVER_PUBLIC_KEY_HEX` | Registered trusted executor ID and public key |
-| `NOMOS_AGENT_TOKEN_FILE`, `NOMOS_MONITOR_TOKEN_FILE` | Absolute paths to the agent and Monitor proxy bearer files |
+| `NOMOS_AGENT_TOKEN_FILE` | Absolute path to the agent account token file |
 | `NOMOS_TE_SEED_FILE` | Absolute path to the broker's 32-byte Ed25519 secret seed, stored as hex |
 | `NOMOS_TE_RECORD_FILE` | Absolute path to the JSON object for this executor from the live trusted-executor listing |
 
@@ -83,7 +83,7 @@ From this directory, build the image and inspect a candidate instance.
 ./guarded-claude --case inspect --inspect
 ```
 
-Review the image, supervisor and isolation record at `$RUN_DIR/cases/inspect/audit/isolation.json`. The workload has no external network, a read-only root filesystem, dropped capabilities, a private writable workspace and no agent, Monitor, provider or signing key mount. A reviewer records their decision in the mode-0600 file `$RUN_DIR/private/launcher-acceptance.json` with `accepted` set to true, the inspected `image_id`, a `reviewer` identifier, the scope `local-cooperative-claude` and a future numeric Unix timestamp in `expires_at`. Each different image ID requires its own acceptance.
+Review the image, supervisor and isolation record at `$RUN_DIR/cases/inspect/audit/isolation.json`. The workload has no external network, a read-only root filesystem, dropped capabilities, a private writable workspace and no agent, provider or signing key mount. A reviewer records their decision in the mode-0600 file `$RUN_DIR/private/launcher-acceptance.json` with `accepted` set to true, the inspected `image_id`, a `reviewer` identifier, the scope `local-cooperative-claude` and a future numeric Unix timestamp in `expires_at`. Each different image ID requires its own acceptance.
 
 ## Start a session
 

@@ -14,8 +14,8 @@ cd "$ROOT"
 uvr() { env -u VIRTUAL_ENV uv run --frozen "$@"; }
 if [ -z "${NOMOS_TEST_RELAY_BIN:-}" ]; then
   NOMOS_TEST_RELAY_BIN="$(uvr python -c 'import sysconfig; from pathlib import Path; print(Path(sysconfig.get_path("scripts")) / "nemo-relay")')"
-  [ -x "$NOMOS_TEST_RELAY_BIN" ] || { echo "nemo-relay is missing from the test environment" >&2; exit 1; }
 fi
+[ -x "$NOMOS_TEST_RELAY_BIN" ] || { echo "Relay CLI is not executable: $NOMOS_TEST_RELAY_BIN" >&2; exit 2; }
 export NOMOS_TEST_RELAY_BIN
 if [ -z "${NOMOS_TEST_WHEELHOUSE+set}" ]; then
   py="$(uvr python -c 'import sys; print("%d.%d" % sys.version_info[:2])')"

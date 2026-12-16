@@ -31,6 +31,7 @@ def _load_script(name: str) -> ModuleType:
 
 def _kubectl_calls(tmp_path: Path) -> list[list[str]]:
     calls = tmp_path / "calls.log"
+    stdin_log = tmp_path / "stdin.log"
     stub = tmp_path / "kubectl"
     stub.write_text(
         "#!/usr/bin/env bash\n"
@@ -38,11 +39,16 @@ def _kubectl_calls(tmp_path: Path) -> list[list[str]]:
         'case " $* " in\n'
         '  *" get pods "*) printf "council-0" ;;\n'
         '  *" mktemp "*) printf "/tmp/tmp.created\\n" ;;\n'
+        '  *" exec -i "*) cat > "$KUBECTL_STDIN" ;;\n'
         "esac\n"
     )
     stub.chmod(0o755)
     env_file = tmp_path / ".env"
-    env_file.write_text("NOMOS_AGENT_ID=agent-test\n")
+    env_file.write_text(
+        "NOMOS_AGENT_ID=agent-test\n"
+        "NOMOS_MCP_URL=http://localhost:9900/mcp\n"
+        "NOMOS_LEDGER_READ_TOKEN=fixture-reader\n"  # pragma: allowlist secret
+    )
 
     subprocess.run(
         [str(ROOT / "scripts/system_one_filter_validate.sh")],
@@ -51,6 +57,7 @@ def _kubectl_calls(tmp_path: Path) -> list[list[str]]:
             **os.environ,
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "KUBECTL_CALLS": str(calls),
+            "KUBECTL_STDIN": str(stdin_log),
             "ENV_FILE": str(env_file),
         },
         check=True,
@@ -59,6 +66,7 @@ def _kubectl_calls(tmp_path: Path) -> list[list[str]]:
         timeout=60,
         stdin=subprocess.DEVNULL,
     )
+    assert stdin_log.read_text() == "fixture-reader"
     return [line.split() for line in calls.read_text().splitlines()]
 
 
@@ -104,6 +112,14 @@ def test_probe_scripts_run_from_a_directory_created_in_the_pod(tmp_path: Path) -
     ]
 
     assert calls[-1][-3:] == ["rm", "-rf", str(created)]
+    assert any("--ledger-token-stdin" in args for args in calls)
+    assert not any("fixture-reader" in " ".join(args) for args in calls)
+
+
+def test_wrapper_uses_council_loopback_even_with_a_host_gateway_url(tmp_path):
+    (tier_two,) = [args for args in _kubectl_calls(tmp_path) if "--ledger-token-stdin" in args]
+    assert "NOMOS_MCP_URL=http://127.0.0.1:9901/mcp" in tier_two
+    assert "NOMOS_MCP_URL=http://localhost:9900/mcp" not in tier_two
 
 
 def _deployed_profile(tmp_path: Path) -> Path:
@@ -236,16 +252,20 @@ def _run_e2e(
 ) -> tuple[int, list[str]]:
     """Run the Tier 2 script against a council that answers with these payloads."""
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))  # for its sibling helper module
+    monkeypatch.setenv("NOMOS_AUTH_TOKEN", "fixture-reviewer")
     e2e = _load_script("system_one_filter_e2e.py")
     calls: list[str] = []
 
     @contextlib.asynccontextmanager
-    async def _transport(url, headers=None):
-        yield None, None, None
+    async def _transport(url, headers=None, httpx_client_factory=None):
+        assert url == os.environ.get("NOMOS_MCP_URL", "http://127.0.0.1:9901/mcp")
+        async with httpx_client_factory() as client:
+            assert not client.follow_redirects
+        yield (headers or {}).get("Authorization"), None, None
 
     class _Session:
         def __init__(self, read, write) -> None:
-            pass
+            self.authorization = read
 
         async def __aenter__(self):
             return self
@@ -258,18 +278,46 @@ def _run_e2e(
 
         async def call_tool(self, name: str, arguments: dict):
             calls.append(name)
+            token = "fixture-reader" if name == "council_ledger_page" else e2e.AUTH_TOKEN
+            assert self.authorization == f"Bearer {token}"
+            assert "auth_token" not in arguments
             payload = submitted if name == "council_propose_intent" else {"entries": entries}
             return SimpleNamespace(content=[SimpleNamespace(text=json.dumps(payload))])
 
     monkeypatch.setattr(e2e, "streamablehttp_client", _transport)
     monkeypatch.setattr(e2e, "ClientSession", _Session)
-    return asyncio.run(e2e.main()), calls
+    return asyncio.run(e2e.main("fixture-reader")), calls
+
+
+@pytest.mark.parametrize(
+    ("reader_token", "url", "error"),
+    [
+        ("", "https://council/mcp", "dedicated ledger reader"),
+        ("fixture-reviewer", "https://council/mcp", "dedicated ledger reader"),
+        ("fixture-reader", "http://council/mcp", "must use HTTPS"),
+    ],
+)
+def test_e2e_rejects_unsafe_reader_config_before_connecting(
+    monkeypatch, capsys, reader_token, url, error
+):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    e2e = _load_script("system_one_filter_e2e.py")
+    monkeypatch.setattr(e2e, "MCP_URL", url)
+    monkeypatch.setattr(e2e, "AUTH_TOKEN", "fixture-reviewer")
+
+    def unexpected_transport(*args, **kwargs):
+        pytest.fail("Rejected configuration opened an MCP transport")
+
+    monkeypatch.setattr(e2e, "streamablehttp_client", unexpected_transport)
+    assert asyncio.run(e2e.main(reader_token)) == 1
+    assert error in capsys.readouterr().err
 
 
 def test_e2e_fails_without_reading_the_ledger_when_the_submission_returns_no_intent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An earlier request's attestation must not pass for one that was never evaluated."""
+    monkeypatch.delenv("NOMOS_MCP_URL", raising=False)
     exit_code, calls = _run_e2e(
         monkeypatch,
         {"success": False, "error": "Authentication failed or missing token"},
@@ -280,9 +328,13 @@ def test_e2e_fails_without_reading_the_ledger_when_the_submission_returns_no_int
     assert calls == ["council_propose_intent"]
 
 
+@pytest.mark.parametrize("url", ["http://127.0.0.1:9901/mcp", "https://council/mcp"])
 def test_e2e_reads_only_the_record_of_the_intent_it_submitted(
     monkeypatch: pytest.MonkeyPatch,
+    url: str,
 ) -> None:
+    monkeypatch.setenv("NOMOS_MCP_URL", url)
+    monkeypatch.setenv("NOMOS_AUTH_TOKEN", "fixture-reviewer")
     submitted = {"success": True, "intent_id": "intent-submitted", "state": "rejected"}
 
     exit_code, _ = _run_e2e(monkeypatch, submitted, [_ledger_entry("intent-earlier", 0.95)])

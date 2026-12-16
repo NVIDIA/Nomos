@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Host-side orchestration. Only the supervisor receives the provider, Monitor, agent and signing keys."""
+"""Host-side orchestration. Only the supervisor receives the provider, agent and signing keys."""
 
 import argparse
 import contextlib
@@ -294,7 +294,7 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
     cli = scratch / "client"
     ctrl = scratch / "control"
     inputs = scratch / "inputs"
-    link = scratch / "monitor"
+    link = scratch / "council"
     for d in (cli, ctrl, inputs, link):
         d.mkdir(mode=0o700)
     for folder in ("claude-config", "work", "run", "tmp", "cache", "home"):
@@ -410,7 +410,7 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
             or not url.port
             or url.path not in ("", "/")
         ):
-            raise ValueError("expect a loopback port-forward monitor origin")
+            raise ValueError("expect a loopback Council MCP origin")
         auth = os.environ.get("CLAUDE_UPSTREAM_AUTH", "x-api-key")
         if auth not in ("x-api-key", "bearer"):
             raise ValueError("CLAUDE_UPSTREAM_AUTH must be x-api-key or bearer")
@@ -459,7 +459,6 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
                 for name, k in (
                     ("agent-token", "AGENT_TOKEN_FILE"),
                     ("te-seed", "TE_SEED_FILE"),
-                    ("monitor-token", "MONITOR_TOKEN_FILE"),
                     ("te-record", "TE_RECORD_FILE"),
                 )
             },
@@ -468,7 +467,7 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
         bridge = Path(__file__).with_name("bridge.py")
         # A Linux AF_UNIX socket path can contain 107 bytes. Bind a relative name from this private cwd.
         relay = subprocess.Popen(
-            [sys.executable, str(bridge), "host", "monitor.sock", url.hostname, str(url.port)], cwd=link
+            [sys.executable, str(bridge), "host", "council.sock", url.hostname, str(url.port)], cwd=link
         )
 
         def stop_bridge():
@@ -477,9 +476,9 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
 
         close.callback(stop_bridge)
         until = time.monotonic() + 5
-        while not (link / "monitor.sock").is_socket():
+        while not (link / "council.sock").is_socket():
             if relay.poll() is not None or time.monotonic() > until:
-                raise RuntimeError("Monitor bridge failed")
+                raise RuntimeError("Council bridge failed")
             time.sleep(0.05)
         supervisor = [
             "docker",

@@ -1304,7 +1304,7 @@ def registration_manifest():
     return {
         "names": ["native-intent-h1", "native-intent-h2", "native-intent-stream-h2"],
         "surfaces": ["llm.request", "llm.execute", "llm.stream.execute"],
-        "sdk_version": "0.11.2",
+        "sdk_version": "1.0.0",
         "capture_registered": True,
     }
 
@@ -1329,7 +1329,9 @@ def test_c6_readiness_compares_value_digest_and_held_identity(operator, change):
     spec, _, _, ready, _ = operator
     manifest = registration_manifest()
     digest = hashlib.sha256(canonical(manifest).encode()).hexdigest()
-    assert digest == "ed34271e48b2d19fb22d02bf7937a8583bbbcf314e5d81d38bdf701388a1ea97"
+    # SHA-256 of the synthetic registration manifest above.
+    expected = "beb33fc27522fd8da4dfc7cb1ff2e361c7632e0b4a16c3b9c4f9a040d4157fd2"  # pragma: allowlist secret
+    assert digest == expected
     content = spec.config.content | {"relay_registration_digest": digest}
     config_digest = hashlib.sha256(canonical(content).encode()).hexdigest()
     spec = replace(

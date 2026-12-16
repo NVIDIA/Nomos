@@ -55,7 +55,7 @@ a JSON object with one `file` field containing the absolute path.
 1. Create three distinct credential files for the `supervisor`, `relay` and `native` roles. Each
    client record has `schema_version: 1`, the broker's `socket_path`, its own `role`, and a
    `credential` file reference. Give the worker only the relay-role credential. Keep the Council
-   and proxy tokens and the signing seed in files accessible to the broker.
+   account token and the signing seed in files accessible to the broker.
 2. Write a broker JSON config with `schema_version: 1`, `kind: "native-broker"`, a `native_settings`
    record, `council_settings_file`, `socket_path`, `expected_uid`, `role_credentials` and
    `listening_file`. Both fields ending in `_file` take file references. The three keys of
@@ -279,7 +279,7 @@ writing readiness, the operator must:
   its activation, epoch and config digest. A separate operator check must reject a swapped route.
 - Exercise complete, streaming and adverse responses through the managed gateway and worker. Verify
   real broker capture receipts before release, response privacy, cleanup and recovery. Native OpenAI
-  Responses streaming requires the [patched Relay 0.11.2 binary](native-relay-compatibility.md).
+  Responses streaming uses the [Relay 1.0.0 gateway](native-relay-compatibility.md).
   Closing an iterator alone does not demonstrate cancellation of the upstream transport.
 - Obtain independent security acceptance, verify that the Council accepts the observer key and
   certificates, and verify path confinement for the selected native CLI. Codex launches in its

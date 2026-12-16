@@ -39,7 +39,7 @@ COPY plugin /kit/plugin
 COPY runtime /kit/runtime
 RUN cp -R /kit/plugin /build-scratch/plugin \
     && /opt/venv/bin/python -m pip install --no-build-isolation --no-deps /build-scratch/plugin \
-    && /opt/venv/bin/nemo-relay --version | grep -Fx 'nemo-relay 0.11.2' \
+    && /opt/venv/bin/nemo-relay --version | grep -Fx 'nemo-relay 1.0.0' \
     && /opt/venv/bin/python /kit/runtime/check_adapter.py \
     && chmod -R a+rX /kit
 ENV HOME=/scratch TMPDIR=/scratch TMP=/scratch TEMP=/scratch PYTHONUNBUFFERED=1 \

@@ -36,7 +36,7 @@ from native_session import (
 from provider import canary, diagnostic_name, diagnostic_tool, provider, strict_recovery_probe
 
 from nemo_relay_nomos import native_contracts as c
-from nemo_relay_nomos.native_broker import _CredentialCouncil, prompt_receiver, serve_broker
+from nemo_relay_nomos.native_broker import prompt_receiver, serve_broker
 from nemo_relay_nomos.native_claude_bootstrap import claude_hook_settings
 from nemo_relay_nomos.native_rpc import _record
 from nemo_relay_nomos.nomos_client import McpCouncil
@@ -368,15 +368,15 @@ async def supervise(host_alive):
     signer = PluginSigner(bytes.fromhex(Path("/inputs/te-seed").read_text().strip()))
     identity = positive_registration(options, signer, registration)
     (AUDIT / "council.jsonl").touch(mode=0o600)
-    async with await tcp_to_unix(28901, "/link/monitor.sock"):
+    async with await tcp_to_unix(28901, "/link/council.sock"):
         conn = Connection(
             options["agent"],
             options["council"],
             mcp_url="http://127.0.0.1:28901/mcp",
-            proxy_token=Path("/inputs/monitor-token").read_text().strip(),
+            auth_token=Path("/inputs/agent-token").read_text().strip(),
             timeout_s=COUNCIL_SECONDS,
         )
-        transport = _CredentialCouncil(McpCouncil(conn), Path("/inputs/agent-token").read_text().strip())
+        transport = McpCouncil(conn)
         admission.check()
         key = await transport.public_key(options["council"])
         if (

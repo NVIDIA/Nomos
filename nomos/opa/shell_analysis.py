@@ -20,6 +20,8 @@ import shlex
 from collections.abc import Iterator
 from typing import NamedTuple, TypedDict
 
+from .shell_parser_worker import is_bash_inline_invocation
+
 MAX_COMMAND_CHARS = 16_384
 MAX_COMMAND_WORDS = 4096
 
@@ -250,6 +252,7 @@ def analyze_shell_command(command: object) -> ShellAnalysis:
         return _analyze_simple_command(bounded)
     commands: list[ShellCommand] = []
     remaining_words = MAX_COMMAND_WORDS
+    needs_inline_review = False
     for span in _literal_list_spans(bounded):
         parsed = _analyze_simple_command(
             bounded[span.start : span.end],
@@ -267,7 +270,14 @@ def analyze_shell_command(command: object) -> ShellAnalysis:
                 or "Shell syntax cannot be fully analyzed.",
             }
         remaining_words -= sum(1 + len(item["argv"]) for item in parsed["commands"])
-    return {"fully_parsed": True, "commands": commands, "reason": ""}
+        needs_inline_review |= any(
+            is_bash_inline_invocation(item["name"], item["argv"]) for item in parsed["commands"]
+        )
+    return {
+        "fully_parsed": not needs_inline_review,
+        "commands": commands,
+        "reason": "A Bash inline script requires separate analysis." if needs_inline_review else "",
+    }
 
 
 def _analyze_simple_command(

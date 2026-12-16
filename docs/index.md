@@ -46,6 +46,7 @@ signed receipt. Start with the [README](../README.md) for the one-page overview.
 | [Council MCP validation](council-mcp-validation.md) | Post-deploy health checks, MCP contract tests, live council checks, Compose smoke tests |
 | [Workflow state retention](workflow-state-retention.md) | Bounds on workflow status history, the rollout gate for durable cleanup, retention settings |
 | [Delivery tracing](delivery-tracing.md) | Opt-in, metadata-only response delivery diagnostic; off by default |
+| [Writ issuance audit](guides/writ-issuance-audit.md) | Trace an approved Council Service request through signing and persistence |
 | [Compass monitoring](assurance/README.md) | Opt-in, advisory analysis of the signed ledger; disabled by default and outside the authorization path |
 | [`deploy/README.md`](../deploy/README.md) | Service-mode Compose bootstrap (PostgreSQL, Vault, gateway) |
 | [`deploy/kubernetes/README.md`](../deploy/kubernetes/README.md) | Service-mode Kind with ingress |
@@ -56,9 +57,11 @@ signed receipt. Start with the [README](../README.md) for the one-page overview.
 |---|---|
 | [MCP tools and executor API](reference/mcp-api.md) | The council's MCP tools, structured `tool_call` requests, the trusted executor HTTP contract |
 | [Configuration](reference/configuration.md) | `configs/council.yaml`, executor YAML, executor profiles, risk-based Writ lifetimes |
+| [Trusted council tools](guides/trusted-council-tools.md) | Per-council tool definitions, argument schemas, authorization and catalog updates |
 | [Structured tool policy](guides/structured-tool-policy.md) | Actual tool arguments in OPA, shell analysis, hard-denial rules and policy explanations |
 | [Tool runtime context](guides/tool-runtime-context.md) | Admit host-reported runtime facts and bind their execution conditions into structured Writs |
 | [OPA human approval](guides/opa-human-approval.md) | Explicit human-required policy outcomes and policy-only inspection after host approval |
+| [Host-approved Writs](guides/host-approved-writ.md) | Permission-gated worker attestations and signed execution authorization after human approval |
 | [Council protocol skill](../skills/council-protocol/SKILL.md) | Loadable instructions for agents that write council requests |
 | [Development](development.md) | Repository layout, tests, the in-process kernel example |
 
@@ -69,7 +72,7 @@ they show as source. Each topic is also covered by the Markdown pages above.
 
 | Page | Best for |
 |---|---|
-| [Workflow walkthrough](interactive/workflow.html) | Watching a request move through the monitor, OPA, the council, Writ signing, executor verification and the ledger |
+| [Workflow walkthrough](interactive/workflow.html) | Follow a request through the Council Gateway, the Council Service's policy and review stages, Writ signing, and executor verification |
 | [Getting started walkthrough](interactive/getting-started.html) | Stepping through Kind or Compose setup |
 | [Deployment planner](interactive/deployment.html) | Choosing OPA mode, executor profiles, demo UI and exposure on Compose |
 | [Writ executor walkthrough](interactive/writ-executor.html) | Why an executor can still reject a council-approved Writ |

@@ -44,7 +44,7 @@ HOOK = (
 REG = c.RegistrationManifest(
     ("native-intent-h1", "native-intent-h2", "native-intent-stream-h2"),
     ("llm.request", "llm.execute", "llm.stream.execute"),
-    "0.11.2",
+    "1.0.0",
     True,
 )
 

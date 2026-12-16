@@ -547,7 +547,9 @@ class _NativeBindingResolver:
             schema["properties"] = dict(schema.get("properties", {}))
             schema["required"] = list(schema.get("required", []))
             if row["guarded"]:
-                schema["properties"]["nomos"] = deepcopy(nomos_field(self._policy.evidence_enabled))
+                schema["properties"]["nomos"] = deepcopy(
+                    nomos_field(self._policy.evidence_enabled, require_turn=True)
+                )
                 schema["properties"]["nomos"]["properties"]["turn"]["const"] = token
                 schema["required"].append("nomos")
         return _join_json(expected)
@@ -1016,13 +1018,13 @@ class _NativeWorkerFactory:
             ),
             "native-binding-evidence",
         )
-        if evidence["mode"] != "h1-token-v1" or evidence["sdk_version"] != "0.11.2":
+        if evidence["mode"] != "h1-token-v1" or evidence["sdk_version"] != "1.0.0":
             _join_fail("native_binding_unavailable")
         for key, value in evidence.items():
             if key.endswith("_sha256"):
                 _worker_digest(value)
         try:
-            if importlib.metadata.version("nemo-relay-plugin") != "0.11.2":
+            if importlib.metadata.version("nemo-relay-plugin") != "1.0.0":
                 _join_fail("unsupported_runtime_capability")
         except importlib.metadata.PackageNotFoundError:
             _join_fail("unsupported_runtime_capability")
@@ -1127,7 +1129,7 @@ class _NativeWorkerFactory:
             or type(manifest) is not RegistrationManifest
             or manifest.names != ("native-intent-h1", "native-intent-h2", "native-intent-stream-h2")
             or manifest.surfaces != ("llm.request", "llm.execute", "llm.stream.execute")
-            or manifest.sdk_version != "0.11.2"
+            or manifest.sdk_version != "1.0.0"
             or manifest.capture_registered is not True
         ):
             _join_fail("native_registration_unavailable")

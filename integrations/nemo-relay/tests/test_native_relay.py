@@ -309,7 +309,7 @@ class Registration:
 def test_register_all_three_hooks():
     context = Registration()
     manifest = register_native_relay(context, adapter())
-    assert manifest.sdk_version == "0.11.2" and manifest.capture_registered
+    assert manifest.sdk_version == "1.0.0" and manifest.capture_registered
     assert tuple(context.hooks) == ("native-intent-h1", "native-intent-h2", "native-intent-stream-h2")
     assert [v[1]["priority"] for v in context.hooks.values()] == [10, -10000, -10000]
 
@@ -3234,6 +3234,7 @@ async def test_timed_out_claude_stream_does_not_poison_followup_after_confirmed_
     class SlowProvider:
         stream = True
         returned_frame = False
+        close_attempts = 0
         closed = False
 
         def call(self, request):
@@ -3249,6 +3250,7 @@ async def test_timed_out_claude_stream_does_not_poison_followup_after_confirmed_
             await asyncio.Event().wait()
 
         async def aclose(self):
+            self.close_attempts += 1
             # Closing this transport requires an event-loop turn after expiry.
             await asyncio.sleep(0)
             if close_fails:
@@ -3261,6 +3263,7 @@ async def test_timed_out_claude_stream_does_not_poison_followup_after_confirmed_
     else:
         out = await asyncio.wait_for(invoke(context, execution, request, provider), 1)
         assert "reached the time limit" in json.dumps(out) and "tool_use" not in json.dumps(out)
+    assert provider.close_attempts == 1
     assert provider.closed is not close_fails
     assert [m for m, _ in broker.calls].count("request.cancel") == 1
     assert all(m != "intent.capture_batch" for m, _ in broker.calls)

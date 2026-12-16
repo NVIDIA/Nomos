@@ -450,12 +450,14 @@ def build_intent_filter_input(
     agent_permissions: Iterable[str] = (),
     agent_councils: Iterable[str] = (),
     required_permissions: Iterable[str] = (),
+    stages: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Build metadata input, expanding private review material only on operator opt-in.
 
     This projection does not change the held material used by Council or System
     One. Argument bindings and the local-bash profile require forwarding rather
-    than silently losing inputs their policies need.
+    than silently losing inputs their policies need. If supplied, stages records
+    the shell analysis duration in milliseconds for the Council timing record.
     """
     if opa_config is None:
         opa_config = OPAConfig()
@@ -480,10 +482,13 @@ def build_intent_filter_input(
             )
         command_key = opa_config.shell_command_arguments.get(material.tool_name)
         if command_key is not None:
+            start = time.perf_counter()
             tool_input["shell_analysis"] = analyze_shell_command(
                 tool_input["tool_arguments"].get(command_key)
             )
-    return {
+            if stages is not None:
+                stages["shell_analysis"] = (time.perf_counter() - start) * 1000
+    input_doc: dict[str, Any] = {
         "request": {
             "type": request_type,
             "authenticated": authenticated,
@@ -559,6 +564,13 @@ def build_intent_filter_input(
             ],
         },
     }
+
+    context = intent.trusted_tool_context_for_review()
+    if context is not None:
+        trusted = context.to_public_dict()
+        input_doc["council"]["tools"] = trusted["tools"]
+        input_doc["intent"]["tool_definition"] = trusted["matched_tool"]
+    return input_doc
 
 
 def _string_list(value: Any) -> list[str]:

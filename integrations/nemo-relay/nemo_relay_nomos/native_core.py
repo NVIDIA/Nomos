@@ -781,7 +781,7 @@ class NativeCore:
             if not _hex(capture.source_response_sha256):
                 raise _error("invalid_native_json")
             if (
-                intent_problems(capture.intent, citations=self._citation_limit)
+                intent_problems(capture.intent, citations=self._citation_limit, require_turn=True)
                 or capture.intent["turn"] != capture.request.turn_token
                 or capture.tool_name not in {item["provider_name"] for item in held["value"]["bindings"]}
                 or "nomos" in capture.business_arguments

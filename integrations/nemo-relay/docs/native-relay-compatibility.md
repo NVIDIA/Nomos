@@ -1,9 +1,19 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Relay 0.11.2 compatibility build for native Responses streaming
+# Relay compatibility for native Responses streaming
 
-The experimental Codex CLI profile uses OpenAI Responses. Its streaming path requires this patch.
+Use the published Relay 1.0.0 gateway and worker SDK. The Responses codec in that
+release tracks the terminal event as it forwards source frames, so native middleware
+can buffer frames through end of stream before the collector sees them. The operator
+still records the installed artifacts and verifies the gateway, worker canaries,
+and coverage before enabling a native profile.
+
+[Relay 1.0.0 Responses codec](https://github.com/NVIDIA/NeMo-Relay/blob/1.0.0/crates/codecs/src/openai_responses.rs) · [Operator readiness checks](native-governance-integrator.md)
+
+## Historical Relay 0.11.2 compatibility build
+
+The experimental Codex CLI profile uses OpenAI Responses. On Relay 0.11.2, that streaming path required the patch below.
 Claude Code uses Anthropic Messages. Both profiles are disabled by default.
 
 The native response hook buffers frames through end of stream before releasing them. Stock Relay

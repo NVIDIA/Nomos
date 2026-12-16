@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import ssl
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -26,6 +27,9 @@ if TYPE_CHECKING:
     import redis.asyncio as aioredis
 
 logger = logging.getLogger(__name__)
+
+# The client category is dashboard metadata and carries no account authority.
+request_source: ContextVar[str] = ContextVar("council_request_source", default="direct")
 
 
 class RedisTelemetrySink:
@@ -141,7 +145,11 @@ class CouncilTelemetryPublisher:
                 if name == "redis":
                     await self._redis_sink.publish(payload)
                 else:
-                    await self._post(payload)
+                    # Dashboard attribution belongs to the Redis reader. Keep the HTTP
+                    # timing contract for collectors configured before that was added.
+                    await self._post(
+                        {key: value for key, value in payload.items() if key != "dashboard"}
+                    )
         except Exception as exc:
             logger.debug("telemetry %s delivery failed: %s", name, type(exc).__name__)
 

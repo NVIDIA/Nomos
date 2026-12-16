@@ -1,17 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Council MCP monitor — FastAPI app.
-
-Single ASGI app that fronts the council MCP server: it accepts incoming
-MCP traffic on `/mcp`, forwards it to the configured upstream, and serves
-a small dashboard at `/` plus JSON metrics at `/api/metrics` and
-`/api/recent`.
-
-Why one process: the proxy and the dashboard both need access to the
-same in-memory metrics registry. Splitting them would require an extra
-scrape hop and complicate deployment without buying anything.
-"""
+"""Council Monitor dashboard, audit views and health endpoints."""
 
 from __future__ import annotations
 
@@ -31,13 +21,17 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from monitor.server.ledger import get_ledger_entry, load_ledger_page
-from monitor.server.ledger_api import get_ledger_entry_from_api, load_ledger_page_from_api
+from monitor.server.ledger_api import (
+    LedgerUnavailableError,
+    get_ledger_entry_from_api,
+    load_ledger_page_from_api,
+)
 from monitor.server.metrics import MetricsRegistry, Snapshot
-from monitor.server.proxy import forward_mcp
-from monitor.server.redis_stats import RedisStatsReader
+from monitor.server.redis_stats import RedisStatsReader, RedisStatsUnavailableError
 from nomos_runtime import (
     ClientTLSConfig,
     SecretCheck,
+    is_known_insecure_secret,
     require_secure_url,
     require_strict_client,
     strict_transport_profile,
@@ -68,21 +62,12 @@ def _derive_health_url(upstream_mcp_url: str) -> str:
     return base.rstrip("/") + DEFAULT_HEALTH_PATH
 
 
-def _build_stats_reader(window_seconds: float, history_limit: int) -> RedisStatsReader | None:
-    """Build the Redis stats reader when MONITOR_STATS_SOURCE=redis.
-
-    Mirrors the council/executor MONITOR_REDIS_* topology contract (sentinel-aware).
-    Returns None for the default 'inline' source (in-memory registry) or on a
-    misconfiguration — the dashboard then falls back to the registry.
-    """
-    source = os.environ.get("MONITOR_STATS_SOURCE", "inline").strip().lower()
-    if source != "redis":
-        return None
+def _build_stats_reader(window_seconds: float, history_limit: int) -> RedisStatsReader:
+    """Build the reader for the configured Redis telemetry stream."""
     try:
         from nomos_runtime.redis_client import RedisConnectionConfig, create_redis_client
     except ImportError as exc:
-        logger.warning("MONITOR_STATS_SOURCE=redis but `redis` is not installed: %s", exc)
-        return None
+        raise RedisStatsUnavailableError("The Redis client dependency is unavailable") from exc
     nodes = tuple(_split_env_list(os.environ.get("MONITOR_REDIS_SENTINEL_NODES", "")))
     tls = ClientTLSConfig.from_env("MONITOR_REDIS")
     require_strict_client(
@@ -90,27 +75,36 @@ def _build_stats_reader(window_seconds: float, history_limit: int) -> RedisStats
         label="monitor Redis",
         strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
     )
-    config = RedisConnectionConfig(
-        mode=os.environ.get("MONITOR_REDIS_MODE", "standalone").strip() or "standalone",
-        host=os.environ.get("MONITOR_REDIS_HOST", "localhost"),
-        port=int(os.environ.get("MONITOR_REDIS_PORT", "6379")),
-        password=os.environ.get("MONITOR_REDIS_PASSWORD", ""),
-        sentinel_service_name=os.environ.get("MONITOR_REDIS_SENTINEL_SERVICE_NAME", ""),
-        sentinel_nodes=nodes,
-        sentinel_password=os.environ.get("MONITOR_REDIS_SENTINEL_PASSWORD", ""),
-        tls=tls.enabled,
-        tls_ca_file=tls.ca_file,
-        tls_cert_file=tls.cert_file,
-        tls_key_file=tls.key_file,
-        tls_verify_hostname=tls.verify_hostname,
-        tls_minimum_version=tls.minimum_version,
-    )
-    stream = os.environ.get("MONITOR_STATS_STREAM", "nomos:council:telemetry")
+    username = os.environ.get("MONITOR_REDIS_USERNAME", "")
+    password = os.environ.get("MONITOR_REDIS_PASSWORD", "")
+    if not username or username == "default" or not password:
+        raise RedisStatsUnavailableError(
+            "Monitor Redis telemetry requires a named reader and its password"
+        )
     try:
+        config = RedisConnectionConfig(
+            mode=os.environ.get("MONITOR_REDIS_MODE", "standalone").strip() or "standalone",
+            host=os.environ.get("MONITOR_REDIS_HOST", "localhost"),
+            port=int(os.environ.get("MONITOR_REDIS_PORT", "6379")),
+            username=username,
+            password=password,
+            sentinel_service_name=os.environ.get("MONITOR_REDIS_SENTINEL_SERVICE_NAME", ""),
+            sentinel_nodes=nodes,
+            sentinel_username=os.environ.get("MONITOR_REDIS_SENTINEL_USERNAME") or username,
+            sentinel_password=os.environ.get("MONITOR_REDIS_SENTINEL_PASSWORD", ""),
+            tls=tls.enabled,
+            tls_ca_file=tls.ca_file,
+            tls_cert_file=tls.cert_file,
+            tls_key_file=tls.key_file,
+            tls_verify_hostname=tls.verify_hostname,
+            tls_minimum_version=tls.minimum_version,
+        )
         client = create_redis_client(config)
-    except Exception as exc:  # bad config must not crash startup
-        logger.warning("MONITOR_STATS_SOURCE=redis but client init failed: %s", exc)
-        return None
+    except Exception as exc:
+        raise RedisStatsUnavailableError(
+            f"Could not initialize the Redis telemetry reader ({type(exc).__name__})"
+        ) from exc
+    stream = os.environ.get("MONITOR_STATS_STREAM", "nomos:council:telemetry")
     logger.info("monitor stats source: redis stream %s (mode=%s)", stream, config.mode)
     return RedisStatsReader(
         client, stream=stream, window_seconds=window_seconds, history_limit=history_limit
@@ -131,7 +125,7 @@ class NoStoreStaticMiddleware(BaseHTTPMiddleware):
 
 
 class DashboardBasicAuthMiddleware(BaseHTTPMiddleware):
-    """Protect the browser dashboard without blocking MCP or health traffic."""
+    """Protect the browser dashboard while leaving health checks available."""
 
     async def dispatch(self, request: Request, call_next):
         if not _is_dashboard_path(request.url.path):
@@ -192,37 +186,13 @@ def _validate_monitor_deployment_preflight(
     *,
     internal_token: str,
     dashboard_password: str,
-    mcp_proxy_token: str,
 ) -> None:
     validate_deployment_preflight(
         profile=os.environ.get("NOMOS_DEPLOY_PROFILE"),
         secrets=[
             SecretCheck("MONITOR_INTERNAL_TOKEN", internal_token),
             SecretCheck("MONITOR_DASHBOARD_PASSWORD", dashboard_password),
-            SecretCheck("MONITOR_MCP_PROXY_TOKEN", mcp_proxy_token),
         ],
-    )
-
-
-def _check_mcp_proxy_auth(
-    authorization: str,
-    *,
-    expected_token: str,
-) -> bool:
-    scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not token:
-        return False
-    return hmac.compare_digest(token.strip(), expected_token)
-
-
-def _bearer_auth_challenge(detail: str) -> JSONResponse:
-    return JSONResponse(
-        {"error": detail},
-        status_code=401,
-        headers={
-            "WWW-Authenticate": 'Bearer realm="Nomos Monitor MCP", charset="UTF-8"',
-            "Cache-Control": "no-store",
-        },
     )
 
 
@@ -256,12 +226,22 @@ def build_app(
     internal_token = os.environ.get("MONITOR_INTERNAL_TOKEN", "")
     dashboard_user = os.environ.get("MONITOR_DASHBOARD_USER", DEFAULT_DASHBOARD_USER)
     dashboard_password = os.environ.get("MONITOR_DASHBOARD_PASSWORD", "")
-    mcp_proxy_token = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "")
     _validate_monitor_deployment_preflight(
         internal_token=internal_token,
         dashboard_password=dashboard_password,
-        mcp_proxy_token=mcp_proxy_token,
     )
+    stats_source = os.environ.get("MONITOR_STATS_SOURCE", "inline").strip().lower()
+    require_dashboard_password = (
+        stats_source == "redis"
+        or os.environ.get("MONITOR_REQUIRE_DASHBOARD_PASSWORD", "").strip().lower() == "true"
+    )
+    if require_dashboard_password and (
+        not dashboard_password.strip() or is_known_insecure_secret(dashboard_password)
+    ):
+        raise ValueError(
+            "Set MONITOR_DASHBOARD_PASSWORD to a deployment-specific password "
+            "to start the Monitor dashboard."
+        )
     upstream_tls = ClientTLSConfig.from_env("MONITOR_UPSTREAM")
     strict_transport = strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE"))
     require_secure_url(
@@ -281,10 +261,22 @@ def build_app(
         tls=upstream_tls,
         label="MONITOR_LEDGER_API_URL",
         strict=strict_transport and ledger_source == "api",
+        require_verified_https=ledger_source == "api"
+        and bool(os.environ.get("MONITOR_LEDGER_AGENT_TOKEN")),
     )
     app = FastAPI(title="Council Monitor", docs_url=None, redoc_url=None)
     app.add_middleware(NoStoreStaticMiddleware)
     app.add_middleware(DashboardBasicAuthMiddleware)
+
+    @app.exception_handler(LedgerUnavailableError)
+    async def ledger_unavailable(_request: Request, _error: LedgerUnavailableError) -> JSONResponse:
+        return JSONResponse({"error": "ledger_unavailable"}, status_code=503)
+
+    @app.exception_handler(RedisStatsUnavailableError)
+    async def stats_unavailable(
+        _request: Request, _error: RedisStatsUnavailableError
+    ) -> JSONResponse:
+        return JSONResponse({"error": "stats_unavailable"}, status_code=503)
 
     registry = MetricsRegistry(
         window_seconds=window_seconds,
@@ -303,10 +295,14 @@ def build_app(
         client_kwargs["transport"] = upstream_transport
     client_kwargs.update(upstream_tls.httpx_kwargs())
     app.state.metrics = registry
-    # Post-gateway stats path: read the council's Redis telemetry stream instead of
-    # proxy-inline recording (which is dead now the gateway owns /mcp). Opt-in via
-    # MONITOR_STATS_SOURCE=redis; falls back to the in-memory registry otherwise.
-    app.state.stats_reader = _build_stats_reader(window_seconds, history_limit)
+    app.state.stats_reader = None
+    stats_setup_failed = False
+    if stats_source == "redis":
+        try:
+            app.state.stats_reader = _build_stats_reader(window_seconds, history_limit)
+        except RedisStatsUnavailableError as exc:
+            logger.warning("Monitor Redis telemetry is unavailable (%s)", exc)
+            stats_setup_failed = True
     app.state.upstream = httpx.AsyncClient(**client_kwargs)
     app.state.upstream_url = upstream_url
     app.state.upstream_health_url = upstream_health_url
@@ -316,40 +312,16 @@ def build_app(
     app.state.internal_token = internal_token
     app.state.dashboard_user = dashboard_user
     app.state.dashboard_password = dashboard_password
-    app.state.mcp_proxy_token = mcp_proxy_token
-    logger.info("monitor proxy ready; upstream=%s", upstream_url)
+    logger.info("monitor ready; Council Service=%s", upstream_url)
     if app.state.dashboard_password:
         logger.info("monitor dashboard auth enabled; user=%s", app.state.dashboard_user)
     else:
         logger.info("monitor dashboard auth disabled; set MONITOR_DASHBOARD_PASSWORD to enable")
-    if app.state.mcp_proxy_token:
-        logger.info("monitor /mcp proxy auth enabled; Bearer token required")
-    else:
-        logger.warning(
-            "monitor /mcp proxy is UNAUTHENTICATED; set MONITOR_MCP_PROXY_TOKEN "
-            "to require Bearer auth on the proxy",
-        )
-
-    @app.api_route("/mcp", methods=["POST", "GET", "DELETE", "OPTIONS"])
-    async def mcp_proxy(request: Request) -> Response:
-        expected_token = app.state.mcp_proxy_token
-        if expected_token and not _check_mcp_proxy_auth(
-            request.headers.get("authorization", ""),
-            expected_token=expected_token,
-        ):
-            return _bearer_auth_challenge("mcp proxy authentication required")
-        body = await request.body()
-        return await forward_mcp(
-            client=app.state.upstream,
-            upstream_url=app.state.upstream_url,
-            method=request.method,
-            request_headers=dict(request.headers),
-            request_body=body,
-            registry=app.state.metrics,
-        )
 
     async def stats_registry() -> MetricsRegistry:
         """The registry the dashboard reads: the Redis replay when configured."""
+        if stats_setup_failed:
+            raise RedisStatsUnavailableError("Redis telemetry is unavailable")
         reader: RedisStatsReader | None = app.state.stats_reader
         return await reader.registry() if reader is not None else registry
 
