@@ -360,7 +360,7 @@ flowchart LR
 H3 loads each cited id with the turn's citable conversations (another conversation's record reads as
 `evidence_not_found`), checks it, and sorts it:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._citations` · lines 875–909](../../nemo_relay_nomos/plugin.py#L875-L909)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._citations` · lines 900–934](../../nemo_relay_nomos/plugin.py#L900-L934)
 
 ```python
 def _citations(self, ids: list[str], turn: Turn) -> list[dict]:

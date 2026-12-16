@@ -55,8 +55,9 @@ were never published.
   IDs to immutable request snapshots under Relay's native Agent UUID. The intent schema requires only the four
   business fields (plus optional evidence); token-copy instructions, transcript attribution, supersession and
   legacy mode are removed. Hosts must preserve native Agent identity and call IDs through execution and human
-  approval replay; missing/expired/ambiguous origins refuse. Requires Relay >=0.11 and pins SDK/test bindings/CLI
-  to 0.11.1. Streaming supports OpenAI chat chunks; callback codecs require the explicit `stream_format` declaration.
+  approval replay. New authorization requires a live origin. Exact repeats can still read a retained journal
+  outcome. Requires Relay 1.0 and pins SDK, test bindings, and CLI to 1.0.0. Streaming supports OpenAI chat chunks.
+  Callback codecs require the explicit `stream_format` declaration.
   `council_context.include_user_request=false` omits user text from snapshots and Council context.
   [Migration, before/after examples and integration limits](docs/native-correlation.md).
 

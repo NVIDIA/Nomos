@@ -36,6 +36,8 @@ host/backend state, not from a guess based on a tool argument's name.
 
 ## Enable both trust gates
 
+### Worker configuration
+
 The worker rejects supplied runtime context unless its operator enables the
 exact source and tools in Relay's `plugins.toml`, inside the existing Nomos
 plugin entry:
@@ -51,24 +53,42 @@ listed tool must already be guarded and use `executor = "local"`. Omit the
 `runtime_context` table to keep the feature disabled. This is distinct from
 the [host human-approval configuration](host-human-approval.md).
 
-The Council must independently trust the worker's authenticated account, source
-and exact tool in its `council.yaml`:
+### Council account permission
+
+Keep authentication required in `council.yaml`:
 
 ```yaml
 require_auth: true
-runtime_context:
-  trusted_hosts:
-    - agent_id: example-agent
-      source: example.application
-      tools: [files.run]
 ```
 
-`example-agent` is the account used by the worker's Council connection, not a
-model-supplied user identifier. The Council default is an empty trusted-host
-list. Its normal account permissions, membership and policy checks still apply.
-A source identifier is not a credential. Relay transports application data;
-it does not authenticate the assertions inside it. Enable this feature only
-when the application and its relevant extensions are trusted to supply facts.
+Grant `runtime_context:attest` to the account the worker uses to authenticate
+to Council. For a new account, grant it explicitly alongside `tool:write`:
+
+```sh
+umask 077
+(
+  set -C
+  python scripts/agent_accounts.py create example-agent \
+    --council example-council \
+    --permission tool:write \
+    --permission runtime_context:attest \
+    --json > example-agent.account.json
+)
+```
+
+Run this from the Nomos repository root with the Council account store configured.
+The output file contains the account token. Existing accounts can update their
+grants through `set-permissions`, which replaces their entire permission set.
+See the [Council runtime context guide](../../../docs/guides/tool-runtime-context.md#grant-runtime-reporting-through-the-account-cli)
+for the existing-account command and migration instructions.
+
+Council checks the grant on the authenticated account for any structured tool
+that account is otherwise allowed to request. The source and exact-tool
+allowlist belongs in the worker's TOML. Remove any earlier Council-side
+`runtime_context.trusted_hosts` block, which current Council configuration
+rejects. Council still checks account permissions, membership and policy.
+Relay carries the source label as application data. Grant this permission
+only to accounts used by applications trusted to report their runtime facts.
 
 ## Host-to-worker payload
 
@@ -149,14 +169,15 @@ inside the structured authorization request's `tool_call.runtime_context`:
 
 The duplicate `arguments`, `tool_name` and `tool_call_id` binding fields do not
 become fields in the core context. The normal structured request still carries
-its actual tool name and arguments. The core authenticates the requesting agent
-and applies its independent issuer/source/tool allowlist before presenting facts
-to Council and the optional decision-model stage. OPA receives the expanded
-context only with `opa.forward_tool_arguments: true` and verified HTTPS.
+its actual tool name and arguments. The core verifies the authenticated
+account's `runtime_context:attest` permission before admitting facts to Council
+and the optional decision-model stage. If the permission is missing, the
+request returns `untrusted_runtime_context`. OPA receives the expanded context
+only with `opa.forward_tool_arguments: true` and verified HTTPS.
 
 ## The approved writ binds the reviewed runtime
 
-**Core dependency:** the [signed-runtime core contract](https://github.com/NVIDIA/Nomos/blob/feat/signed-tool-runtime-context/docs/guides/tool-runtime-context.md)
+**Core dependency:** the [signed-runtime core contract](../../../docs/guides/tool-runtime-context.md)
 supplies the optional `runtime_context` field in the existing v2 tool-call writ
 payload. Deploy the matching core and worker before enabling
 runtime context. The existing Council Ed25519 signature covers the original

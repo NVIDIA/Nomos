@@ -145,8 +145,9 @@ include_user_request = false
 detection. Do not enable it for another provider format. The same shape, count, identity and completion checks
 still apply. Unary calls use their response codec and do not need this streaming declaration.
 
-The worker publishes stream bindings only after terminal `finish_reason: "tool_calls"` for each proposed call's
-choice, normal stream exhaustion, and successful source cleanup. Call-name and argument fragments can arrive
+The worker publishes stream bindings only after every observed choice finishes, the stream ends normally, and
+source cleanup succeeds. A choice containing a proposed tool call must finish with `finish_reason: "tool_calls"`.
+Call-name and argument fragments can arrive
 in separate chunks. Cancellation, a broken stream, invalid identities, or cleanup failure publishes no bindings
 for that response. The host must finish consuming the stream before executing its proposed tools.
 
@@ -155,7 +156,9 @@ for that response. The host must finish consuming the stream before executing it
 - Hosts that cache or generate a separate intent/admission schema must regenerate it to remove `turn`;
   deployments must update their schema and worker together.
 - The host must preserve the same native Agent UUID and provider tool-call ID between model execution and H3.
-  Missing, expired, foreign-Agent or ambiguous bindings refuse the guarded call before Council authorization.
+  A new authorization needs a live, unambiguous binding owned by that Agent. An exact repeat can return its
+  completed journal outcome even after the binding expires or becomes ambiguous. The read requires the same
+  Agent, tool name, and full arguments, including the review intent. It contacts neither Council nor the tool.
 - Distinct Agents can use the same provider call ID without sharing snapshots or evidence.
   A second response reusing an ID in the same Agent cannot replace the original binding.
 - Snapshots and live bindings expire under the normal retention and count limits. The worker retains
@@ -216,7 +219,7 @@ remain blocked. No release date or API availability is assumed by the worker.
 
 ## Reproduce the checks
 
-Requires Python 3.11+, Relay 0.11+, and the pinned SDK/CLI/binding 0.11.1 test group.
+Requires Python 3.11+ and the pinned Relay 1.0.0 SDK, CLI, and Python bindings.
 
 ```sh
 make sync
@@ -231,7 +234,7 @@ The focused tests are [request/response correlation](../tests/test_native_correl
 [bounded stream/identity parsing](../tests/test_native_context.py), and
 [installed worker acceptance](../tests/test_native_installed_worker.py).
 
-For Node callback codecs, also set `NOMOS_TEST_NODE_RELAY_MODULE` to an installed `nemo-relay-node` 0.11.1 module
+For Node callback codecs, also set `NOMOS_TEST_NODE_RELAY_MODULE` to an installed `nemo-relay-node` 1.0.0 module
 and ensure Node is on `PATH`. The installed test checks both automatic rejection and explicitly declared OpenAI
 streaming. Its [Node fixture](../tests/fixtures/native_node_host.cjs) uses synthetic provider responses, a local
 tool with no external effects, and a loopback Council with test-only signing keys.

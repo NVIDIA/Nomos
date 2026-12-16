@@ -92,7 +92,7 @@ class ChatStreamCalls:
         """Bound the number of identities retained across a single response."""
         self.limit = limit
         self.calls: dict[tuple[int, int], dict[str, Any]] = {}
-        self.finished: set[int] = set()
+        self.choices: dict[int, str | None] = {}
 
     def observe(self, chunk: Any) -> None:
         """Validate one wire chunk and retain only bounded identity fragments."""
@@ -109,7 +109,11 @@ class ChatStreamCalls:
                 delta = {}
             if not isinstance(delta, dict) or not isinstance(delta.get("tool_calls", []), list):
                 raise NativeContextError("Unsupported chat stream tool-call delta.")
-            if choice_id in self.finished and delta.get("tool_calls"):
+            if choice_id not in self.choices:
+                if len(self.choices) >= self.limit:
+                    raise NativeContextError("The stream exceeds the choice limit.")
+                self.choices[choice_id] = None
+            if self.choices[choice_id] is not None and delta.get("tool_calls"):
                 raise NativeContextError("A stream continued a finished tool-call proposal.")
             for call in delta.get("tool_calls", []):
                 if not isinstance(call, dict) or type(call.get("index")) is not int or call["index"] < 0:
@@ -135,16 +139,21 @@ class ChatStreamCalls:
                 if not isinstance(name, str) or len(entry["name"]) + len(name) > 128:
                     raise NativeContextError("Invalid stream tool name.")
                 entry["name"] += name
-            if choice.get("finish_reason") == "tool_calls":
-                if choice_id not in self.finished and len(self.finished) >= self.limit:
-                    raise NativeContextError("The stream exceeds the completed-choice limit.")
-                self.finished.add(choice_id)
+            finish = choice.get("finish_reason")
+            if finish is not None:
+                if not isinstance(finish, str) or not 1 <= len(finish) <= 128:
+                    raise NativeContextError("Invalid chat stream finish reason.")
+                if self.choices[choice_id] not in (None, finish):
+                    raise NativeContextError("A chat stream choice changed its finish reason.")
+                self.choices[choice_id] = finish
 
     def complete(self) -> list[tuple[str, str]]:
         """Return complete identities, refusing truncated or ambiguous calls."""
+        if any(finish is None for finish in self.choices.values()):
+            raise NativeContextError("The stream did not finish every choice.")
         result = []
         for (choice, _), entry in self.calls.items():
-            if choice not in self.finished:
+            if self.choices[choice] != "tool_calls":
                 raise NativeContextError("The stream did not finish its tool-call proposal.")
             result.append(_identity(entry["id"], entry["name"]))
         if len({call_id for call_id, _ in result}) != len(result):

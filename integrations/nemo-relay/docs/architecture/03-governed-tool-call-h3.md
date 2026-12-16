@@ -83,15 +83,15 @@ An unguarded tool passes straight through (`next(args)`, nothing stored). A guar
 |---|---|
 | split `nomos` from the tool's arguments; the tool never sees it | — |
 | validate the intent: four non-blank strings ≤ 4096 chars, ≤ 20 unique `ev_` ids, no other keys (no `evidence` without a signing key) | `missing_intent`, with teaching text |
-| resolve `(native Agent UUID, tool_call_id)` to its originating snapshot | `native_context_unavailable` |
+| resolve the native Agent UUID and validate the call ID | `native_context_unavailable`, `missing_tool_call_id` |
 | one guarded call at a time per conversation (others proceed) | `session_busy` |
+| read an exact completed journal outcome first, otherwise resolve a live originating snapshot | `tool_call_id_conflict`, `native_context_unavailable` |
 | a local tool has an operator-configured opaque subject and JSON arguments within the 32,000-byte and 640-decimal-digit integer bounds | `missing_tool_subject`, `tool_arguments_too_large` or `tool_integer_too_large` |
 | a `nomos_http` tool carries exactly its `command_argument` | `invalid_command_arguments` |
-| a stable `tool_call_id` | `missing_tool_call_id` |
 
 Every refusal is listed in [every outcome](04-outcomes.md).
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 447–491](../../nemo_relay_nomos/plugin.py#L447-L491)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 447–516](../../nemo_relay_nomos/plugin.py#L447-L516)
 
 ```python
 arguments = json.loads(canonical({k: v for k, v in args.items() if k != "nomos"}))
@@ -121,8 +121,35 @@ if problems:
     return self._refuse(ctx, arguments, "missing_intent", message), None
 try:
     agent = await self._native_agent()
-    turn = store.native_turn(agent, ctx.tool_call_id)
-except (NativeContextError, StoreError) as exc:
+except NativeContextError as exc:
+    return self._refuse(ctx, arguments, "native_context_unavailable", str(exc)), None
+call_id = ctx.tool_call_id
+if not isinstance(call_id, str) or not 1 <= len(call_id) <= 256:
+    return self._refuse(
+        ctx, arguments, "missing_tool_call_id", "The harness must supply a tool call id.", agent
+    ), None
+if agent in self._busy:
+    return response("session_busy", message="Serialize tool calls; this call was not run."), None
+request_hash = sha256_hex(
+    canonical(
+        {
+            "tool": ctx.tool_name,
+            "args": args,
+            **({"runtime_context": runtime} if runtime is not None else {}),
+        }
+    )
+)
+previous = store.completed_outcome(agent, call_id, request_hash)
+if previous is not None:
+    trace["conversation"] = agent
+    try:
+        check_trust(s.trust.as_dict())
+    except EvidenceError as exc:
+        return self._refuse(ctx, arguments, str(exc), TRUST_MESSAGES[str(exc)], agent), None
+    return previous, None
+try:
+    turn = store.native_turn(agent, call_id)
+except StoreError as exc:
     return self._refuse(ctx, arguments, "native_context_unavailable", str(exc)), None
 if turn is None:
     return self._refuse(
@@ -131,28 +158,18 @@ if turn is None:
         "native_context_unavailable",
         "The originating model request is unavailable; nothing ran. Request a fresh proposal.",
     ), None
-trace["conversation"] = turn.conversation
-if turn.conversation in self._busy:
-    return response("session_busy", message="Serialize tool calls; this call was not run."), None
-self._busy.add(turn.conversation)
+trace["conversation"] = agent
+self._busy.add(agent)
 try:
-    return await self._in_conversation(ctx, next_, trace, turn, arguments, runtime)
+    return await self._in_conversation(ctx, next_, trace, turn, arguments, request_hash, runtime)
 finally:
-    self._busy.discard(turn.conversation)
+    self._busy.discard(agent)
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 651–680](../../nemo_relay_nomos/plugin.py#L651-L680)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 683–704](../../nemo_relay_nomos/plugin.py#L683-L704)
 
 ```python
 call_id = ctx.tool_call_id
-if not isinstance(call_id, str) or not 1 <= len(call_id) <= 256:
-    return self._refuse(
-        ctx,
-        arguments,
-        "missing_tool_call_id",
-        "The harness must supply a tool call id.",
-        conversation,
-    ), None
 policy = s.policy(ctx.tool_name)
 structured = None
 if policy.executor == "local":
@@ -193,23 +210,19 @@ The row at the end of the run (at this moment it is still `authorizing`):
 |---|---|---|---|---|---|
 | `cv_40b6cc3fb5be4075af2df…` | `call_9c3f91f102` | `23c8f73be4c3d66a735fd0d7…` | `complete` | `602` | `2026-10-13 19:01:52.96Z` |
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 326–353](../../nemo_relay_nomos/repository.py#L326-L353)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 343–365](../../nemo_relay_nomos/repository.py#L343-L365)
 
 ```python
 def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
     """Reserve capacity before any network request. None means a new call."""
     with self.db:
+        now = time.time()
+        self._purge(now)
         row = self.db.execute(
             "SELECT * FROM calls WHERE conversation=? AND id=?", (conversation, call_id)
         ).fetchone()
         if row:
-            if row["request_hash"] != request_hash:
-                raise StoreError("tool_call_id_conflict")
-            if row["state"] != "complete":
-                raise StoreError(_UNFINISHED.get(row["state"], "journal_integrity_failure"))
-            if sha256_hex(row["outcome"]) != row["digest"]:
-                raise StoreError("journal_integrity_failure")
-            return json.loads(row["outcome"])
+            return self._journal_outcome(row, request_hash)
         blocked = self.db.execute(
             "SELECT blocked FROM conversations WHERE id=?", (conversation,)
         ).fetchone()
@@ -217,11 +230,10 @@ def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | No
             "SELECT 1 FROM calls WHERE conversation=? AND state='dispatching' LIMIT 1", (conversation,)
         ).fetchone():
             raise StoreError("session_requires_reconciliation")
-        self._purge(time.time())
         self._check_quota(conversation, extra_calls=1)
         self.db.execute(
             "INSERT INTO calls VALUES (?, ?, ?, 'authorizing', NULL, NULL, ?)",
-            (conversation, call_id, request_hash, time.time()),
+            (conversation, call_id, request_hash, now),
         )
     return None
 ```
@@ -266,7 +278,7 @@ request: …`, and with a signer sends it only as a certified item (table below)
 | **observed, certified** | with [`tool_definitions`](../../DESIGN.md#observed-tool-definitions) on: the last `certified_evidence` item, the tool definitions H1 saw, signed with the plugin's registered key; without a signer, the same observation goes in `context`, labeled unsigned and cut at 4000 characters |
 | **cited, certified by the plugin** | a cited [local result](../../DESIGN.md#certified-local-results), as the `ExecutionResult` the plugin signed when the tool returned under its verified writ, or a cited [Council decision](../../DESIGN.md#certified-council-decisions), as the one it signed when the answer arrived |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 747–776](../../nemo_relay_nomos/plugin.py#L747-L776)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 772–801](../../nemo_relay_nomos/plugin.py#L772-L801)
 
 ```python
 intent = args["nomos"]
@@ -724,7 +736,7 @@ outcome is written.
 
 The `records` row and the journal row moving to `complete`:
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 361–372](../../nemo_relay_nomos/repository.py#L361-L372)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 373–384](../../nemo_relay_nomos/repository.py#L373-L384)
 
 ```python
 def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | None = None) -> None:
@@ -817,7 +829,7 @@ the conversation id:
 
 The annotation is split off the result here, so it reaches Relay but never the model:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 1138–1160](../../nemo_relay_nomos/plugin.py#L1138-L1160)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 1163–1185](../../nemo_relay_nomos/plugin.py#L1163-L1185)
 
 ```python
 def _out(

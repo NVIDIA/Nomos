@@ -448,7 +448,7 @@ SCHEMA: dict[str, Any] = {
         "runtime_context": _object(
             "Disabled when omitted. Trust this application's per-call runtime resolution facts for "
             "exact guarded local tools. This does not grant human approval or bypass review. "
-            "Council must separately trust the authenticated issuer/source/tool.",
+            "Council separately checks runtime_context:attest on the authenticated worker account.",
             {
                 "source": _string(
                     "Exact trusted runtime-facts source identifier.",

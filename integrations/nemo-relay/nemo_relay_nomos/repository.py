@@ -102,6 +102,9 @@ class EvidenceStore:
         """Create an opaque internal snapshot key that is never sent to the model."""
         return "rq_" + uuid.uuid4().hex
 
+    def _agent_invocation_limit(self) -> int:
+        return max(1, self.limits.max_invocations * self.limits.conversation_share_percent // 100)
+
     def open_native_turn(
         self,
         agent: str,
@@ -118,8 +121,7 @@ class EvidenceStore:
             total, owned = self.db.execute(
                 "SELECT count(*), coalesce(sum(conversation=?), 0) FROM turns", (agent,)
             ).fetchone()
-            agent_limit = max(1, self.limits.max_invocations * self.limits.conversation_share_percent // 100)
-            if total >= self.limits.max_invocations or owned >= agent_limit:
+            if total >= self.limits.max_invocations or owned >= self._agent_invocation_limit():
                 raise StoreError("native_snapshot_quota")
             self.db.execute("INSERT OR IGNORE INTO conversations VALUES (?, ?, 0, 0)", (agent, now))
             return self._issue_turn(
@@ -218,10 +220,7 @@ class EvidenceStore:
                     "SELECT count(*) FROM native_calls WHERE conversation=? AND token IS NOT NULL",
                     (turn.conversation,),
                 ).fetchone()[0]
-                if (
-                    count + len(calls)
-                    > self.limits.max_invocations * self.limits.conversation_share_percent / 100
-                ):
+                if count + len(calls) > self._agent_invocation_limit():
                     raise StoreError("native_binding_quota")
                 # Charge active origin metadata and the eventual reuse record to the same byte budget.
                 self._check_quota(
@@ -323,20 +322,34 @@ class EvidenceStore:
     def new_id() -> str:
         return "ev_" + uuid.uuid4().hex
 
+    @staticmethod
+    def _journal_outcome(row: sqlite3.Row, request_hash: str) -> dict:
+        if row["request_hash"] != request_hash:
+            raise StoreError("tool_call_id_conflict")
+        if row["state"] != "complete":
+            raise StoreError(_UNFINISHED.get(row["state"], "journal_integrity_failure"))
+        if sha256_hex(row["outcome"]) != row["digest"]:
+            raise StoreError("journal_integrity_failure")
+        return json.loads(row["outcome"])
+
+    def completed_outcome(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
+        """Read an exact completed outcome without reserving a call or consulting its origin."""
+        row = self.db.execute(
+            "SELECT * FROM calls WHERE conversation=? AND id=? AND state='complete' AND created>?",
+            (conversation, call_id, time.time() - self.limits.retention_seconds),
+        ).fetchone()
+        return self._journal_outcome(row, request_hash) if row else None
+
     def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
         """Reserve capacity before any network request. None means a new call."""
         with self.db:
+            now = time.time()
+            self._purge(now)
             row = self.db.execute(
                 "SELECT * FROM calls WHERE conversation=? AND id=?", (conversation, call_id)
             ).fetchone()
             if row:
-                if row["request_hash"] != request_hash:
-                    raise StoreError("tool_call_id_conflict")
-                if row["state"] != "complete":
-                    raise StoreError(_UNFINISHED.get(row["state"], "journal_integrity_failure"))
-                if sha256_hex(row["outcome"]) != row["digest"]:
-                    raise StoreError("journal_integrity_failure")
-                return json.loads(row["outcome"])
+                return self._journal_outcome(row, request_hash)
             blocked = self.db.execute(
                 "SELECT blocked FROM conversations WHERE id=?", (conversation,)
             ).fetchone()
@@ -344,11 +357,10 @@ class EvidenceStore:
                 "SELECT 1 FROM calls WHERE conversation=? AND state='dispatching' LIMIT 1", (conversation,)
             ).fetchone():
                 raise StoreError("session_requires_reconciliation")
-            self._purge(time.time())
             self._check_quota(conversation, extra_calls=1)
             self.db.execute(
                 "INSERT INTO calls VALUES (?, ?, ?, 'authorizing', NULL, NULL, ?)",
-                (conversation, call_id, request_hash, time.time()),
+                (conversation, call_id, request_hash, now),
             )
         return None
 
@@ -480,9 +492,10 @@ class EvidenceStore:
         self.db.execute("DELETE FROM turns WHERE expires<=?", (now,))
         self.db.execute("DELETE FROM host_scopes WHERE expires<=?", (now,))
         self._drop_unnamed_tool_lists()
-        # A conversation no live turn names can never be reached again, unless a call is still open in it.
+        # Agent IDs can appear in new turns after the old snapshots expire. Keep an
+        # unresolved outcome blocked for this activation even after its journal expires.
         self.db.execute(
-            "DELETE FROM conversations WHERE id NOT IN (SELECT conversation FROM turns) "
+            "DELETE FROM conversations WHERE blocked=0 AND id NOT IN (SELECT conversation FROM turns) "
             "AND id NOT IN (SELECT conversation FROM host_scopes) "
             "AND id NOT IN (SELECT conversation FROM calls WHERE state!='complete')"
         )
@@ -508,6 +521,7 @@ class EvidenceStore:
             ("conversation IS ?", (conversation,), share, extra_bytes[1]),
         )
         for where, params, fraction, extra in scopes:
+            invocation_limit = self.limits.max_invocations if where == "1" else self._agent_invocation_limit()
             calls, in_flight, journal = self.db.execute(
                 f"SELECT count(*), coalesce(sum(state!='complete'), 0), coalesce(sum(length(outcome)), 0) "
                 f"FROM calls WHERE {where}",
@@ -538,10 +552,7 @@ class EvidenceStore:
             reserve = self.limits.reserve_bytes * max(0 if binding_only else 1, in_flight + extra_calls)
             if (
                 not binding_only
-                and (
-                    calls + extra_calls > self.limits.max_invocations * fraction
-                    or count >= self.limits.max_records * fraction
-                )
+                and (calls + extra_calls > invocation_limit or count >= self.limits.max_records * fraction)
             ) or size + journal + reserve > self.limits.max_storage_bytes * fraction:
                 raise StoreError("storage_quota_exceeded")
 

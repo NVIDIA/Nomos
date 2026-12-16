@@ -6,8 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 # Proposed upstream patches (not applied)
 
 The [bundle manifest](../../relay-plugin.toml) accepts Relay hosts in the range
-`>=0.11.2,<0.12`. The [Python package](../../pyproject.toml) pins the worker SDK to
-`nemo-relay-plugin==0.11.2`. The tests use the 0.11.2 host bindings and CLI.
+`>=1.0.0,<1.1`. The [Python package](../../pyproject.toml) pins the worker SDK to
+`nemo-relay-plugin==1.0.0`. The tests use the 1.0.0 host bindings and CLI.
 Direct mode works with the stock host. See the [LangChain error-status patch](../langchain-relay-compatibility.md)
 for provider error flags and the [native Responses compatibility build](../native-relay-compatibility.md)
 for native streaming.

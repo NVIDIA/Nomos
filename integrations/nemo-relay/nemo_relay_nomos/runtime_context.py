@@ -111,8 +111,8 @@ def runtime_context(ctx: Any, arguments: dict, settings: Settings) -> dict | Non
     """Validate the host envelope and strip its duplicate argument/ID binding.
 
     Relay transports application data, not proof of its source. The operator
-    explicitly trusts this issuer for exact tools; Council checks its own
-    authenticated issuer policy. Paths describe resolution, not confinement,
+    explicitly trusts the application source for exact tools. Council checks the
+    authenticated worker account's attestation grant. Paths describe resolution, not confinement,
     filesystem observations or permission to invoke the continuation.
     """
     try:

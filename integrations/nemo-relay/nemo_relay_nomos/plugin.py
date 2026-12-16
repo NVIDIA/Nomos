@@ -471,8 +471,35 @@ class NomosPlugin(WorkerPlugin):
             return self._refuse(ctx, arguments, "missing_intent", message), None
         try:
             agent = await self._native_agent()
-            turn = store.native_turn(agent, ctx.tool_call_id)
-        except (NativeContextError, StoreError) as exc:
+        except NativeContextError as exc:
+            return self._refuse(ctx, arguments, "native_context_unavailable", str(exc)), None
+        call_id = ctx.tool_call_id
+        if not isinstance(call_id, str) or not 1 <= len(call_id) <= 256:
+            return self._refuse(
+                ctx, arguments, "missing_tool_call_id", "The harness must supply a tool call id.", agent
+            ), None
+        if agent in self._busy:
+            return response("session_busy", message="Serialize tool calls; this call was not run."), None
+        request_hash = sha256_hex(
+            canonical(
+                {
+                    "tool": ctx.tool_name,
+                    "args": args,
+                    **({"runtime_context": runtime} if runtime is not None else {}),
+                }
+            )
+        )
+        previous = store.completed_outcome(agent, call_id, request_hash)
+        if previous is not None:
+            trace["conversation"] = agent
+            try:
+                check_trust(s.trust.as_dict())
+            except EvidenceError as exc:
+                return self._refuse(ctx, arguments, str(exc), TRUST_MESSAGES[str(exc)], agent), None
+            return previous, None
+        try:
+            turn = store.native_turn(agent, call_id)
+        except StoreError as exc:
             return self._refuse(ctx, arguments, "native_context_unavailable", str(exc)), None
         if turn is None:
             return self._refuse(
@@ -481,14 +508,12 @@ class NomosPlugin(WorkerPlugin):
                 "native_context_unavailable",
                 "The originating model request is unavailable; nothing ran. Request a fresh proposal.",
             ), None
-        trace["conversation"] = turn.conversation
-        if turn.conversation in self._busy:
-            return response("session_busy", message="Serialize tool calls; this call was not run."), None
-        self._busy.add(turn.conversation)
+        trace["conversation"] = agent
+        self._busy.add(agent)
         try:
-            return await self._in_conversation(ctx, next_, trace, turn, arguments, runtime)
+            return await self._in_conversation(ctx, next_, trace, turn, arguments, request_hash, runtime)
         finally:
-            self._busy.discard(turn.conversation)
+            self._busy.discard(agent)
 
     async def _host_approved(
         self, ctx: Any, next_: Any, trace: dict, arguments: dict, context: dict, runtime: dict | None = None
@@ -644,19 +669,18 @@ class NomosPlugin(WorkerPlugin):
             self._busy.discard(conversation)
 
     async def _in_conversation(
-        self, ctx: Any, next_: Any, trace: dict, turn: Turn, arguments: dict, runtime: dict | None = None
+        self,
+        ctx: Any,
+        next_: Any,
+        trace: dict,
+        turn: Turn,
+        arguments: dict,
+        request_hash: str,
+        runtime: dict | None = None,
     ) -> tuple[dict, Any]:
         """Apply replay, evidence and Council checks within the resolved Agent conversation."""
         s, store, args, conversation = self.settings, self.store, ctx.args, turn.conversation
         call_id = ctx.tool_call_id
-        if not isinstance(call_id, str) or not 1 <= len(call_id) <= 256:
-            return self._refuse(
-                ctx,
-                arguments,
-                "missing_tool_call_id",
-                "The harness must supply a tool call id.",
-                conversation,
-            ), None
         policy = s.policy(ctx.tool_name)
         structured = None
         if policy.executor == "local":
@@ -692,19 +716,20 @@ class NomosPlugin(WorkerPlugin):
             return self._refuse(ctx, arguments, str(exc), TRUST_MESSAGES[str(exc)], conversation), None
         s = self.settings  # now holds the Council's key, if it was just fetched
 
-        previous = store.begin(
-            conversation,
-            call_id,
-            sha256_hex(
-                canonical(
-                    {
-                        "tool": ctx.tool_name,
-                        "args": args,
-                        **({"runtime_context": runtime} if runtime is not None else {}),
-                    }
-                )
-            ),
-        )
+        # Key retrieval may yield to another H2 response or outlast snapshot retention.
+        try:
+            live_origin = store.native_turn(conversation, call_id)
+        except StoreError as exc:
+            return self._refuse(ctx, arguments, "native_context_unavailable", str(exc), conversation), None
+        if live_origin is None:
+            return self._refuse(
+                ctx,
+                arguments,
+                "native_context_unavailable",
+                "The originating model request is unavailable; nothing ran. Request a fresh proposal.",
+                conversation,
+            ), None
+        previous = store.begin(conversation, call_id, request_hash)
         if previous is not None:
             return previous, None  # a repeated call id with identical arguments replays its stored outcome
 
