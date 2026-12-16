@@ -669,13 +669,21 @@ migration mechanism. It adds the pending approval request records. The
 existing consumption records.
 
 Update the Council Service, worker, and host application together to enable
-origin-bound approvals. Version 1 assertions and their signed bytes are
-preserved for accounts explicitly granted `host_approval:attest_host_policy`.
-These legacy assertions lack a Nomos decision reference. For an account that
-should only complete Nomos-issued requests, grant `host_approval:attest` alone
-and use version 2. Existing pending host approvals with unknown origin follow
-the legacy rules. In an account without the legacy grant, request a fresh
-approval after upgrading.
+origin-bound approvals. **A Nomos approval card created before the upgrade
+needs a fresh review before it can use version 2.** A decision ID from an
+older Council Service may have no corresponding pending request. In that
+case, the upgraded service returns `host_approval_request_invalid`. Submit
+the original operation for review again. If Nomos still requests human
+approval, present a new card and use the new `decision_id` as
+`host_approval.approval_request_id`.
+
+Version 1 assertions carry no Nomos decision reference. They remain available
+to accounts explicitly granted `host_approval:attest_host_policy`, provided
+the assertion omits both `origin` and `approval_request_id`. For an account
+that should only complete Nomos-issued requests, grant
+`host_approval:attest` alone and use version 2. If a pending card's original
+approval source is unknown, create a fresh prompt through the appropriate
+approval flow.
 
 The worker requires
 `approved` **and** a valid signed Writ carrying the matching approval basis; inspection
