@@ -11,6 +11,12 @@ application validates a saved approval, the Nomos Relay worker asks the Nomos Co
 service to recheck current policy and issue that grant. The worker verifies the returned
 grant before allowing the application to execute the tool.
 
+Start with [v2 approval fields and origins](#bind-the-approval-to-its-origin)
+for the two replay paths. Today, the Council Service checks the pending Nomos
+request when applicable and rechecks policy for both origins. The
+[intended replay semantics](#intended-replay-semantics) describe how a later
+implementation can reuse the original Nomos review until it expires.
+
 **The Council service owns the database transaction and Writ signing. The Relay worker
 calls Council's API; it does not connect to Council's PostgreSQL database.**
 
@@ -107,7 +113,7 @@ host_approval:
   version: 2
   source: example.application
   origin: nomos_review
-  approval_id: application-approval-123
+  approval_id: approval-123
   approval_request_id: intent-initial-review
   # Include operation, attested_at, and expires_at as in the full request below.
 ```
@@ -183,7 +189,8 @@ uses illustrative placeholders for the argument hash and times:
 
 Supply the normal authentication credential and review fields as well. Placeholders
 illustrate the contract; real digests are 64 lowercase hex characters and times are
-finite numbers. When supplied, `tool_call.runtime_context` carries the full runtime
+finite numbers. The `runtime_context.version` field belongs to the separate
+runtime schema. When supplied, `tool_call.runtime_context` carries the full runtime
 facts separately from the approval assertion. Council admits those facts and includes
 them in the signed Writ; the worker compares the signed context with the context held
 for execution. The worker uses a 60-second assertion window. The Council service accepts
@@ -246,6 +253,7 @@ The example uses different IDs for these different records:
 | Field | Example | What it identifies |
 | --- | --- | --- |
 | `approval_id` | `approval-123` | The host application's saved human approval, reported by the worker. |
+| `approval_request_id` | `intent-initial-review` | The initial Nomos decision that asked for human approval. The worker copies its `decision_id` for the Nomos-first path. |
 | `authorization_basis.policy_check_id` | `intent-100` | Council's internal policy-recheck record for this request. |
 | Response `decision_id` / claim row `intent_id` | `intent-456` | The host-approved authorization request that consumes the approval and can produce a Writ. |
 | `writ_id` | `writ-789` | The resulting signed execution grant. |
@@ -638,7 +646,8 @@ review before starting a new policy inspection.
 }
 ```
 
-Look up `intent-123` as the original review and issuance records' `intent_id`.
+Look up `intent-123` as the prior host-approved authorization's `intent_id` in
+the review and Writ-issuance audit records.
 The duplicate response does not report whether signing or storage succeeded.
 Check the audit events for that outcome. Council returns the reference only if
 the committed review matches the authenticated account, Council, approval and
