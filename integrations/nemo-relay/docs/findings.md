@@ -438,10 +438,11 @@ in [the native correlation suite](../tests/test_native_correlation.py).
 For approvals requested by Nomos, the application carries the original
 `policy.decision_id` into the worker's trusted execution context. The worker
 binds the origin and reference into its replay journal and verifies both in the
-signed Writ. The legacy proof stays wire-compatible for accounts explicitly
-granted host-first attestation by the Council Service.
+signed Writ. The worker accepts only version 2 and rejects proofs that lack
+an origin before calling the Council Service.
 
-**Pinned by** `test_approval_origin_selects_council_wire_version` and
+**Pinned by** `test_version_two_approval_origin_reaches_council`,
+`test_approval_without_origin_never_reaches_council` and
 `test_worker_rejects_signed_grant_with_different_approval_provenance` in
 [the host approval tests](../tests/test_host_approval.py), and
 `test_reusing_host_approval_with_different_provenance_is_a_conflict` in

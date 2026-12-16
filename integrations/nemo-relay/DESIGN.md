@@ -19,8 +19,8 @@ the context held for execution before nonce consumption or dispatch.
 An application's saved host approval may refer to a Nomos review that requested
 human approval. The worker must forward the exact decision ID and approval
 origin with that assertion, include those fields in replay matching, and
-verify their equality in the signed Council authorization basis. Legacy proofs
-without either field keep their original wire format. See
+verify their equality in the signed Council authorization basis. All host
+approval proofs use version 2 and name the approval origin. See
 [Carry the approval request into replay](docs/host-human-approval.md#carry-the-approval-request-into-replay).
 
 The contract the implementation and the QA suite are both held to. **must**, **never** and **always** mark a

@@ -55,7 +55,8 @@ parameter. It must not come from model arguments, prompt text or event metadata:
 {
   "data": {
     "host_approval": {
-      "version": 1,
+      "version": 2,
+      "origin": "host_policy",
       "source": "example.application",
       "approval_id": "approval-example",
       "tool_name": "write_file",
@@ -73,8 +74,8 @@ Relay defines a closed `ApplicationExecutionContext` envelope with an optional
 **Nomos owns the approval contract** at `data.host_approval`, defined by the
 packaged [host-approval.schema.json](../nemo_relay_nomos/host-approval.schema.json)
 and enforced by the [approval validator](../nemo_relay_nomos/host_approval.py).
-The schema describes the five required fields and permits additional assertion
-properties. Other application data may coexist alongside `data.host_approval`.
+The schema requires version 2 and an explicit origin. Other application data
+may coexist alongside `data.host_approval`.
 Extensions never override the trusted source, exact tool or approved arguments.
 
 ### Carry the approval request into replay
@@ -82,14 +83,14 @@ Extensions never override the trusted source, exact tool or approved arguments.
 Save who asked for approval in the application's private approval record when
 the card is created. If Nomos returned `requires_human_approval`, copy its
 `policy.decision_id` into that record alongside the application's approval ID.
-After the user approves, replay uses version 2 and adds two fields in
-`execution_context.data.host_approval`:
+After the user approves, use the same version 2 format with the Nomos origin
+and the saved decision ID:
 
 ```diff
--  "version": 1,
-+  "version": 2,
+   "version": 2,
    "source": "example.application",
    "approval_id": "approval-example",
+-  "origin": "host_policy",
 +  "origin": "nomos_review",
 +  "approval_request_id": "intent-original-review",
    "tool_name": "write_file",
@@ -99,7 +100,6 @@ After the user approves, replay uses version 2 and adds two fields in
 | --- | --- | --- |
 | The application's own approval gate | `origin: "host_policy"` | `host_approval:attest` and `host_approval:attest_host_first`. |
 | Nomos, through OPA, screening, or Council review | `origin: "nomos_review"` and `approval_request_id` | `host_approval:attest`. The Council Service also checks the pending Nomos request. |
-| Unknown origin in a legacy version 1 proof | Omit both fields | `host_approval:attest` and `host_approval:attest_host_first`. |
 
 `approval_id` identifies the saved decision in the application.
 `approval_request_id` identifies the original Nomos review. It is required for
@@ -109,8 +109,8 @@ determines the origin, regardless of user text or model-supplied tool arguments.
 
 The base grant lets a worker attest the application's saved human approval.
 The host-first grant also permits attestations without a pending Nomos approval
-request. Both grants are assigned explicitly to the worker account, including
-when the account uses the `admin` preset.
+request. Grant each explicitly when needed, including when the account uses
+the `admin` preset.
 
 A valid claim always asserts completed affirmative human approval. The obsolete
 `decision` property is reserved and rejected regardless of value, so a denial
@@ -140,12 +140,9 @@ avoids imposing a second, incompatible cross-language hashing format.
    present a new card and save the new `policy.decision_id`. An old decision ID
    alone cannot satisfy the version 2 replay check. The Council Service needs a
    pending approval request saved by the initial review.
-3. Check any version 1 integration for custom metadata named `origin` or
-   `approval_request_id` inside `execution_context.data.host_approval`. Move
-   that metadata to the application's own record. The updated worker rejects
-   either key inside a version 1 proof with `host_approval_invalid`. Version 1
-   proofs without these keys still need a worker account authorized to attest
-   host-first approvals.
+3. Use a fresh host approval for an outstanding card that the application's
+   own policy requires. The worker rejects any version 1 proof or proof without
+   an origin with `host_approval_invalid` before calling the Council Service.
 
 For example, the application may have saved `intent-old` with a card created
 before the upgrade. If a fresh review asks again with
@@ -161,7 +158,7 @@ request-origin correlation. The worker constructs a short-lived, exact-operation
 inspection remains separate and never grants execution authority. Council must
 find `host_approval:attest` on the authenticated account in addition to its
 ordinary operation permissions and Council membership. An account that also
-reports host-first or legacy approvals needs `host_approval:attest_host_first`.
+reports host-first approvals needs `host_approval:attest_host_first`.
 
 Council reuses current-policy inspection, admits any runtime context, checks
 applicable deterministic restrictions and consumes the approval ID in shared

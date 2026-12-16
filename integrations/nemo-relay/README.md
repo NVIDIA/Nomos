@@ -204,8 +204,10 @@ requests finishing out of order keep their own context; request association stay
 An application that already verified human approval can pass its exact-operation
 assertion through Relay's separate execution context. The worker validates that
 host assertion and asks Council for a **signed host-approved Writ**. Council must
-authenticate the worker account and find the additional `host_approval:attest`
-permission, recheck current policy and consume the approval ID durably. A hard
+authenticate the worker account and find its `host_approval:attest` permission,
+recheck current policy and consume the approval ID durably. The version 2 proof
+identifies the approval origin. Approvals requested by the host also require
+`host_approval:attest_host_first`. A hard
 denial or unavailable check cannot be overridden by human approval.
 
 The worker reuses normal Writ signature, exact-operation, runtime, expiry and

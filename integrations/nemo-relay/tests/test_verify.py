@@ -227,7 +227,8 @@ def test_host_approved_writ_is_unusable_for_an_ordinary_tool_call():
             "council_id": "council",
             "tool_call": call.authorization(),
             "host_approval": {
-                "version": 1,
+                "version": 2,
+                "origin": "host_policy",
                 "source": "example.application",
                 "approval_id": "approval-1",
                 "operation": call.operation,

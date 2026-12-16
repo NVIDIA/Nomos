@@ -34,14 +34,12 @@ class VerifiedHostApproval:
     """Approved host identity and provenance retained after validation."""
 
     approval_id: str
-    origin: str | None
+    origin: str
     approval_request_id: str | None
 
     def provenance(self) -> dict[str, str]:
         """Project the proof's recognized origin fields into the Council contract."""
-        fields = {}
-        if self.origin is not None:
-            fields["origin"] = self.origin
+        fields = {"origin": self.origin}
         if self.approval_request_id is not None:
             fields["approval_request_id"] = self.approval_request_id
         return fields
@@ -135,4 +133,4 @@ def verify_host_approval(
         raise HostApprovalError("host_approval_operation_mismatch")
     if not same_json(arguments, proof["approved_arguments"]):
         raise HostApprovalError("host_approval_operation_mismatch")
-    return VerifiedHostApproval(proof["approval_id"], proof.get("origin"), proof.get("approval_request_id"))
+    return VerifiedHostApproval(proof["approval_id"], proof["origin"], proof.get("approval_request_id"))

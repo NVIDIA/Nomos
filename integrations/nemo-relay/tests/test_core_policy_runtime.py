@@ -233,7 +233,8 @@ async def test_real_relay_context_and_core_policy_recheck_on_approved_replay(
             execution_context={
                 "data": {
                     "host_approval": {
-                        "version": 1,
+                        "version": 2,
+                        "origin": "host_policy",
                         "source": "example.application",
                         "approval_id": "test-approved-operation",
                         "tool_name": TOOL,

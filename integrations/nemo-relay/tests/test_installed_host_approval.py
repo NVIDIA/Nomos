@@ -27,11 +27,11 @@ pytestmark = pytest.mark.installed
 @pytest.mark.parametrize(
     "trust_certificate,origin",
     [
-        pytest.param(True, {}, id="legacy"),
+        pytest.param(True, {"origin": "host_policy"}, id="host-first"),
         pytest.param(
             True, {"origin": "nomos_review", "approval_request_id": "intent-original"}, id="review-bound"
         ),
-        pytest.param(False, {}, id="untrusted-tls"),
+        pytest.param(False, {"origin": "host_policy"}, id="untrusted-tls"),
     ],
 )
 async def test_installed_worker_preserves_approval_context_and_current_policy(
@@ -79,7 +79,7 @@ async def test_installed_worker_preserves_approval_context_and_current_policy(
 
         def proof(identity, actual, runtime_changes=None, **changes):
             assertion = {
-                "version": 2 if origin else 1,
+                "version": 2,
                 "source": "example.application",
                 "approval_id": identity,
                 "tool_name": name,
@@ -129,6 +129,7 @@ async def test_installed_worker_preserves_approval_context_and_current_policy(
             assert replay.result["status"] == "host_approval_replayed"
             for identity, changes, expected in [
                 ("untrusted", {"source": "untrusted.application"}, "host_approval_untrusted"),
+                ("old-proof", {"version": 1}, "host_approval_invalid"),
                 ("malformed", {"version": 3}, "host_approval_invalid"),
                 (
                     "changed",
@@ -196,7 +197,7 @@ async def test_installed_worker_preserves_approval_context_and_current_policy(
             for call in services.council.host_approval_calls:
                 assert not call["policy_only"]
                 assert call["host_approval"]["operation"]["tool_name"] == name
-                assert call["host_approval"]["version"] == (2 if origin else 1)
+                assert call["host_approval"]["version"] == 2
                 assert {key: call["host_approval"][key] for key in origin} == origin
                 submitted = call["tool_call"]
                 assert submitted["arguments"] == arguments

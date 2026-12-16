@@ -1271,7 +1271,6 @@ async def test_host_approval_needs_neither_model_intent_nor_a_native_origin(setu
 @pytest.mark.parametrize(
     "changed",
     [
-        {"version": 1},
         {"version": 2, "origin": "host_policy"},
         {"version": 2, "origin": "nomos_review", "approval_request_id": "intent-other"},
     ],

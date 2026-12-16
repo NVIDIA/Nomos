@@ -577,7 +577,7 @@ class NomosPlugin(WorkerPlugin):
                 ), None
             requested_at = time.time()
             assertion = {
-                "version": 2 if provenance else 1,
+                "version": 2,
                 "source": s.host_approval.source,
                 "approval_id": identity,
                 "operation": structured.operation,

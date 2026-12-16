@@ -54,7 +54,8 @@ def proof(arguments=None, **overrides):
     return {
         "data": {
             "host_approval": {
-                "version": 1,
+                "version": 2,
+                "origin": "host_policy",
                 "source": SOURCE,
                 "approval_id": "approval-test",
                 "tool_name": TOOL,
@@ -122,7 +123,6 @@ async def test_verified_host_approval_satisfies_explicit_human_requirement_witho
 @pytest.mark.parametrize(
     "extensions,expected",
     [
-        ({}, {"version": 1}),
         ({"origin": "host_policy"}, {"version": 2, "origin": "host_policy"}),
         (
             {"origin": "nomos_review", "approval_request_id": "intent-original-review"},
@@ -130,7 +130,7 @@ async def test_verified_host_approval_satisfies_explicit_human_requirement_witho
         ),
     ],
 )
-async def test_approval_origin_selects_council_wire_version(setup, extensions, expected):
+async def test_version_two_approval_origin_reaches_council(setup, extensions, expected):
     plugin, council, _, _ = setup(config=config())
     nxt = Next()
     result = await plugin.h3(context(assertion=proof(version=expected["version"], **extensions)), nxt)
@@ -144,12 +144,8 @@ async def test_approval_origin_selects_council_wire_version(setup, extensions, e
 @pytest.mark.parametrize(
     "extensions",
     [
-        {"version": 2},
+        {"version": 1},
         {"version": 2, "origin": "nomos_review"},
-        {"version": 2, "approval_request_id": "intent-1"},
-        {"origin": "host_policy"},
-        {"origin": "nomos_review", "approval_request_id": "intent-1"},
-        {"approval_request_id": "intent-1"},
         {"version": 2, "origin": "host_policy", "approval_request_id": "intent-1"},
         {"version": 2, "origin": "unknown"},
         {"version": 2, "origin": None},
@@ -164,6 +160,17 @@ async def test_malformed_origin_never_reaches_council_or_continuation(setup, ext
     plugin, council, _, _ = setup(config=config())
     nxt = Next()
     result = await plugin.h3(context(assertion=proof(**extensions)), nxt)
+    assert result.result["status"] == "host_approval_invalid"
+    assert not nxt.calls and not council.calls and not council.host_approval_calls
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_approval_without_origin_never_reaches_council(setup, version):
+    plugin, council, _, _ = setup(config=config())
+    assertion = proof(version=version)
+    del assertion["data"]["host_approval"]["origin"]
+    nxt = Next()
+    result = await plugin.h3(context(assertion=assertion), nxt)
     assert result.result["status"] == "host_approval_invalid"
     assert not nxt.calls and not council.calls and not council.host_approval_calls
 
@@ -293,7 +300,7 @@ async def test_host_approval_is_disabled_by_default(setup):
         {"source": "untrusted.application"},
         {"decision": "denied"},
         {"version": True},
-        {"version": 2},
+        {"version": 3},
         {"tool_name": "read_file"},
         {"approval_id": ""},
         {"approval_id": "x" * 257},
@@ -541,7 +548,7 @@ async def test_opening_an_ordinary_turn_preserves_host_replay_protection(setup):
     assert first.calls == [ARGS] and not later.calls
 
 
-@pytest.mark.parametrize("version", [1, 1.0])
+@pytest.mark.parametrize("version", [2, 2.0])
 async def test_additional_context_properties_do_not_replace_exact_approval_checks(setup, version):
     plugin, council, _, _ = setup(config=config())
     assertion = proof(version=version, **{"example.receipt": {"id": "receipt-1"}})
