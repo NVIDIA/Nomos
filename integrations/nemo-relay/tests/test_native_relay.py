@@ -304,7 +304,7 @@ class Registration:
 def test_register_all_three_hooks():
     context = Registration()
     manifest = register_native_relay(context, adapter())
-    assert manifest.sdk_version == "0.11.2" and manifest.capture_registered
+    assert manifest.sdk_version == "1.0.0" and manifest.capture_registered
     assert tuple(context.hooks) == ("native-intent-h1", "native-intent-h2", "native-intent-stream-h2")
     assert [v[1]["priority"] for v in context.hooks.values()] == [10, -10000, -10000]
 

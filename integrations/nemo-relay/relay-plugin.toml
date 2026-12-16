@@ -8,8 +8,8 @@ id = "nomos.council"
 kind = "worker"
 
 [compat]
-relay = ">=0.11.2,<0.12"
-worker_protocol = "grpc-v1"
+relay = ">=1.0.0,<1.1"
+worker_protocol = "nvidia.nemo.relay.worker.v1"
 
 [defaults]
 enabled = false
@@ -25,14 +25,14 @@ manifest_root = "."
 artifact = "nemo_relay_nomos/worker.py"
 
 [integrity]
-sha256 = "sha256:a5cd9b2074fc478d705b5495a8592cb6761597b0760d072e1454e0f0fe3a498c"
+sha256 = "sha256:9a9bbed5732b15dac649bac8a9d1a13d4394674fd05ad9b0197cf433bfa87a44"
 
 [load]
 runtime = "python"
 entrypoint = "nemo_relay_nomos.worker:main"
 
 # Each message between Relay and the worker, per callback and continuation (Relay 0.11+; its default is 4 MiB).
-# H1 receives the raw and the annotated model request; H3 receives a local tool's whole output before bounding it
+# H2 receives model requests and completed responses; H3 receives a local tool's whole output before bounding it
 # (limits.max_result_bytes is at most 16 MiB). An operator can override it with NEMO_RELAY_WORKER_MAX_MESSAGE_BYTES.
 [load.max_message_bytes]
 default_bytes = 67108864

@@ -16,6 +16,11 @@ Direct mode uses the three components below. The experimental Claude Code and Co
 | a `nomos.council` entry in **`plugins.toml`**: Council and Executor, agent identity, guarded tools, trusted keys, optional signing key | read at every start (C3) |
 | **secret files**, owner-only; `plugins.toml` only points at them | read at worker start only (validate, then register), never per call (C7) |
 
+[Host-verified human approval](../host-human-approval.md) remains off by default.
+It uses the published Relay 1.0 runtime and worker SDK and requires a verified
+HTTPS connection to the Council. See [Relay 1.0 testing](../relay-1-source-testing.md)
+for installation and test commands.
+
 ## Startup, event by event
 
 ```mermaid
@@ -28,15 +33,15 @@ sequenceDiagram
 
   rect rgb(245,245,245)
   Note over Op,CLI: Install (once per bundle version)
-  Op->>CLI: plugins add bundle/relay-plugin.toml
-  Note right of CLI: E1 · integrity check: sha256 of<br/>nemo_relay_nomos/worker.py<br/>then pip install into a private venv
+  Op->>CLI: plugins install file:bundle.tar.gz
+  Note right of CLI: E1 · verify the bundle archive<br/>then install into a managed Python environment
   Op->>CLI: plugins enable nomos.council
   end
 
   rect rgb(240,246,255)
   Note over App,W: Every application start
   App->>App: plugin.initialize(PluginConfig(), plugins.toml)
-  Note right of App: E2 · policy: attestation=integrity_only,<br/>startup=required (fail closed)
+  Note right of App: E2 · policy: startup=required<br/>stop startup if the worker is unavailable
   App->>W: spawn (minimal environment: PATH, TMPDIR, SSL_CERT_*)
   App->>W: Validate(config)
   Note right of W: E3 · diagnostics: schema → references → semantics
@@ -44,14 +49,14 @@ sequenceDiagram
   App->>W: Register(config)
   W->>FS: read the {"file": …} references again (diagnostics, then settings)
   Note right of W: open the in-memory store (no disk),<br/>load signing_key if configured<br/>(no secret file is read per call)
-  Note right of W: E4 · register H1 (priority 10) and H3 (priority 90)
+  Note right of W: E4 · register H2 unary/streaming (priority 10) and H3 (priority 90)
   W-->>App: registered
   end
 ```
 
 ### E1 · Install · C8
 
-Relay checks one file's digest, the manifest's `source.artifact`:
+Relay verifies the archive before installing the worker and checks the manifest's artifact digest:
 
 ```toml
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -64,8 +69,8 @@ id = "nomos.council"
 kind = "worker"
 
 [compat]
-relay = ">=0.11.2,<0.12"
-worker_protocol = "grpc-v1"
+relay = ">=1.0.0,<1.1"
+worker_protocol = "nvidia.nemo.relay.worker.v1"
 
 [defaults]
 enabled = false
@@ -81,27 +86,25 @@ manifest_root = "."
 artifact = "nemo_relay_nomos/worker.py"
 
 [integrity]
-sha256 = "sha256:a5cd9b2074fc478d705b5495a8592cb6761597b0760d072e1454e0f0fe3a498c"
+sha256 = "sha256:9a9bbed5732b15dac649bac8a9d1a13d4394674fd05ad9b0197cf433bfa87a44"
 
 [load]
 runtime = "python"
 entrypoint = "nemo_relay_nomos.worker:main"
 
 # Each message between Relay and the worker, per callback and continuation (Relay 0.11+; its default is 4 MiB).
-# H1 receives the raw and the annotated model request; H3 receives a local tool's whole output before bounding it
+# H2 receives model requests and completed responses; H3 receives a local tool's whole output before bounding it
 # (limits.max_result_bytes is at most 16 MiB). An operator can override it with NEMO_RELAY_WORKER_MAX_MESSAGE_BYTES.
 [load.max_message_bytes]
 default_bytes = 67108864
 
 ```
 
-`plugins add` then pip-installs the bundle into a private venv, resolving dependencies afresh (it ignores
-`uv.lock`); the tests install offline from a pinned wheelhouse, [`scripts/wheelhouse.sh`](../../scripts/wheelhouse.sh).
+`plugins install` installs the verified bundle into a managed Python environment. The tests install offline from a pinned wheelhouse, [`scripts/wheelhouse.sh`](../../scripts/wheelhouse.sh).
 
 ### E2 · Policy
 
-`attestation = "integrity_only"` (bundles are digest-checked, not signed) and `startup = "required"`: if the worker
-cannot start, the application does not start. Tools never run ungoverned.
+`startup = "required"` stops application startup when the verified worker cannot start.
 
 ### E3 · Configuration · C3, C7
 
@@ -244,22 +247,29 @@ pinned. Details: [`README.md`](../../README.md#operator-configuration).
 ### E4 · Registration · C6, C3
 
 `register()` validates again, opens an empty SQLite `:memory:` store, loads `signing_key` if configured (never
-generates one: no key, no evidence), and registers the hooks. Relay never respawns the worker; if it dies, guarded calls
-fail closed until the host initializes again.
+generates one: no key, no evidence), and registers the hooks. Relay 1.0 can replace a dead worker in the same activation. The replacement starts empty.
+The host must discard callbacks from the old worker or renew the Agent identity.
 
 | Hook | Relay API | Priority | Why |
 |---|---|---|---|
-| `inject-intent` | LLM request intercept | 10 | early: edits the request before other request intercepts |
-| `authorize-execution` | tool execution intercept | 90 | before Relay's caches (150) and guardrails (100): a cache hit never skips the Council ([DESIGN](../../DESIGN.md#plugin)) |
+| `correlate-request` (H2) | LLM execution intercept | 10 | captures the request and binds completed response tool-call IDs to its snapshot |
+| `correlate-stream` (H2) | LLM stream execution intercept | 10 | captures the request and binds tool-call IDs after successful stream completion |
+| `authorize-execution` | tool execution intercept | 90 | before Relay caches and guardrails: a cache hit must not skip Council review |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 224–256](../../nemo_relay_nomos/plugin.py#L224-L256)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 223–267](../../nemo_relay_nomos/plugin.py#L223-L267)
 
 ```python
 def register(self, context: Any, plugin_config: dict) -> None:
+    """Validate configuration and install the native correlation and authorization callbacks."""
     problems = diagnostics(plugin_config, environ=self.environ)
     if problems:
         raise ValueError(f"{problems[0].field}: {problems[0].message}")
     s = self.settings = Settings.from_config(plugin_config, environ=self.environ)
+    if (s.host_approval.source is not None or s.runtime_context.source is not None) and not hasattr(
+        ToolExecutionContext, "execution_context"
+    ):
+        feature = "host_approval" if s.host_approval.source is not None else "runtime_context"
+        raise ValueError(f"{feature} requires the Relay 1.0 SDK with tool execution context support")
     if s.native.enabled:
         if self._native_adapter_factory is None:
             raise ValueError("native adapter factory is required for dedicated native worker")
@@ -285,12 +295,18 @@ def register(self, context: Any, plugin_config: dict) -> None:
     self._council = council
     self._executor = self._executor or HttpExecutor(s.connection, s.limits.max_result_bytes)
     self.handler = load_writ_handler(s, store=self.store, executor=self._executor, signer=self.signer)
-    context.register_llm_request_intercept("inject-intent", self.h1, priority=REQUEST_PRIORITY)
+    self._runtime = context.runtime
+    context.register_llm_execution_intercept(
+        "correlate-request", self.native_unary, priority=REQUEST_PRIORITY
+    )
+    context.register_llm_stream_execution_intercept(
+        "correlate-stream", self.native_stream, priority=REQUEST_PRIORITY
+    )
     context.register_tool_execution_intercept("authorize-execution", self.h3, priority=EXECUTION_PRIORITY)
     context.register_scope_sanitize_end_guardrail("export-annotation", sanitize_exported_annotation)
 ```
 
-Next: [the model request (H1)](02-request-path-h1.md).
+Next: [model execution (H2)](02-request-path-h1.md).
 
 ## Connect to a Council Gateway that requires an agent bearer token
 

@@ -56,6 +56,7 @@ def test_const_inventory_is_exact_and_inbound_reserved_field_refuses(api):
     assert "nomos" not in json.dumps(dataclasses.asdict(original[0]))
     fn = augmented[0].get("function", augmented[0])
     schema = fn.get("parameters", fn.get("input_schema"))
+    assert "turn" in schema["properties"]["nomos"]["required"]
     schema["properties"]["nomos"]["properties"]["turn"]["const"] = "foreign"
     with pytest.raises(NativeError):
         schema_inventory(api, body, adapter().policy, augmented=True)

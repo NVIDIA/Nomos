@@ -7,7 +7,7 @@ import pytest
 from support import Next, call, turn
 from test_local_results import GUARDED, local_call
 
-from nemo_relay_nomos.langchain_result import SCHEMA
+from nemo_relay_nomos.langchain_result import SCHEMA, project
 
 
 def continuation(*, content="visible output", error=False, replayable=True, private="private artifact"):
@@ -19,6 +19,20 @@ def continuation(*, content="visible output", error=False, replayable=True, priv
         "result": {"kind": "opaque-host-data", "value": private},
         "cache": {"tool_call_id": "c1", "replayable": replayable},
     }
+
+
+@pytest.mark.parametrize("error", [True, False])
+def test_unverified_host_continuation_keeps_the_original_message_status(error):
+    original = continuation(error=error)
+    receipt = {
+        "status": "continuation_returned",
+        "execution_status": "unverified",
+        "output": original["content"],
+    }
+    projected = project(receipt, "c1", "read_file", original)
+    assert projected["is_error"] is error
+    assert projected["result"] == original["result"]
+    assert json.loads(projected["content"]) == receipt
 
 
 @pytest.mark.parametrize("error", [True, False])
@@ -60,16 +74,14 @@ async def test_replay_of_framework_state_obeys_portability_and_quota(setup, shap
     assert len(next_.calls) == 1
 
 
-@pytest.mark.parametrize("status", ["denied", "unknown_turn", "missing_intent", "missing_tool_call_id"])
+@pytest.mark.parametrize("status", ["denied", "native_context_unavailable", "missing_intent"])
 async def test_early_and_council_refusals_return_correlated_tool_error(setup, status):
     plugin, council, *_ = setup(status="denied", guard=GUARDED)
     ctx, next_ = local_call(plugin), Next()
-    if status == "unknown_turn":
-        ctx.args["nomos"]["turn"] = "nt_" + "0" * 32
+    if status == "native_context_unavailable":
+        ctx.tool_call_id = "unbound-id"
     elif status == "missing_intent":
         ctx.args.pop("nomos")
-    elif status == "missing_tool_call_id":
-        ctx.tool_call_id = None
     observed = await plugin.h3(ctx, next_)
     assert observed.result["status"] == status
     visible = json.loads(observed.result["content"])

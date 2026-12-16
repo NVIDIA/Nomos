@@ -1379,10 +1379,10 @@ def test_readiness_registration_hash_is_value_only(operator_case, monkeypatch):
     manifest = {
         "names": ["native-intent-h1", "native-intent-h2", "native-intent-stream-h2"],
         "surfaces": ["llm.request", "llm.execute", "llm.stream.execute"],
-        "sdk_version": "0.11.2",
+        "sdk_version": "1.0.0",
         "capture_registered": True,
     }
-    expected = "ed34271e48b2d19fb22d02bf7937a8583bbbcf314e5d81d38bdf701388a1ea97"
+    expected = "beb33fc27522fd8da4dfc7cb1ff2e361c7632e0b4a16c3b9c4f9a040d4157fd2"  # pragma: allowlist secret -- SHA-256 of the synthetic registration manifest
     assert digest(manifest) == expected
     spec = mutate_config(case["spec"], {"relay_registration_digest": expected})
     for name, value in claude_configuration(spec).files.items():

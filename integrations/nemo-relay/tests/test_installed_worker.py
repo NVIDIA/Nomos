@@ -6,16 +6,15 @@
 An application with no Nomos code makes ordinary ``llm.execute`` / ``tools.execute``
 calls. Loopback MCP (Council) and HTTP (Executor) services sign with test-only keys.
 
-Set NOMOS_TEST_RELAY_BIN to the Relay CLI matching the installed ``nemo-relay``
-binding (the test group installs both at 0.11). ``plugins add`` pip-installs the
-bundle into a fresh environment; set NOMOS_TEST_WHEELHOUSE to a directory of wheels
-(``scripts/wheelhouse.sh``) to install offline.
+Set NOMOS_TEST_RELAY_BIN to the Relay 1.0 CLI matching the installed ``nemo-relay``
+binding. ``plugins install`` verifies and installs the bundle into a fresh environment.
+Set NOMOS_TEST_WHEELHOUSE to a directory of wheels (``scripts/wheelhouse.sh``) to install offline.
 """
 
 import asyncio
 import base64
-import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import shutil
@@ -23,7 +22,9 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tomllib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -33,15 +34,31 @@ if not os.getenv("NOMOS_TEST_RELAY_BIN"):
 
 import tomli_w
 import uvicorn
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from mcp.server.fastmcp import FastMCP
-from nemo_relay import LLMRequest, ToolExecutionResult, adaptive, llm, plugin, subscribers, tools
+from nemo_relay import (
+    LLMRequest,
+    ScopeType,
+    ToolExecutionInterceptOutcome,
+    ToolExecutionResult,
+    create_scope_stack,
+    fork_scope_stack,
+    intercepts,
+    llm,
+    plugin,
+    scope,
+    subscribers,
+    tools,
+    use_scope_stack,
+)
 from nemo_relay.codecs import OpenAIChatCodec
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from support import (
     FIXTURE_ACCOUNT_TOKEN,
-    INTENT,
     LOCAL_TOOL,
     TOOL,
     TURN,
@@ -50,6 +67,7 @@ from support import (
     call,
     cite,
     history,
+    observed_user_request,
     sign_result,
 )
 
@@ -58,7 +76,7 @@ PACKAGE = Path(__file__).resolve().parents[1]
 BUNDLE_FILES = ("pyproject.toml", "relay-plugin.toml", "LICENSE", "NOTICE", "README.md")
 
 
-def build_bundle(directory: Path) -> Path:
+def build_bundle(directory: Path, *, gate_restarts: bool = False) -> Path:
     bundle = directory / "bundle"
     bundle.mkdir()
     shutil.copytree(
@@ -72,31 +90,53 @@ def build_bundle(directory: Path) -> Path:
     data = tomllib.loads(manifest.read_text())
     artifact = (bundle / data["source"]["artifact"]).read_bytes()
     assert data["integrity"]["sha256"] == "sha256:" + hashlib.sha256(artifact).hexdigest(), "stale integrity"
+    if gate_restarts:
+        gate = "managed_worker_restart_gate"
+        path = Path("nemo_relay_nomos") / f"{gate}.py"
+        shutil.copy2(Path(__file__).with_name("fixtures") / path.name, bundle / path)
+        data["source"]["artifact"] = str(path)
+        data["integrity"]["sha256"] = "sha256:" + hashlib.sha256((bundle / path).read_bytes()).hexdigest()
+        data["load"]["entrypoint"] = f"nemo_relay_nomos.{gate}:main"
+        data["load"]["forward_env"] = ["NOMOS_TEST_RESTART_STATE"]
+        manifest.write_text(tomli_w.dumps(data))
     return manifest
 
 
-def relay(directory: Path, *args: str, timeout: int = 600) -> subprocess.CompletedProcess:
-    cli = [os.environ["NOMOS_TEST_RELAY_BIN"], "--config", str(directory / "config.toml")]
-    cli += ["--plugin-config-path", str(directory / "plugins.toml"), *args]
-    return subprocess.run(cli, capture_output=True, text=True, timeout=timeout)
-
-
-def install(directory: Path, cfg: dict, monkeypatch) -> Path:
-    manifest = build_bundle(directory)
-    (directory / "config.toml").write_text("")
-    registry = directory / "plugins.toml"
-    policy = {"plugins": {"policy": {"defaults": {"attestation": "integrity_only", "startup": "required"}}}}
+def install(directory: Path, cfg: dict, monkeypatch, *, restart_state: Path | None = None) -> Path:
+    manifest = build_bundle(directory, gate_restarts=restart_state is not None)
+    archive = directory / "nomos-worker.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(manifest.parent, arcname="nomos-worker")
+    digest = "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()
+    xdg = directory / "xdg"
+    config_dir = xdg / "nemo-relay"
+    config_dir.mkdir(parents=True)
+    registry = config_dir / "plugins.toml"
+    policy = {"plugins": {"policy": {"defaults": {"startup": "required"}}}}
     registry.write_text(tomli_w.dumps(policy))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(directory / "xdg"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     monkeypatch.setenv("NEMO_RELAY_TEST_SKIP_IMPLICIT_CONFIG", "1")
     monkeypatch.setenv("NEMO_RELAY_PYTHON", sys.executable)
+    if restart_state is not None:
+        monkeypatch.setenv("NOMOS_TEST_RESTART_STATE", str(restart_state))
     if os.getenv("NOMOS_TEST_WHEELHOUSE"):
         monkeypatch.setenv("PIP_NO_INDEX", "1")
         monkeypatch.setenv("PIP_FIND_LINKS", os.environ["NOMOS_TEST_WHEELHOUSE"])
-    added = relay(directory, "plugins", "add", str(manifest))
-    assert added.returncode == 0, added.stderr[-4000:] + added.stdout[-2000:]
+    cli = os.environ["NOMOS_TEST_RELAY_BIN"]
+    installed = subprocess.run(
+        [cli, "plugins", "install", f"file:{archive}", "--user", "--no-enable", "--approve-sha256", digest],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert installed.returncode == 0, installed.stderr[-4000:] + installed.stdout[-2000:]
     write_config(registry, cfg)
-    enabled = relay(directory, "plugins", "enable", "nomos.council", timeout=60)
+    enabled = subprocess.run(
+        [cli, "--plugin-config-path", str(registry), "plugins", "enable", "nomos.council"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert enabled.returncode == 0, enabled.stderr
     return registry
 
@@ -105,6 +145,36 @@ def write_config(registry: Path, cfg: dict) -> None:
     document = tomllib.loads(registry.read_text())
     document["plugins"]["dynamic"][0]["config"] = cfg
     registry.write_text(tomli_w.dumps(document))
+
+
+def loopback_certificate(directory: Path) -> tuple[Path, Path]:
+    """Generate a test-only TLS certificate for the loopback server and its clients."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), False
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), True)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path, key_path = directory / "loopback.crt", directory / "loopback.key"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
+    key_path.chmod(0o600)
+    return cert_path, key_path
 
 
 def require_mcp_bearer(app, account_token):
@@ -123,7 +193,8 @@ def require_mcp_bearer(app, account_token):
 class Services:
     """A loopback Council (MCP) and Executor (HTTP) with test-only signing keys."""
 
-    def __init__(self, *, account_token: str = FIXTURE_ACCOUNT_TOKEN):
+    def __init__(self, *, account_token: str = FIXTURE_ACCOUNT_TOKEN, tls: tuple[Path, Path] | None = None):
+        self.tls = tls
         self.council, self.results = Council(), []
         self.tamper_next = False
         self.council_delay_s = 0.0
@@ -133,17 +204,18 @@ class Services:
         async def council_authorize(
             agent_id: str,
             council_id: str,
-            description: str,
-            justification: str,
-            target_resource: str,
-            blast_radius: str,
-            evidence: list[str],
-            certified_evidence: list[dict],
+            description: str = "",
+            justification: str = "",
+            target_resource: str = "",
+            blast_radius: str = "",
+            evidence: list[str] | None = None,
+            certified_evidence: list[dict] | None = None,
             command: str = "",
             working_directory: str = "",
             context: str = "",
             api_version: str = "v1",
             tool_call: dict | None = None,
+            policy_only: bool = False,
         ) -> dict:
             fields = {k: v for k, v in locals().items() if k != "self"}
             await asyncio.sleep(self.council_delay_s)
@@ -171,8 +243,12 @@ class Services:
     async def __aenter__(self):
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
-        self.url = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        self.server = uvicorn.Server(uvicorn.Config(self.app, log_level="error"))
+        scheme = "https" if self.tls else "http"
+        self.url = f"{scheme}://127.0.0.1:{sock.getsockname()[1]}"
+        cert, key = self.tls or (None, None)
+        self.server = uvicorn.Server(
+            uvicorn.Config(self.app, log_level="error", ssl_certfile=cert, ssl_keyfile=key)
+        )
         self.task = asyncio.create_task(self.server.serve(sockets=[sock]))
         while not self.server.started:
             if self.task.done():
@@ -189,18 +265,44 @@ def must_not_run(args):
     raise AssertionError(f"the application's own run_shell ran with {args}")
 
 
-async def ask_model(provider_requests, messages=None):
-    """One model request through Relay; returns the turn token the provider saw in the Nomos message."""
+@pytest.fixture(autouse=True)
+def application_agent():
+    """A framework must provide one native Agent owner for model and tool callbacks."""
+    with use_scope_stack(create_scope_stack()), scope.scope("fixture-agent", ScopeType.Agent):
+        yield
+
+
+async def ask_model(provider_requests, messages=None, *, proposals=()):
+    """Return synthetic provider proposals with known IDs through the real response codec."""
 
     async def model_provider(request):
+        """Supply controlled model proposals for installed-worker authorization tests."""
         provider_requests.append(request.content)
-        return {"tool_calls": []}
+        calls = [
+            {"id": identity, "type": "function", "function": {"name": name, "arguments": "{}"}}
+            for identity, name in proposals
+        ]
+        return {
+            "id": "fixture",
+            "model": "fixture",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": None, "tool_calls": calls},
+                    "finish_reason": "tool_calls" if calls else "stop",
+                }
+            ],
+        }
 
     messages = messages or [{"role": "user", "content": "check and cite"}]
     await llm.execute(
-        "model", LLMRequest({}, {"messages": messages, "tools": [TOOL, LOCAL_TOOL]}), model_provider
+        "model",
+        LLMRequest({}, {"messages": messages, "tools": [TOOL, LOCAL_TOOL]}),
+        model_provider,
+        codec=OpenAIChatCodec(),
+        response_codec=OpenAIChatCodec(),
     )
-    return TURN.search(provider_requests[-1]["messages"][-1]["content"])[0]
+    return None  # no model-carried correlation token
 
 
 async def run(ctx, func=must_not_run):
@@ -320,6 +422,7 @@ async def test_plain_and_langchain_calls_share_one_installed_worker(tmp_path, mo
 
 
 async def test_installed_worker_governs_an_uninstrumented_application(tmp_path, monkeypatch):
+    """Exercise authorization through an installed worker without application-side Nomos code."""
     cfg = base_config(
         guard={"include": ["*"], "exclude": ["unguarded"]},
         tools={"run_shell": {"executor": "nomos_http", "command_argument": "command"}},
@@ -334,9 +437,17 @@ async def test_installed_worker_governs_an_uninstrumented_application(tmp_path, 
         registry = install(tmp_path, cfg, monkeypatch)
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
         try:
-            # H1: the model sees the required intent on guarded tools only, and this request's turn token.
+            # H2 prepares intent schemas and binds the provider's proposed IDs without a model-carried token.
             requests = []
-            t = await ask_model(requests)
+            t = await ask_model(
+                requests,
+                proposals=[
+                    ("first", "run_shell"),
+                    ("local", "read_file"),
+                    ("deny", "run_shell"),
+                    ("second", "run_shell"),
+                ],
+            )
             params = [tool["function"]["parameters"] for tool in requests[0]["tools"]]
             assert all(p["required"][-1] == "nomos" for p in params)
 
@@ -378,19 +489,26 @@ async def test_installed_worker_governs_an_uninstrumented_application(tmp_path, 
                 (local_call, local.result),
                 (denied_call, denied.result),
             )
-            t2 = await ask_model(requests, seen_so_far)
+            t2 = await ask_model(
+                requests,
+                seen_so_far,
+                proposals=[("second_new", "run_shell"), ("bad", "run_shell"), ("stale", "run_shell")],
+            )
             catalog = requests[-1]["messages"][-1]["content"]
             assert eid in catalog and '"command":"echo hello"' in catalog and "second" not in catalog
             assert denied.result["evidence_id"] in catalog and local.result["evidence_id"] in catalog
 
             # Citation: the cited record reaches the Council as the full signed original.
-            second = await run(cite(t2, eid, call_id="second", command="echo next"))
+            second = await run(cite(t2, eid, call_id="second_new", command="echo next"))
             assert second.result["status"] == "executed"
             cited, observed_request = services.council.calls[-1]["certified_evidence"]
             assert cited == services.results[0]
             observation = json.loads(observed_request["stdout"])
             assert observation["type"] == "nomos.observed_user_request"
-            assert observation["turn_token"] == t2
+            assert observation["turn_token"].startswith("rq_")
+            assert observation["text"] == "check and cite"
+            first_observation = json.loads(services.council.calls[0]["certified_evidence"][0]["stdout"])
+            assert observation["turn_token"] != first_observation["turn_token"]
 
             # Replay: the same call id and arguments return the stored outcome; nothing is re-sent.
             replay = await run(first_call)
@@ -414,12 +532,54 @@ async def test_installed_worker_governs_an_uninstrumented_application(tmp_path, 
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
         try:
             old_turn = await run(cite(t2, eid, call_id="stale", command="echo stale"))
-            assert old_turn.result["status"] == "unknown_turn", old_turn.result
-            t3 = await ask_model(requests, seen_so_far)
+            assert old_turn.result["status"] == "native_context_unavailable", old_turn.result
+            t3 = await ask_model(requests, seen_so_far, proposals=[("fresh", "run_shell")])
             assert eid not in requests[-1]["messages"][-1]["content"], "a new worker lists no old evidence"
-            stale = await run(cite(t3, eid, call_id="stale", command="echo stale"))
-            assert stale.result["status"] == "evidence_not_found", stale.result
+            old_evidence = await run(cite(t3, eid, call_id="fresh", command="echo stale"))
+            assert old_evidence.result["status"] == "evidence_not_found", old_evidence.result
             assert len(services.council.calls) == council_calls, "a stale citation must not reach the Council"
+        finally:
+            await activation.close()
+
+
+async def test_installed_worker_keeps_origins_separate_through_agent_scope_forks(tmp_path, monkeypatch):
+    cfg = base_config(
+        guard={"include": ["read_file"]},
+        tools={"read_file": {"executor": "local"}},
+        tool_call={"subject": "fixture-user"},
+    )
+    async with Services() as services:
+        cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)
+        registry = install(tmp_path, cfg, monkeypatch)
+        activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
+        barrier = asyncio.Barrier(2)
+
+        async def agent(label):
+            with use_scope_stack(create_scope_stack()), scope.scope(label, ScopeType.Agent):
+                with use_scope_stack(fork_scope_stack()):
+                    await ask_model(
+                        [],
+                        [{"role": "user", "content": f"fixture request for {label}"}],
+                        proposals=[("shared-provider-id", "read_file")],
+                    )
+                await asyncio.wait_for(barrier.wait(), timeout=10)
+                with use_scope_stack(fork_scope_stack()):
+                    result = await run(
+                        call(name="read_file", call_id="shared-provider-id", path=label),
+                        lambda args: ToolExecutionResult(args),
+                    )
+                assert result.result["status"] == "executed", result.result
+                assert result.result["output"] == {"path": label}
+
+        try:
+            await asyncio.gather(agent("agent-a"), agent("agent-b"))
+            assert len(services.council.calls) == 2
+            contexts = {
+                request["tool_call"]["arguments"]["path"]: observed_user_request(request)
+                for request in services.council.calls
+            }
+            for label in ("agent-a", "agent-b"):
+                assert f"fixture request for {label}" in contexts[label]
         finally:
             await activation.close()
 
@@ -427,6 +587,7 @@ async def test_installed_worker_governs_an_uninstrumented_application(tmp_path, 
 async def test_without_a_signing_key_the_installed_worker_offers_and_stores_no_evidence(
     tmp_path, monkeypatch
 ):
+    """Verify managed-worker execution remains governed when evidence signing is disabled."""
     cfg = base_config()
     del cfg["signing_key"]
     async with Services() as services:
@@ -435,14 +596,22 @@ async def test_without_a_signing_key_the_installed_worker_offers_and_stores_no_e
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
         try:
             requests = []
-            t = await ask_model(requests)
+            t = await ask_model(
+                requests,
+                proposals=[
+                    ("first", "run_shell"),
+                    ("local", "read_file"),
+                    ("deny", "run_shell"),
+                    ("second", "run_shell"),
+                ],
+            )
             nomos = requests[0]["tools"][0]["function"]["parameters"]["properties"]["nomos"]
             assert "evidence" not in nomos["properties"]
             first_call = call(turn=t, call_id="first", command="echo hello")
             first = await run(first_call)
             assert first.result["status"] == "executed" and "evidence_id" not in first.result, first.result
             await ask_model(requests, history("check and cite", (first_call, first.result)))
-            assert requests[-1]["messages"][-1]["content"].startswith("Nomos turn: nt_")
+            assert "Nomos turn:" not in json.dumps(requests[-1])
             assert "evidence catalog" not in requests[-1]["messages"][-1]["content"]
         finally:
             await activation.close()
@@ -470,7 +639,15 @@ async def test_the_installed_worker_can_take_the_council_key_from_the_council(tm
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
         try:
             requests = []
-            t = await ask_model(requests)
+            t = await ask_model(
+                requests,
+                proposals=[
+                    ("first", "run_shell"),
+                    ("local", "read_file"),
+                    ("deny", "run_shell"),
+                    ("second", "run_shell"),
+                ],
+            )
             assert services.council.key_calls == [], "nothing is fetched before a guarded call"
             first = await run(call(turn=t, call_id="first", command="echo hello"))
             second = await run(call(turn=t, call_id="second", command="echo again"))
@@ -483,67 +660,127 @@ async def test_the_installed_worker_can_take_the_council_key_from_the_council(tm
             await activation.close()
 
 
-async def test_relay_codec_carries_two_edited_tools_in_one_request(tmp_path, monkeypatch):
-    """Relay finding R13, fixed in 0.11: a request codec patches back every edited tool, so several guarded tools
-    work on the codec path (0.10 refused the request at encode)."""
+async def test_relay_codec_patches_multiple_guarded_tools_in_one_request(tmp_path, monkeypatch):
+    """Relay 1.0 still edits both guarded schemas in a single request."""
     registry = install(tmp_path, base_config(guard={"include": ["run_shell", "read_file"]}), monkeypatch)
     activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
+    seen = []
     try:
         body = {"model": "m", "messages": [{"role": "user", "content": "check"}], "tools": [TOOL, LOCAL_TOOL]}
-        sent = []
 
         async def model_provider(request):
-            sent.append(request)
-            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+            """Supply controlled model proposals for installed-worker authorization tests."""
+            seen.append(request.content)
+            return {"choices": []}
 
-        await llm.execute("model", LLMRequest({}, body), model_provider, codec=OpenAIChatCodec())
-        (request,) = sent
-        content = request.content if hasattr(request, "content") else request
-        tools = content["tools"]
-        assert [t["function"]["name"] for t in tools] == ["run_shell", "read_file"]
-        assert all("nomos" in t["function"]["parameters"]["required"] for t in tools), (
-            "both guarded tools edited"
+        await llm.execute(
+            "model",
+            LLMRequest({}, body),
+            model_provider,
+            codec=OpenAIChatCodec(),
+            response_codec=OpenAIChatCodec(),
         )
+        assert len(seen) == 1
+        assert [definition["function"]["name"] for definition in seen[0]["tools"]] == [
+            "run_shell",
+            "read_file",
+        ]
+        for definition in seen[0]["tools"]:
+            schema = definition["function"]["parameters"]["properties"]["nomos"]
+            assert "turn" not in schema["properties"]
+            assert definition["function"]["parameters"]["required"][-1] == "nomos"
     finally:
         await activation.close()
 
 
-async def test_relays_tool_cache_never_answers_a_guarded_call_before_the_council(tmp_path, monkeypatch):
-    """Relay's tool cache (priority 150; lower runs first) answers a hit before every later execution intercept. H3
-    runs at 90, before it, so an identical repeated guarded call still goes to the Council."""
+@pytest.mark.parametrize(
+    "published_cache",
+    [
+        pytest.param(False, id="offline-cache-fixture"),
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                os.getenv("NOMOS_TEST_RELAY_RESPONSE_CACHE") != "1",
+                reason="opt-in: installs the published Response Cache plugin",
+            ),
+            id="published-cache-default",
+        ),
+    ],
+)
+async def test_downstream_cache_hit_still_requires_council_review(tmp_path, monkeypatch, published_cache):
+    """Verify both the chain order and the released cache's unmodified default priority."""
     cfg = base_config(
         guard={"include": ["read_file"]},
         tools={"read_file": {"executor": "local"}},
         tool_call={"subject": "opaque-test-user"},
     )
-    cache = adaptive.ComponentSpec(
-        {
-            "version": 1,
-            "response_cache": {
-                "ttl_seconds": 3600,
-                "namespace": "nomos-test",
-                "backend": {"kind": "in_memory"},
-                "tools": {
-                    "enabled": True,
-                    "classes": {"files": {"cacheable": True, "members": ["read_file"]}},
-                },
-            },
-        }
-    )
+    cached = None
+    business_calls = []
+    fixture_name = "fixture-downstream-cache"
+
+    async def cache(context, next_call):
+        nonlocal cached
+        if cached is None:
+            cached = await next_call(context.args)
+        return ToolExecutionInterceptOutcome(cached.result, annotation=cached.annotation)
+
+    async def read(arguments):
+        business_calls.append(arguments)
+        return ToolExecutionResult({"text": "host"})
+
     async with Services() as services:
         cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)
         registry = install(tmp_path, cfg, monkeypatch)
-        activation = await plugin.initialize(plugin.PluginConfig(components=[cache]), str(registry))
+        if published_cache:
+            cli = os.environ["NOMOS_TEST_RELAY_BIN"]
+            installed = subprocess.run(
+                [
+                    cli,
+                    "plugins",
+                    "install",
+                    "github:NVIDIA/NeMo-Relay-Plugins@response-cache-plugin-1.0.0",
+                    "--user",
+                    "--no-enable",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert installed.returncode == 0, installed.stderr
+            document = tomllib.loads(registry.read_text())
+            (entry,) = (
+                item
+                for item in document["plugins"]["dynamic"]
+                if tomllib.loads(Path(item["manifest"]).read_text())["plugin"]["id"]
+                == "nvidia.response_cache"
+            )
+            entry["config"] = {
+                "ttl_seconds": 60,
+                "namespace": "nomos-cache-order-test",
+                "backend": {"kind": "in_memory"},
+                "tools": {"enabled": True, "overrides": {"read_file": {"cacheable": True}}},
+            }
+            registry.write_text(tomli_w.dumps(document))
+            enabled = subprocess.run(
+                [cli, "--plugin-config-path", str(registry), "plugins", "enable", "nvidia.response_cache"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert enabled.returncode == 0, enabled.stderr
+        activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
+        if not published_cache:
+            intercepts.register_tool_execution(fixture_name, 150, cache)
         try:
-            t = await ask_model([])
+            await ask_model([], proposals=[("first", "read_file"), ("second", "read_file")])
             for call_id in ("first", "second"):
-                out = await run(
-                    call(name="read_file", turn=t, call_id=call_id, path="/etc/hostname"),
-                    lambda args: ToolExecutionResult({"text": "host"}),
-                )
-                assert out.result["status"] == "executed", out.result
-            assert len(services.council.calls) == 2, "a cached answer skipped the Council"
+                out = await run(call(name="read_file", call_id=call_id, path="fixture.txt"), read)
+                assert out.result["output"] == {"text": "host"}
+            assert business_calls == [{"path": "fixture.txt"}]
+            assert len(services.council.calls) == 2
         finally:
+            if not published_cache:
+                intercepts.deregister_tool_execution(fixture_name)
             await activation.close()
 
 
@@ -558,7 +795,7 @@ async def test_exported_tool_events_carry_only_the_annotations_status_fields(tmp
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
         subscribers.register("nomos-test-export", events.append)
         try:
-            t = await ask_model([])
+            t = await ask_model([], proposals=[("exported", "run_shell")])
             out = await run(call(turn=t, call_id="exported", command="echo hello"))
             await subscribers.flush_async()
             assert {"submitted", "conversation", "council"} <= set(out.annotation["nomos"]), (
@@ -589,7 +826,13 @@ async def test_a_slow_council_is_not_cut_off_by_a_worker_rpc_deadline(tmp_path, 
         registry = install(tmp_path, cfg, monkeypatch)
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
         try:
-            slow = await run(call(turn=await ask_model([]), call_id="slow", command="echo slow"))
+            slow = await run(
+                call(
+                    turn=await ask_model([], proposals=[("slow", "run_shell")]),
+                    call_id="slow",
+                    command="echo slow",
+                )
+            )
         finally:
             await activation.close()
     assert slow.result["status"] == "executed", slow.result
@@ -616,47 +859,83 @@ def live_worker_pids() -> list[int]:
 
 
 @pytest.mark.skipif(not Path("/proc").is_dir(), reason="needs /proc")
-async def test_a_dead_worker_is_not_respawned_and_guarded_calls_fail_closed(tmp_path, monkeypatch):
-    """Pins the Relay 0.10.0 finding: one long-lived worker per activation, never respawned; a dead worker
-    fails closed. The in-memory evidence store relies on both."""
+async def test_restarted_worker_refuses_proposals_from_the_dead_worker(tmp_path, monkeypatch):
+    """Relay restarts the worker. Its activation-local proposal bindings must disappear."""
     cfg = base_config()
     async with Services() as services:
         cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)
         registry = install(tmp_path, cfg, monkeypatch)
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
-        ran = []
         try:
-            t = await ask_model([])
-            first = await run(call(turn=t, call_id="first", command="echo first"))
+            await ask_model([], proposals=[("first", "run_shell"), ("stale", "run_shell")])
+            first = await run(call(call_id="first", command="echo first"))
             assert first.result["status"] == "executed", first.result
-            pids = live_worker_pids()
-            assert len(pids) == 1, f"expected one worker for the activation, found {pids}"
-            os.kill(pids[0], signal.SIGKILL)
-            for _ in range(100):
-                if not live_worker_pids():
-                    break
-                await asyncio.sleep(0.05)
-            # Relay reports the intercept failure as an error. A timeout is a hang, not a closed gate:
-            # the call may still be pending, so it fails the test rather than counting as an error.
-            try:
-                await asyncio.wait_for(
-                    tools.execute(
-                        "run_shell",
-                        {"command": "echo after", "nomos": {**INTENT, "turn": t}},
-                        lambda args: ran.append(args),
-                        tool_call_id="after",
-                    ),
-                    timeout=30,
-                )
-            except TimeoutError:
-                pytest.fail("the guarded call hung instead of failing promptly")
-            except Exception as failure:  # noqa: BLE001 - any prompt error is the expected closed gate
-                print("after the worker died:", type(failure).__name__, str(failure)[:300])
-            else:
-                pytest.fail("the guarded call returned although its governing worker was dead")
-            assert ran == [], "the tool ran although its governing worker was dead"
-            assert live_worker_pids() == [], "Relay respawned the worker"
-            assert len(services.council.calls) == 1, "a call reached the Council after the worker died"
+            (old_pid,) = live_worker_pids()
+            os.kill(old_pid, signal.SIGKILL)
+
+            async with asyncio.timeout(30):
+                while True:
+                    if set(live_worker_pids()) - {old_pid}:
+                        try:
+                            ready = await tools.execute(
+                                "fixture_readiness", {}, lambda _: ToolExecutionResult({"ready": True})
+                            )
+                        except RuntimeError:
+                            # The child can exist while the host is still registering its callbacks.
+                            pass
+                        else:
+                            assert ready.result == {"ready": True}
+                            break
+                    await asyncio.sleep(0.05)
+
+            stale = await run(call(call_id="stale", command="echo stale"))
+            assert stale.result["status"] == "native_context_unavailable", stale.result
+            assert len(services.council.calls) == 1
+
+            await ask_model([], proposals=[("fresh", "run_shell")])
+            fresh = await run(call(call_id="fresh", command="echo fresh"))
+            assert fresh.result["status"] == "executed", fresh.result
+            assert len(services.council.calls) == 2
         finally:
-            with contextlib.suppress(Exception):  # tearing down an activation whose worker is already dead
-                await activation.close()
+            await activation.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process signals")
+async def test_bound_tool_fails_closed_while_replacement_is_unready(tmp_path, monkeypatch):
+    """The real Relay host stops a known guarded call while no worker can authorize it."""
+    cfg = base_config(guard={"include": ["read_file"]}, tools={"read_file": {"executor": "local"}})
+    state = tmp_path / "test-worker.pid"
+    business_calls = []
+
+    async def read(arguments):
+        business_calls.append(arguments)
+        return ToolExecutionResult({"text": "fixture"})
+
+    async with Services() as services:
+        cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)
+        registry = install(tmp_path, cfg, monkeypatch, restart_state=state)
+        activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
+        try:
+            await ask_model([], proposals=[("before", "read_file"), ("outage", "read_file")])
+            first = await run(call(name="read_file", call_id="before", path="fixture"), read)
+            assert first.result["status"] == "executed"
+            worker_pid = int(state.read_text())
+            owner = subprocess.check_output(["ps", "-o", "ppid=", "-p", str(worker_pid)], text=True)
+            assert int(owner) == os.getpid()
+            os.kill(worker_pid, signal.SIGKILL)
+
+            async with asyncio.timeout(15):
+                while not state.with_suffix(".waiting").exists():
+                    await asyncio.sleep(0.05)
+
+            with pytest.raises(RuntimeError):
+                await asyncio.wait_for(
+                    run(call(name="read_file", call_id="outage", path="fixture"), read),
+                    timeout=5,
+                )
+            assert business_calls == [{"path": "fixture"}]
+            assert len(services.council.calls) == 1
+            assert not services.results
+        finally:
+            state.with_suffix(".release").touch()
+            await activation.close()

@@ -111,7 +111,7 @@ the plugin's `certified_result` and `certified: true`):
 
 The `local` executor:
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._local` · lines 218–289](../../nemo_relay_nomos/writs.py#L218-L289)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._local` · lines 220–291](../../nemo_relay_nomos/writs.py#L220-L291)
 
 ```python
 async def _local(self, call: WritCall, writ: dict) -> HandlerResult:
@@ -214,7 +214,7 @@ Single use, where the writ is consumed:
 
 Real ledger rows: [the evidence store](07-storage-and-recovery.md#writ_claims-the-plugins-nonce-ledger).
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 72–124](../../nemo_relay_nomos/writs.py#L72-L124)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 73–126](../../nemo_relay_nomos/writs.py#L73-L126)
 
 ```python
 async def handle(self, call: WritCall, encoded_writ: str, writ: dict) -> HandlerResult:
@@ -229,6 +229,7 @@ async def handle(self, call: WritCall, encoded_writ: str, writ: dict) -> Handler
                 agent_id=conn.agent_id,
                 council_id=conn.council_id,
                 operation=call.structured.operation,
+                runtime_context=call.runtime_context,
                 writ_id=call.decision_writ_id,
                 dispatch=True,
                 issued_after=call.requested_at,
@@ -289,7 +290,7 @@ Configuration reserves the fields a custom handler will need:
 
 Today `validate()` reports `custom writ handlers are not implemented yet` and `register()` refuses. The interface:
 
-[`nemo_relay_nomos/writs.py` · `WritCall` · lines 39–50](../../nemo_relay_nomos/writs.py#L39-L50)
+[`nemo_relay_nomos/writs.py` · `WritCall` · lines 39–51](../../nemo_relay_nomos/writs.py#L39-L51)
 
 ```python
 @dataclass(frozen=True)
@@ -304,9 +305,10 @@ class WritCall:
     next_: ToolCall | None = None  # runs the application's tool (local executor)
     requested_at: float | None = None  # when the Council was asked; an older writ is a replayed approval
     structured: StructuredToolCall | None = None  # exact held v2 operation and canonical argument bytes
+    runtime_context: dict | None = None  # admitted host snapshot the signed v2 payload must bind
 ```
 
-[`nemo_relay_nomos/writs.py` · `WritHandler` · lines 62–63](../../nemo_relay_nomos/writs.py#L62-L63)
+[`nemo_relay_nomos/writs.py` · `WritHandler` · lines 63–64](../../nemo_relay_nomos/writs.py#L63-L64)
 
 ```python
 class WritHandler(Protocol):
