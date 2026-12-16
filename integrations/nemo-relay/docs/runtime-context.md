@@ -227,10 +227,8 @@ physical paths in reasons or guidance, and those outputs may be persisted. Do no
 credentials in runtime facts. Apply the deployment's data-handling requirements
 to the configured review services and their outputs.
 
-This requires the matching Relay execution-context transport and updated worker
-and core implementations. See [source-build testing](relay-1-source-testing.md)
-for the current development-build requirements; this page is not a claim that
-matching published packages are available.
+This requires Relay 1.0 execution context and the updated worker and core
+implementations. See [Relay 1.0 testing](relay-1-source-testing.md).
 
 ## Verify core/worker Writ compatibility
 

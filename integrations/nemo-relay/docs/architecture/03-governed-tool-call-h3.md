@@ -136,7 +136,7 @@ finally:
     self._busy.discard(turn.conversation)
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 577–606](../../nemo_relay_nomos/plugin.py#L577-L606)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 579–608](../../nemo_relay_nomos/plugin.py#L579-L608)
 
 ```python
 call_id = ctx.tool_call_id
@@ -258,7 +258,7 @@ Exactly what the Council received (token redacted):
 | **observed, certified** | with [`tool_definitions`](../../DESIGN.md#observed-tool-definitions) on: the last `certified_evidence` item, the tool definitions H2 captured, signed with the plugin's registered key; `context` names its digest |
 | **cited, certified by the plugin** | a cited [local result](../../DESIGN.md#certified-local-results), as the `ExecutionResult` the plugin signed when the tool returned under its verified writ, or a cited [Council decision](../../DESIGN.md#certified-council-decisions), as the one it signed when the answer arrived |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 659–696](../../nemo_relay_nomos/plugin.py#L659-L696)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 661–698](../../nemo_relay_nomos/plugin.py#L661-L698)
 
 ```python
 intent = args["nomos"]
@@ -815,7 +815,7 @@ the conversation id:
 
 The annotation is split off the result here, so it reaches Relay but never the model:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 981–991](../../nemo_relay_nomos/plugin.py#L981-L991)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 983–993](../../nemo_relay_nomos/plugin.py#L983-L993)
 
 ```python
 @staticmethod

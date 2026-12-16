@@ -512,9 +512,11 @@ class NomosPlugin(WorkerPlugin):
                 )
                 store.finish(conversation, identity, out)
                 return out, None
+            # A downstream interceptor can return without running the host callback.
+            # The Relay result carries no authenticated execution disposition.
             out = response(
-                "executed",
-                execution="executed",
+                "continuation_returned",
+                execution="unverified",
                 authorization_source="host_human_approval",
                 policy=policy_inspection,
                 output=output,

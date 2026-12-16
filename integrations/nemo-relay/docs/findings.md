@@ -10,7 +10,7 @@ names the test that pins it. Entries pinned by the live, agent-driven tier are p
 
 | Area | Finding | Date |
 |---|---|---|
-| Relay | [R13 (new): Relay's codecs cannot patch back more than one edited tool per request](#r13-historical-relays-codecs-could-not-patch-back-more-than-one-edited-tool-per-request) | — |
+| Relay | [R13 (historical): Relay's codecs could not patch back more than one edited tool per request](#r13-historical-relays-codecs-could-not-patch-back-more-than-one-edited-tool-per-request) | — |
 | Nomos | [Plugin-signed evidence is not yet certifiable to Nomos](#plugin-signed-evidence-is-not-yet-certifiable-to-nomos) | — |
 | Nomos | [Certified evidence needs the Executor's key in the durable trust store](#certified-evidence-needs-the-executors-key-in-the-durable-trust-store) | — |
 | Nomos | [The Executor has its own tool whitelist: approved does not mean executed](#the-executor-has-its-own-tool-whitelist-approved-does-not-mean-executed) | — |
@@ -21,7 +21,8 @@ names the test that pins it. Entries pinned by the live, agent-driven tier are p
 | Relay | [`nemo-relay plugins add` pip-installs the bundle and ignores `uv.lock`](#nemo-relay-plugins-add-pip-installs-the-bundle-and-ignores-uvlock-2026-10-12) | 2026-10-12 |
 | Nomos | [The live Council denied the former rendered non-command tool at its OPA stage](#the-live-council-denied-the-former-rendered-non-command-tool-at-its-opa-stage-2026-10-12) | 2026-10-12 |
 | Nomos | [The live Council reasons over certified evidence](#the-live-council-reasons-over-certified-evidence-2026-10-12) | 2026-10-12 |
-| Relay | [A worker lives as long as its activation and is never respawned](#a-worker-lives-as-long-as-its-activation-and-is-never-respawned-2026-10-12) | 2026-10-12 |
+| Relay | [Relay 1.0 replaces dead workers with empty local state](#relay-10-replaces-dead-workers-with-empty-local-state) | — |
+| Relay | [A returned continuation does not prove tool execution](#a-returned-continuation-does-not-prove-tool-execution) | — |
 | Nomos | [Nomos rejects a literal `rm -rf /` at intent validation, as an error](#nomos-rejects-a-literal-rm--rf--at-intent-validation-as-an-error-2026-10-12) | 2026-10-12 |
 | Relay | [Relay gives a worker no caller identity, so one worker's conversations look alike](#relay-gives-a-worker-no-caller-identity-so-one-workers-conversations-look-alike-2026-10-13) | 2026-10-13 |
 | Nomos | [The live Executor runs a writ at most once, and says so with a signed refusal](#the-live-executor-runs-a-writ-at-most-once-and-says-so-with-a-signed-refusal-2026-10-13) | 2026-10-13 |
@@ -33,20 +34,17 @@ names the test that pins it. Entries pinned by the live, agent-driven tier are p
 
 The previous `grpc-v1` manifest and Relay 0.11 range are rejected by Relay 1.0
 before the worker starts. The migrated manifest declares
-`nvidia.nemo.relay.worker.v1`; SDK and Python host packages are locked to the same
-public source revision. The CLI is built from that revision separately because
-its source Python project is only a placeholder, not a prebuilt CLI wheel.
-See [source-build testing](relay-1-source-testing.md) for the reproducible path
-and the published-package release gate.
+`nvidia.nemo.relay.worker.v1`; the lock pins the published Relay 1.0.0 SDK,
+Python runtime, and CLI. See [Relay 1.0 testing](relay-1-source-testing.md).
 
 `test_installed_worker_preserves_approval_context_and_current_policy` installs
 into a fresh isolated environment and starts a real remote Python worker. It
 checks context transport, exact approval matching, replay rejection, downstream
 middleware, and a policy denial after human approval. Council responses and
 business callbacks are fixtures; this is not live model or application-UI
-validation. The existing combined core-policy tier separately uses real OPA
-and the core service. Source-build evidence does not establish released-package
-compatibility or distributed approval consumption.
+validation. The combined core-policy tier separately uses real OPA and the
+Council Service. The application's durable approval and effect records remain
+necessary for replay protection across worker replacements.
 
 ## Response binding must not gate ordinary model replies (2026-11-09)
 
@@ -253,19 +251,23 @@ three live runs and approved in one. The certified item itself was accepted each
 **Pinned by (2026-10-13):** the integration test bed's `test_live_the_council_reads_certified_content`
 (best of three attempts; the claim was denied on the first attempt in 4 of 4 runs).
 
-## A worker lives as long as its activation and is never respawned (2026-10-12)
+## Relay 1.0 replaces dead workers with empty local state
 
-`crates/core/src/plugin/dynamic/worker.rs` starts the worker process once, when the host calls
-`plugin.initialize`, and kills it when the activation is torn down (`shutdown_checked`). There is no restart logic.
-If the worker dies, the next guarded `tools.execute` raises
-`RuntimeError: internal error: worker invoke failed: … Connection refused`. The intercept is not skipped, so the
-tool does not run, and Relay does not start a new worker. Guarded calls keep failing closed until the host
-initializes again.
+A worker replacement starts with an empty in-memory store in the original Relay
+activation. Old proposals lose their request bindings and return
+`native_context_unavailable`. Fresh proposals can be reviewed normally when the
+replacement is ready. The host retains its durable approval and effect records.
 
-This is what the plugin's in-memory evidence store (0.4.0) relies on. Evidence lives as long as one long-lived
-worker. A dead worker loses its evidence, but it cannot be bypassed.
+**Pinned by:** [`test_restarted_worker_refuses_proposals_from_the_dead_worker`](../tests/test_installed_worker.py).
 
-**Pinned by:** `tests/test_installed_worker.py::test_a_dead_worker_is_not_respawned_and_guarded_calls_fail_closed`.
+## A returned continuation does not prove tool execution
+
+An installed worker can receive a normal tool result from a downstream interceptor
+with zero invocations of the business callback. Host-approved replay records
+`continuation_returned` and `execution_status: unverified`, preserving the
+downstream response. The approval ID remains consumed in the worker journal.
+
+**Pinned by:** [`test_installed_worker_preserves_approval_context_and_current_policy`](../tests/test_installed_host_approval.py).
 
 ## Nomos rejects a literal `rm -rf /` at intent validation, as an error (2026-10-12)
 

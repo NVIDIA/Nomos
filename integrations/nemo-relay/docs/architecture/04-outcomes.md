@@ -33,7 +33,7 @@ Other Agents remain separate. The worker does not retry an action whose outcome 
 Denial and blocked state belongs to the native Agent conversation; see [retention](07-storage-and-recovery.md#retention). Nothing is automatically retried. `nomos_http` and `local` results differ in who vouches for them: the Executor signs a `nomos_http` result and the plugin verifies it (certified). A `local` tool's output comes back through `next_`; with a `signing_key` the plugin stores it as a `local_result` it certified (`plugin_certified`, re-checked against the plugin's key when cited). Nothing verifies the tool's output itself. A denial or Council error is certified the same way; a refusal or unknown outcome is plugin-signed and never citable. Without a `signing_key` no result is stored. A failed `nomos_http` call (`execution_failed`) can also mean the Executor refused to run the writ.
 
 The envelope: `contract_version` (`nomos-plugin/v1`) · `status` · `execution_status` (`not_executed` | `executed` |
-`failed` | `unknown`) · `evidence_status` (`locally_verified` | `plugin_signed` | `plugin_certified` | `invalid` | `unavailable`) ·
+`failed` | `unknown` | `unverified`) · `evidence_status` (`locally_verified` | `plugin_signed` | `plugin_certified` | `invalid` | `unavailable`) ·
 `evidence_id` when stored. Built by `records.response`.
 
 Every ending, with what it leaves behind. "Stored as" needs a `signing_key`: without one nothing is stored, and the
@@ -55,6 +55,7 @@ other columns are unchanged. A call's cited records are untouched until step 15,
 | `writ_binding_mismatch`, `invalid_signature`, `writ_expired`, `writ_replayed`, … | ⊘ | `not_executed` | 🔏 `plugin_refusal` | kept | `submitted_unknown` | no |
 | `executed` | ✓ | `executed` | ✅ `executor_result` (`nomos_http`) / 🔏 `local_result` (`local`) | → 0 | `accepted` | no |
 | `execution_failed` | ✓ | `failed`, or `not_executed` when the Executor refused to run it | ✅ `executor_result` (`nomos_http`) / 🔏 `local_result` (`local`) | → 0 | `accepted` | no |
+| `continuation_returned` (host-approved replay) | → | `unverified` | Approval journal only | kept | — | no |
 | `evidence_invalid` | ? | `unknown` | `executor_result` with status `invalid`: not certified, quarantined, never listed | → 0 | `accepted` | **yes** |
 | `execution_unknown` | ? | `unknown` | 🔏 `execution_unknown` (never listed) | → 0 | `accepted` | **yes** |
 | `storage_unavailable`, `plugin_error` | ? | `unknown` | (not stored: T3 never runs) | — | — | **yes** if the journal row was left `dispatching` |

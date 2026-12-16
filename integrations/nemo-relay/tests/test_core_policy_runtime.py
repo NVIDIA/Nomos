@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Opt-in real OPA + core service + source-matched Relay continuation checks.
+"""Opt-in real OPA + core service + released Relay continuation checks.
 
 No model, live connector or shell command executes. The business callback only
 records its arguments. The core service and OPA policy are the actual source
@@ -15,11 +15,12 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
 if os.getenv("NOMOS_TEST_CORE_POLICY") != "1":
-    pytest.skip("requires matching core policy source, OPA and source-built Relay", allow_module_level=True)
+    pytest.skip("requires current Council source, OPA and published Relay", allow_module_level=True)
 
 source = Path(os.environ["NOMOS_TEST_NOMOS_SOURCE"]).resolve()
 sys.path.insert(0, str(source))
@@ -31,8 +32,11 @@ from nemo_relay import (  # noqa: E402
     plugin,
     tools,
 )
+from nomos.auth.authenticator import AgentIdentity  # noqa: E402
 from nomos.config.settings import CouncilSettings, OPAConfig  # noqa: E402
-from nomos.nat.functions import AuthorizeInput, CouncilService  # noqa: E402
+from nomos.service.council_service import CouncilService  # noqa: E402
+from nomos.service.schemas import AuthorizeInput  # noqa: E402
+from scripts.generate_dev_mtls_pki import generate  # noqa: E402
 from support import base_config, call, turn  # noqa: E402
 
 from nemo_relay_nomos.plugin import EXECUTION_PRIORITY  # noqa: E402
@@ -46,6 +50,10 @@ async def core_policy(tmp_path, monkeypatch):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
+    pki = tmp_path / "pki"
+    generate(pki)
+    monkeypatch.setenv("COUNCIL_OPA_TLS_ENABLED", "true")
+    monkeypatch.setenv("COUNCIL_OPA_TLS_CA_FILE", str(pki / "ca.crt"))
     output = (tmp_path / "opa.log").open("wb")
     process = subprocess.Popen(
         [
@@ -54,6 +62,10 @@ async def core_policy(tmp_path, monkeypatch):
             "--server",
             "--addr",
             f"127.0.0.1:{port}",
+            "--tls-cert-file",
+            str(pki / "opa.crt"),
+            "--tls-private-key-file",
+            str(pki / "opa.key"),
             "--log-level",
             "error",
             str(source / "policies/intent_filter.rego"),
@@ -84,17 +96,24 @@ async def core_policy(tmp_path, monkeypatch):
                 opa=OPAConfig(
                     enabled=True,
                     policy_id="local-bash",
-                    shell_tool_arguments={TOOL: "command"},
-                    url=f"http://127.0.0.1:{port}",
+                    forward_tool_arguments=True,
+                    shell_command_arguments={TOOL: "command"},
+                    url=f"https://127.0.0.1:{port}",
                 ),
             )
         )
+
+        identity = AgentIdentity("agent", "Fixture worker", {"tool:write"}, {"council"})
+        monkeypatch.setattr(service, "_resolve_pre_intent_agent", AsyncMock(return_value=(identity, None)))
 
         async def unexpected(*args, **kwargs):
             pytest.fail("Policy-only and non-allowing policy decisions must not run model review")
 
         monkeypatch.setattr(service, "_run_code_review", unexpected)
-        yield service
+        try:
+            yield service
+        finally:
+            await service.aclose()
     finally:
         process.terminate()
         try:
@@ -151,8 +170,8 @@ async def test_real_core_policy_routes_ordinary_proposal_without_effect(
 @pytest.mark.parametrize(
     "command,expected",
     [
-        ("/bin/echo hello", "executed"),
-        ("rm note.txt", "executed"),
+        ("/bin/echo hello", "continuation_returned"),
+        ("rm note.txt", "continuation_returned"),
         ("rm -rf *", "denied"),
     ],
 )
@@ -169,14 +188,13 @@ async def test_real_relay_context_and_core_policy_recheck_on_approved_replay(
     registry = tmp_path / "plugins.toml"
     registry.write_text("version = 1\n")
     council = CoreCouncil(core_policy)
-    worker, _, _, _ = setup(
-        council=council,
-        config=base_config(
-            guard={"include": [TOOL]},
-            tools={TOOL: {"executor": "local"}},
-            host_approval={"source": "example.application", "tools": [TOOL]},
-        ),
+    config = base_config(
+        guard={"include": [TOOL]},
+        tools={TOOL: {"executor": "local"}},
+        host_approval={"source": "example.application", "tools": [TOOL]},
     )
+    config["connection"]["mcp_url"] = "https://council.example/mcp"
+    worker, _, _, _ = setup(council=council, config=config)
     activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
     effects = []
     arguments = {"command": command, "cwd": "/workspace/project"}
@@ -215,7 +233,10 @@ async def test_real_relay_context_and_core_policy_recheck_on_approved_replay(
             },
         )
         assert result.result["status"] == expected
-        assert effects == ([arguments] if expected == "executed" else [])
+        assert result.result["execution_status"] == (
+            "unverified" if expected == "continuation_returned" else "not_executed"
+        )
+        assert effects == ([arguments] if expected == "continuation_returned" else [])
         assert len(council.calls) == 1 and council.calls[0]["policy_only"] is True
         assert "writ" not in result.result
     finally:

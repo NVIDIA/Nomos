@@ -7,10 +7,9 @@ SPDX-License-Identifier: Apache-2.0
 
 The ordinary authorization path below uses Council and native request
 correlation. An optional, default-off
-[host-verified human-approval prototype](docs/host-human-approval.md) instead
-accepts an explicitly trusted host assertion for exact local operations. It
-retains downstream middleware but does not mint a Council writ. The prototype
-requires unreleased Relay transport; existing SDK pins do not enable it.
+[host-verified human-approval path](docs/host-human-approval.md) accepts a trusted
+host assertion for exact local operations. It rechecks current policy and
+continues through downstream middleware using Relay 1.0 execution context.
 
 The contract the implementation and the QA suite are both held to. **must**, **never** and **always** mark a
 promise, and every promise has a test. Code: [`nemo_relay_nomos/`](nemo_relay_nomos/).
@@ -51,7 +50,7 @@ and provider tool-call IDs. The worker governs a configurable set of those tools
 9. Streaming supports OpenAI chat chunks only: a built-in codec identity or an explicit operator format declaration
    is required. Bindings publish only after terminal tool-call completion, normal exhaustion and source cleanup.
 
-**Constraints:** Relay worker SDK `nemo-relay-plugin==1.0.0` from the pinned public source (`nvidia.nemo.relay.worker.v1`), Relay >=1.0,<1.1 · Nomos command-v1 and structured-tool-v2
+**Constraints:** Relay worker SDK `nemo-relay-plugin==1.0.0` (`nvidia.nemo.relay.worker.v1`), Relay 1.0 · Nomos command-v1 and structured-tool-v2
 wire contracts (writ, `ExecutionResult`, `council_authorize`) · guarded calls sequential within a conversation, concurrent across
 conversations · POSIX only (`O_NOFOLLOW`) · no disk and no external service (SQLite `:memory:` in the worker).
 
@@ -110,11 +109,18 @@ Captured data at every step: [How data moves through one call](docs/architecture
 
 ## The evidence store
 
-One SQLite `:memory:` database per activation, inside the worker, living exactly as long as it. Relay never
-respawns a worker, so a new activation starts empty and older ids read `evidence_not_found`. Records are kept only
-with a [`signing_key`](#the-plugins-signing-key). Every table except `writ_claims` and `tool_lists` is per
-[conversation](#conversations-sharing-one-worker); a tool list is stored once and charged to each conversation whose
-turns keep it.
+One SQLite `:memory:` database lives inside each worker process. Relay 1.0 can replace
+a dead worker within the same activation. The replacement starts empty and refuses
+old model proposals whose request bindings it lost. Fresh proposals can be reviewed
+once the worker is ready. The host retains durable approval and effect records.
+Records are kept with a [`signing_key`](#the-plugins-signing-key). Every table except
+`writ_claims` and `tool_lists` is per [conversation](#conversations-sharing-one-worker).
+A tool list is stored once and charged to each conversation whose turns keep it.
+
+A verified host approval can route directly to current policy inspection. When
+downstream middleware returns, the worker records `continuation_returned` with
+`execution_status: unverified`. The host's own callback and effect ledger establish
+whether it ran. See [host-verified human approval](docs/host-human-approval.md).
 
 | Table | Columns | Written by | Read by |
 |---|---|---|---|
@@ -130,7 +136,7 @@ turns keep it.
 
 | Row | Dropped |
 |---|---|
-| request snapshot / native binding | after `retention_seconds`, or oldest first beyond `max_invocations`; bindings disappear with their snapshot |
+| request snapshot / native binding | after `retention_seconds`. The worker rejects new snapshots above the Agent's share or the worker-wide cap and preserves admitted snapshots until expiry |
 | record | content at expiry; the id tombstone one retention period later |
 | completed call | one retention period after it began (so `max_invocations` is per retention window) |
 | conversation | when no live turn names it and it has no unfinished call |

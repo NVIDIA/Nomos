@@ -16,13 +16,10 @@ The operator deploys three things; the application deploys nothing.
 | a `nomos.council` entry in **`plugins.toml`**: Council and Executor, agent identity, guarded tools, trusted keys, optional signing key | read at every start (C3) |
 | **secret files**, owner-only; `plugins.toml` only points at them | read at worker start only (validate, then register), never per call (C7) |
 
-The optional [host-verified human-approval prototype](../host-human-approval.md)
-adds explicit operator trust and remains off by default. This draft uses the
-matching Relay 1.0 source runtime and SDK for ordinary calls and approved replay;
-Relay 0.11 is incompatible with the migrated worker manifest. See
-[source-build testing](../relay-1-source-testing.md) for installation and the
-published-package release gate. No approval UI or host-specific approval storage
-is added to the plugin.
+[Host-verified human approval](../host-human-approval.md) remains off by default.
+It uses the published Relay 1.0 runtime and worker SDK and requires a verified
+HTTPS connection to the Council. See [Relay 1.0 testing](../relay-1-source-testing.md)
+for installation and test commands.
 
 ## Startup, event by event
 
@@ -36,15 +33,15 @@ sequenceDiagram
 
   rect rgb(245,245,245)
   Note over Op,CLI: Install (once per bundle version)
-  Op->>CLI: plugins add bundle/relay-plugin.toml
-  Note right of CLI: E1 · integrity check: sha256 of<br/>nemo_relay_nomos/worker.py<br/>then pip install into a private venv
+  Op->>CLI: plugins install file:bundle.tar.gz
+  Note right of CLI: E1 · verify the bundle archive<br/>then install into a managed Python environment
   Op->>CLI: plugins enable nomos.council
   end
 
   rect rgb(240,246,255)
   Note over App,W: Every application start
   App->>App: plugin.initialize(PluginConfig(), plugins.toml)
-  Note right of App: E2 · policy: attestation=integrity_only,<br/>startup=required (fail closed)
+  Note right of App: E2 · policy: startup=required<br/>stop startup if the worker is unavailable
   App->>W: spawn (minimal environment: PATH, TMPDIR, SSL_CERT_*)
   App->>W: Validate(config)
   Note right of W: E3 · diagnostics: schema → references → semantics
@@ -59,7 +56,7 @@ sequenceDiagram
 
 ### E1 · Install · C8
 
-Relay checks one file's digest, the manifest's `source.artifact`:
+Relay verifies the archive before installing the worker and checks the manifest's artifact digest:
 
 ```toml
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -103,13 +100,11 @@ default_bytes = 67108864
 
 ```
 
-`plugins add` then pip-installs the bundle into a private venv, resolving dependencies afresh (it ignores
-`uv.lock`); the tests install offline from a pinned wheelhouse, [`scripts/wheelhouse.sh`](../../scripts/wheelhouse.sh).
+`plugins install` installs the verified bundle into a managed Python environment. The tests install offline from a pinned wheelhouse, [`scripts/wheelhouse.sh`](../../scripts/wheelhouse.sh).
 
 ### E2 · Policy
 
-`attestation = "integrity_only"` (bundles are digest-checked, not signed) and `startup = "required"`: if the worker
-cannot start, the application does not start. Tools never run ungoverned.
+`startup = "required"` stops application startup when the verified worker cannot start.
 
 ### E3 · Configuration · C3, C7
 
@@ -252,8 +247,8 @@ pinned. Details: [`README.md`](../../README.md#operator-configuration).
 ### E4 · Registration · C6, C3
 
 `register()` validates again, opens an empty SQLite `:memory:` store, loads `signing_key` if configured (never
-generates one: no key, no evidence), and registers the hooks. Relay never respawns the worker; if it dies, guarded calls
-fail closed until the host initializes again.
+generates one: no key, no evidence), and registers the hooks. Relay 1.0 can replace a dead worker within the same activation. The replacement
+starts empty, refuses calls whose request bindings were lost, and can review fresh proposals.
 
 | Hook | Relay API | Priority | Why |
 |---|---|---|---|

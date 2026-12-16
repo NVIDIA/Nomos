@@ -80,8 +80,8 @@ async def test_host_approval_needs_neither_model_intent_nor_a_native_origin(setu
     assert len(council.policy_calls) == 1
     assert council.policy_calls[0]["policy_only"] is True
     assert council.policy_calls[0]["tool_call"]["arguments"] == ARGS
-    assert result.result["status"] == "executed"
-    assert result.result["execution_status"] == "executed"
+    assert result.result["status"] == "continuation_returned"
+    assert result.result["execution_status"] == "unverified"
     assert result.result["evidence_status"] == "unavailable"
     assert result.result["authorization_source"] == "host_human_approval"
     assert result.result["output"] == {"success": True, "data": "project", "metadata": {"durationMs": 0}}
@@ -131,7 +131,7 @@ async def test_verified_host_approval_satisfies_explicit_human_requirement_witho
     council.policy_reply = {"status": "requires_human_approval"}
     nxt = Next()
     result = await plugin.h3(context(), nxt)
-    assert result.result["status"] == "executed"
+    assert result.result["status"] == "continuation_returned"
     assert nxt.calls == [ARGS] and len(council.policy_calls) == 1 and not council.calls
 
 
@@ -311,12 +311,12 @@ async def test_putting_approval_in_model_arguments_does_not_grant_it(setup):
 async def test_approval_id_consumed_once_even_with_a_different_provider_id(setup):
     plugin, _, _, _ = setup(config=config())
     first, second = Next(), Next()
-    assert (await plugin.h3(context(), first)).result["status"] == "executed"
+    assert (await plugin.h3(context(), first)).result["status"] == "continuation_returned"
     replay = await plugin.h3(context(call_id="different-provider-call"), second)
     assert first.calls == [ARGS] and not second.calls
     assert replay.result["status"] == "host_approval_replayed"
     assert replay.result["execution_status"] == "not_executed"
-    assert replay.result["prior_execution_status"] == "executed"
+    assert replay.result["prior_execution_status"] == "unverified"
 
 
 async def test_reusing_an_approval_for_a_different_payload_is_a_conflict(setup):
@@ -458,7 +458,7 @@ async def test_additional_context_properties_do_not_replace_exact_approval_check
     assertion["data"]["example.audit"] = {"request_id": "request-1"}
     nxt = Next()
     result = await plugin.h3(context(assertion=assertion), nxt)
-    assert result.result["status"] == "executed"
+    assert result.result["status"] == "continuation_returned"
     assert nxt.calls == [ARGS] and not council.calls
     assert len(council.policy_calls) == 1
     # Extension data neither authorizes different arguments nor reaches the tool.

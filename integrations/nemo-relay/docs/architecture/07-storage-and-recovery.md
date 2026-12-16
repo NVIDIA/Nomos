@@ -8,16 +8,15 @@ SPDX-License-Identifier: Apache-2.0
 
 [← Architecture index](README.md) · previous: [Writ handling and executors](06-writ-handling-and-executors.md)
 
-The plugin's memory and audit trail: **one SQLite `:memory:` database in the worker**
-([`repository.py`](../../nemo_relay_nomos/repository.py) `EvidenceStore`). No file, no service;
-it lives as long as the worker (Relay never respawns one; a new activation starts empty). Everything but the nonce
-ledger and the (opt-in) tool lists belongs to one conversation. Every access is **C6**.
+The plugin's evidence and call journal live in **one SQLite `:memory:` database per worker process**
+([`repository.py`](../../nemo_relay_nomos/repository.py) `EvidenceStore`). Relay 1.0 can replace that
+process in the same activation. The replacement starts empty, rejects old model proposals, and
+can review fresh proposals when ready. Every local store access is **C6**.
 
-The optional [host-approval prototype](../host-human-approval.md) also stores
-operator-source/subject journal scopes in `host_scopes`. They retain approval-ID
-replay protection during ordinary turn cleanup. They have bounded retention in
-this activation's memory, not durable or cross-replica exactly-once guarantees.
-The host must retain its own durable approval consumption and effect ledger.
+[Host-approved replay](../host-human-approval.md) keeps a process-local approval journal
+scoped to the configured source and subject. It records `continuation_returned` with
+`execution_status: unverified` when downstream middleware returns. The host retains durable
+approval consumption and effect records across worker replacements and replicas.
 
 ## Where it lives, and who touches what
 
@@ -147,7 +146,7 @@ A conversation is keyed by the native Agent UUID. Each `turns` row is an immutab
 internal `rq_` key. `native_calls` binds `(conversation, provider tool_call_id)` to that snapshot; its `name`
 column records the model-facing tool name, and `ambiguous` invalidates reused IDs within the same Agent.
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.open_native_turn` · lines 95–108](../../nemo_relay_nomos/repository.py#L95-L108)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.open_native_turn` · lines 95–114](../../nemo_relay_nomos/repository.py#L95-L114)
 
 ```python
 def open_native_turn(
@@ -162,6 +161,12 @@ def open_native_turn(
     now = time.time()
     with self.db:
         self._purge(now)
+        total, owned = self.db.execute(
+            "SELECT count(*), coalesce(sum(conversation=?), 0) FROM turns", (agent,)
+        ).fetchone()
+        agent_limit = max(1, self.limits.max_invocations * self.limits.conversation_share_percent // 100)
+        if total >= self.limits.max_invocations or owned >= agent_limit:
+            raise StoreError("native_snapshot_quota")
         self.db.execute("INSERT OR IGNORE INTO conversations VALUES (?, ?, 0, 0)", (agent, now))
         return self._issue_turn(agent, [agent], user_request, tools, now, user_request_truncated)
 ```
@@ -378,12 +383,11 @@ def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | 
 | Same id, journal `dispatching` (the answer was lost after dispatch) | `execution_unknown` for that id |
 | Any new call id that reaches T1 in a conversation with a `dispatching` entry, or after an `unknown` outcome or a quarantine in it | `session_requires_reconciliation` (checks before T1 still answer first; other conversations proceed) |
 | SQLite failure (for example, out of memory) | `storage_unavailable`, `execution_status: unknown`; no detail is exposed |
-| The worker dies | the store is gone; the call fails closed; the next activation starts empty, so old evidence ids read `evidence_not_found` |
+| The worker dies | Relay can replace it in the same activation. The replacement starts empty, rejects old proposals and evidence IDs, and can review fresh proposals. |
 
 | Why | |
 |---|---|
-| strict | the pinned Nomos cannot report a writ's fate after a lost response, and a new writ could run the action twice; reconciling is an operator action (today: restart the worker); trimming model messages does not change native Agent ownership or clear the block |
-| a dead worker | its evidence is lost and re-created through the Council; a call retried after dying mid-dispatch gets a new writ (the Executor's nonce stops only the same one). Accepted ([limits](10-limits-and-open-items.md)) |
+| Interrupted dispatch | A restart clears local state. Reconcile the operation at the host or Executor before asking for fresh authorization. A new Writ for the same operation can repeat the effect. |
 
 ## Retention
 
@@ -397,7 +401,7 @@ A worker restart clears the whole store. Trimming a transcript does not clear Ag
 | a record's content | at its expiry (`created + retention_seconds`); the id stays as a tombstone |
 | a record's tombstone | one more retention period later |
 | a completed journal entry | one retention period after the call began |
-| a request snapshot (`turns`) | at its expiry; also the oldest first beyond `max_invocations` snapshots |
+| a request snapshot (`turns`) | at its expiry. New snapshots are refused when they would exceed the Agent's share or the worker cap |
 | a native call-ID binding | when its request snapshot is removed |
 | an Agent conversation | when no live request snapshot names it and it has no unfinished call |
 | a writ claim | never, while the worker lives |
@@ -429,7 +433,7 @@ def _purge(self, now: float) -> None:
 
 ## Limits
 
-Store-wide, and per conversation at most `conversation_share_percent` of records, journal entries and storage:
+Store-wide, and per conversation at most `conversation_share_percent` of request snapshots, records, journal entries and storage:
 
 | Limit | Default | Enforced |
 |---|---:|---|
@@ -438,7 +442,7 @@ Store-wide, and per conversation at most `conversation_share_percent` of records
 | `max_records` | 1,000 | live records |
 | `max_invocations` | 10,000 | journal entries within one retention period; also the most live turns |
 | `retention_seconds` | 1 hour | record content erased at expiry; the id tombstone stays one more period |
-| `conversation_share_percent` | 25 | each conversation's share of records, journal entries and storage |
+| `conversation_share_percent` | 25 | each conversation's share of snapshots, records, journal entries and storage |
 | `max_citation_bytes` | 4 MiB | total size of certified originals in one request |
 | `max_output_chars` | 65,536 | stdout / stderr / local output in the model-visible result (the stored record is whole, except a `local` result whose encoding exceeds `max_result_bytes`: it is stored as a string bounded to this) |
 

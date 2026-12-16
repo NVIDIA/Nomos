@@ -72,7 +72,7 @@ What crosses each connection (arrowheads in the figure show who initiates; the f
 | **C5** | writ handler → Executor | HTTP `POST /execute`, header `X-Agent-ID` | `{"writ": …}` unchanged; back: an Executor-signed `ExecutionResult`, read with a byte bound | once per approved `nomos_http` call, after the nonce claim; never for `local` tools |
 | **C6** | worker ⇄ its store | SQLite `:memory:` inside the worker | turns, conversations, catalog reads, the call journal, records, writ claims, tool lists | every H2; up to three journal transactions per H3 call |
 | **C7** | config loader (`values`) → secret files | file read: absolute path, owner-only, no symlinks, ≤ 64 KiB | tokens and the signing key, never logged | once, at worker start |
-| **C8** | Relay CLI → bundle and worker venv | `plugins add` / `enable`: digest check, `pip install` | the bundle | once, at install |
+| **C8** | Relay CLI → bundle and worker venv | `plugins install` / `enable`: verified archive and managed Python environment | the bundle | once, at install |
 
 The plugin's only network calls are C4 and C5. Neither the Council nor the Executor ever calls the worker, and the
 writ travels Council → worker, and on to the Executor only for a `nomos_http` tool.
@@ -101,10 +101,10 @@ existing approval flow. Errors fail closed and never request human approval.
 Approved replay requires the core policy-only API and
 enabled, healthy OPA; older services cannot silently bypass that check.
 
-This path is **disabled by default** and requires the unreleased transport in
-[NeMo Relay PR #1749](https://github.com/NVIDIA/NeMo-Relay/pull/1749). The published
-The draft now pins a matching Relay 1.0 source SDK and runtime; released-package installation remains unverified. See the
-[host-approval contract and limitations](docs/host-human-approval.md).
+This path is **disabled by default** and uses the published Relay 1.0 execution
+context. It requires verified HTTPS to the Council. A downstream reply is recorded
+as `continuation_returned` with `execution_status: unverified`. See the
+[host-approval contract and example](docs/host-human-approval.md).
 
 ### Optional host-reported runtime facts
 
@@ -156,18 +156,21 @@ and outcome together (before the model). Details: [one call's data](docs/archite
 
 ## Install and enable
 
+Package the reviewed Nomos source and check its archive digest before installing.
+Relay 1.0 verifies the archive and manages the worker's Python environment.
+
 ```sh
-nemo-relay plugins add --user ./Nomos/integrations/nemo-relay/relay-plugin.toml   # a checkout or release bundle: integrity check + private venv
-nemo-relay plugins enable nomos.council
+git archive --format=tar.gz --prefix=nomos-worker/ \
+  --output=nomos-worker.tar.gz HEAD:integrations/nemo-relay
+nemo-relay plugins install "file:$PWD/nomos-worker.tar.gz" --user --print-sha256
+nemo-relay plugins install "file:$PWD/nomos-worker.tar.gz" --user --no-enable \
+  --approve-sha256 '<reviewed-archive-digest>'
 ```
 
-Policy override: bundles are integrity-checked, not signed; `startup = "required"` refuses to run tools ungoverned.
-
-```toml
-[plugins.policy.overrides."nomos.council"]
-attestation = "integrity_only"
-startup = "required"
-```
+Set the plugin configuration below. Use `startup = "required"` in the
+`nomos.council` policy override so an unavailable worker stops startup, then
+run `nemo-relay plugins enable nomos.council`.
+[Relay worker installation](https://docs.nvidia.com/nemo/relay/configure-plugins/discoverable-plugins).
 
 ## Operator configuration
 
@@ -299,12 +302,12 @@ Every governed result: `contract_version: "nomos-plugin/v1"`, `status`, `executi
 
 ## Requirements and limits
 
-- NeMo Relay `>=1.0.0,<1.1`, with matching source-built runtime, CLI and worker SDK; Python 3.11+; Linux or macOS. See [source-build testing](docs/relay-1-source-testing.md) and its release gate.
+- NeMo Relay `>=1.0.0,<1.1` (Python runtime, CLI and worker SDK pinned to 1.0.0); Python 3.11+; Linux or macOS. See [Relay 1.0 testing](docs/relay-1-source-testing.md).
 - No disk or extra service: evidence lives in the worker's memory and is lost if the worker dies.
 - Guarded calls are sequential within a native Agent; different Agents may run at once. The host must preserve
   native Agent ownership and provider call IDs between model and tool execution; missing origins refuse.
 - Streaming supports OpenAI chat chunks only. Callback-based codecs require an explicit
-  `stream_format = "openai_chat"` declaration. Human-approval replay must preserve the original native ancestry.
+  `stream_format = "openai_chat"` declaration. Ordinary model proposals need a live request binding.
 - Strict correlation rejects a lone Agent root. Verified hosts may opt in to
   `correlation.allow_single_agent_root = true` as a temporary operator assertion; see the
   [reconstructed-root contract and risks](docs/native-correlation.md#temporary-compatibility-for-a-reconstructed-agent-root).
@@ -343,7 +346,7 @@ make docs        # redraw docs/figures, re-render docs/architecture
 make build       # sdist and wheel into dist/
 ```
 
-`make test` installs the bundle through the matching source-built Relay CLI (`NOMOS_TEST_RELAY_BIN`), offline
+`make test` installs the bundle through the real Relay CLI (`nemo-relay-cli-bin==1.0.0` from the test group), offline
 from a wheelhouse it builds on first use ([`scripts/wheelhouse.sh`](scripts/wheelhouse.sh)). The end-to-end tier uses the enclosing Nomos
 (`NOMOS_TEST_NOMOS_SOURCE` points it elsewhere). `scripts/test.sh -k <expr>` runs a subset without the coverage floor.
 

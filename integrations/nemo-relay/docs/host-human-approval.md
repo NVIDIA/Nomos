@@ -12,18 +12,12 @@ when `host_approval` is omitted.
 
 ## Compatibility and release status
 
-This is an opt-in prototype, not a released installation path. The required
-transport is proposed in [NeMo Relay PR #1749](https://github.com/NVIDIA/NeMo-Relay/pull/1749),
-which is not yet a published SDK release. The package and lock now pin the
-matching Relay 1.0 SDK/runtime source revision, and the manifest declares
-`nvidia.nemo.relay.worker.v1` with Relay `>=1.0.0,<1.1`. There is no separate
-worker capability advertisement. The CLI must come from the same revision;
-version strings alone cannot identify stale development builds.
-
-See [Relay 1.0 source-build testing](relay-1-source-testing.md) for prerequisites,
-fresh worker installation and the release gate. Source builds do not establish
-published-package compatibility. Replace the draft source overrides with the
-matching released packages and rerun the clean-install tier before release.
+[NeMo Relay 1.0.0](https://github.com/NVIDIA/NeMo-Relay/releases/tag/1.0.0) provides
+the required execution-context transport through
+[Relay #1826](https://github.com/NVIDIA/NeMo-Relay/pull/1826). The worker manifest
+uses `nvidia.nemo.relay.worker.v1` and accepts Relay `>=1.0.0,<1.1`. The lock pins
+the published Python runtime, CLI and worker SDK to `1.0.0`.
+See [Relay 1.0 testing](relay-1-source-testing.md) for fresh worker installation.
 
 ## What the operator trusts
 
@@ -118,12 +112,25 @@ override central policy. Operator trust is checked again after inspection in
 case it expired while waiting. The host must still revalidate its own saved
 approval immediately before execution.
 
-After these checks, the plugin calls the local continuation with the exact held
-business payload. It returns the ordinary `nomos-plugin/v1`
-envelope and preserves the tool's annotation, with
-`authorization_source = "host_human_approval"`. It does not invent a Council
-decision or writ. Results on this path are not added to the Council-certified
-evidence catalog.
+After these checks, the plugin passes the exact held arguments to the remaining
+Relay middleware. A later interceptor can return a refusal or a cached result
+before the host callback runs. The worker records the outcome it can observe:
+
+```json
+{
+  "contract_version": "nomos-plugin/v1",
+  "status": "continuation_returned",
+  "execution_status": "unverified",
+  "evidence_status": "unavailable",
+  "authorization_source": "host_human_approval",
+  "policy": {"status": "policy_allowed"},
+  "output": {"status": "denied", "message": "Blocked by a subsequent interceptor"}
+}
+```
+
+The worker preserves the downstream output and annotation. The host can use
+its execution callback and effect record to determine whether the action ran.
+For this path the worker provides no Council Writ or certified result.
 
 An absent context, absent `data`, or valid `data` without `host_approval` leaves
 the ordinary Council path unchanged. A present null or malformed claim, malformed
@@ -134,10 +141,10 @@ Putting an assertion in model tool arguments grants nothing.
 
 A separate journal is scoped to the configured source and subject and keyed by
 approval ID. A repeated identical approval returns `host_approval_replayed` with
-`execution_status = "not_executed"`; it does not invoke the tool again or pretend
-that this invocation executed a cached result. Reusing an ID with a changed held
-payload is a conflict. A cancellation or uncertain callback outcome prevents
-automatic retry and requires reconciliation.
+`execution_status = "not_executed"` and the journal's `prior_execution_status`.
+The replay never invokes the continuation again. A changed payload under the
+same ID conflicts. A cancellation or exception can leave the callback outcome
+unknown and require reconciliation.
 
 A policy failure also closes that journal attempt without dispatch. Retrying
 requires a fresh host approval ID; the worker does not retry automatically or
@@ -187,10 +194,10 @@ then update the worker and consuming application before enabling this draft
 feature; a mixed-version deployment may refuse operations rather than silently
 selecting a different review route.
 
-The journal is bounded by the existing retention and quota settings and lives
-only for the worker activation. It is not durable or distributed exactly-once
-execution. The application's durable approval consumption and effect ledger
-remain necessary across worker restarts and retention expiry.
+The journal is bounded by retention and quota settings and lives in the worker
+process. A replacement worker loses the journal even within the same Relay
+activation. The host's durable approval consumption and effect ledger remain
+necessary across worker restarts, replicas and retention expiry.
 
 Authorization runs at priority 90, before Relay's default cache priority 150.
 Operators must not place caches before it or allow downstream middleware to
@@ -199,32 +206,14 @@ from a result cache. The host's final callback must still verify the exact paylo
 
 ## Validation
 
-Focused tests cover disabled trust, SDK compatibility, malformed and spoofed
-assertions, exact argument matching, ordinary Council denial, replay, cancellation
-and result annotations. An opt-in regression enables the real Relay tool cache
-and verifies that a cached answer cannot bypass a rejected assertion:
+Focused tests cover disabled trust, SDK compatibility, malformed assertions,
+exact arguments, Council refusal, replay, cancellation and annotations. The
+[installed-worker test](../tests/test_installed_host_approval.py) uses an HTTPS
+Council fixture and checks that a downstream refusal leaves the business
+callback count at zero and records `unverified`. The [Relay 1.0 testing guide](relay-1-source-testing.md)
+also shows how to run the opt-in cache-ordering regression.
 
-```sh
-NOMOS_TEST_SOURCE_RELAY=1 python -m pytest -q tests/test_host_approval_runtime.py
-```
-
-Run that test in the isolated source-matched prototype environment. Existing
-installed-worker and live-service tiers remain separate opt-in checks.
-
-Unit tests use small deterministic context doubles; these do not demonstrate
-remote transport. The package now uses the pinned Relay 1.0 source SDK. Activation
-still rejects configured host approval when the SDK lacks the required field.
-The opt-in runtime tier requires the matching source-built host and worker SDK;
-it is not included in claims about the locked-package test suite.
-
-The managed-worker acceptance test is
-`tests/test_installed_host_approval.py`. It uses a fresh CLI-installed Python
-worker and verifies the `data.host_approval` envelope, exact arguments, invalid
-assertions, replay protection, downstream execution and current policy denial.
-Its Council responses and business effects are fixtures, not live model calls.
-
-For the combined policy contract, use a core checkout containing the structured
-tool-policy API and an OPA binary, in that same isolated source-Relay environment:
+For the combined policy contract, use a current core checkout and an OPA binary:
 
 ```sh
 export NOMOS_TEST_CORE_POLICY=1
