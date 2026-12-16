@@ -14,7 +14,6 @@ bundle into a fresh environment; set NOMOS_TEST_WHEELHOUSE to a directory of whe
 
 import asyncio
 import base64
-import contextlib
 import hashlib
 import json
 import os
@@ -38,9 +37,10 @@ from mcp.server.fastmcp import FastMCP
 from nemo_relay import (
     LLMRequest,
     ScopeType,
+    ToolExecutionInterceptOutcome,
     ToolExecutionResult,
-    adaptive,
     create_scope_stack,
+    intercepts,
     llm,
     plugin,
     scope,
@@ -51,7 +51,7 @@ from nemo_relay import (
 from nemo_relay.codecs import OpenAIChatCodec
 from starlette.responses import JSONResponse
 from starlette.routing import Route
-from support import INTENT, LOCAL_TOOL, TOOL, Council, base_config, call, cite, history, sign_result
+from support import LOCAL_TOOL, TOOL, Council, base_config, call, cite, history, sign_result
 
 pytestmark = pytest.mark.installed
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -451,42 +451,40 @@ async def test_relay_codec_patches_multiple_guarded_tools_in_one_request(tmp_pat
         await activation.close()
 
 
-async def test_relays_tool_cache_never_answers_a_guarded_call_before_the_council(tmp_path, monkeypatch):
-    """Relay's tool cache (priority 150; lower runs first) answers a hit before every later execution intercept. H3
-    runs at 90, before it, so an identical repeated guarded call still goes to the Council."""
+async def test_downstream_cache_hit_still_requires_council_review(tmp_path, monkeypatch):
+    """Run a cache-like intercept at the released Response Cache's default tool priority."""
     cfg = base_config(
         guard={"include": ["read_file"]},
         tools={"read_file": {"executor": "local"}},
         tool_call={"subject": "opaque-test-user"},
     )
-    cache = adaptive.ComponentSpec(
-        {
-            "version": 1,
-            "response_cache": {
-                "ttl_seconds": 3600,
-                "namespace": "nomos-test",
-                "backend": {"kind": "in_memory"},
-                "tools": {
-                    "enabled": True,
-                    "classes": {"files": {"cacheable": True, "members": ["read_file"]}},
-                },
-            },
-        }
-    )
+    cached = None
+    business_calls = []
+
+    async def cache(context, next_call):
+        nonlocal cached
+        if cached is None:
+            cached = await next_call(context.args)
+        return ToolExecutionInterceptOutcome(cached.result, annotation=cached.annotation)
+
+    async def read(arguments):
+        business_calls.append(arguments)
+        return ToolExecutionResult({"text": "host"})
+
     async with Services() as services:
         cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)
         registry = install(tmp_path, cfg, monkeypatch)
-        activation = await plugin.initialize(plugin.PluginConfig(components=[cache]), str(registry))
+        activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
+        intercepts.register_tool_execution("fixture-downstream-cache", 150, cache)
         try:
-            t = await ask_model([], proposals=[("first", "read_file"), ("second", "read_file")])
+            await ask_model([], proposals=[("first", "read_file"), ("second", "read_file")])
             for call_id in ("first", "second"):
-                out = await run(
-                    call(name="read_file", turn=t, call_id=call_id, path="/etc/hostname"),
-                    lambda args: ToolExecutionResult({"text": "host"}),
-                )
-                assert out.result["status"] == "executed", out.result
-            assert len(services.council.calls) == 2, "a cached answer skipped the Council"
+                out = await run(call(name="read_file", call_id=call_id, path="fixture.txt"), read)
+                assert out.result["output"] == {"text": "host"}
+            assert business_calls == [{"path": "fixture.txt"}]
+            assert len(services.council.calls) == 2
         finally:
+            intercepts.deregister_tool_execution("fixture-downstream-cache")
             await activation.close()
 
 
@@ -565,47 +563,42 @@ def live_worker_pids() -> list[int]:
 
 
 @pytest.mark.skipif(not Path("/proc").is_dir(), reason="needs /proc")
-async def test_a_dead_worker_is_not_respawned_and_guarded_calls_fail_closed(tmp_path, monkeypatch):
-    """Pins the Relay 0.10.0 finding: one long-lived worker per activation, never respawned; a dead worker
-    fails closed. The in-memory evidence store relies on both."""
+async def test_restarted_worker_refuses_proposals_from_the_dead_worker(tmp_path, monkeypatch):
+    """Relay restarts the worker. Its activation-local proposal bindings must disappear."""
     cfg = base_config()
     async with Services() as services:
         cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)
         registry = install(tmp_path, cfg, monkeypatch)
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
-        ran = []
         try:
-            t = await ask_model([], proposals=[("first", "run_shell")])
-            first = await run(call(turn=t, call_id="first", command="echo first"))
+            await ask_model([], proposals=[("first", "run_shell"), ("stale", "run_shell")])
+            first = await run(call(call_id="first", command="echo first"))
             assert first.result["status"] == "executed", first.result
-            pids = live_worker_pids()
-            assert len(pids) == 1, f"expected one worker for the activation, found {pids}"
-            os.kill(pids[0], signal.SIGKILL)
-            for _ in range(100):
-                if not live_worker_pids():
-                    break
-                await asyncio.sleep(0.05)
-            # Relay reports the intercept failure as an error. A timeout is a hang, not a closed gate:
-            # the call may still be pending, so it fails the test rather than counting as an error.
-            try:
-                await asyncio.wait_for(
-                    tools.execute(
-                        "run_shell",
-                        {"command": "echo after", "nomos": {**INTENT, "turn": t}},
-                        lambda args: ran.append(args),
-                        tool_call_id="after",
-                    ),
-                    timeout=30,
-                )
-            except TimeoutError:
-                pytest.fail("the guarded call hung instead of failing promptly")
-            except Exception as failure:  # noqa: BLE001 - any prompt error is the expected closed gate
-                print("after the worker died:", type(failure).__name__, str(failure)[:300])
-            else:
-                pytest.fail("the guarded call returned although its governing worker was dead")
-            assert ran == [], "the tool ran although its governing worker was dead"
-            assert live_worker_pids() == [], "Relay respawned the worker"
-            assert len(services.council.calls) == 1, "a call reached the Council after the worker died"
+            (old_pid,) = live_worker_pids()
+            os.kill(old_pid, signal.SIGKILL)
+
+            async with asyncio.timeout(30):
+                while True:
+                    if set(live_worker_pids()) - {old_pid}:
+                        try:
+                            ready = await tools.execute(
+                                "fixture_readiness", {}, lambda _: ToolExecutionResult({"ready": True})
+                            )
+                        except RuntimeError:
+                            # The child can exist while the host is still registering its callbacks.
+                            pass
+                        else:
+                            assert ready.result == {"ready": True}
+                            break
+                    await asyncio.sleep(0.05)
+
+            stale = await run(call(call_id="stale", command="echo stale"))
+            assert stale.result["status"] == "native_context_unavailable", stale.result
+            assert len(services.council.calls) == 1
+
+            await ask_model([], proposals=[("fresh", "run_shell")])
+            fresh = await run(call(call_id="fresh", command="echo fresh"))
+            assert fresh.result["status"] == "executed", fresh.result
+            assert len(services.council.calls) == 2
         finally:
-            with contextlib.suppress(Exception):  # tearing down an activation whose worker is already dead
-                await activation.close()
+            await activation.close()
