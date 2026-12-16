@@ -37,12 +37,15 @@ def sdk_with_execution_context(monkeypatch):
 
 
 def config(**overrides):
-    return base_config(
+    result = base_config(
         guard={"include": [TOOL]},
         tools={TOOL: {"executor": "local"}},
         host_approval={"source": SOURCE, "tools": [TOOL]},
         **overrides,
     )
+    if "connection" not in overrides:
+        result["connection"]["mcp_url"] = "https://council.example/mcp"
+    return result
 
 
 def proof(arguments=None, **overrides):
@@ -363,6 +366,17 @@ def test_host_approval_configuration_requires_guarded_local_tools_and_subject():
         assert diagnostics(raw)
         with pytest.raises(SettingsError):
             Settings.from_config(raw)
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:9900/mcp", "http://council.example/mcp"])
+def test_host_approval_requires_authenticated_council_transport(url):
+    raw = config()
+    raw["connection"].update(mcp_url=url, allow_insecure_http=True)
+    with pytest.raises(SettingsError, match="host approval requires HTTPS"):
+        Settings.from_config(raw)
+
+    del raw["host_approval"]
+    assert Settings.from_config(raw).connection.mcp_url == url
 
 
 def test_feature_activation_rejects_an_sdk_without_context_support(monkeypatch):

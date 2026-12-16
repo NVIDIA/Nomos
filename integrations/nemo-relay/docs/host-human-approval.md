@@ -27,6 +27,10 @@ matching released packages and rerun the clean-install tier before release.
 
 ## What the operator trusts
 
+Connect the worker to the Council over HTTPS with certificate verification.
+Host approval depends on the integrity of the Council's current policy result,
+so `connection.allow_insecure_http` cannot enable an HTTP Council URL for this flow.
+
 Enable only exact guarded tools with `executor = "local"`:
 
 ```toml

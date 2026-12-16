@@ -725,6 +725,13 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
         url = urlsplit(connection.get(key, default))
         if url.scheme not in ("https", "http") or not url.hostname:
             out.append(Diagnostic(f"connection.{key}", "must be an http(s) URL with a host"))
+        elif key == "mcp_url" and cfg.get("host_approval", {}).get("tools") and url.scheme != "https":
+            out.append(
+                Diagnostic(
+                    "connection.mcp_url",
+                    "host approval requires HTTPS verification for the Council policy response",
+                )
+            )
         elif (
             url.scheme == "http"
             and url.hostname not in LOOPBACK
