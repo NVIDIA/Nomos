@@ -19,6 +19,7 @@ flowchart BT
     wire["wire<br/>canonical JSON · sha256 · bounded"]
     values["values<br/>literal · env · file · encrypted(TODO)"]
     llm["llm_request<br/>intent schema · evidence catalog"]
+    native["native_context<br/>Agent identity · provider tool-call IDs"]
   end
   subgraph L2["Level 2"]
     settings["settings<br/>SCHEMA · Settings · diagnostics"]
@@ -50,7 +51,7 @@ flowchart BT
   records --> signing & wire
   repo --> records & settings & wire
   writs --> client & records & repo & settings & signing & toolcall & verify & wire
-  plugin --> llm & client & records & repo & settings & signing & toolcall & verify & wire & writs
+  plugin --> llm & native & client & records & repo & settings & signing & toolcall & verify & wire & writs
   worker --> plugin
 ```
 
@@ -59,6 +60,7 @@ flowchart BT
 | `wire` | canonical bytes (the Nomos contract's), digests | — |
 | `values` | resolving `{"env"}`, `{"file"}` references | process environment, operator secret files |
 | `llm_request` | the `nomos` schema, `inject_intent`, visible evidence ids, the Nomos message and its placement | — |
+| `native_context` | native Agent identity and bounded provider tool-call ID extraction | — |
 | `settings` | the configuration schema (source of `config.schema.json`), typed `Settings`, diagnostics | — |
 | `verify` | strict checks of writs and executor evidence against pinned trust | — |
 | `signing` | the plugin's Ed25519 identity | — |

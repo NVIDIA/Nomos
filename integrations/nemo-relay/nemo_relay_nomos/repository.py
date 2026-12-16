@@ -103,6 +103,12 @@ class EvidenceStore:
         now = time.time()
         with self.db:
             self._purge(now)
+            total, owned = self.db.execute(
+                "SELECT count(*), coalesce(sum(conversation=?), 0) FROM turns", (agent,)
+            ).fetchone()
+            agent_limit = max(1, self.limits.max_invocations * self.limits.conversation_share_percent // 100)
+            if total >= self.limits.max_invocations or owned >= agent_limit:
+                raise StoreError("native_snapshot_quota")
             self.db.execute("INSERT OR IGNORE INTO conversations VALUES (?, ?, 0, 0)", (agent, now))
             return self._issue_turn(agent, [agent], user_request, tools, now, user_request_truncated)
 
@@ -136,12 +142,6 @@ class EvidenceStore:
                 int(tools_kept),
             ),
         )
-        # Bound request retention; an evicted origin cannot be reconstructed from model text.
-        self.db.execute(
-            "DELETE FROM turns WHERE rowid IN (SELECT rowid FROM turns ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
-            (self.limits.max_invocations,),
-        )
-        self._drop_unnamed_tool_lists()
         return Turn(
             token,
             conversation,

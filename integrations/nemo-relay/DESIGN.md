@@ -44,7 +44,7 @@ and provider tool-call IDs. The worker governs a configurable set of those tools
 9. Streaming supports OpenAI chat chunks only: a built-in codec identity or an explicit operator format declaration
    is required. Bindings publish only after terminal tool-call completion, normal exhaustion and source cleanup.
 
-**Constraints:** Relay worker SDK `nemo-relay-plugin==0.11.1` (`grpc-v1`), Relay >=0.11 · Nomos command-v1 and structured-tool-v2
+**Constraints:** Relay worker SDK `nemo-relay-plugin==1.0.0` (`nvidia.nemo.relay.worker.v1`), Relay 1.0 · Nomos command-v1 and structured-tool-v2
 wire contracts (writ, `ExecutionResult`, `council_authorize`) · guarded calls sequential within a conversation, concurrent across
 conversations · POSIX only (`O_NOFOLLOW`) · no disk and no external service (SQLite `:memory:` in the worker).
 
@@ -123,7 +123,7 @@ turns keep it.
 
 | Row | Dropped |
 |---|---|
-| request snapshot / native binding | after `retention_seconds`, or oldest first beyond `max_invocations`; bindings disappear with their snapshot |
+| request snapshot / native binding | after `retention_seconds`. The worker rejects new snapshots above the Agent's share or the worker-wide cap and preserves admitted snapshots until expiry |
 | record | content at expiry; the id tombstone one retention period later |
 | completed call | one retention period after it began (so `max_invocations` is per retention window) |
 | conversation | when no live turn names it and it has no unfinished call |

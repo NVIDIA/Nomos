@@ -84,6 +84,26 @@ def test_binding_counts_remain_bounded_globally_and_per_agent():
         assert store.native_turn("second-agent", "a") == second
 
 
+def test_request_admission_preserves_other_agents_and_active_origins(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("nemo_relay_nomos.repository.time.time", lambda: clock[0])
+    with store_with(max_invocations=4, conversation_share_percent=50, retention_seconds=60) as store:
+        other = store.open_native_turn("other", "pending proposal")
+        store.bind_native_calls(other, [("outstanding", "read_file")])
+        first = store.open_native_turn("busy", "active response")
+        store.open_native_turn("busy", "second response")
+        for _ in range(store.limits.max_invocations):
+            with pytest.raises(StoreError, match="native_snapshot_quota"):
+                store.open_native_turn("busy", "excess request")
+        assert store.native_turn("other", "outstanding") == other
+        assert store.turn(first.token) == first
+        store.open_native_turn("third", "last available slot")
+        with pytest.raises(StoreError, match="native_snapshot_quota"):
+            store.open_native_turn("fourth", "worker quota exhausted")
+        clock[0] += 61
+        assert store.open_native_turn("fourth", "expired slots reclaimed").conversation == "fourth"
+
+
 def test_expired_origin_still_rejects_tool_proposals(monkeypatch):
     """Only text-only responses bypass expiry; actual proposals still require a live origin."""
     clock = [1000.0]

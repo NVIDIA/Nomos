@@ -28,15 +28,15 @@ sequenceDiagram
 
   rect rgb(245,245,245)
   Note over Op,CLI: Install (once per bundle version)
-  Op->>CLI: plugins add bundle/relay-plugin.toml
-  Note right of CLI: E1 · integrity check: sha256 of<br/>nemo_relay_nomos/worker.py<br/>then pip install into a private venv
+  Op->>CLI: plugins install file:bundle.tar.gz
+  Note right of CLI: E1 · verify the bundle archive<br/>then install into a managed Python environment
   Op->>CLI: plugins enable nomos.council
   end
 
   rect rgb(240,246,255)
   Note over App,W: Every application start
   App->>App: plugin.initialize(PluginConfig(), plugins.toml)
-  Note right of App: E2 · policy: attestation=integrity_only,<br/>startup=required (fail closed)
+  Note right of App: E2 · policy: startup=required<br/>stop startup if the worker is unavailable
   App->>W: spawn (minimal environment: PATH, TMPDIR, SSL_CERT_*)
   App->>W: Validate(config)
   Note right of W: E3 · diagnostics: schema → references → semantics
@@ -51,7 +51,7 @@ sequenceDiagram
 
 ### E1 · Install · C8
 
-Relay checks one file's digest, the manifest's `source.artifact`:
+Relay verifies the archive before installing the worker and checks the manifest's artifact digest:
 
 ```toml
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -64,8 +64,8 @@ id = "nomos.council"
 kind = "worker"
 
 [compat]
-relay = ">=0.11.0,<0.12"
-worker_protocol = "grpc-v1"
+relay = ">=1.0.0,<1.1"
+worker_protocol = "nvidia.nemo.relay.worker.v1"
 
 [defaults]
 enabled = false
@@ -95,13 +95,11 @@ default_bytes = 67108864
 
 ```
 
-`plugins add` then pip-installs the bundle into a private venv, resolving dependencies afresh (it ignores
-`uv.lock`); the tests install offline from a pinned wheelhouse, [`scripts/wheelhouse.sh`](../../scripts/wheelhouse.sh).
+`plugins install` installs the verified bundle into a managed Python environment. The tests install offline from a pinned wheelhouse, [`scripts/wheelhouse.sh`](../../scripts/wheelhouse.sh).
 
 ### E2 · Policy
 
-`attestation = "integrity_only"` (bundles are digest-checked, not signed) and `startup = "required"`: if the worker
-cannot start, the application does not start. Tools never run ungoverned.
+`startup = "required"` stops application startup when the verified worker cannot start.
 
 ### E3 · Configuration · C3, C7
 

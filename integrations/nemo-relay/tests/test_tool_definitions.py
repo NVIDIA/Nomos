@@ -24,6 +24,7 @@ from support import (
 )
 
 from nemo_relay_nomos.plugin import NomosPlugin
+from nemo_relay_nomos.repository import StoreError
 from nemo_relay_nomos.settings import Settings, diagnostics
 from nemo_relay_nomos.signing import PluginSigner
 from nemo_relay_nomos.wire import canonical, sha256_hex
@@ -534,10 +535,12 @@ async def test_reused_lists_are_admitted_per_conversation_and_never_block_its_ca
     assert "unavailable" in item(council)["observed"], "the list over the conversation's share is not shown"
 
 
-def test_count_eviction_drops_the_evicted_turns_list_at_once(setup):
+def test_at_snapshot_capacity_preserve_the_admitted_tool_list(setup):
     p, *_ = setup(tool_definitions="all", limits={"max_invocations": 1})
-    h1(p, TOOL)
-    h1(p, LOCAL_TOOL)
+    first = h1(p, TOOL)
+    with pytest.raises(StoreError, match="native_snapshot_quota"):
+        h1(p, LOCAL_TOOL)
+    assert p.store.turn(first.snapshot.token) == first.snapshot
     assert kept(p) == 1
 
 

@@ -34,6 +34,7 @@ from support import (
 from nemo_relay_nomos import NomosPlugin
 from nemo_relay_nomos.llm_request import CATALOG_HEADER
 from nemo_relay_nomos.records import integrity_ok
+from nemo_relay_nomos.repository import StoreError
 from nemo_relay_nomos.settings import diagnostics
 from nemo_relay_nomos.tool_call import canonical_tool_arguments
 from nemo_relay_nomos.wire import canonical, sha256_hex
@@ -584,12 +585,17 @@ def request(messages):
 
 
 def test_relay_gives_the_tool_hook_no_caller_identity():
-    """Pins the Relay 0.10.0 finding behind turn tokens: the tool context names the call, not the caller."""
+    """Application-supplied execution context carries no authenticated Agent identity."""
     from dataclasses import fields
 
     from nemo_relay_plugin import ToolExecutionContext
 
-    assert [f.name for f in fields(ToolExecutionContext)] == ["tool_name", "args", "tool_call_id"]
+    assert {f.name for f in fields(ToolExecutionContext)} == {
+        "tool_name",
+        "args",
+        "tool_call_id",
+        "execution_context",
+    }
 
 
 async def test_a_later_request_continues_its_conversation_from_its_own_transcript(setup):
@@ -736,7 +742,7 @@ async def test_one_conversation_cannot_fill_the_store_for_the_others(setup):
     assert (await p.h3(call(turn=bob, call_id="b1"), Next())).result["status"] == "executed"
 
 
-async def test_retention_frees_the_journal_so_a_long_lived_worker_keeps_working(setup, monkeypatch):
+async def test_retention_frees_snapshots_and_journals_for_a_long_lived_worker(setup, monkeypatch):
     p, _, _, _ = setup(limits={"max_invocations": 4, "retention_seconds": 60})  # one conversation: one call
     now = time.time()
     monkeypatch.setattr("nemo_relay_nomos.repository.time.time", lambda: now)
@@ -745,7 +751,8 @@ async def test_retention_frees_the_journal_so_a_long_lived_worker_keeps_working(
     assert full["status"] == "executed"
     for i in range(2):
         await p.h3(call(turn=turn(p), call_id=f"x{i}"), Next())
-    assert (await p.h3(call(turn=turn(p), call_id="c5"), Next())).result["status"] == "storage_quota_exceeded"
+    with pytest.raises(StoreError, match="native_snapshot_quota"):
+        turn(p)
     now += 121  # past expiry, and past the tombstone period that follows it
     assert (await p.h3(call(turn=turn(p), call_id="c6"), Next())).result["status"] == "executed"
 

@@ -214,7 +214,7 @@ A worker restart clears the whole store. Trimming a transcript does not clear Ag
 | a record's content | at its expiry (`created + retention_seconds`); the id stays as a tombstone |
 | a record's tombstone | one more retention period later |
 | a completed journal entry | one retention period after the call began |
-| a request snapshot (`turns`) | at its expiry; also the oldest first beyond `max_invocations` snapshots |
+| a request snapshot (`turns`) | at its expiry. New snapshots are refused when they would exceed the Agent's share or the worker cap |
 | a native call-ID binding | when its request snapshot is removed |
 | an Agent conversation | when no live request snapshot names it and it has no unfinished call |
 | a writ claim | never, while the worker lives |
@@ -223,7 +223,7 @@ A worker restart clears the whole store. Trimming a transcript does not clear Ag
 
 ## Limits
 
-Store-wide, and per conversation at most `conversation_share_percent` of records, journal entries and storage:
+Store-wide, and per conversation at most `conversation_share_percent` of request snapshots, records, journal entries and storage:
 
 | Limit | Default | Enforced |
 |---|---:|---|
@@ -232,7 +232,7 @@ Store-wide, and per conversation at most `conversation_share_percent` of records
 | `max_records` | 1,000 | live records |
 | `max_invocations` | 10,000 | journal entries within one retention period; also the most live turns |
 | `retention_seconds` | 1 hour | record content erased at expiry; the id tombstone stays one more period |
-| `conversation_share_percent` | 25 | each conversation's share of records, journal entries and storage |
+| `conversation_share_percent` | 25 | each conversation's share of snapshots, records, journal entries and storage |
 | `max_citation_bytes` | 4 MiB | total size of certified originals in one request |
 | `max_output_chars` | 65,536 | stdout / stderr / local output in the model-visible result (the stored record is whole, except a `local` result whose encoding exceeds `max_result_bytes`: it is stored as a string bounded to this) |
 

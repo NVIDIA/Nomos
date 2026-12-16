@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Download the plugin's runtime dependencies (and its build backend) as wheels into .cache/wheelhouse/py<version>,
-# so `nemo-relay plugins add` can pip-install the bundle offline:
+# so `nemo-relay plugins install` can pip-install the bundle offline:
 #   PIP_NO_INDEX=1 PIP_FIND_LINKS=.cache/wheelhouse/py<version>
-# Relay's `plugins add` runs `pip install <bundle>` and ignores uv.lock; pinning the versions here from the lock keeps
+# Relay's `plugins install` runs `pip install <bundle>` and ignores uv.lock; pinning the versions here from the lock keeps
 # test installs reproducible. The wheels must match the interpreter Relay builds the worker environment with
 # (NEMO_RELAY_PYTHON; the tests pass their own), so there is one wheelhouse per Python version.
 #   scripts/wheelhouse.sh            # for the project's interpreter
