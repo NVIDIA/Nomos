@@ -71,15 +71,15 @@ An unguarded tool passes straight through (`next(args)`, nothing stored). A guar
 |---|---|
 | split `nomos` from the tool's arguments; the tool never sees it | — |
 | validate the intent: four non-blank strings ≤ 4096 chars, ≤ 20 unique `ev_` ids, no other keys (no `evidence` without a signing key) | `missing_intent`, with teaching text |
-| resolve `(native Agent UUID, tool_call_id)` to its originating snapshot | `native_context_unavailable` |
+| resolve the native Agent UUID and validate the call ID | `native_context_unavailable`, `missing_tool_call_id` |
 | one guarded call at a time per conversation (others proceed) | `session_busy` |
+| read an exact completed journal outcome first, otherwise resolve a live originating snapshot | `tool_call_id_conflict`, `native_context_unavailable` |
 | a local tool has an operator-configured opaque subject and JSON arguments within the 32,000-byte and 640-decimal-digit integer bounds | `missing_tool_subject`, `tool_arguments_too_large` or `tool_integer_too_large` |
 | a `nomos_http` tool carries exactly its `command_argument` | `invalid_command_arguments` |
-| a stable `tool_call_id` | `missing_tool_call_id` |
 
 Every refusal is listed in [every outcome](04-outcomes.md).
 
-{{code nemo_relay_nomos/plugin.py NomosPlugin._guarded start="arguments = json.loads" end="self._busy.discard(turn.conversation)"}}
+{{code nemo_relay_nomos/plugin.py NomosPlugin._guarded start="arguments = json.loads" end="self._busy.discard(agent)"}}
 
 {{code nemo_relay_nomos/plugin.py NomosPlugin._in_conversation start="call_id = ctx.tool_call_id" end="command = arguments.get(policy.command_argument)"}}
 

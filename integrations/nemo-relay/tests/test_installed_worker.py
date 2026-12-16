@@ -72,7 +72,7 @@ PACKAGE = Path(__file__).resolve().parents[1]
 BUNDLE_FILES = ("pyproject.toml", "relay-plugin.toml", "LICENSE", "NOTICE", "README.md")
 
 
-def build_bundle(directory: Path) -> Path:
+def build_bundle(directory: Path, *, gate_restarts: bool = False) -> Path:
     bundle = directory / "bundle"
     bundle.mkdir()
     shutil.copytree(
@@ -86,11 +86,20 @@ def build_bundle(directory: Path) -> Path:
     data = tomllib.loads(manifest.read_text())
     artifact = (bundle / data["source"]["artifact"]).read_bytes()
     assert data["integrity"]["sha256"] == "sha256:" + hashlib.sha256(artifact).hexdigest(), "stale integrity"
+    if gate_restarts:
+        gate = "managed_worker_restart_gate"
+        path = Path("nemo_relay_nomos") / f"{gate}.py"
+        shutil.copy2(Path(__file__).with_name("fixtures") / path.name, bundle / path)
+        data["source"]["artifact"] = str(path)
+        data["integrity"]["sha256"] = "sha256:" + hashlib.sha256((bundle / path).read_bytes()).hexdigest()
+        data["load"]["entrypoint"] = f"nemo_relay_nomos.{gate}:main"
+        data["load"]["forward_env"] = ["NOMOS_TEST_RESTART_STATE"]
+        manifest.write_text(tomli_w.dumps(data))
     return manifest
 
 
-def install(directory: Path, cfg: dict, monkeypatch) -> Path:
-    manifest = build_bundle(directory)
+def install(directory: Path, cfg: dict, monkeypatch, *, restart_state: Path | None = None) -> Path:
+    manifest = build_bundle(directory, gate_restarts=restart_state is not None)
     archive = directory / "nomos-worker.tar.gz"
     with tarfile.open(archive, "w:gz") as bundle:
         bundle.add(manifest.parent, arcname="nomos-worker")
@@ -104,6 +113,8 @@ def install(directory: Path, cfg: dict, monkeypatch) -> Path:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     monkeypatch.setenv("NEMO_RELAY_TEST_SKIP_IMPLICIT_CONFIG", "1")
     monkeypatch.setenv("NEMO_RELAY_PYTHON", sys.executable)
+    if restart_state is not None:
+        monkeypatch.setenv("NOMOS_TEST_RESTART_STATE", str(restart_state))
     if os.getenv("NOMOS_TEST_WHEELHOUSE"):
         monkeypatch.setenv("PIP_NO_INDEX", "1")
         monkeypatch.setenv("PIP_FIND_LINKS", os.environ["NOMOS_TEST_WHEELHOUSE"])
@@ -608,7 +619,7 @@ async def test_the_installed_worker_can_take_the_council_key_from_the_council(tm
 
 
 async def test_relay_codec_patches_multiple_guarded_tools_in_one_request(tmp_path, monkeypatch):
-    """Relay 0.11.1 resolves the former R13 multi-tool codec limitation."""
+    """Relay 1.0 still edits both guarded schemas in a single request."""
     registry = install(tmp_path, base_config(guard={"include": ["run_shell", "read_file"]}), monkeypatch)
     activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
     seen = []
@@ -628,6 +639,10 @@ async def test_relay_codec_patches_multiple_guarded_tools_in_one_request(tmp_pat
             response_codec=OpenAIChatCodec(),
         )
         assert len(seen) == 1
+        assert [definition["function"]["name"] for definition in seen[0]["tools"]] == [
+            "run_shell",
+            "read_file",
+        ]
         for definition in seen[0]["tools"]:
             schema = definition["function"]["parameters"]["properties"]["nomos"]
             assert "turn" not in schema["properties"]
@@ -786,4 +801,45 @@ async def test_restarted_worker_refuses_proposals_from_the_dead_worker(tmp_path,
             assert fresh.result["status"] == "executed", fresh.result
             assert len(services.council.calls) == 2
         finally:
+            await activation.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process signals")
+async def test_bound_tool_fails_closed_while_replacement_is_unready(tmp_path, monkeypatch):
+    """The real Relay host stops a known guarded call while no worker can authorize it."""
+    cfg = base_config(guard={"include": ["read_file"]}, tools={"read_file": {"executor": "local"}})
+    state = tmp_path / "test-worker.pid"
+    business_calls = []
+
+    async def read(arguments):
+        business_calls.append(arguments)
+        return ToolExecutionResult({"text": "fixture"})
+
+    async with Services() as services:
+        cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)
+        registry = install(tmp_path, cfg, monkeypatch, restart_state=state)
+        activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
+        try:
+            await ask_model([], proposals=[("before", "read_file"), ("outage", "read_file")])
+            first = await run(call(name="read_file", call_id="before", path="fixture"), read)
+            assert first.result["status"] == "executed"
+            worker_pid = int(state.read_text())
+            owner = subprocess.check_output(["ps", "-o", "ppid=", "-p", str(worker_pid)], text=True)
+            assert int(owner) == os.getpid()
+            os.kill(worker_pid, signal.SIGKILL)
+
+            async with asyncio.timeout(15):
+                while not state.with_suffix(".waiting").exists():
+                    await asyncio.sleep(0.05)
+
+            with pytest.raises(RuntimeError):
+                await asyncio.wait_for(
+                    run(call(name="read_file", call_id="outage", path="fixture"), read),
+                    timeout=5,
+                )
+            assert business_calls == [{"path": "fixture"}]
+            assert len(services.council.calls) == 1
+            assert not services.results
+        finally:
+            state.with_suffix(".release").touch()
             await activation.close()

@@ -205,7 +205,7 @@ async def h3(self, ctx: Any, next_: Any) -> ToolExecutionInterceptOutcome:
 
 The guarded path, from the intent to the call's conversation:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 424–465](../../nemo_relay_nomos/plugin.py#L424-L465)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 424–482](../../nemo_relay_nomos/plugin.py#L424-L482)
 
 ```python
 async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
@@ -232,8 +232,27 @@ async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
         return self._refuse(ctx, arguments, "missing_intent", message), None
     try:
         agent = await self._native_agent()
-        turn = store.native_turn(agent, ctx.tool_call_id)
-    except (NativeContextError, StoreError) as exc:
+    except NativeContextError as exc:
+        return self._refuse(ctx, arguments, "native_context_unavailable", str(exc)), None
+    call_id = ctx.tool_call_id
+    if not isinstance(call_id, str) or not 1 <= len(call_id) <= 256:
+        return self._refuse(
+            ctx, arguments, "missing_tool_call_id", "The harness must supply a tool call id.", agent
+        ), None
+    if agent in self._busy:
+        return response("session_busy", message="Serialize tool calls; this call was not run."), None
+    request_hash = sha256_hex(canonical({"tool": ctx.tool_name, "args": args}))
+    previous = store.completed_outcome(agent, call_id, request_hash)
+    if previous is not None:
+        trace["conversation"] = agent
+        try:
+            check_trust(s.trust.as_dict())
+        except EvidenceError as exc:
+            return self._refuse(ctx, arguments, str(exc), TRUST_MESSAGES[str(exc)], agent), None
+        return previous, None
+    try:
+        turn = store.native_turn(agent, call_id)
+    except StoreError as exc:
         return self._refuse(ctx, arguments, "native_context_unavailable", str(exc)), None
     if turn is None:
         return self._refuse(
@@ -242,35 +261,25 @@ async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
             "native_context_unavailable",
             "The originating model request is unavailable; nothing ran. Request a fresh proposal.",
         ), None
-    trace["conversation"] = turn.conversation
-    if turn.conversation in self._busy:
-        return response("session_busy", message="Serialize tool calls; this call was not run."), None
-    self._busy.add(turn.conversation)
+    trace["conversation"] = agent
+    self._busy.add(agent)
     try:
-        return await self._in_conversation(ctx, next_, trace, turn, arguments)
+        return await self._in_conversation(ctx, next_, trace, turn, arguments, request_hash)
     finally:
-        self._busy.discard(turn.conversation)
+        self._busy.discard(agent)
 ```
 
 Then, within the conversation, from the journal to the writ handler:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 467–649](../../nemo_relay_nomos/plugin.py#L467-L649)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 484–669](../../nemo_relay_nomos/plugin.py#L484-L669)
 
 ```python
 async def _in_conversation(
-    self, ctx: Any, next_: Any, trace: dict, turn: Turn, arguments: dict
+    self, ctx: Any, next_: Any, trace: dict, turn: Turn, arguments: dict, request_hash: str
 ) -> tuple[dict, Any]:
     """Apply replay, evidence and Council checks within the resolved Agent conversation."""
     s, store, args, conversation = self.settings, self.store, ctx.args, turn.conversation
     call_id = ctx.tool_call_id
-    if not isinstance(call_id, str) or not 1 <= len(call_id) <= 256:
-        return self._refuse(
-            ctx,
-            arguments,
-            "missing_tool_call_id",
-            "The harness must supply a tool call id.",
-            conversation,
-        ), None
     policy = s.policy(ctx.tool_name)
     structured = None
     if policy.executor == "local":
@@ -306,9 +315,20 @@ async def _in_conversation(
         return self._refuse(ctx, arguments, str(exc), TRUST_MESSAGES[str(exc)], conversation), None
     s = self.settings  # now holds the Council's key, if it was just fetched
 
-    previous = store.begin(
-        conversation, call_id, sha256_hex(canonical({"tool": ctx.tool_name, "args": args}))
-    )
+    # Key retrieval may yield to another H2 response or outlast snapshot retention.
+    try:
+        live_origin = store.native_turn(conversation, call_id)
+    except StoreError as exc:
+        return self._refuse(ctx, arguments, "native_context_unavailable", str(exc), conversation), None
+    if live_origin is None:
+        return self._refuse(
+            ctx,
+            arguments,
+            "native_context_unavailable",
+            "The originating model request is unavailable; nothing ran. Request a fresh proposal.",
+            conversation,
+        ), None
+    previous = store.begin(conversation, call_id, request_hash)
     if previous is not None:
         return previous, None  # a repeated call id with identical arguments replays its stored outcome
 

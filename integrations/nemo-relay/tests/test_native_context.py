@@ -166,15 +166,15 @@ def test_stream_id_change_and_post_finish_delta_are_rejected():
         collector.observe(chunk(call_delta(index=1)))
 
 
-def test_stream_identity_and_finished_choice_counts_are_bounded():
-    """Bound both identity fragments and remembered terminal choices in a stream."""
+def test_stream_identity_and_observed_choice_counts_are_bounded():
+    """Bound identity fragments and observed choices, including unfinished text."""
     collector = ChatStreamCalls(1)
     collector.observe(chunk(call_delta()))
     with pytest.raises(NativeContextError, match="identity limit"):
         collector.observe(chunk(call_delta(call_id="other", index=1)))
     collector.observe(chunk({}, "tool_calls"))
-    with pytest.raises(NativeContextError, match="completed-choice limit"):
-        collector.observe(chunk({}, "tool_calls", index=1))
+    with pytest.raises(NativeContextError, match="choice limit"):
+        collector.observe(chunk({"content": "text"}, index=1))
 
 
 def test_stream_complete_requires_identity_and_unique_ids():

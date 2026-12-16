@@ -71,6 +71,7 @@ async def test_native_installed_worker_correlates_overlapping_requests_and_compl
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
         owner = scope.push("synthetic-agent", ScopeType.Agent)
         requests, executed, finished = [], [], []
+        a_entered = asyncio.Event()
         b_finished = asyncio.Event()
 
         async def model(label):
@@ -80,7 +81,10 @@ async def test_native_installed_worker_correlates_overlapping_requests_and_compl
                 """Return controlled provider output without making external model requests."""
                 requests.append(request.content)
                 if label == "A":
-                    await b_finished.wait()
+                    a_entered.set()
+                    await asyncio.wait_for(b_finished.wait(), timeout=10)
+                else:
+                    await asyncio.wait_for(a_entered.wait(), timeout=10)
                 return raw_response("call_" + label)
 
             await llm.execute(
@@ -304,6 +308,12 @@ async def test_node_reconstructed_agent_requires_explicit_host_assertion(
         assert process.returncode == 0, (stdout + stderr).decode()[-6000:]
         assert len(services.council.calls) == (4 if allow_single_agent_root else 0)
         if allow_single_agent_root:
-            contexts = [observed_user_request(c) for c in services.council.calls]
-            assert sum("request A" in c for c in contexts) == 2
-            assert sum("request B" in c for c in contexts) == 2
+            contexts = {
+                request["tool_call"]["arguments"]["path"]: observed_user_request(request)
+                for request in services.council.calls
+            }
+            assert contexts == {
+                f"{label}/{surface}": f"{label} {surface}"
+                for label in ("request A", "request B")
+                for surface in ("unary", "stream")
+            }

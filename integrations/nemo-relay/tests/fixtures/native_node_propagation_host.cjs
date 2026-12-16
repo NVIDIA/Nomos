@@ -29,18 +29,21 @@ async function agent(label) {
     const decode = value => codec.decode(value);
     const encode = value => codec.encode(value.annotated, value.original);
     const decodeResponse = value => codec.decodeResponse(value);
-    const request = {headers: {}, content: {model: 'fixture', messages: [{role: 'user', content: label}], tools: [fixture.tool]}};
-    const args = {path: 'a', nomos: fixture.intent};
-    const local = async business => {
-      assert.deepEqual(business, {path: 'a'});
-      executions++;
-      return {result: {content: 'synthetic file'}};
-    };
     try {
       for (const streaming of [false, true]) {
         // Both Agents intentionally use identical IDs; the Agent UUID must
         // keep their originating request snapshots and claims separate.
-        const callId = streaming ? 'shared_stream' : 'shared_unary';
+        const surface = streaming ? 'stream' : 'unary';
+        const callId = 'shared_' + surface;
+        const path = label + '/' + surface;
+        const request = {headers: {}, content: {model: 'fixture',
+          messages: [{role: 'user', content: label + ' ' + surface}], tools: [fixture.tool]}};
+        const args = {path, nomos: fixture.intent};
+        const local = async business => {
+          assert.deepEqual(business, {path});
+          executions++;
+          return {result: {content: 'synthetic file'}};
+        };
         const model = () => operation(async parent => {
           if (!streaming) {
             return api.llmCallExecuteAsync('fixture', request, async () => {

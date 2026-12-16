@@ -16,6 +16,7 @@ from nemo_relay_plugin import ScopeStackEntry, ScopeStackSnapshot, ScopeType
 from support import INTENT, LOCAL_TOOL, Context, Council, Next, base_config, call, observed_user_request
 
 from nemo_relay_nomos import NomosPlugin
+from nemo_relay_nomos.langchain_result import SCHEMA
 from nemo_relay_nomos.native_context import NativeContextError
 from nemo_relay_nomos.repository import StoreError
 
@@ -335,6 +336,89 @@ async def test_expired_call_id_cannot_bind_a_later_request(native, monkeypatch):
         assert continuation.calls == [{"path": "a"}]
 
 
+@pytest.mark.parametrize("lost_origin", ["collision", "expiry"])
+async def test_completed_recovery_without_live_origin(native, monkeypatch, lost_origin):
+    """Recover an exact outcome within journal retention without another dispatch."""
+    plugin, council, runtime, _ = native
+    agent = str(uuid.uuid4())
+    now = [1000.0]
+    monkeypatch.setattr("nemo_relay_nomos.repository.time.time", lambda: now[0])
+    retention = plugin.store.limits.retention_seconds
+    with runtime.bind(agent):
+        await propose(plugin)
+        now[0] += retention / 2
+        original, continuation = await execute(plugin)
+        assert original["status"] == "executed"
+        assert continuation.calls == [{"path": "a"}]
+        if lost_origin == "collision":
+            with pytest.raises(StoreError, match="native_call_id_reused"):
+                await propose(plugin, text="another request")
+        else:
+            now[0] += retention / 2 + 1
+            await propose(plugin, call_id="fresh")  # force snapshot cleanup
+
+        recovered, continuation = await execute(plugin)
+        assert recovered == original
+        assert not continuation.calls
+        changed = Next()
+        result = await plugin.h3(call(name=TOOL, call_id="call_a", path="different"), changed)
+        assert result.result["status"] == "tool_call_id_conflict"
+        assert not changed.calls
+        with runtime.bind(str(uuid.uuid4())):
+            foreign, continuation = await execute(plugin)
+            assert foreign["status"] == "native_context_unavailable"
+            assert not continuation.calls
+
+        now[0] += retention
+        expired, continuation = await execute(plugin)
+        assert expired["status"] == "native_context_unavailable"
+        assert not continuation.calls
+    assert len(council.calls) == 1
+
+
+async def test_unknown_outcome_blocks_same_agent_past_retention(native, monkeypatch):
+    """Expiring the journal and snapshot leaves the activation's Agent block in place."""
+    plugin, council, runtime, _ = native
+    agent = str(uuid.uuid4())
+    now = [1000.0]
+    monkeypatch.setattr("nemo_relay_nomos.repository.time.time", lambda: now[0])
+    with runtime.bind(agent):
+        await propose(plugin)
+        callback = Next({"schema": SCHEMA})
+        original = await plugin.h3(call(name=TOOL, call_id="call_a", path="a"), callback)
+        assert original.result["execution_status"] == "unknown"
+        assert callback.calls == [{"path": "a"}]
+        now[0] += plugin.store.limits.retention_seconds + 1
+        await propose(plugin, call_id="fresh")
+        result, continuation = await execute(plugin, "fresh")
+        assert result["status"] == "session_requires_reconciliation"
+        assert not continuation.calls
+        assert len(council.calls) == 1
+    with runtime.bind(str(uuid.uuid4())):
+        await propose(plugin)
+        result, continuation = await execute(plugin)
+        assert result["status"] == "executed"
+        assert continuation.calls == [{"path": "a"}]
+    assert len(council.calls) == 2
+
+
+async def test_origin_must_remain_live_at_journal_admission(native, monkeypatch):
+    """Refuse a proposal whose origin becomes ambiguous during Council key discovery."""
+    plugin, council, runtime, _ = native
+
+    async def complete_another_model_request():
+        with pytest.raises(StoreError, match="native_call_id_reused"):
+            await propose(plugin, text="another request completed during key discovery")
+
+    monkeypatch.setattr(plugin, "_council_key", complete_another_model_request)
+    with runtime.bind(str(uuid.uuid4())):
+        await propose(plugin)
+        result, continuation = await execute(plugin)
+    assert result["status"] == "native_context_unavailable"
+    assert not council.calls and not continuation.calls
+    assert plugin.store.db.execute("SELECT count(*) FROM calls").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("native", [False, True], indirect=True)
 async def test_foreign_agent_cannot_use_a_known_call_id(native):
     """Prevent a known provider ID from resolving under a different Agent."""
@@ -406,6 +490,27 @@ async def test_incomplete_stream_refuses_before_publishing_bindings(native):
         result, continuation = await execute(plugin, "call_stream")
     assert source.closed and result["status"] == "native_context_unavailable"
     assert not council.calls and not continuation.calls
+
+
+@pytest.mark.parametrize("text_finished", [False, True])
+async def test_mixed_stream_requires_terminal_markers_for_every_choice(native, text_finished):
+    """A finished tool proposal is usable only when the sibling text choice also finishes."""
+    plugin, council, runtime, _ = native
+    text = {"index": 1, "delta": {"content": "A separate text answer"}}
+    if text_finished:
+        text["finish_reason"] = "stop"
+    source = Stream([*chunks(), {"choices": [text]}])
+    with runtime.bind(str(uuid.uuid4())):
+        stream = plugin.native_stream("fixture", request(), codecs(), source)
+        if text_finished:
+            assert [chunk async for chunk in stream] == source.values
+        else:
+            with pytest.raises(NativeContextError, match="did not finish every choice"):
+                _ = [chunk async for chunk in stream]
+        result, continuation = await execute(plugin, "call_stream")
+    assert source.closed
+    assert result["status"] == ("executed" if text_finished else "native_context_unavailable")
+    assert len(council.calls) == len(continuation.calls) == int(text_finished)
 
 
 async def test_unsupported_stream_format_refuses_without_calling_provider(native):

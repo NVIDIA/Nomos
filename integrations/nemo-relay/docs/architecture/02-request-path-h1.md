@@ -90,7 +90,7 @@ async def native_unary(self, model_name: str, request: Any, context: Any, next_:
     return result
 ```
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.bind_native_calls` · lines 170–224](../../nemo_relay_nomos/repository.py#L170-L224)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.bind_native_calls` · lines 172–223](../../nemo_relay_nomos/repository.py#L172-L223)
 
 ```python
 def bind_native_calls(self, turn: Turn, calls: list[tuple[str, str]]) -> None:
@@ -130,10 +130,7 @@ def bind_native_calls(self, turn: Turn, calls: list[tuple[str, str]]) -> None:
                 "SELECT count(*) FROM native_calls WHERE conversation=? AND token IS NOT NULL",
                 (turn.conversation,),
             ).fetchone()[0]
-            if (
-                count + len(calls)
-                > self.limits.max_invocations * self.limits.conversation_share_percent / 100
-            ):
+            if count + len(calls) > self._agent_invocation_limit():
                 raise StoreError("native_binding_quota")
             # Charge active origin metadata and the eventual reuse record to the same byte budget.
             self._check_quota(

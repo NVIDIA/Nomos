@@ -382,3 +382,10 @@ retired ID hashes to its existing storage budgets. The host must invalidate pend
 or renew the Agent identity after worker replacement.
 
 **Pinned by:** [`test_expired_call_id_cannot_bind_a_later_request`](../tests/test_native_correlation.py).
+
+The request snapshot and execution journal expire separately. An exact call to the same Agent can read an
+unexpired completed result even if its origin expired or became ambiguous. This read makes no Council or tool
+call. A recorded uncertain outcome keeps the Agent blocked for the worker's lifetime even after both rows expire.
+
+**Pinned by:** `test_completed_recovery_without_live_origin` and `test_unknown_outcome_blocks_same_agent_past_retention`
+in [the native correlation suite](../tests/test_native_correlation.py).
