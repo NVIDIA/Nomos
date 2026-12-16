@@ -74,8 +74,9 @@ independently observe the human approval or the host filesystem.
 A host application can ask a person before it submits an operation to Nomos.
 Nomos can also ask after its own review. The application saves which path
 created the prompt and passes that origin through the worker after approval.
+Both paths send a `host_approval` assertion with `version: 2`.
 
-| Who asks first | Version 2 assertion | What the Council Service checks |
+| Who asks first | Fields in `host_approval` | What the Council Service checks |
 | --- | --- | --- |
 | Host application | `origin: host_policy` and the host's `approval_id` | The worker account has both `host_approval:attest` and `host_approval:attest_host_first`. The service rechecks OPA, hard-denial screening, and deterministic Council policy before issuing a Writ. |
 | Nomos | `origin: nomos_review`, the host's `approval_id`, and `approval_request_id` | The worker account has `host_approval:attest`. The referenced Nomos decision asked for approval for this account, Council, operation, and admitted runtime context. The service then performs the same policy rechecks. |
@@ -688,14 +689,10 @@ Start with a fresh deployment or replace every Council Service replica before
 enabling host-approved issuance. Upgrade the Relay worker and host application
 in the same rollout. If you roll back to an older Council Service, set
 `storage.host_approval_claims` to `disabled` before routing worker traffic
-to it. A deployment that
-has never enabled version 1 host-approved issuance has no version 1 claims
-to reconcile.
+to it. A fresh approval store has no earlier claims to reconcile.
 
-The `host_approval` object and the Writ's host approval basis require
-`version: 2` and an explicit `origin`. Version 1 assertions are rejected.
-
-**Ask for approval again for cards from before the upgrade.** For a
+**Ask for approval again for cards from before the upgrade.** The worker
+and Council Service reject older host approval proofs. For a
 Nomos-requested card, submit the original operation for a fresh Nomos review.
 If it still requires human approval, present a new card and use its
 `decision_id` as `host_approval.approval_request_id`. The Council Service
