@@ -271,7 +271,7 @@ async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
             }
         )
     )
-    previous = store.completed_outcome(agent, call_id, request_hash)
+    previous = store.recover_outcome(agent, call_id, request_hash)
     if previous is not None:
         trace["conversation"] = agent
         try:

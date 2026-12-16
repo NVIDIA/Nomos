@@ -58,8 +58,9 @@ were never published.
   IDs to immutable request snapshots under Relay's native Agent UUID. The intent schema requires only the four
   business fields (plus optional evidence); token-copy instructions, transcript attribution, supersession and
   legacy mode are removed. Hosts must preserve native Agent identity and call IDs through execution and human
-  approval replay. New authorization requires a live origin. Exact repeats can still read a retained journal
-  outcome. Requires Relay 1.0 and pins SDK, test bindings, and CLI to 1.0.0. Streaming supports OpenAI chat chunks.
+  approval replay. New authorization requires a live origin. Exact repeats can still recover a retained result
+  or learn that a prior attempt was interrupted. Requires Relay 1.0 and pins SDK, test bindings, and CLI to
+  1.0.0. Streaming supports OpenAI chat chunks.
   Callback codecs require the explicit `stream_format` declaration.
   `council_context.include_user_request=false` omits user text from snapshots and Council context.
   [Migration, before/after examples and integration limits](docs/native-correlation.md).
@@ -103,9 +104,8 @@ were never published.
   cut at 4000 characters, with a `nomos.config.tool_definitions_unsigned` warning. With `signing_key` and this on, the model may cite 18 evidence ids instead of 20 (one slot each for the user request and the tool definitions). Tool lists count toward the storage quota,
   once store-wide and in the share of each conversation that keeps them; a list over `limits.max_citation_bytes`
   or the quota is not kept for that turn and is reported unavailable (the call goes ahead). The default (`"off"`)
-  is unchanged. With it on, a call must name the turn of the request it answers (the definitions certified are that
-  turn's): a turn a later request's messages showed is refused `unknown_turn`. Forks and concurrent requests of one
-  transcript each keep their own turn.
+  is unchanged. With it on, Nomos uses the definitions from the request bound to that tool-call ID under the host's
+  Agent UUID. Forks and concurrent requests keep their own snapshots.
 
 ## Development history (standalone repository, unpublished)
 

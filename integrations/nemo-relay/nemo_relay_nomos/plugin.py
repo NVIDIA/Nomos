@@ -489,7 +489,7 @@ class NomosPlugin(WorkerPlugin):
                 }
             )
         )
-        previous = store.completed_outcome(agent, call_id, request_hash)
+        previous = store.recover_outcome(agent, call_id, request_hash)
         if previous is not None:
             trace["conversation"] = agent
             try:

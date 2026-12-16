@@ -17,8 +17,10 @@ After [H2](02-request-path-h1.md) binds the completed proposal IDs, H3 checks th
 ```mermaid
 flowchart TD
   call[Tool call] --> intent[Validate arguments and review intent]
-  intent --> origin[Resolve Agent UUID + tool-call ID to request snapshot]
-  origin --> journal[T1: journal / replay / quota checks]
+  intent --> replay[Check the Agent's journal for this exact call]
+  replay -->|retained entry| outcome[Return its result or interrupted status]
+  replay -->|no retained entry| origin[Resolve the tool-call ID to a live request snapshot]
+  origin --> journal[T1: reserve space for this call]
   journal --> evidence[Validate citations and denial cap]
   evidence --> council[Ask Council]
   origin -->|missing, expired or ambiguous| refuse[native_context_unavailable: nothing runs]
@@ -137,7 +139,7 @@ request_hash = sha256_hex(
         }
     )
 )
-previous = store.completed_outcome(agent, call_id, request_hash)
+previous = store.recover_outcome(agent, call_id, request_hash)
 if previous is not None:
     trace["conversation"] = agent
     try:
@@ -208,7 +210,7 @@ The row at the end of the run (at this moment it is still `authorizing`):
 |---|---|---|---|---|---|
 | `cv_40b6cc3fb5be4075af2df…` | `call_9c3f91f102` | `23c8f73be4c3d66a735fd0d7…` | `complete` | `602` | `2026-10-13 19:01:52.96Z` |
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 343–364](../../nemo_relay_nomos/repository.py#L343-L364)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 346–367](../../nemo_relay_nomos/repository.py#L346-L367)
 
 ```python
 def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
@@ -731,7 +733,7 @@ outcome is written.
 
 The `records` row and the journal row moving to `complete`:
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 372–383](../../nemo_relay_nomos/repository.py#L372-L383)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 375–386](../../nemo_relay_nomos/repository.py#L375-L386)
 
 ```python
 def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | None = None) -> None:

@@ -10,6 +10,7 @@ execution paths for which the behavior was observed.
 
 | Area | Finding | Date |
 |---|---|---|
+| Relay | [A finished chat choice cannot send another delta](#a-finished-chat-choice-cannot-send-another-delta) | — |
 | Relay | [An expired provider call ID stays reserved](#an-expired-provider-call-id-stays-reserved) | — |
 | Relay | [R13 (historical): Relay's codecs could not patch back more than one edited tool per request](#r13-historical-relays-codecs-could-not-patch-back-more-than-one-edited-tool-per-request) | — |
 | Nomos MCP | [The account bearer is required on the first MCP request](#the-account-bearer-is-required-on-the-first-mcp-request-2026-12-15) | 2026-12-15 |
@@ -415,3 +416,11 @@ call. A recorded uncertain outcome keeps the Agent blocked for the worker's life
 
 **Pinned by:** `test_completed_recovery_without_live_origin` and `test_unknown_outcome_blocks_same_agent_past_retention`
 in [the native correlation suite](../tests/test_native_correlation.py).
+
+## A finished chat choice cannot send another delta
+
+OpenAI Chat chunks can report usage after a choice finishes, and another choice
+can still be streaming. Further content or tool-call fragments for the finished
+choice invalidate the response before H2 publishes any call IDs.
+
+**Pinned by:** [the stream interceptor regression](../tests/test_native_correlation.py).

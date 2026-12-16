@@ -45,6 +45,21 @@ The [native test report](../native-testing.md#container-evaluation-with-relay-01
 | coverage | `make test` measures branch coverage of `nemo_relay_nomos` and fails under the floor in `pyproject.toml` |
 | pre-commit | file hygiene, ruff, mypy, codespell, manifest digest = artifact, `config.schema.json` = `settings.SCHEMA`, SPDX and manifest conventions, a current `uv.lock`, rendered docs current, Markdown links resolve, no private keys |
 
+## Response Cache ordering
+
+The installed worker suite uses a local cache fixture. To also run against the
+[published Response Cache](https://github.com/NVIDIA/NeMo-Relay-Plugins/releases/tag/response-cache-plugin-1.0.0),
+enable the optional downloaded-plugin test with an authenticated GitHub CLI:
+
+```sh
+GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}" NOMOS_TEST_RELAY_RESPONSE_CACHE=1 \
+  scripts/test.sh tests/test_installed_worker.py -k downstream_cache
+```
+
+The test leaves the released priority at its default and submits the same
+arguments under two distinct tool-call IDs. Council reviews both calls and the
+business callback runs once.
+
 ## Certified evidence, end to end
 
 [`test_e2e_evidence.py`](../../tests/test_e2e_evidence.py): every path through the real Relay
