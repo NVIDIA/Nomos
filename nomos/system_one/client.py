@@ -83,6 +83,10 @@ CONFIDENCE_UNAVAILABLE = "unavailable"
 class SystemOneEvaluationError(RuntimeError):
     """Raised when system one cannot return a usable attestation."""
 
+    def __init__(self, message: str, *, transient: bool = False) -> None:
+        super().__init__(message)
+        self.transient = transient
+
 
 class SystemOneStateTooLargeError(SystemOneEvaluationError):
     """Raised before dispatch when the serialized state exceeds the configured limit."""
@@ -93,7 +97,7 @@ class _ObservedPayload(dict[str, Any]):
 
     Keep validity outside model-controlled JSON fields and on this response,
     not shared client state: concurrent evaluations must not exchange errors.
-    Only shadow mode retains a response that strict decoding would reject.
+    Shadow and informational reviews can retain legacy results for complete vectors.
     """
 
     __slots__ = ("_screening_json_valid",)
@@ -670,10 +674,10 @@ class SystemOneClient:
     ) -> AttestationVector:
         """Produce the attestation vector for one intent.
 
-        A provider with a per-request question cap gets the catalog in
-        concurrent batches; the answers are merged into one response before
-        parsing, so any failed batch fails the whole evaluation. ``question_ids``
-        requests a nonempty, known subset without changing the shared catalog;
+        A provider with a per-request question cap gets concurrent batches.
+        A transient failure in an advisory-only batch can leave partial evidence.
+        Every answer required for screening must come from its requested batch.
+        ``question_ids`` requests a nonempty, known subset without changing the shared catalog;
         policy inspection uses it to avoid repeating human-review questions.
         With ``policy_only``, each batch uses the shared replay capacity limit.
         """
@@ -691,10 +695,32 @@ class SystemOneClient:
         start = time.perf_counter()
         batches = _batch_questions(request_body["questions"], self._config.question_batch_size)
         post = partial(self._post, policy_only=True) if policy_only else self._post
-        tasks = [
-            asyncio.create_task(post({**request_body, "questions": questions}))
-            for questions in batches
-        ]
+        screening = self._config.screening
+        # Replay requires every selected answer. Informational reviews can use
+        # partial answers, and screening still requires its configured questions.
+        required_question_ids: set[str] | None = None
+        if not policy_only:
+            if screening.enabled:
+                required_question_ids = set(screening.rules)
+            elif question_ids is None:
+                required_question_ids = set()
+
+        async def evaluate_batch(
+            questions: dict[str, Any],
+        ) -> dict[str, Any] | SystemOneEvaluationError:
+            try:
+                return await post({**request_body, "questions": questions})
+            except SystemOneEvaluationError as exc:
+                if (
+                    not exc.transient
+                    or question_ids is not None
+                    or required_question_ids is None
+                    or required_question_ids.intersection(questions)
+                ):
+                    raise
+                return exc
+
+        tasks = [asyncio.create_task(evaluate_batch(questions)) for questions in batches]
         try:
             payloads = await asyncio.gather(*tasks)
         except (asyncio.CancelledError, Exception):
@@ -702,22 +728,26 @@ class SystemOneClient:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
+        responses = [
+            (payload, questions)
+            for payload, questions in zip(payloads, batches, strict=True)
+            if not isinstance(payload, SystemOneEvaluationError)
+        ]
+        if not responses:
+            first_failure = payloads[0]
+            assert isinstance(first_failure, SystemOneEvaluationError)
+            raise first_failure
+
         invalid_screening_answers: set[str] = set()
-        screening = self._config.screening
-        # Shadow and enforcement need the same configured answers. Replay
-        # requests only the relevant screening questions and requires all of them.
-        required_question_ids = (
-            set(screening.rules) if screening.enabled and not policy_only else None
-        )
         if screening.enabled:
             # Responses from separate batches must not overwrite each other's
             # answers. Shadow keeps the legacy merge, but records the same
             # invalid attribution that enforcement rejects.
             invalid_transport = any(
                 isinstance(payload, _ObservedPayload) and not payload.screening_json_valid
-                for payload in payloads
+                for payload, _ in responses
             )
-            for payload, questions in zip(payloads, batches, strict=True):
+            for payload, questions in responses:
                 returned = set(_answers_map(payload, catalog))
                 requested = set(questions)
                 if _secondary_answer_ids(payload).intersection(screening.rules):
@@ -741,7 +771,7 @@ class SystemOneClient:
                 invalid_screening_answers.update(
                     q.id for q in catalog.questions if q.id in screening.rules
                 )
-        payload = _merge_payloads(list(payloads), catalog)
+        payload = _merge_payloads([payload for payload, _ in responses], catalog)
         if screening.enabled:
             # Legacy attestation parsing tolerates numeric strings and missing
             # type tags. Enforceable answers must be genuine typed probabilities,
@@ -773,6 +803,21 @@ class SystemOneClient:
             latency_ms=latency_ms,
             required_question_ids=required_question_ids,
         )
+        if len(responses) != len(batches) or (
+            not screening.enabled and vector._missing_advisory_questions
+        ):
+            # A recovered batch cannot supply answers requested in another
+            # batch or use ambiguous JSON to turn partial evidence into a full vector.
+            catalog_ids = {question.id for question in catalog.questions}
+            for response, questions in responses:
+                if (
+                    (isinstance(response, _ObservedPayload) and not response.screening_json_valid)
+                    or not set(_answers_map(response, catalog)) <= questions.keys()
+                    or _secondary_answer_ids(response).intersection(catalog_ids)
+                ):
+                    raise SystemOneEvaluationError("Ambiguous partial System One batch response")
+            if not vector.attestations:
+                raise SystemOneEvaluationError("System One returned no usable answers")
         # Shadow observes strict screening errors without discarding a response
         # accepted by the pre-existing attestation parser. Keep its vector for
         # the council/chairman/fast paths; only screening treats it as unusable.
@@ -816,26 +861,26 @@ class SystemOneClient:
                 )
         except TimeoutError as exc:
             raise SystemOneEvaluationError(
-                f"system one request failed: no answer within {self._config.timeout_ms} ms"
+                f"system one request failed: no answer within {self._config.timeout_ms} ms",
+                transient=True,
             ) from exc
         except httpx.HTTPError as exc:
-            raise SystemOneEvaluationError(f"system one request failed: {exc!r}") from exc
-        if response.status_code >= 300:
             raise SystemOneEvaluationError(
-                f"system one returned HTTP {response.status_code}: {response.text}"
-            )
+                f"system one request failed: {exc!r}", transient=True
+            ) from exc
+        if response.status_code >= 300:
+            status = response.status_code
+            error = f"system one returned HTTP {response.status_code}: {response.text}"
+            raise SystemOneEvaluationError(error, transient=status in {408, 429} or status >= 500)
 
         invalid_json = False
         try:
-            if self._config.screening.enabled:
-                try:
-                    decoded = strict_json_loads(response.text or "{}")
-                except DuplicateJsonMemberError:
-                    if self._config.screening.mode == "enforce":
-                        raise
-                    invalid_json = True
-                    decoded = json.loads(response.text or "{}")
-            else:
+            try:
+                decoded = strict_json_loads(response.text or "{}")
+            except DuplicateJsonMemberError:
+                if self._config.screening.enabled and self._config.screening.mode == "enforce":
+                    raise
+                invalid_json = True
                 decoded = json.loads(response.text or "{}")
         except (json.JSONDecodeError, DuplicateJsonMemberError) as exc:
             raise SystemOneEvaluationError(f"system one returned invalid JSON: {exc}") from exc

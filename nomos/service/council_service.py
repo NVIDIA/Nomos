@@ -1267,11 +1267,14 @@ class CouncilService:
                 "system one attestation skipped for %s (%s)", intent.intent_id, type(exc).__name__
             )
             return intent, None
-        return self._intent_with_attestation(intent, vector), vector
+        annotated = self._intent_with_attestation(intent, vector)
+        if not self._settings.system_one.screening.enabled and vector._missing_advisory_questions:
+            annotated._partial_attestation = vector
+        return annotated, vector
 
     async def _run_system_one_screening(
         self, intent: Intent, *, policy_only: bool = False
-    ) -> tuple[Intent, AttestationVector | None, ScreeningResult]:
+    ) -> tuple[Intent, ScreeningResult]:
         """Screen an operation, selecting only effective deny rules on replay.
 
         A host approval satisfies human-review rules, not hard denials. Replay
@@ -1324,7 +1327,7 @@ class CouncilService:
             and vector._missing_advisory_questions
         ):
             annotated._partial_attestation = vector
-        return annotated, annotated._attestation, result
+        return annotated, result
 
     async def _record_screening_outcome(
         self,
@@ -3089,7 +3092,7 @@ class CouncilService:
         screened_opa_ask = opa_asks and screening_config.enabled
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
             stage_start = time.perf_counter()
-            intent, _, screening = await self._run_system_one_screening(intent)
+            intent, screening = await self._run_system_one_screening(intent)
             _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
             if screening.enforced_decision != "continue":
                 reason = await self._record_screening_outcome(
@@ -4613,7 +4616,6 @@ class CouncilService:
                 error_code=inspection_error_code,
                 retryable=inspection_error_code == "shell_parser_unavailable",
             )
-        attestation_vector = None
         screening_config = self._settings.system_one.screening
         opa_asks = (
             opa_decision is not None
@@ -4623,7 +4625,7 @@ class CouncilService:
         screened_opa_ask = opa_asks and screening_config.enabled
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
             stage_start = time.perf_counter()
-            intent, attestation_vector, screening = await self._run_system_one_screening(
+            intent, screening = await self._run_system_one_screening(
                 intent, policy_only=input_data.policy_only
             )
             _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
@@ -4741,9 +4743,9 @@ class CouncilService:
         # chairman and the council prompt, and may fast-path a read-only intent.
         if not screening_config.enabled:
             stage_start = time.perf_counter()
-            intent, attestation_vector = await self._run_pre_council_filter(intent)
+            intent, _ = await self._run_pre_council_filter(intent)
             _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
-        if attestation_vector is not None:
+        if intent._attestation is not None:
             fast_path, mutation_path = await self._evaluate_fast_path(
                 intent, opa_decision, authenticated=agent_identity is not None
             )

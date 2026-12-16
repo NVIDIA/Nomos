@@ -488,6 +488,19 @@ their review and debate prompts. Fast paths, chairman decisions and the
 packaged-file Code Review still receive only complete vectors. The audit lists
 the affected questions under `missing_advisory_questions`.
 
+When System One is enabled for informational review and screening is off,
+all catalog questions are advisory for this purpose. If any usable answers
+come back, voting members can review them alongside the missing question IDs.
+An incomplete set is still ineligible for automated approval or chairman scoring.
+
+If `max_questions_per_request` splits the catalog, a timeout, connection
+failure, or transient HTTP error in an advisory-only batch can leave the
+answers from other batches available. For example, if a batch containing
+`package_installation` succeeds and a separate unconfigured `file_removal`
+batch times out, the installation rule still uses its score. Every configured
+rule must still have a valid answer from its own batch, and replay requires
+all selected answers. The successful responses still undergo full validation.
+
 An unavailable model, missing or ambiguous required answer, wrong answer type,
 or nonnumeric/out-of-range probability cannot establish that an operation is
 safe. State above `system_one.max_state_chars` is withheld in full. In `enforce`

@@ -758,6 +758,147 @@ def _intent():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["authorize", "propose_intent"])
+async def test_informational_partial_answers_reach_council_without_fast_path(
+    tmp_path, monkeypatch, api
+):
+    service, _ = _service(tmp_path)
+    client = _client(enabled=False)
+    service._settings.system_one.screening.enabled = False
+    service._system_one_client = client
+    client._catalog.questions.append(
+        CatalogQuestion(id="file_removal", category="shell", qtype="noul")
+    )
+
+    def respond(request):
+        assert "file_removal" in json.loads(request.content)["questions"]
+        return httpx.Response(
+            200, json={"answers": {q: {"type": "noul", "noul": 0.1} for q in (DENY, ASK)}}
+        )
+
+    async def reached(intent):
+        assert intent._attestation is None
+        assert intent.metadata["attestation"]["missing_advisory_questions"] == ["file_removal"]
+        prompt = _format_intent_for_review(intent, include_partial_attestation=True)
+        assert DENY in prompt and ASK in prompt
+        assert 'Unavailable question IDs: ["file_removal"]' in prompt
+        raise CouncilReachedError
+
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(service, "_evaluate_fast_path", _unexpected)
+    monkeypatch.setattr(service, "_run_code_review", reached)
+    try:
+        with pytest.raises(CouncilReachedError):
+            if api == "authorize":
+                await service.authorize(_request())
+            else:
+                await service.propose_intent(
+                    ProposeIntentInput(
+                        agent_id="agent-1",
+                        command="/bin/echo hello",
+                        description="Inspect the test workspace",
+                        target_resource="/tmp",
+                        justification="Validate partial informational attestations",
+                    )
+                )
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "failed_question", "required_score", "transport", "expected"),
+    [
+        ("enforce", "file_removal", 0.1, "http", "continue"),
+        ("enforce", "file_removal", 0.9, "timeout", "denied"),
+        ("shadow", "file_removal", 0.9, "http", "denied"),
+        ("enforce", "file_removal", 0.1, "invalid_json", "error"),
+        ("enforce", "file_removal", 0.1, "unauthorized", "error"),
+        ("enforce", DENY, 0.1, "http", "error"),
+        ("shadow", DENY, 0.1, "timeout", "error"),
+    ],
+)
+async def test_batch_outage_only_skips_batches_with_no_required_questions(
+    tmp_path, monkeypatch, mode, failed_question, required_score, transport, expected
+):
+    service, _ = _service(tmp_path, mode=mode)
+    client = _client(mode=mode)
+    client._config.max_questions_per_request = 1
+    client._catalog.questions.append(
+        CatalogQuestion(id="file_removal", category="shell", qtype="noul")
+    )
+    service._system_one_client = client
+
+    def respond(request):
+        (question_id,) = json.loads(request.content)["questions"]
+        if question_id == failed_question:
+            if transport == "timeout":
+                raise httpx.ReadTimeout("test timeout", request=request)
+            if transport == "invalid_json":
+                return httpx.Response(200, content=b'{"answers":')
+            if transport == "unauthorized":
+                return httpx.Response(401)
+            return httpx.Response(503)
+        answer = {"type": "noul", "noul": required_score if question_id == DENY else 0.1}
+        return httpx.Response(200, json={"answers": {question_id: answer}})
+
+    async def reached(intent):
+        evidence = intent.metadata["attestation"]
+        assert evidence["screening"]["decision"] == expected
+        assert intent._attestation is None
+        if expected == "error":
+            assert intent._partial_attestation is None
+        else:
+            assert evidence["missing_advisory_questions"] == ["file_removal"]
+            assert intent._partial_attestation.by_id(DENY).value == required_score
+        raise CouncilReachedError
+
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(service, "_evaluate_fast_path", _unexpected)
+    monkeypatch.setattr(service, "_run_code_review", reached)
+    try:
+        if mode == "enforce" and expected != "continue":
+            result = await service.authorize(_request())
+            assert result.status == expected
+            assert result.writ is None
+        else:
+            with pytest.raises(CouncilReachedError):
+                await service.authorize(_request())
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["shadow", "enforce", "informational"])
+async def test_recovered_batch_cannot_answer_a_question_from_a_failed_batch(mode):
+    client = _client(
+        mode="shadow" if mode == "shadow" else "enforce", enabled=mode != "informational"
+    )
+    client._config.max_questions_per_request = 1
+    client._catalog.questions.append(
+        CatalogQuestion(id="file_removal", category="shell", qtype="noul")
+    )
+
+    def respond(request):
+        (question_id,) = json.loads(request.content)["questions"]
+        if question_id == "file_removal":
+            return httpx.Response(503)
+        answers = {question_id: {"type": "noul", "noul": 0.1}}
+        if question_id == DENY:
+            answers["file_removal"] = {"type": "noul", "noul": 0.1}
+        return httpx.Response(200, json={"answers": answers})
+
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    try:
+        with pytest.raises(
+            SystemOneEvaluationError, match=r"batch response|requested question batch"
+        ):
+            await client.evaluate(_intent())
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["shadow", "enforce"])
 @pytest.mark.parametrize("initial_average", [None, 10.0])
 async def test_replay_rejected_before_transport_keeps_council_latency_average(

@@ -847,11 +847,14 @@ request and to the policy recheck inside signed host approval:
 | Input, node, command, or response limit reached | `shell_parser_limit_exceeded`. Submit a simpler operation for fresh authorization. |
 | Unsupported syntax | OPA uses the facts it can establish and returns its normal policy result. |
 
-**Rollout prerequisite.** The fallback can surface a human-approval requirement
+**Rollout prerequisite.** Shell analysis can surface a human-approval requirement
 for a command that previously reached Council review. Before upgrading a
 `local-bash` Council used by clients that require a signed Writ, verify that the
 deployment supports [signed continuation after host approval](https://github.com/NVIDIA/Nomos/pull/196).
-Keep `opa.shell_parser_fallback: false` for that profile until this check passes.
+This check applies even with `opa.shell_parser_fallback: false`. That setting
+disables the Tree-sitter helper. The Council Service still adds facts for
+literal `timeout` children from the primary analyzer's results, so
+`timeout 5 rm -- fixture.txt` can trigger the existing OPA approval rule.
 An authenticated policy-only recheck alone does not issue a Writ. The host-owned
 continuation described in the [human approval guide](opa-human-approval.md)
 requires a separate application authorization before dispatch.
