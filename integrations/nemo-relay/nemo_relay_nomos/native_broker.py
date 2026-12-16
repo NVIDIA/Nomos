@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -31,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from . import native_contracts as c
-from .native_core import NativeCore
+from .native_core import NativeCore, SubmittedPrompt
 from .native_rpc import _decode, _encode, _marshal, _read, _record, require_native_host
 from .nomos_client import McpCouncil
 from .repository import EvidenceStore
@@ -47,23 +48,34 @@ def _refuse(code: str = "invalid_broker_protocol", *, uncertain: bool = False) -
 
 
 @contextlib.asynccontextmanager
-async def prompt_receiver(root: Path, session_id: str) -> AsyncIterator[Callable[[str, str], str | None]]:
-    """Private, single-launch, in-memory context only. Never an evidence authority."""
+async def prompt_receiver(
+    root: Path, session_id: str, *, signer: PluginSigner, agent_id: str, council_id: str
+) -> AsyncIterator[Callable[[str, str], SubmittedPrompt | None]]:
+    """Certify each accepted hook submission once inside the private supervisor."""
     endpoint = root / "prompt.sock"
     info = root.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise _refuse("invalid_native_configuration")
-    prompts: dict[str, tuple[float, str]] = {}
+    # Freeze the predecessor at first submission. Subsequent queued messages
+    # and duplicate hooks cannot change which request preceded this one.
+    prompts: dict[str, tuple[float, SubmittedPrompt, str | None]] = {}
     expires = c.NativeLimits().retention_seconds
     active: set[asyncio.StreamWriter] = set()
     closed = False
     size = 0
 
-    def lookup(session: str, key: str) -> str | None:
+    def lookup(session: str, key: str) -> SubmittedPrompt | None:
         item = prompts.get(key)
-        if not closed and session == session_id and item and item[0] > time.monotonic():
-            return item[1]
-        return None
+        now = time.monotonic()
+        if closed or session != session_id or item is None or item[0] <= now:
+            return None
+        _, submitted, prior_key = item
+        if prior_key is None:
+            return submitted
+        prior = prompts[prior_key]
+        if prior[0] <= now:
+            return dataclasses.replace(submitted, earlier_omitted=True)
+        return dataclasses.replace(submitted, previous=prior[1].text, earlier_omitted=prior[2] is not None)
 
     async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         nonlocal size
@@ -94,14 +106,23 @@ async def prompt_receiver(root: Path, session_id: str) -> AsyncIterator[Callable
                 ):
                     return
                 if key in prompts:
-                    if lookup(session_id, key) != prompt:
+                    existing = lookup(session_id, key)
+                    if existing is None or existing.text != prompt:
                         return
                 else:
                     encoded = len(prompt.encode())
                     if len(prompts) >= 4096 or size + encoded > 8 * 1024 * 1024:
                         return
+                    submitted = SubmittedPrompt.capture(
+                        session_id,
+                        key,
+                        prompt,
+                        signer=signer,
+                        agent_id=agent_id,
+                        council_id=council_id,
+                    )
                     size += encoded
-                    prompts[key] = (time.monotonic() + expires, prompt)
+                    prompts[key] = (time.monotonic() + expires, submitted, next(reversed(prompts), None))
                 writer.write(b"ok\n")
                 await writer.drain()
         except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, c.NativeError):

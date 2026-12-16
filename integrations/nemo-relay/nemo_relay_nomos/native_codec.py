@@ -12,8 +12,9 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
-from .llm_request import intent_problems, nomos_field
+from .llm_request import MAX_CITATIONS, intent_problems, nomos_field
 from .native_contracts import (
+    CLAUDE_MAX_CITATIONS,
     RESPONSE_DIAGNOSTICS,
     Api,
     CallKey,
@@ -211,7 +212,11 @@ def tool_schema(
         # This schema belongs entirely to the native tool, including any business
         # input named nomos. No Nomos marker is read from or written to it.
         return name, definition, key
-    expected = deepcopy(nomos_field(policy.evidence_enabled))
+    expected = deepcopy(
+        nomos_field(
+            policy.evidence_enabled, CLAUDE_MAX_CITATIONS if policy.observed_tool_inventory else MAX_CITATIONS
+        )
+    )
     if augmented and "nomos" in props:
         token = obj(obj(obj(props["nomos"]).get("properties")).get("turn")).get("const")
         if (
@@ -270,7 +275,7 @@ def project_claude_tool(definition: dict, token: str | None, evidence_enabled: b
     required = schema.setdefault("required", [])
     if stock_claude_edit(tool):
         required.append("replace_all")
-    intent = deepcopy(nomos_field(evidence_enabled))
+    intent = deepcopy(nomos_field(evidence_enabled, CLAUDE_MAX_CITATIONS))
     if token is not None:
         intent["properties"]["turn"]["const"] = token
     schema.setdefault("properties", {})["nomos"] = intent
@@ -705,7 +710,17 @@ class ResponseCodec:
         elif event != "ping":
             raise refuse("unsupported_provider_event")
 
-    def finish(self, digest: str, streaming: bool) -> tuple[CapturedCall, ...]:
+    def finish(
+        self,
+        digest: str,
+        streaming: bool,
+        *,
+        bind_claude_turn: bool = False,
+        held: tuple[tuple[str, bytes], ...] = (),
+    ) -> tuple[CapturedCall, ...]:
+        observed = (
+            bind_claude_turn and self.api == "anthropic_messages" and self.policy.observed_tool_inventory
+        )
         if streaming and self.api == "openai_chat":
             self.completed = bool(self.chat_choices) and self.chat_choices == self.chat_finished
         if not self.completed or not self.response_id:
@@ -733,9 +748,25 @@ class ResponseCodec:
             args = representations[0]
             if call.name in self.policy.guarded_tools:
                 private = args.pop("nomos", None)
+                if observed and isinstance(private, dict):
+                    # Only H2's bound continuation supplies an omitted private turn.
+                    # An explicit mismatch still fails the normal validation below.
+                    private.setdefault("turn", self.request.turn_token)
+                    if len(held) == len(self.calls) == 1 and call.name == held[0][0]:
+                        # Never merge a model-authored partial replacement. A legacy
+                        # complete reply must independently match the original bytes.
+                        if self.stock_edit and call.name == "Edit":
+                            if set(args) == {"replace_all"}:
+                                args = {**json.loads(held[0][1]), "replace_all": args["replace_all"]}
+                        elif not args:
+                            args = json.loads(held[0][1])
                 if private is None:
                     intent_error = refuse("invalid_native_intent", detail="intent_missing")
-                elif intent_problems(private, evidence=self.policy.evidence_enabled):
+                elif intent_problems(
+                    private,
+                    evidence=self.policy.evidence_enabled,
+                    citations=CLAUDE_MAX_CITATIONS if self.policy.observed_tool_inventory else MAX_CITATIONS,
+                ):
                     evidence = private.get("evidence") if isinstance(private, dict) else None
                     duplicate = (
                         self.policy.observed_tool_inventory

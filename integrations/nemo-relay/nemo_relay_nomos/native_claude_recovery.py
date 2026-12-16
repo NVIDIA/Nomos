@@ -63,3 +63,18 @@ def strict_recovery_tool(tool: dict, arguments: dict, *, evidence: bool) -> dict
         "input_schema": _object(properties),
         "strict": True,
     }
+
+
+def metadata_recovery_tool(*, evidence: bool, strict: bool, edit: bool) -> dict:
+    """The continuation requests intent for an immutable, already-held local action."""
+    fields: dict[str, dict] = {key: {"type": "string"} for key in INTENT_FIELDS}
+    if evidence:
+        fields["evidence"] = {"type": "array", "items": {"type": "string"}}
+    properties = {"nomos": _object(fields)}
+    if edit:
+        properties["replace_all"] = {"type": "boolean"}
+    return {
+        "description": "Supply oversight details for the held proposal only if it remains justified.",
+        "input_schema": _object(properties),
+        **({"strict": True} if strict else {}),
+    }

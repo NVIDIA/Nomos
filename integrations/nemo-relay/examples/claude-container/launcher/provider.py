@@ -4,7 +4,6 @@
 
 import http.client
 import json
-import secrets
 import threading
 from contextlib import contextmanager
 from copy import deepcopy
@@ -15,8 +14,8 @@ from urllib.parse import urlsplit
 from bridge import LOCAL_RELAY_MARKER
 from provider_metadata import MAX_ERROR_BYTES, ResponseMetadata, error_metadata, request_metadata
 
-from nemo_relay_nomos.llm_request import intent_problems
-from nemo_relay_nomos.native_claude_recovery import strict_recovery_tool
+from nemo_relay_nomos.llm_request import INTENT_FIELDS, MAX_INTENT_CHARS
+from nemo_relay_nomos.native_claude_recovery import metadata_recovery_tool
 
 
 @contextmanager
@@ -122,19 +121,7 @@ STRICT_PROBE_NAME = "NomosStrictReadinessEcho"
 
 def strict_recovery_probe(port, model, strict_offer):
     """Probe the same closed recovery shape on the actual Relay/provider transport. No executor exists."""
-    token = "nt_" + secrets.token_hex(16)
-    ordinary = {
-        "name": STRICT_PROBE_NAME,
-        "description": "Nonexecuting diagnostic.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"label": {"type": "string"}},
-            "required": ["label"],
-        },
-    }
-    tool = strict_recovery_tool(ordinary, {"label": "ready"}, evidence=True)
-    if tool is None:
-        return {"http_status": None, "strict_at_provider": False, "compatible": False}
+    tool = {"name": STRICT_PROBE_NAME, **metadata_recovery_tool(evidence=True, strict=True, edit=False)}
     request = {
         "model": model,
         "max_tokens": 750,
@@ -143,8 +130,8 @@ def strict_recovery_probe(port, model, strict_offer):
         "messages": [
             {
                 "role": "user",
-                "content": "Propose the diagnostic tool with label ready and its required oversight object. "
-                f"Set turn to {token} and evidence to an empty list. Nothing will execute.",
+                "content": "Supply oversight details for a harmless local readiness check. "
+                "Use an empty evidence list. Nothing will execute.",
             }
         ],
     }
@@ -174,10 +161,13 @@ def strict_recovery_probe(port, model, strict_offer):
         args = calls[0]["input"]
         intent = args.get("nomos")
         result["compatible"] = (
-            set(args) == {"label", "nomos"}
-            and args["label"] == "ready"
-            and not intent_problems(intent)
-            and intent["turn"] == token
+            set(args) == {"nomos"}
+            and isinstance(intent, dict)
+            and set(intent) == {*INTENT_FIELDS, "evidence"}
+            and all(
+                isinstance(intent[k], str) and intent[k].strip() and len(intent[k]) <= MAX_INTENT_CHARS
+                for k in INTENT_FIELDS
+            )
             and intent.get("evidence") == []
         )
     except (

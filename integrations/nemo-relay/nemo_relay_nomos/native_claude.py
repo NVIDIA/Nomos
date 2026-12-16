@@ -36,6 +36,7 @@ from .native_claude_bootstrap import claude_bootstrap_argv, claude_hook_matcher,
 from .native_contracts import (
     CLAUDE_PROFILE,
     BrokerPort,
+    BrokerRefusal,
     CallKey,
     CapabilityReport,
     EffectiveConfig,
@@ -366,13 +367,22 @@ async def _resolve(event: JsonObject, binding: HookBinding, broker: BrokerPort) 
 
 def _denial_stdout(value: JsonObject) -> str:
     # Feedback transport counts actual UTF-8, while canonical hashes remain ASCII escaped.
+    stop = value.get("code") == "council_retry_blocked"
     return _json(
         {
+            **(
+                {
+                    "continue": False,
+                    "stopReason": "Nomos could not complete review. No tool ran. Retry after review is available.",
+                }
+                if stop
+                else {}
+            ),
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
                 "permissionDecisionReason": _json(value, ensure_ascii=False),
-            }
+            },
         },
         ensure_ascii=False,
     )
@@ -541,7 +551,15 @@ async def claude_pre(
     except Exception as exc:
         # A broker refusal may describe an earlier claim even before this hook attempts one.
         uncertain = claim_pending or (isinstance(exc, NativeError) and exc.execution_status == "unknown")
-        if uncertain:
+        if (
+            isinstance(exc, BrokerRefusal)
+            and exc.code == "evidence_expired"
+            and exc.execution_status == "not_executed"
+        ):
+            uncertain = False
+            code = exc.code
+            message = "A cited result expired before execution. Use only current receipts. No tool ran."
+        elif uncertain:
             code = "claim_status_unknown"
             message = "Nomos could not confirm the prior claim. Reconcile execution before retrying."
         elif isinstance(exc, TimeoutError):
@@ -672,6 +690,7 @@ async def _observe(
             event=kind,
             terminal=finality == "terminal",
             feedback_bytes=binding.limits.feedback_bytes,
+            report_unavailable=binding.observed_tool_inventory,
         )
     except Exception:
         return _deny(binding, post=True)

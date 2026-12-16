@@ -9,9 +9,38 @@ Run the stock Claude Code terminal inside a network-isolated container. A second
 
 The example uses Linux x86-64, Docker, Python 3.11 or newer on the host, NeMo Relay 0.11.2 and Claude Code 2.1.318. Claude support is experimental. Synchronous hooks mediate cooperative execution by the configured Claude process. A signed post-tool receipt records Claude's reported result. See the [native governance contract](../../docs/native-governance-integrator.md) for the trust model.
 
+## Interactive review profile
+
+The [example profile](interactive-council.yaml) is for a dedicated Claude Council. Replace the
+`members` and `chairman` sections of your Council configuration and merge the two `system_one`
+flags into the existing settings. Map the example backend names `intent`, `access` and `integrity`
+to your configured models, including the chairman. Keep authentication, executor registration,
+keys, policy and model credentials in the deployment. Leave other Councils unchanged.
+
+The three reviewers check operator intent, access and data integrity. All three must approve.
+Relay submits one action at a time. Each action must be safe on its own and respect any ordering
+or atomicity constraints. Later steps get their own reviews.
+Native tools outside the selected scope can run without returning signed evidence. A routine
+sequence of steps, such as reading a file and counting words, does not require a receipt for
+every step. A narrow requested edit need not be preceded by a signed read. A conditional write needs
+evidence that addresses the actual condition. A successful read of a different file is insufficient.
+The wrapper sends current and, when available, previous operator text to the configured reviewers.
+Account for that when choosing endpoints and retention policies.
+
+A reasoning model can consume its response budget before it returns a vote. For a Council
+using Gemini 4 Neon through `nv_inference`, set `reasoning_effort: low` and `max_tokens: 2048`
+on each reviewer backend as a starting point. Omit `reasoning_effort` for providers or models
+that do not support it. These settings affect Council reviews only. A failed review grants no
+permission. The [hook event table](../../docs/native-governance-integrator.md#stock-claude-tool-discovery-and-native-permissions)
+explains when a repeated failure stops the turn.
+
 ## Choose whether to enable System 1
 
-Ask the operator whether they want System 1 prefiltering and read-only short circuits. It is off by default. If enabled, configure a separate System 1 endpoint, pinned model ID and provider credential on the **Council**. For NVIDIA-hosted Nemotron, set `system_one.enabled` and `system_one.fast_path.enabled` to `true` in the active Council profile. Keep `system_one.mutation_fast_path.enabled` at `false` for read-only routing.
+Ask the operator whether to enable System 1 prefiltering. It is off by default. If enabled,
+configure a separate endpoint, model and credential on the **Council**. For this profile use
+`system_one.enabled: true` with both fast paths disabled. This evaluates risk while preserving
+member review. A read-only classification alone cannot tell whether the operator asked for an
+explanation without execution. Keep Helm or environment overrides consistent with the profile.
 
 | Council setting | NVIDIA-hosted example |
 | --- | --- |
@@ -21,7 +50,7 @@ Ask the operator whether they want System 1 prefiltering and read-only short cir
 | `system_one.model_version` | `nvidia/nemotron-deciffusion/nemotron-deciffusion-8b` |
 | Council credential | `NVIDIA_API_KEY` in the deployment secret |
 
-Verify an eligible read in the signed Council ledger. An approved writ with `chairman.threshold` equal to `fast_path` confirms the short circuit. If the endpoint fails or the read misses the thresholds, the Council can deliberate normally. For other endpoints, credentials, and the attestation catalog, see the [System 1 deployment guide](../../../../docs/system-one.md).
+Verify the signed ledger shows ordinary member review. A `chairman.threshold` of `fast_path` would indicate that shortcut approval is still enabled. If the endpoint fails or the read misses the thresholds, the Council can deliberate normally. For other endpoints, credentials, and the attestation catalog, see the [System 1 deployment guide](../../../../docs/system-one.md).
 
 ## Connect an existing deployment
 
@@ -64,12 +93,38 @@ Review the image, supervisor and isolation record at `$RUN_DIR/cases/inspect/aud
 
 Each case name identifies one fresh session. Its workspace is `$RUN_DIR/cases/session-01/work` on the host. To choose the workspace path inside the container, supply `--workdir '/your/project'`. Claude can change directories within an active session. For unattended testing, pass a natural-language request with `--print`. To use another enrolled account, pass its environment file with `--agent-env`.
 
-Claude submits the operator prompt to the supervisor before inference. A guarded call must match both the native prompt ID and the captured tool-use ID. The Council receives the prompt as unsigned context. A long prompt carries a truncation marker. Only eligible signed observations can be cited, and only from the current catalog. The wrapper can request one system-level correction while preserving operator messages. A labeled wrapper status in the assistant transcript describes a withheld proposal. Council guidance arrives through the native pre-hook.
+Claude submits the operator prompt to the supervisor before inference. The broker checks the native
+prompt ID and tool-use ID independently. The supervisor signs the exact hook text once with the
+registered observer key. Every guarded call for that submission automatically includes the same
+certificate. Claude can separately cite up to five signed tool results per call. Each result
+disappears from the catalog 10 minutes after observation and can no longer support a new call.
+Older IDs may remain in conversation history. The prompt certificate records what the
+hook reported and grants no permissions. The broker also supplies the full current text in context
+because the Council previews only the first 4,000 characters of a signed result. A previous request
+is unsigned background only. Missing, mismatched, expired or oversized requests block the review.
+The prompt stays outside the compact tool receipt index that follows the most recent results. The broker holds the turn ID
+privately. A single-call correction asks for missing oversight details and preserves the exact action.
+A labeled status in the assistant transcript describes a withheld proposal. A Council denial arrives
+through the native pre-hook. Claude can respond to the reason without following a prescribed sequence.
 
-Guarded Agent and Task launches are refused because the root session cannot attest a child's completion. An unselected launcher and its children are outside the selected oversight guarantee. An asynchronous launch or a missing completion callback creates no citable result. A local Claude permission veto can still stop an approved call.
+Guarded Agent and Task launches are refused because the root session cannot attest a child's completion.
+An unselected launcher and its children are outside the selected oversight guarantee. An asynchronous launch
+or missing completion callback creates no citable result. A local Claude permission veto can still stop an
+approved action.
 
 The supervisor also tests a synthetic tool with the provider’s strict schema option. It enables strict proposal recovery only when the provider receives that option and returns a complete, valid test proposal. The synthetic tool has no executor. A session with only native tools can start with guarded verification pending. Before forwarding a newly guarded offer, the supervisor verifies complete and streamed capture and stripping. It cancels diagnostic proposals without claiming them. See `audit/gateway-canaries.json` for the verification state.
 
 The launcher validates the live Council key, installs native hooks before starting Claude and holds the first inference request until Relay registration and full/stream transport checks succeed. Before that point, a token-count request receives HTTP 503 with a retry interval. After admission, token counts use the configured provider. When the model proposes a supported call, the worker captures its arguments and correlation IDs and removes model-only oversight metadata. The pre-tool hook asks the broker for a Council writ. Claude then applies its own permission policy. The broker records terminal success or failure events and signs eligible observations. Inspect local decisions and the native journal in the case's owner-only `audit/` directory. These artifacts can contain prompts and tool results.
+
+### Check a session
+
+From a second terminal with the same environment, run `./guarded-claude --case session-01 --status`.
+This reads the retained broker journal without making a model or Council call. It reports withheld
+proposals, Council denials, outstanding claims and observed success or failure. A certified failure
+is still a failure. Startup checks cancelled before authorization are omitted. The journal is a
+snapshot, so an absent entry cannot prove that nothing happened.
+
+A local permission refusal may appear only in Claude's UI. If a claim lacks a definitive result,
+the status remains unconfirmed or unknown. Check the actual effects before retrying.
 
 Use `/exit` in Claude to shut down the session's containers. A session expires at the earlier of its acceptance deadline and one hour after launch. Changing the mounted approval or executor record withdraws readiness. The host launcher watches both original paths for replacement and holds a private per-case Linux file lock while doing so. The supervisor checks that owner before forwarding each Messages or token-count request and before renewing readiness. If the launcher exits or the lock file disappears or is replaced, the listener refuses new requests with HTTP 503 while it shuts down. The supervisor withdraws readiness before it waits for gateway and broker shutdown. Start a fresh case to continue. A graceful shutdown closes the activation in the journal. After an abrupt supervisor exit the host can record interrupted activations in `audit/interrupted.json`. A failed session keeps its audit files. Read `audit/supervisor.log` for the failing stage.

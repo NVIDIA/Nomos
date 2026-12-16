@@ -94,15 +94,14 @@ def test_unoffered_names_and_arguments_stay_private_for_complete_messages():
     }
 
 
-def test_strict_commissioning_requires_upstream_strict_receipt_and_exact_current_intent(monkeypatch):
-    import re
+def test_strict_commissioning_requires_upstream_strict_receipt_and_metadata_only(monkeypatch):
     from threading import Event
 
     root = Path(__file__).resolve().parents[1] / "examples/claude-container/launcher"
     monkeypatch.syspath_prepend(str(root))
     module = run_path(str(root / "provider.py"))
     observed = Event()
-    settings = {"http_status": 200, "token_match": True}
+    settings = {"http_status": 200, "extra_field": False}
     seen = {}
 
     class Transport:
@@ -117,19 +116,22 @@ def test_strict_commissioning_requires_upstream_strict_receipt_and_exact_current
             return self
 
         def read(self, limit):
-            turn = re.search(r"nt_[a-f0-9]{32}", seen["messages"][0]["content"])[0]
+            assert "nt_" not in str(seen)
+            assert seen["tools"][0]["input_schema"]["required"] == ["nomos"]
             intent = {
                 key: "local check"
                 for key in ("description", "justification", "target_resource", "blast_radius")
             }
-            intent.update(turn=turn if settings["token_match"] else "nt_" + "f" * 32, evidence=[])
+            intent["evidence"] = []
+            if settings["extra_field"]:
+                intent["turn"] = "unexpected"
             return json.dumps(
                 {
                     "content": [
                         {
                             "type": "tool_use",
                             "name": seen["tools"][0]["name"],
-                            "input": {"label": "ready", "nomos": intent},
+                            "input": {"nomos": intent},
                         }
                     ]
                 }
@@ -144,7 +146,7 @@ def test_strict_commissioning_requires_upstream_strict_receipt_and_exact_current
     observed.set()
     assert probe(1, "local", observed) == {"http_status": 200, "strict_at_provider": True, "compatible": True}
     assert seen["tools"][0]["strict"] is True
-    settings["token_match"] = False
+    settings["extra_field"] = True
     assert probe(1, "local", observed)["compatible"] is False
     settings["http_status"] = 400
     assert probe(1, "local", observed)["compatible"] is False

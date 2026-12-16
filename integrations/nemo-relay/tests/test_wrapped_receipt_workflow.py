@@ -63,14 +63,32 @@ async def test_receipt_reaches_catalog_and_only_selected_result_reaches_council(
 
     broker = Broker()
     policy = c.RelayPolicy((name,), (), (name,), True, (api,))
-    relay = NativeRelayAdapter(broker, None, settings.limits, policy, lambda: case["now"][0])
+    relay = NativeRelayAdapter(
+        broker,
+        None,
+        settings.limits,
+        policy,
+        lambda: case["now"][0],
+        profile=c.CLAUDE_PROFILE if claude else None,
+    )
     messages = [{"role": "user", "content": "Record a marker."}]
 
     async def open_request(call_id):
         binding = replace(case["request"].binding, request_id=call_id, attempt_id=call_id)
         body = {"messages" if claude else "input": messages, "tools": [tool]}
         augmented = await relay.augment(c.ModelRequest(binding, api, body))
-        instructions = augmented.body["system"] if claude else augmented.body["input"][-1]["content"]
+        if claude:
+            blocks = augmented.body["messages"][-1]["content"]
+            instructions = blocks[-1]["text"]
+            assert "ev_" not in augmented.body["system"]
+            assert "nt_" not in augmented.body["system"]
+            if call_id == "first":
+                assert "Nomos evidence catalog" not in instructions
+            else:
+                assert blocks[:-1] == messages[-1]["content"]
+                assert "Nomos evidence catalog" in instructions
+        else:
+            instructions = augmented.body["input"][-1]["content"]
         return augmented.request, instructions
 
     async def propose(prepared, call_id, evidence):

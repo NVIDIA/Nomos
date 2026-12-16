@@ -19,6 +19,7 @@ from nemo_relay_nomos.native_claude import (
 )
 from nemo_relay_nomos.native_contracts import (
     Activation,
+    BrokerRefusal,
     CallKey,
     EffectiveConfig,
     ExecutionContext,
@@ -1947,11 +1948,25 @@ async def test_only_stock_lifecycle_markers_indicate_launch(binding, event, name
     if name in ("Agent", "Task"):
         event["tool_input"] = {"description": "Report a greeting", "prompt": "Reply with hello."}
     reply = await claude_post(event, binding, broker)
-    assert reply.decision == "observed" and reply.stdout == "{}"
+    assert reply.decision == "observed"
+    if expected == "terminal":
+        assert "no citable receipt" in json.loads(reply.stdout)["hookSpecificOutput"]["additionalContext"]
+    else:
+        assert reply.stdout == "{}"
     observation = broker.calls[-1][1]["observation"]
     assert observation["finality"] == expected
     terminal_outcome = "failure" if response.get("isError") else "success"
     assert observation["outcome"] == ("unknown" if expected == "launch" else terminal_outcome)
+
+
+async def test_hook_confirmed_expiry_is_not_an_uncertain_claim(binding, event):
+    def expired(_result):
+        raise BrokerRefusal("evidence_expired", "not_executed", "private diagnostic")
+
+    reply = await claude_pre(event, binding, AlterBroker(binding, "call.claim", expired))
+    assert reply.decision == "deny" and "private diagnostic" not in reply.stdout
+    reason = json.loads(json.loads(reply.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+    assert reason["code"] == "evidence_expired" and reason["execution_status"] == "not_executed"
 
 
 @pytest.mark.parametrize(
@@ -2038,10 +2053,14 @@ async def test_submit_prompt_before_manifest_and_reject_conflicting_reuse(
         monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(message).encode())))
         return await asyncio.to_thread(claude_main, args)
 
-    async with prompt_receiver(native_test_dir, "local") as lookup:
+    from nemo_relay_nomos.signing import PluginSigner
+
+    async with prompt_receiver(
+        native_test_dir, "local", signer=PluginSigner(bytes(32)), agent_id="a", council_id="c"
+    ) as lookup:
         assert await submit("literal user text") == 0
         assert await submit("different text") == 2
         assert await submit("wrong hook", "PreToolUse") == 2
-        assert lookup("local", "original") == "literal user text"
+        assert lookup("local", "original").text == "literal user text"
     assert not manifest.exists()
     assert "literal user text" not in capsys.readouterr().err

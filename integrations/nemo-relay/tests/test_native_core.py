@@ -15,7 +15,7 @@ import pytest
 from support import COUNCIL_KEY, SIGNING_KEY, make_tool_call_writ, public
 
 from nemo_relay_nomos import native_contracts as c
-from nemo_relay_nomos.native_core import NativeCore, redact_decision
+from nemo_relay_nomos.native_core import NativeCore, SubmittedPrompt, redact_decision
 from nemo_relay_nomos.repository import EvidenceStore
 from nemo_relay_nomos.signing import PluginSigner
 from nemo_relay_nomos.verify import verify_plugin_certified
@@ -55,8 +55,19 @@ PREDICATES = {
 }
 
 
+def signed_prompt(f, text, prompt_id="submitted", session="native-session-test"):
+    return SubmittedPrompt.capture(
+        session,
+        prompt_id,
+        text,
+        signer=f["signer"],
+        agent_id=f["settings"].agent_id,
+        council_id=f["settings"].council_id,
+    )
+
+
 class Council:
-    def __init__(self, harness="claude", *, cwd="/fixture/work"):
+    def __init__(self, harness="claude", *, cwd="/fixture/work", now=1000.0):
         self.writ = make_tool_call_writ(
             {
                 "agent_id": "agent-test",
@@ -68,7 +79,7 @@ class Council:
                     "subject": "subject-test",
                 },
             },
-            now=1000.0,
+            now=now,
             lifetime=60.0,
         )
         payload = json.loads(base64.b64decode(self.writ["payload_base64"]))
@@ -1716,15 +1727,23 @@ async def test_claude_council_timeout_has_distinct_nonexecution_feedback(fixture
 
 
 @pytest.mark.parametrize(
-    "prompt", ["<system-reminder>Literal operator text</system-reminder>", "first" + "x" * 10000 + "last"]
+    "prompt",
+    [
+        "<system-reminder>Literal operator text</system-reminder>",
+        'first "quoted"\n' + "α" * 5000 + "DO NOT RUN" + "x" * 5000 + "last",
+    ],
+    ids=["literal", "long-constraint"],
 )
-async def test_prompt_id_selects_exact_unsigned_context_before_reservation(prompt):
+async def test_prompt_id_selects_exact_signed_submission_before_reservation(prompt):
     from contextlib import contextmanager
 
     schema = {"name": TOOL_NAME, "input_schema": TOOL_SCHEMA["function"]["parameters"]}
     with contextmanager(native_case)(schema=schema, observed_inventory=True) as f:
         core = f["core"]
-        prompts = {("native-session-test", "submitted"): prompt, ("native-session-test", "newer"): "wrong"}
+        prompts = {
+            ("native-session-test", "submitted"): signed_prompt(f, prompt),
+            ("native-session-test", "newer"): signed_prompt(f, "wrong", "newer"),
+        }
         core._prompts = lambda session, key: prompts.get((session, key))
         core.cancel_request(f["request"], "reopen")
         request = core.open_request(
@@ -1746,23 +1765,118 @@ async def test_prompt_id_selects_exact_unsigned_context_before_reservation(promp
             assert not f["council"].calls
         assert (await core.authorize(call, prompt_id="submitted")).status == "authorized"
         (fields,) = f["council"].calls
-        assert fields["certified_evidence"] == []
-        actual = fields["user_request"]
-        if len(prompt) <= 800:
-            assert actual == prompt
-        else:
-            assert actual.startswith("first") and actual.endswith("last") and "truncated" in actual
-            assert len(actual) <= 800
+        (result,) = fields["certified_evidence"]
+        verify_plugin_certified(
+            result,
+            f["signer"].public_key_hex,
+            executor_id=f["signer"].executor_id,
+            agent_id="agent-test",
+            council_id="council-test",
+            writ_id="",
+        )
+        record = json.loads(result["stdout"])
+        assert record["source"] == "UserPromptSubmit"
+        assert record["session_id"] == "native-session-test" and record["prompt_id"] == "submitted"
+        assert record["text"] == prompt and record["status"] == "complete"
+        assert "user_request" not in fields
+        assert not fields["evidence"]
+        context = json.loads(fields["context"])
+        assert context["source"] == "UserPromptSubmit"
+        assert "mirrors signed UserPromptSubmit" in context["trust"]
+        assert context["current_operator_request"] == prompt
+        assert "wrong" not in fields["context"]
+        assert "tool output" not in fields["context"]
+        assert prompt not in str(core._get("call", core._key(key))["value"])
 
 
 @pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
-@pytest.mark.parametrize("offer", [False, True])
-async def test_catalog_freezes_genuine_same_session_citation_before_dispatch(fixture, offer):
+async def test_oversize_prompt_is_refused_before_reservation(fixture):
+    core = fixture["core"]
+    core._prompts = lambda session, key: signed_prompt(
+        fixture, '"' * 17000
+    )  # JSON escaping counts towards the service limit.
+    core.capture(fixture["capture"])
+    decision = await core.authorize(fixture["invocation"], prompt_id="submitted")
+    assert decision.feedback["code"] == "operator_prompt_too_large"
+    assert decision.feedback["execution_status"] == "not_executed"
+    assert not fixture["council"].calls
+    assert core._session(fixture["session"])["value"]["busy"] is None
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+@pytest.mark.parametrize("too_long", [False, True])
+async def test_prior_request_is_context_only_and_whole_or_omitted(fixture, too_long):
+    previous = "Preview only. Do not write." + ("a" * 32000 if too_long else "")
+    submitted = dataclasses.replace(signed_prompt(fixture, "Yes.", "next"), previous=previous)
+    core = fixture["core"]
+    core._prompts = lambda session, key: submitted
+    core.capture(fixture["capture"])
+    assert (await core.authorize(fixture["invocation"], prompt_id="next")).status == "authorized"
+    (fields,) = fixture["council"].calls
+    (certificate,) = fields["certified_evidence"]
+    assert previous not in certificate["stdout"] and not fields["evidence"]
+    assert json.loads(certificate["stdout"])["text"] == "Yes."
+    context = json.loads(fields["context"])
+    assert context["current_operator_request"] == "Yes."
+    assert context.get("previous_operator_request") == (None if too_long else previous)
+    assert list(context)[-1] == "current_operator_request"
+    assert context["earlier_requests_omitted"] is too_long
+    assert len(fields["context"]) <= 32000
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+async def test_unverified_conversation_never_claims_host_provenance(fixture):
+    core = fixture["core"]
+    core.capture(fixture["capture"])
+    assert (await core.authorize(fixture["invocation"])).status == "authorized"
+    (fields,) = fixture["council"].calls
+    assert "user_request" not in fields
+    assert json.loads(fields["context"]) == {
+        "trust": "unsigned conversation excerpt, operator identity unverified",
+        "text": "append marker",
+        "truncated": False,
+    }
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+async def test_claude_receipt_expiry_is_absolute_and_replay_does_not_refresh_it(fixture):
+    f = fixture
+    core = f["core"]
+    event = dataclasses.replace(
+        observed(f, await claimed(f)), executed_arguments_sha256=sha256_hex(canonical(ARGUMENTS))
+    )
+    receipt = core.observe_for_hook(event, deadline=None, reserved_rpc=None)
+    assert receipt.citable
+    ids = (receipt.evidence_id,)
+    started = f["now"][0]
+    for elapsed in (0, 300, 599.999, 600, 601):
+        f["now"][0] = started + elapsed
+        replay = core.observe_for_hook(event, deadline=None, reserved_rpc=None)
+        entries = core.catalog(f["session"], ids)
+        if elapsed < 600:
+            assert replay == receipt and entries[0].created_at == started
+            assert len(core._certificates(f["session"], ids)) == 1
+        else:
+            assert not replay.citable and replay.evidence_id is None and not entries
+            with pytest.raises(c.NativeError) as exc:
+                core._certificates(f["session"], ids)
+            assert exc.value.code == "evidence_expired"
+    assert core._get("call", core._key(event.call))["value"]["receipt"] == dataclasses.asdict(receipt)
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+@pytest.mark.parametrize("stage", ["unoffered", "fresh", "before_review", "during_review", "before_claim"])
+async def test_catalog_freezes_genuine_same_session_citation_before_dispatch(fixture, stage):
+    offer = stage != "unoffered"
     from nemo_relay_nomos.tool_call import canonical_tool_arguments
 
     f = fixture
     core = f["core"]
-    claim = await claimed(f)
+    submission = signed_prompt(f, "Inspect and update.")
+    core._prompts = lambda session, key: submission
+    core.capture(f["capture"])
+    decision = await core.authorize(f["invocation"], prompt_id="submitted")
+    claim = core.claim(decision.permit_id, f["invocation"])
     receipt = core.observe(
         dataclasses.replace(
             observed(f, claim), executed_arguments_sha256=sha256_hex(canonical_tool_arguments(ARGUMENTS))
@@ -1797,10 +1911,248 @@ async def test_catalog_freezes_genuine_same_session_citation_before_dispatch(fix
             f["invocation"].native, native_call_id="second-call", invocation_attempt_id="next"
         ),
     )
-    decision = await core.authorize(call)
-    if not offer:
+    if stage == "before_review":
+        f["now"][0] += 600
+    if stage in ("during_review", "before_claim"):
+        f["now"][0] += 599
+        f["council"].reply = Council(now=f["now"][0]).reply
+    if stage == "during_review":
+        f["council"].pause = asyncio.Event()
+        pending = asyncio.create_task(core.authorize(call, prompt_id="submitted"))
+        await asyncio.sleep(0)
+        assert len(f["council"].calls) == 2
+        f["now"][0] += 1
+        f["council"].pause.set()
+        decision = await pending
+    else:
+        decision = await core.authorize(call, prompt_id="submitted")
+    if stage in ("before_review", "during_review"):
+        assert decision.feedback["code"] == "evidence_expired"
+        assert decision.feedback["execution_status"] == "not_executed"
+        assert len(f["council"].calls) == (1 if stage == "before_review" else 2)
+        assert core._session(f["session"])["value"]["busy"] is None
+    elif stage == "before_claim":
+        assert decision.status == "authorized"
+        f["now"][0] += 1
+        with pytest.raises(c.NativeError) as exc:
+            core.claim(decision.permit_id, call)
+        assert exc.value.code == "evidence_expired"
+        assert core._session(f["session"])["value"]["busy"] is None
+    elif not offer:
         assert decision.feedback["code"] == "evidence_not_offered"
         assert len(f["council"].calls) == 1
     else:
         assert len(f["council"].calls) == 2
-        assert len(f["council"].calls[-1]["certified_evidence"]) == 1
+        first, second = f["council"].calls
+        assert first["certified_evidence"] == [submission.certificate]
+        assert second["certified_evidence"] == [
+            submission.certificate,
+            *core._certificates(f["session"], visible),
+        ]
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+@pytest.mark.parametrize(
+    "change", ["prompt", "session", "text", "signature", "missing signer", "expired", "budget"]
+)
+async def test_misbound_or_untrusted_prompt_never_reaches_council(fixture, change):
+    core = fixture["core"]
+    submission = signed_prompt(
+        fixture,
+        "Original",
+        "other" if change == "prompt" else "submitted",
+        "other" if change == "session" else "native-session-test",
+    )
+    if change == "text":
+        submission = dataclasses.replace(submission, text="Changed")
+    elif change == "signature":
+        submission.certificate["evidence"]["signature"] = "00" * 64
+    elif change == "missing signer":
+        core.signer = None
+    elif change == "expired":
+        core._s = dataclasses.replace(
+            core._s, observer_trust=dataclasses.replace(core._s.observer_trust, valid_until=fixture["now"][0])
+        )
+    elif change == "budget":
+        core._s = dataclasses.replace(
+            core._s, store_limits=dataclasses.replace(core._s.store_limits, max_citation_bytes=1024)
+        )
+    core._prompts = lambda session, key: submission
+    core.capture(fixture["capture"])
+    denial = await core.authorize(fixture["invocation"], prompt_id="submitted")
+    expected = (
+        "operator_prompt_untrusted" if change in ("missing signer", "expired") else "operator_prompt_invalid"
+    )
+    assert denial.feedback["code"] == ("evidence_unavailable" if change == "budget" else expected)
+    assert not fixture["council"].calls
+    assert core._session(fixture["session"])["value"]["busy"] is None
+
+
+@pytest.fixture
+def observed_bash(monkeypatch):
+    # Use the stock native name, a real signed writ and a non-demo working directory.
+    monkeypatch.setitem(globals(), "TOOL_NAME", "Bash")
+    monkeypatch.setitem(globals(), "ARGUMENTS", {"command": "pwd", "description": "Show location"})
+    schema = {
+        "name": "Bash",
+        "input_schema": {
+            "type": "object",
+            "properties": {"command": {"type": "string"}, "description": {"type": "string"}},
+        },
+    }
+    yield from native_case(schema=schema, observed_inventory=True)
+
+
+async def test_bash_removed_cwd_authorizes_and_certifies_only_final_arguments(observed_bash):
+    f = observed_bash
+    core = f["core"]
+    original = {**ARGUMENTS, "command": "cd /fixture/work && pwd"}
+    core.capture(dataclasses.replace(f["capture"], business_arguments=original))
+    inv = f["invocation"]
+    allowed = await core.authorize(inv)
+    assert allowed.status == "authorized"
+    assert f["council"].calls[0]["tool_call"]["arguments"] == {**ARGUMENTS, "nomos": {"cwd": "/fixture/work"}}
+    with pytest.raises(c.NativeError) as wrong_claim:
+        core.claim(allowed.permit_id, dataclasses.replace(inv, arguments=original))
+    assert wrong_claim.value.code == "native_binding_mismatch"
+    claim = core.claim(allowed.permit_id, inv)
+    final = dataclasses.replace(
+        observed(f, claim), executed_arguments_sha256=sha256_hex(canonical(ARGUMENTS))
+    )
+    with pytest.raises(c.NativeError) as wrong_result:
+        core.observe(dataclasses.replace(final, executed_arguments_sha256=sha256_hex(canonical(original))))
+    assert wrong_result.value.code == "observation_binding_mismatch"
+    receipt = core.observe(final)
+    assert receipt.citable
+    result = core._certificates(f["session"], [receipt.evidence_id])[0]
+    assert json.loads(result["stdout"])["nomos.claude_review"]["arguments"]["command"] == "pwd"
+    assert core._get("call", core._key(inv.call))["value"]["capture"]["business_arguments"] == original
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd /other && pwd",
+        "cd /fixture/work; pwd",
+        "cd /fixture/work && pwd && date",
+        "cd /fixture/work &&  pwd",
+        "cd /fixture/work/.. && pwd",
+        "cd /fixture/work || pwd",
+    ],
+)
+async def test_bash_other_command_changes_fail_before_council(observed_bash, command):
+    f = observed_bash
+    core = f["core"]
+    core.capture(dataclasses.replace(f["capture"], business_arguments={**ARGUMENTS, "command": command}))
+    denied = await core.authorize(f["invocation"])
+    assert denied.feedback["code"] == "native_binding_mismatch"
+    assert not f["council"].calls
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+async def test_unrelated_tool_cannot_remove_bash_prefix(fixture):
+    f = fixture
+    core = f["core"]
+    core.capture(dataclasses.replace(f["capture"], business_arguments={"command": "cd /fixture/work && pwd"}))
+    denied = await core.authorize(dataclasses.replace(f["invocation"], arguments={"command": "pwd"}))
+    assert denied.feedback["code"] == "native_binding_mismatch"
+    assert not f["council"].calls
+
+
+@pytest.mark.parametrize(
+    "retry_prompt,expected", [("first", "council_retry_blocked"), ("second", "council_denied")]
+)
+async def test_incomplete_review_does_not_repeat_under_same_prompt(fixture, retry_prompt, expected):
+    from nemo_relay_nomos.native_claude import _denial_stdout
+
+    f = fixture
+    core = f["core"]
+    core._prompts = lambda session, key: signed_prompt(f, "Review this request.", key)
+    f["council"].reply = {"status": "error", "error_code": "review_failed", "guidance": []}
+    core.capture(f["capture"])
+    denied = await core.authorize(f["invocation"], prompt_id="first")
+    assert denied.feedback["code"] == "council_review_failed"
+    assert denied.feedback["execution_status"] == "not_executed"
+    assert "received your oversight fields" in denied.feedback["action"]
+    f["council"].reply = {"status": "denied", "guidance": ["Check source"]}
+    result = await core.authorize(another_call(f), prompt_id=retry_prompt)
+    assert result.feedback["code"] == expected
+    assert result.permit_id is None
+    reply = json.loads(_denial_stdout(result.feedback))
+    assert reply["hookSpecificOutput"]["permissionDecision"] == "deny"
+    if retry_prompt == "first":
+        assert len(f["council"].calls) == 1
+        assert reply["continue"] is False and reply["stopReason"]
+    else:
+        assert len(f["council"].calls) == 2
+        assert result.feedback["council"]["guidance"] == ["Check source"]
+        assert "continue" not in reply
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+@pytest.mark.parametrize("mixed_age", [False, True])
+async def test_five_supporting_results_plus_prompt_from_larger_catalog(fixture, mixed_age):
+    f = fixture
+    core = f["core"]
+    submission = signed_prompt(f, "Check the markers")
+    core._prompts = lambda session, key: submission
+    schema = {"name": TOOL_NAME, "input_schema": TOOL_SCHEMA["function"]["parameters"]}
+    ids = []
+    for i in range(7):
+        binding = dataclasses.replace(f["request"].binding, request_id=f"req-{i}", attempt_id=f"attempt-{i}")
+        handle = core.open_request(
+            binding, (c.ToolSchema(TOOL_NAME, schema, True),), "", evidence_enabled=True
+        )
+        alias = f"call-{i}"
+        key = c.CallKey(binding, f"response-{i}", alias)
+        capture = dataclasses.replace(
+            f["capture"],
+            key=key,
+            request=handle,
+            native_call_alias=alias,
+            intent={**INTENT, "turn": handle.turn_token},
+        )
+        invocation = dataclasses.replace(
+            f["invocation"],
+            call=key,
+            native=dataclasses.replace(
+                f["invocation"].native, native_call_id=alias, invocation_attempt_id=f"exec-{i}"
+            ),
+        )
+        if mixed_age and i == 1:
+            f["now"][0] += 10
+        if i == 6:
+            # Keep all six visible. The model can choose the last five, never all six.
+            catalog = core.catalog(f["session"], tuple(ids), request=handle)
+            assert [item.evidence_id for item in catalog] == ids
+            with pytest.raises(c.NativeError) as error:
+                core.capture(dataclasses.replace(capture, intent={**capture.intent, "evidence": ids}))
+            assert error.value.code == "invalid_native_intent"
+            assert len(f["council"].calls) == 6
+            if mixed_age:
+                f["now"][0] += 590
+                survivors = core.catalog(f["session"], tuple(ids), request=handle)
+                assert [item.evidence_id for item in survivors] == ids[1:]
+            capture = dataclasses.replace(capture, intent={**capture.intent, "evidence": ids[1:]})
+        f["council"].reply = Council(now=f["now"][0]).reply
+        core.capture(capture)
+        decision = await core.authorize(invocation, prompt_id="submitted")
+        assert decision.status == "authorized"
+        if i < 6:
+            claim = core.claim(decision.permit_id, invocation)
+            result = core.observe(
+                dataclasses.replace(
+                    observed(f, claim),
+                    call=key,
+                    native=invocation.native,
+                    event_id=f"event-{i}",
+                    executed_arguments_sha256=sha256_hex(canonical(ARGUMENTS)),
+                )
+            )
+            assert result.citable
+            ids.append(result.evidence_id)
+    assert len(set(ids)) == 6
+    assert f["council"].calls[-1]["certified_evidence"] == [
+        submission.certificate,
+        *core._certificates(f["session"], tuple(ids[1:])),
+    ]

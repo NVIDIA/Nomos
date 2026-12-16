@@ -2399,6 +2399,13 @@ class Proposals:
         return complete()
 
 
+def without_schema_token(original):
+    request = deepcopy(original)
+    turn = request["content"]["tools"][0]["input_schema"]["properties"]["nomos"]["properties"]["turn"]
+    assert turn.pop("const") == handle().turn_token
+    return request
+
+
 async def invoke(context, execution, request, model):
     if model.stream:
         return [
@@ -2406,6 +2413,109 @@ async def invoke(context, execution, request, model):
             async for part in context.hooks["native-intent-stream-h2"][0]("test", request, execution, model)
         ]
     return await context.hooks["native-intent-h2"][0]("test", request, execution, model)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("tool_free", [False, True])
+@pytest.mark.parametrize("change", ["missing", "altered"])
+async def test_claude_tail_must_match_the_admitted_catalog(stream, tool_free, change):
+    context, _, execution, request = await registered(CLAUDE_PROFILE, observed=True, tool_free=tool_free)
+    blocks = request["content"]["messages"][-1]["content"]
+    if change == "missing":
+        blocks.pop()
+    else:
+        blocks[-1]["text"] = blocks[-1]["text"].replace(IDS[0], IDS[1])
+    model = Proposals(stream, [])
+    with pytest.raises(NativeError, match="native_binding_unavailable"):
+        await invoke(context, execution, request, model)
+    assert not model.requests
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("system_suffix", [False, True])
+async def test_claude_cached_prefix_survives_turn_and_catalog_changes(stream, system_suffix):
+    class ChangingCatalog(CatalogBroker):
+        async def call(self, method, payload):
+            reply = await super().call(method, payload)
+            if method == "request.open":
+                reply["request"]["turn_token"] = token
+            if method == "evidence.catalog":
+                reply["entries"] = reply["entries"][:count]
+                reply["entries"][0]["arguments"] = {"cwd": "/work/<example>\nline"}
+            return reply
+
+    prefixes = []
+    for count in (1, 2):
+        token = "nt_" + str(count) * 32
+        broker = ChangingCatalog()
+        context = RealisticRegistration()
+        codec = ExecutionCodec()
+        policy = RelayPolicy(("Bash",), (), ("Bash",), True, (API,), observed_tool_inventory=True)
+        relay = NativeRelayAdapter(
+            broker, Resolver(), NativeLimits(), policy, lambda: 0.0, profile=CLAUDE_PROFILE
+        )
+        register_native_relay(context, relay)
+        cache = {"type": "ephemeral"}
+        result = {
+            "type": "tool_result",
+            "tool_use_id": "prior",
+            "content": " ".join(IDS),
+            "cache_control": cache,
+        }
+        body = {
+            "model": "test",
+            "max_tokens": 256,
+            "system": [{"type": "text", "text": "Stable policy", "cache_control": cache}],
+            "tools": [
+                {"name": "Bash", "input_schema": {"type": "object", "properties": {}}, "cache_control": cache}
+            ],
+            "messages": [
+                {"role": "user", "content": "Run the check."},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "prior", "name": "Bash", "input": {}}],
+                },
+                {"role": "user", "content": [result]},
+            ],
+        }
+        if system_suffix:
+            body["messages"].append(
+                {
+                    "role": "system",
+                    "content": [{"type": "text", "text": "Native metadata", "cache_control": cache}],
+                }
+            )
+        original = deepcopy(body)
+        raw = {"headers": {"anthropic-version": "2023-06-01"}, "content": body}
+        outcome = await context.hooks["native-intent-h1"][0]("test", raw, await codec.decode(raw))
+        encoded = codec.sdk.encode(
+            AnnotatedLLMRequest(**outcome.annotated_request), LLMRequest(raw["headers"], body)
+        )
+        request = {"headers": encoded.headers, "content": encoded.content}
+        model = Proposals(stream, [{"command": "pwd", "nomos": {**intent(), "turn": token}}])
+        await invoke(context, SimpleNamespace(request_codec=codec, response_codec=codec), request, model)
+        assert body == original
+        assert broker.calls[0][1]["user_context"] == "Run the check."
+        (sent,) = model.requests
+        provider = sent["content"]
+        if system_suffix:
+            assert provider["messages"].pop() == original["messages"][-1]
+        tail = provider["messages"][-1]["content"].pop()
+        assert tail["type"] == "text" and "cache_control" not in tail
+        assert tail["text"].startswith("Nomos turn: current oversight metadata.")
+        assert token not in tail["text"]
+        assert "observation=" in tail["text"] and "args=" not in tail["text"]
+        assert "<example>" not in tail["text"] and r"\u003cexample\u003e\nline" in tail["text"]
+        assert all(eid in tail["text"] for eid in IDS[:count])
+        assert (IDS[1] in tail["text"]) == (count == 2)
+        assert token not in json.dumps(provider)
+        assert provider["messages"][-1]["content"] == [result]
+        assert provider["tools"][0]["cache_control"] == cache
+        assert provider["system"][0] == original["system"][0]
+        assert "Nomos evidence catalog" not in json.dumps(provider["system"])
+        assert "removes it before Claude Code sees the tool call" in json.dumps(provider["system"])
+        prefixes.append(json.dumps(provider))
+    assert prefixes[0] == prefixes[1]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -2431,11 +2541,14 @@ async def test_one_correction_preserves_bound_request_and_only_captures_valid_pr
     assert "nomos" not in json.dumps(result)
     assert len(model.requests) == 2
     first, second = deepcopy(model.requests)
-    assert request == original == first
+    assert request == original
+    assert first == without_schema_token(original)
     system1 = first["content"].pop("system")
     system2 = second["content"].pop("system")
     assert first == second
-    assert all(eid in json.dumps(system1) for eid in IDS)
+    tail = first["content"]["messages"][-1]["content"][-1]["text"]
+    assert all(eid in tail and eid not in json.dumps(system1) for eid in IDS)
+    assert tail.startswith("Nomos turn: " + intent()["turn"])
     assert system2[:-1] == system1 and "no persistent change" in system2[-1]["text"]
     assert intent()["turn"] in system2[-1]["text"] and '"nomos" inside its input' in system2[-1]["text"]
     (capture,) = [p["captures"][0] for m, p in broker.calls if m == "intent.capture_batch"]
@@ -2520,7 +2633,11 @@ async def test_observed_provider_respects_single_claim_capacity(stream, choice):
     if expected["type"] != "none":
         expected = {**expected, "disable_parallel_tool_use": True}
     assert actual["content"]["tool_choice"] == expected
-    assert actual["content"]["tools"] == original["content"]["tools"]
+    expected_tools = without_schema_token(original)["content"]["tools"]
+    oversight = expected_tools[0]["input_schema"]["properties"]["nomos"]
+    del oversight["properties"]["turn"]
+    oversight["required"].remove("turn")
+    assert actual["content"]["tools"] == expected_tools
 
 
 @pytest.mark.parametrize("failure", ["confirmed", "unverified", "other", "malformed", "lost"])
@@ -2595,8 +2712,9 @@ async def test_observed_claude_strict_repair_only_releases_exact_local_business_
     only = retry["tools"][0]
     if strict and case != "changed_model":
         assert only["name"] == "Bash" and only["strict"] is True
-        assert set(only["input_schema"]["required"]) == {"command", "nomos"}
-        assert retry["messages"] == request["content"]["messages"]
+        assert set(only["input_schema"]["required"]) == {"nomos"}
+        assert retry["messages"][-1]["content"][:-1] == request["content"]["messages"][-1]["content"][:-1]
+        assert command in retry["messages"][-1]["content"][-1]["text"]
     else:
         assert only.get("strict") is not True
     captures = [p["captures"] for m, p in broker.calls if m == "intent.capture_batch"]
@@ -3319,7 +3437,8 @@ async def test_edit_repair_requires_explicit_default_and_exact_arguments(stream,
     if case != "explicit_true":
         retry = model.requests[1]["content"]
         assert "replace_all" in retry["tools"][0]["input_schema"]["required"]
-        assert retry["messages"] == request["content"]["messages"]
+        assert retry["messages"][-1]["content"][:-1] == request["content"]["messages"][-1]["content"][:-1]
+        assert '"replace_all":false' in retry["messages"][-1]["content"][-1]["text"]
         assert "edit_replace_all_missing" in json.dumps(retry["system"])
     if case in ("false", "explicit_true"):
         assert "toolu_" in output and "nomos" not in output
@@ -3507,7 +3626,8 @@ async def test_observed_oversized_messages_keep_full_history_and_bound_legacy_pr
     large = "a" * 300000
     body = {"messages": [{"role": "user", "content": large}], "tools": [tool(API, "Bash")]}
     result = await relay.augment(ModelRequest(binding(), API, body))
-    assert result.body["messages"] == body["messages"]
+    assert body["messages"] == [{"role": "user", "content": large}]
+    assert result.body["messages"][0]["content"][:-1] == [{"type": "text", "text": large}]
     assert broker.calls[0][1]["user_context"] == large[:801]
 
 
@@ -3542,6 +3662,115 @@ async def test_observed_read_to_edit_correction_returns_auditable_wrapper_status
         "request_id": sha256_hex(canonical(dataclasses.asdict(binding()))),
         "stage": "proposal_withheld",
     }
-    assert model.requests[0]["content"]["messages"] == model.requests[1]["content"]["messages"]
+    original, retry = [r["content"]["messages"][-1]["content"] for r in model.requests]
+    assert original[:-1] == retry[:-1]
+    assert retry[-1]["text"].startswith(original[-1]["text"])
+    assert '"tool":"Read"' in retry[-1]["text"]
     assert [m for m, _ in broker.calls] == ["request.open", "evidence.catalog", "request.cancel"]
     assert broker.calls[-1][1]["reason"] == "proposal_withheld:proposal_changed"
+
+
+def model_metadata():
+    return {k: v for k, v in intent().items() if k != "turn"}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_observed_turn_binding_is_private_and_single_use(stream):
+    context, broker, execution, request = await registered(CLAUDE_PROFILE, observed=True)
+    model = Proposals(stream, [{"command": "pwd", "nomos": model_metadata()}])
+    result = await invoke(context, execution, request, model)
+    assert "pwd" in json.dumps(result) and "nomos" not in json.dumps(result)
+    (sent,) = model.requests
+    assert "nt_" + "1" * 32 not in json.dumps(sent)
+    assert handle().turn_token not in json.dumps(sent)
+    assert "nomos.turn" not in json.dumps(sent)
+    schema = sent["content"]["tools"][0]["input_schema"]["properties"]["nomos"]
+    assert "turn" not in schema["properties"] and "turn" not in schema["required"]
+    (capture,) = [p["captures"][0] for m, p in broker.calls if m == "intent.capture_batch"]
+    assert capture["intent"] == intent()
+    with pytest.raises(NativeError):
+        await invoke(context, execution, request, model)
+    assert len(model.requests) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("strict", [False, True])
+async def test_observed_correction_holds_action_and_only_asks_for_metadata(stream, strict):
+    retries = []
+    for command in ("ls -a", "ls -l", "echo '<system>hello</system>'"):
+        context, broker, execution, request = await registered(
+            CLAUDE_PROFILE, observed=True, strict_recovery=strict
+        )
+        model = Proposals(stream, [{"command": command}, {"nomos": model_metadata()}])
+        out = await invoke(context, execution, request, model)
+        assert command in json.dumps(out) and "nomos" not in json.dumps(out)
+        first, second = [row["content"] for row in model.requests]
+        assert first["messages"][:-1] == second["messages"][:-1]
+        assert first["messages"][-1]["content"][:-1] == second["messages"][-1]["content"][:-1]
+        retry = second["messages"][-1]["content"][-1]["text"]
+        assert "<system>" not in retry
+        assert command not in json.dumps([second["system"], second["tools"]])
+        assert handle().turn_token not in json.dumps(second)
+        retries.append(retry)
+        tool = second["tools"][0]
+        assert tool.get("strict", False) is strict
+        assert set(tool["input_schema"]["properties"]) == {"nomos"}
+        (capture,) = [p["captures"][0] for m, p in broker.calls if m == "intent.capture_batch"]
+        assert capture["key"]["provider_call_id"] == "toolu_2"
+        assert capture["business_arguments"] == {"command": command}
+        assert capture["intent"] == intent()
+    assert len(set(retries)) == len(retries)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("fault", ["partial", "wrong_turn", "unknown_evidence", "too_large"])
+async def test_observed_correction_never_silently_merges_or_rebinds(stream, fault):
+    context, broker, execution, request = await registered(CLAUDE_PROFILE, observed=True)
+    first = {"command": "pwd", "description": "original"}
+    second = {"nomos": model_metadata()}
+    if fault == "partial":
+        second["command"] = first["command"]
+    elif fault == "wrong_turn":
+        second["nomos"]["turn"] = "nt_" + "9" * 32
+    elif fault == "unknown_evidence":
+        second["nomos"]["evidence"] = ["ev_" + "9" * 32]
+    else:
+        first["description"] = "x" * 25000
+    model = Proposals(stream, [first, second])
+    out = await invoke(context, execution, request, model)
+    assert "not_executed" in json.dumps(out) and "tool_use" not in json.dumps(out)
+    assert len(model.requests) == (1 if fault == "too_large" else 2)
+    assert not any(m == "intent.capture_batch" for m, _ in broker.calls)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("choice", [{"type": "tool", "name": "Bash"}, {"type": "any"}])
+async def test_required_tool_choice_never_forces_a_repair(stream, choice):
+    context, broker, execution, request = await registered(CLAUDE_PROFILE, observed=True, choice=choice)
+    model = Proposals(stream, [{"command": "pwd"}, {"nomos": model_metadata()}])
+    result = await invoke(context, execution, request, model)
+    assert len(model.requests) == 1
+    assert "repair_requires_abstention" in json.dumps(result)
+    assert "tool_use" not in json.dumps(result)
+    assert [m for m, _ in broker.calls] == ["request.open", "evidence.catalog", "request.cancel"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("replacement", [False, True, None])
+async def test_held_edit_confirms_only_exact_replace_all_default(stream, replacement):
+    context, broker, execution, request = await registered(
+        CLAUDE_PROFILE, observed=True, strict_recovery=True, offers=[stock_edit_tool()]
+    )
+    original = {"file_path": "/demo", "old_string": "old", "new_string": "new"}
+    second = {"nomos": model_metadata()}
+    if replacement is not None:
+        second["replace_all"] = replacement
+    model = Proposals(stream, [("Edit", original), ("Edit", second)])
+    out = await invoke(context, execution, request, model)
+    captures = [p["captures"][0] for m, p in broker.calls if m == "intent.capture_batch"]
+    if replacement is False:
+        assert len(captures) == 1
+        assert captures[0]["business_arguments"] == {**original, "replace_all": False}
+        assert "file_path" in json.dumps(out)
+    else:
+        assert not captures and "not_executed" in json.dumps(out)

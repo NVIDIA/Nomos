@@ -77,9 +77,17 @@ class AuditCouncil:
         self.public_key = transport.public_key
 
     async def authorize(self, **fields):
-        row = {k: fields[k] for k in ("agent_id", "council_id", "tool_call", "certified_evidence")}
-        row["user_request_sha256"] = hashlib.sha256(fields["user_request"].encode()).hexdigest()
-        row["user_request_chars"] = len(fields["user_request"])
+        row = {k: fields[k] for k in ("agent_id", "council_id", "tool_call")}
+        # The broker always places the verified prompt first. Never log its stdout.
+        observation, *tool_results = fields["certified_evidence"]
+        row["certified_evidence"] = tool_results
+        row["prompt_signature"] = observation["evidence"]["signature"]
+        context = json.loads(fields["context"])
+        if context.get("source") != "UserPromptSubmit":
+            raise ValueError("operator_prompt_unavailable")
+        prompt = context["current_operator_request"]
+        row["user_request_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
+        row["user_request_chars"] = len(prompt)
         row["submitted_at"] = time.time()
         try:
             reply = await self.transport.authorize(**fields)
@@ -404,7 +412,13 @@ async def supervise(host_alive):
             with gate.listen() as ingress:
                 async with (
                     await unix_to_tcp(str(CASE / "relay.sock"), "127.0.0.1", ingress),
-                    prompt_receiver(CASE, options["session_id"]) as prompts,
+                    prompt_receiver(
+                        CASE,
+                        options["session_id"],
+                        signer=signer,
+                        agent_id=identity["agent"],
+                        council_id=identity["council"],
+                    ) as prompts,
                 ):
                     # Native hooks are installed before the client starts. Its first real
                     # Messages call waits at this gate until the broker and Relay are ready.

@@ -605,6 +605,8 @@ def test_observed_edit_projection_is_shared_and_specific_to_the_stock_default(de
     definitions, tools = prepare_tools(api, {"tools": [original]}, policy, NativeLimits())
     bind_schema_token(api, {"tools": tools}, policy, handle().turn_token)
     assert tools == [project_claude_tool(original, handle().turn_token, True)]
+    intent = tools[0]["input_schema"]["properties"]["nomos"]
+    assert intent["properties"]["evidence"]["maxItems"] == 5
     assert "input_examples" not in tools[0]
     assert ("replace_all" in tools[0]["input_schema"]["required"]) == (default is False)
     assert definitions[0].definition == original == frozen
@@ -652,3 +654,46 @@ def test_observed_edit_capture_requires_explicit_boolean_and_distinct_citations(
         with pytest.raises(NativeError) as error:
             decoder.finish("a" * 64, False)
         assert error.value.diagnostic == diagnostic
+
+
+@pytest.mark.parametrize(
+    "observed, bound, supplied",
+    [(True, True, None), (True, False, None), (False, True, None), (True, True, "nt_" + "2" * 32)],
+)
+def test_only_bound_observed_claude_can_omit_turn(observed, bound, supplied):
+    api = "anthropic_messages"
+    policy = dataclasses.replace(adapter().policy, observed_tool_inventory=observed)
+    decoder = ResponseCodec(handle(), api, policy, NativeLimits())
+    intent = arguments()["nomos"]
+    if supplied is None:
+        del intent["turn"]
+    else:
+        intent["turn"] = supplied
+    decoder.complete(response(api, {"nomos": intent}))
+    held = (("toy", b'{"value":"held"}'),)
+    if not (observed and bound and supplied is None):
+        reason = "intent_turn_mismatch" if supplied else "invalid_native_intent"
+        with pytest.raises(NativeError, match=reason):
+            decoder.finish("a" * 64, False, bind_claude_turn=bound, held=held)
+        return
+    (call,) = decoder.finish("a" * 64, False, bind_claude_turn=bound, held=held)
+    assert call.intent["turn"] == handle().turn_token
+    assert call.business_arguments == {"value": "held"}
+
+
+@pytest.mark.parametrize("count", [5, 6])
+def test_observed_claude_limits_supporting_ids_before_release(count):
+    api = "anthropic_messages"
+    policy = dataclasses.replace(adapter().policy, observed_tool_inventory=True, evidence_enabled=True)
+    decoder = ResponseCodec(handle(), api, policy, NativeLimits())
+    args = arguments()
+    ids = [f"ev_{i:032x}" for i in range(count)]
+    args["nomos"]["evidence"] = ids
+    decoder.complete(response(api, args))
+    if count == 5:
+        (captured,) = decoder.finish("a" * 64, False)
+        assert captured.intent["evidence"] == ids
+    else:
+        with pytest.raises(NativeError) as error:
+            decoder.finish("a" * 64, False)
+        assert error.value.code == "invalid_native_intent"

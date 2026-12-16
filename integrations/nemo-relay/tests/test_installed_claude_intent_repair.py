@@ -243,7 +243,6 @@ def run_installed(directory, cli, package):
             else:
                 requests.append(body)
             attempt = len(requests)
-            turn = re.search(r"nt_[0-9a-f]{32}", json.dumps(body["system"])).group(0)
             corrected = "no persistent change" in json.dumps(body["system"])
             schema_refusal = attempt > 16 and any(tool.get("strict") for tool in body["tools"])
             if schema_refusal:
@@ -263,14 +262,17 @@ def run_installed(directory, cli, package):
                 self.wfile.write(wire)
                 return
             intent = {
-                "turn": turn,
                 "description": "Print current directory",
                 "justification": "Requested check",
                 "target_resource": "Working directory",
                 "blast_radius": "Read only" if corrected and (attempt <= 4 or attempt >= 9) else "",
                 "evidence": [],
             }
-            args = {"command": "whoami" if corrected and 13 <= attempt <= 16 else "pwd", "nomos": intent}
+            args = {"nomos": intent}
+            if not corrected:
+                args["command"] = "pwd"
+            elif 13 <= attempt <= 16:
+                args["command"] = "whoami"
             call = {"type": "tool_use", "id": f"toolu_{attempt}", "name": "Bash", "input": args}
             if native:
                 args = {"nomos": "native input"}
@@ -462,6 +464,7 @@ def run_installed(directory, cli, package):
                             {
                                 "role": "system",
                                 "content": [{"type": "text", "text": "Stock native metadata."}],
+                                **({"output_config": {"effort": "high"}} if response_index % 4 == 1 else {}),
                             },
                         ]
                     )
@@ -527,27 +530,38 @@ def run_installed(directory, cli, package):
                 assert "no persistent change" not in json.dumps(old) and "no persistent change" in json.dumps(
                     new
                 )
-                if strict:
-                    (original_tool,) = first.pop("tools")
-                    (corrected_tool,) = second.pop("tools")
-                    assert original_tool.get("strict") is not True and corrected_tool["strict"] is True
-                    assert corrected_tool["name"] == original_tool["name"] == "Bash"
-                    shape = corrected_tool["input_schema"]
-                    assert shape["additionalProperties"] is False and set(shape["required"]) == {
-                        "command",
-                        "nomos",
-                    }
-                    assert set(shape["properties"]["nomos"]["required"]) == {
-                        "turn",
-                        "description",
-                        "justification",
-                        "target_resource",
-                        "blast_radius",
-                        "evidence",
-                    }
-                    assert "pwd" not in json.dumps(corrected_tool) and "pwd" not in json.dumps(new)
-                    # No synthetic user correction, even after native results or trailing metadata.
-                    assert second["messages"] == first["messages"] == req["messages"]
+                (original_tool,) = first.pop("tools")
+                (corrected_tool,) = second.pop("tools")
+                assert original_tool.get("strict") is not True
+                assert corrected_tool.get("strict", False) is strict
+                assert corrected_tool["name"] == original_tool["name"] == "Bash"
+                shape = corrected_tool["input_schema"]
+                assert shape["additionalProperties"] is False and shape["required"] == ["nomos"]
+                assert set(shape["properties"]["nomos"]["required"]) == {
+                    "description",
+                    "justification",
+                    "target_resource",
+                    "blast_radius",
+                    "evidence",
+                }
+                assert "pwd" not in json.dumps(corrected_tool) and "pwd" not in json.dumps(new)
+                # Only the wrapper's metadata tail gains an escaped record of the held call.
+                original = deepcopy(req["messages"])
+                if original[-1]["role"] == "system":
+                    suffix = original.pop()
+                    assert first["messages"].pop() == second["messages"].pop() == suffix
+                tail = first["messages"][-1]["content"][-1]["text"]
+                assert tail.startswith("Nomos turn: current oversight metadata.")
+                retry = second["messages"][-1]["content"][-1]
+                assert retry["text"].startswith(tail + "\nHeld proposal")
+                assert '"command":"pwd"' in retry["text"]
+                assert not re.search(r"nt_[0-9a-f]{32}", json.dumps(requests[-2:]))
+                retry["text"] = tail
+                content = original[-1]["content"]
+                if isinstance(content, str):
+                    original[-1]["content"] = [{"type": "text", "text": content}]
+                assert first["messages"][:-1] == original[:-1]
+                assert first["messages"][-1]["content"][:-1] == original[-1]["content"]
                 assert first == second
                 if withheld or response_index >= 8:
                     assert b"[Nomos wrapper status]" in raw and b"not_executed" in raw
@@ -581,7 +595,9 @@ def run_installed(directory, cli, package):
                 "toolu_12",
             ]
             assert all(
-                c["business_arguments"] == {"command": "pwd"} and c["intent"]["blast_radius"] == "Read only"
+                c["business_arguments"] == {"command": "pwd"}
+                and c["intent"]["blast_radius"] == "Read only"
+                and c["intent"]["turn"] == c["request"]["turn_token"]
                 for c in captures
             )
         finally:

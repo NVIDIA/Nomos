@@ -194,6 +194,46 @@ def launch_scratch(parent):
             shutil.rmtree(path)
 
 
+def case_events(journal):
+    """Summarize retained broker state without printing prompts, inputs, outputs or credentials."""
+    if journal.resolve(strict=True) != journal:
+        raise ValueError("unexpected journal path")
+    with contextlib.closing(sqlite3.connect(private_file(journal).as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute(
+            "SELECT kind,state,payload FROM native_state WHERE kind IN ('request','call') "
+            "AND payload IS NOT NULL ORDER BY created, rowid"
+        )
+        for kind, state, payload in rows:
+            value = json.loads(payload)
+            if kind == "request":
+                if value.get("cancellation", {}).get("stage") == "proposal_withheld":
+                    yield "Wrapper withheld proposal before Council review"
+                continue
+            if state == "CANCELLED_BEFORE_CLAIM" and not value.get("invocation"):
+                # Includes the startup checks. No native tool reached authorization.
+                continue
+            if state == "DENIED":
+                decision = (value.get("decision") or {}).get("status")
+                status = "Council denied" if decision == "denied" else "Authorization blocked"
+            elif state in ("OBSERVED", "CERTIFIED"):
+                outcome = (value.get("observation") or {}).get("outcome")
+                status = {"success": "Observed success", "failure": "Observed failure"}.get(
+                    outcome, "Outcome unknown"
+                )
+                if state == "CERTIFIED":
+                    status += " (certified)"
+            else:
+                status = {
+                    "CAPTURED": "Awaiting pre-hook",
+                    "AUTHORIZING": "Council review pending",
+                    "AUTHORIZED": "Approved, awaiting claim",
+                    "CANCELLED_BEFORE_CLAIM": "Cancelled before claim",
+                    "CLAIMED": "Claimed, outcome unconfirmed",
+                }.get(state, "Outcome unknown")
+            tool = json.dumps(value["capture"]["tool_name"], ensure_ascii=True)
+            yield f"{tool}  {status}"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--case", required=True)
@@ -213,10 +253,23 @@ def main():
     modes = ap.add_mutually_exclusive_group()
     modes.add_argument("--print", dest="print_prompt")
     modes.add_argument("--interactive-prompt")
+    modes.add_argument("--status", action="store_true", help="Show retained oversight outcomes and exit.")
     args = ap.parse_args()
     guest = workspace_mount(args.workdir)
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", args.case):
         ap.error("invalid case name")
+    if args.status:
+        if args.inspect:
+            ap.error("choose either --status or --inspect")
+        journal = (
+            Path(os.environ["RUN_DIR"]).resolve(strict=True) / "cases" / args.case / "audit/native.sqlite"
+        )
+        try:
+            events = list(case_events(journal))
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+            ap.error("cannot read this case's broker journal")
+        print("\n".join(events) or "No retained oversight events")
+        return
     if args.print_prompt is None and not args.inspect and not sys.stdin.isatty():
         ap.error("interactive Claude needs a terminal; select --print for unattended work")
     root = Path(os.environ["RUN_DIR"]).resolve(strict=True)

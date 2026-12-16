@@ -356,3 +356,16 @@ def test_inconsistent_citable_receipt_never_reaches_hook_context(receipt, change
 def test_response_diagnostic_uses_only_public_categories(code, expected):
     error = c.NativeError(code, "not_executed", "Safe.")
     assert error.code == code and error.diagnostic == expected
+
+
+@pytest.mark.parametrize(
+    "terminal, size, visible", [(False, 8192, False), (True, 8, False), (True, 8192, True)]
+)
+def test_unavailable_hint_never_returns_an_evidence_id(receipt, terminal, size, visible):
+    hidden = dataclasses.replace(receipt, citable=False, evidence_status="unavailable")
+    reply = c.HookReply.from_observation(
+        hidden, b"x", event="PostToolUse", terminal=terminal, feedback_bytes=size, report_unavailable=True
+    )
+    assert ("no citable receipt" in reply.stdout) is visible
+    assert receipt.evidence_id not in reply.stdout
+    assert reply.exit_code == 0

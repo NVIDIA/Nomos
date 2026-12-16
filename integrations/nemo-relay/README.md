@@ -38,16 +38,22 @@ H3 returns the outcome through the original tool call. LangChain wraps it in a c
 
 **The Claude Code and Codex profiles are experimental and disabled by default.**
 These CLIs send model traffic through the Relay gateway and dispatch their own tools. Before the
-provider sees the request, H1 adds intent fields to each guarded tool schema and gives the model
-a session-bound turn token. With evidence enabled, it also lists eligible receipts visible in the
+provider sees the request, H1 adds intent fields to each guarded tool schema and binds the request
+to a fresh turn token. The observed Claude wrapper keeps that token inside Relay. Codex returns
+the token in its proposal. With evidence enabled, the wrapper lists eligible receipts visible in the
 transcript. The model supplies its intent and chooses any citations in the tool call. H2 captures
 the proposal and provider call ID, then strips the Nomos fields before releasing the complete or
 streamed response to the CLI. Authorization happens when the CLI is about to act.
 
 [![Wrapped CLI workflow showing capture before release, the pre-tool claim, the post-tool observation and the missing-report path.](docs/figures/wrapped-lifecycle.svg)](docs/figures/wrapped-lifecycle.svg)
 
-The [Claude container](examples/claude-container/README.md) joins each guarded call to the unsigned
-operator prompt by session and prompt ID. It guards all offered local tools by default. A reviewed
+The [Claude container](examples/claude-container/README.md) signs the exact text received by
+`UserPromptSubmit` once per session and prompt ID. Every guarded review automatically includes that
+certificate alongside up to five model-selected tool observations. Each tool result leaves the
+catalog and becomes ineligible for citation 10 minutes after observation. Citing it does not
+extend its lifetime. The prompt stays attached throughout that submission. The signature attests to what the
+hook reported. It cannot establish who typed the request or grant permission.
+The container guards all offered local tools by default. A reviewed
 `--guard-tools Bash,Edit,Write` scope leaves Read and other unselected tools under Claude's own
 permissions, without Nomos receipts. Guarded Agent and Task launches are unsupported.
 [Prompt, repair and evidence rules](docs/native-governance-integrator.md#claude-code-response-validation-and-recovery)
@@ -59,6 +65,11 @@ including Council guidance when available. A revised proposal needs its own auth
 After a successful claim, Claude applies its own permissions before dispatch. Its post-hook reports what the CLI observed.
 With evidence enabled and an accepted observer key, the hook returns a receipt ID for a citable
 success or failure. On a later turn, the model can select visible receipts through `nomos.evidence`.
+Claude receives a compact index after the latest user text or tool results, before any trailing system messages.
+It can match an observation to the original tool-use ID without seeing the file contents repeated.
+A new receipt leaves the system prompt and tool definitions stable for caching.
+The [interactive Council example](examples/claude-container/README.md#interactive-review-profile)
+checks operator scope, disclosure and the source of conditional evidence.
 The broker verifies the selection and sends those signed observations to the Council. Independent confirmation of execution requires
 a separate trusted source. A native worker receiving an ordinary H3 call returns `unsupported_native_path`.
 
@@ -393,8 +404,9 @@ See the [operator guide](docs/native-governance-integrator.md) and
   Linux x86-64, Linux ARM64 and macOS ARM64. The experimental native route requires Linux.
 - Direct-mode evidence lives in worker memory and expires when the worker exits. Native mode uses a
   separate in-memory broker and protected operator files.
-- Guarded calls are sequential within a conversation; different conversations may run at once. The model must
-  copy the turn token; a call without a live one is refused and taught.
+- Guarded calls are sequential within a conversation. Different conversations may run at once.
+  The observed Claude wrapper binds the turn token internally. Other profiles require the model
+  to return it. Every guarded call requires a live binding.
 - Structured local tools require the paired Nomos structured-operation API. Existing command tools continue to use
   the v1 command contract unchanged.
 - The v2 path verifies the Council signature over the original payload bytes and rechecks the exact operation and

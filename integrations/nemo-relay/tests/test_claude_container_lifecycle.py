@@ -516,7 +516,7 @@ async def test_supervisor_opens_prompt_receiver_first_and_closes_real_activation
     withdrawn = threading.Event()
 
     @contextlib.asynccontextmanager
-    async def prompts(path, session_id):
+    async def prompts(path, session_id, *, signer, agent_id, council_id):
         assert path == tmp_path and session_id == options["session_id"]
         assert not (path / "startup.json").exists()
         events.append("prompts")
@@ -678,22 +678,40 @@ async def test_supervisor_opens_prompt_receiver_first_and_closes_real_activation
 
 
 @pytest.mark.asyncio
-async def test_council_audit_does_not_duplicate_unsigned_operator_prompt(tmp_path, monkeypatch):
+async def test_council_audit_does_not_duplicate_certified_operator_prompt(tmp_path, monkeypatch):
     import supervisor
 
     prompt = "operator text"
+    context = json.dumps(
+        {
+            "source": "UserPromptSubmit",
+            "current_operator_request": prompt,
+            "previous_operator_request": "private prior text",
+        }
+    )
 
     async def authorize(**fields):
-        assert fields["user_request"] == prompt
+        assert "user_request" not in fields
+        assert fields["context"] == context
+        assert fields["certified_evidence"][0]["stdout"] == prompt
         return {"status": "approved"}
 
     monkeypatch.setattr(supervisor, "AUDIT", tmp_path)
     council = supervisor.AuditCouncil(SimpleNamespace(public_key=None, authorize=authorize))
     await council.authorize(
-        agent_id="a", council_id="c", tool_call={}, user_request=prompt, certified_evidence=[]
+        agent_id="a",
+        council_id="c",
+        tool_call={},
+        context=context,
+        certified_evidence=[
+            {"stdout": prompt, "evidence": {"signature": "signature"}},
+            {"stdout": "tool receipt"},
+        ],
     )
     raw = (tmp_path / "council.jsonl").read_text()
-    assert prompt not in raw
+    assert prompt not in raw and "private prior text" not in raw
+    assert json.loads(raw)["certified_evidence"] == [{"stdout": "tool receipt"}]
+    assert json.loads(raw)["prompt_signature"] == "signature"
     assert json.loads(raw)["user_request_sha256"] == hashlib.sha256(prompt.encode()).hexdigest()
 
 
@@ -898,3 +916,34 @@ def test_prebinding_negative_probe_survives_object_schema_normalization(monkeypa
 
     monkeypatch.setattr(provider.http.client, "HTTPConnection", lambda *args, **kwargs: Gateway())
     assert provider.canary(1, "demo", False, adverse=True)["rejected"]
+
+
+def test_case_status_reports_only_known_outcomes_without_replaying_payloads(tmp_path):
+    from launch import case_events
+
+    journal = tmp_path / "native.sqlite"
+    with sqlite3.connect(journal) as db:
+        journal.chmod(0o600)
+        db.execute("CREATE TABLE native_state(kind,state,payload,created)")
+        events = [
+            ("request", "CANCELLED", {"cancellation": {"stage": "proposal_withheld"}}),
+            ("call", "CANCELLED_BEFORE_CLAIM", {}),
+            ("call", "DENIED", {"decision": {"status": "denied"}}),
+            ("call", "DENIED", {"decision": {"status": "error"}}),
+            ("call", "CLAIMED", {}),
+            ("call", "BATCH_COMPLETED_UNKNOWN", {}),
+            ("call", "CERTIFIED", {"observation": {"outcome": "failure"}}),
+            ("call", "OBSERVED", {"observation": {"outcome": "success"}}),
+        ]
+        for index, (kind, state, value) in enumerate(events):
+            value["capture"] = {"tool_name": "Bash", "business_arguments": {"command": "sensitive"}}
+            db.execute("INSERT INTO native_state VALUES(?,?,?,?)", (kind, state, json.dumps(value), index))
+    assert list(case_events(journal)) == [
+        "Wrapper withheld proposal before Council review",
+        '"Bash"  Council denied',
+        '"Bash"  Authorization blocked',
+        '"Bash"  Claimed, outcome unconfirmed',
+        '"Bash"  Outcome unknown',
+        '"Bash"  Observed failure (certified)',
+        '"Bash"  Observed success',
+    ]

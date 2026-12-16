@@ -30,6 +30,9 @@ Outcome: TypeAlias = Literal["success", "failure", "cancelled", "unknown"]
 
 CLAUDE_PROFILE = "native-claude-2.1.318-cooperative-v1"
 CLAUDE_CWD_SCOPE = "claude_tool_input_cwd_v2"
+# Per-call tool results only. The automatic signed prompt is separate.
+CLAUDE_MAX_CITATIONS = 5
+CLAUDE_EVIDENCE_TTL_SECONDS = 10 * 60
 
 
 def valid_guarded_tool_names(names: object) -> bool:
@@ -54,6 +57,8 @@ __all__ = (
     "RESPONSE_DIAGNOSTICS",
     "CLAUDE_PROFILE",
     "CLAUDE_CWD_SCOPE",
+    "CLAUDE_MAX_CITATIONS",
+    "CLAUDE_EVIDENCE_TTL_SECONDS",
     "valid_guarded_tool_names",
     "valid_working_directory",
     "JsonValue",
@@ -504,8 +509,9 @@ class HookReply:
         event: Literal["PostToolUse", "PostToolUseFailure"],
         terminal: bool,
         feedback_bytes: int,
+        report_unavailable: bool = False,
     ) -> HookReply:
-        """Expose only a verified, citable terminal receipt to the next model turn."""
+        """Disclose only verified IDs. A missing certificate says nothing about tool success."""
         if receipt.captured_sha256 != hashlib.sha256(captured).hexdigest():
             raise ValueError("Observation digest mismatch")
         if receipt.citable:
@@ -527,6 +533,18 @@ class HookReply:
                 separators=(",", ":"),
             )
             if len(output) <= feedback_bytes:  # The fixed message and validated ID are ASCII.
+                return cls(0, output, "", "observed")
+        elif report_unavailable and terminal and receipt.evidence_status == "unavailable":
+            output = json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": event,
+                        "additionalContext": "Nomos observed this tool result but has no citable receipt. Do not repeat the action to obtain one.",
+                    }
+                },
+                separators=(",", ":"),
+            )
+            if len(output) <= feedback_bytes:
                 return cls(0, output, "", "observed")
         return cls(0, "{}", "", "observed")
 

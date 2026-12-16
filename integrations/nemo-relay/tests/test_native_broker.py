@@ -19,6 +19,7 @@ from test_native_core import fixture as fixture
 from nemo_relay_nomos import native_contracts as c
 from nemo_relay_nomos.native_broker import main, serve_broker
 from nemo_relay_nomos.native_rpc import BrokerClient, _decode, _encode, _marshal
+from nemo_relay_nomos.signing import PluginSigner
 
 
 @pytest.fixture
@@ -1055,16 +1056,31 @@ async def test_private_prompt_receiver_precedes_activation(native_test_dir, linu
 
     root = native_test_dir
     event = dict(hook_event_name="UserPromptSubmit", session_id="s", prompt_id="first", prompt="Exact input")
-    async with prompt_receiver(root, "s") as lookup:
+    signer = PluginSigner(bytes.fromhex(SIGNING_KEY))
+    async with prompt_receiver(root, "s", signer=signer, agent_id="a", council_id="c") as lookup:
         await _submit_prompt(root, event)
+        first = lookup("s", "first").verified("s", "first", signer=signer, agent_id="a", council_id="c")
         await _submit_prompt(root, event)
+        assert lookup("s", "first").certificate == first
         await _submit_prompt(root, {**event, "prompt_id": "second", "prompt": "queued"})
-        assert lookup("s", "first") == "Exact input"
-        assert lookup("s", "second") == "queued"
+        await _submit_prompt(root, {**event, "prompt_id": "third", "prompt": "Yes."})
+        await _submit_prompt(root, event)
+        assert lookup("s", "first").previous is None
+        assert lookup("s", "second").text == "queued"
+        assert lookup("s", "second").certificate != first
+        assert lookup("s", "first").certificate == first
+        assert lookup("s", "second").previous == "Exact input"
+        third = lookup("s", "third")
+        assert third.text == "Yes." and third.previous == "queued" and third.earlier_omitted
+        await _submit_prompt(root, {**event, "prompt_id": "fourth"})
+        fourth = lookup("s", "fourth").verified("s", "fourth", signer=signer, agent_id="a", council_id="c")
+        assert json.loads(first["stdout"])["text"] == json.loads(fourth["stdout"])["text"]
+        assert fourth["evidence"]["signature"] != first["evidence"]["signature"]
+        assert lookup("s", "first").certificate == first
         assert lookup("other", "first") is lookup("s", "absent") is None
         for changed in ({"session_id": "other"}, {"prompt": "replacement"}):
             with pytest.raises(asyncio.IncompleteReadError):
                 await _submit_prompt(root, {**event, **changed})
-        assert lookup("s", "first") == "Exact input"
+        assert lookup("s", "first").text == "Exact input"
     assert lookup("s", "first") is None
     assert not (root / "prompt.sock").exists()
