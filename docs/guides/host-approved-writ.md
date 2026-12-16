@@ -684,8 +684,15 @@ migration mechanism. It adds the pending approval request records. The
 `host_approval_claims` setting enables this storage alongside migration 0009's
 existing consumption records.
 
-Update the Council Service, worker, and host application together. The
-`host_approval` object and the Writ's host approval basis require
+Start with a fresh deployment or replace every Council Service replica before
+enabling host-approved issuance. Upgrade the Relay worker and host application
+in the same rollout. If you roll back to an older Council Service, set
+`storage.host_approval_claims` to `disabled` before routing worker traffic
+to it. A deployment that
+has never enabled version 1 host-approved issuance has no version 1 claims
+to reconcile.
+
+The `host_approval` object and the Writ's host approval basis require
 `version: 2` and an explicit `origin`. Version 1 assertions are rejected.
 
 **Ask for approval again for cards from before the upgrade.** For a
