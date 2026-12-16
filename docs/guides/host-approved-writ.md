@@ -76,7 +76,7 @@ Nomos can also ask after its own review. The application saves which path
 created the prompt and passes that origin through the worker after approval.
 Both paths send a `host_approval` assertion with `version: 2`.
 
-| Who asks first | Fields in `host_approval` | What the Council Service checks |
+| Who asks first | Fields in `host_approval` | Current checks in the Council Service |
 | --- | --- | --- |
 | Host application | `origin: host_policy` and the host's `approval_id` | The worker account has both `host_approval:attest` and `host_approval:attest_host_first`. The service rechecks OPA, hard-denial screening, and deterministic Council policy before issuing a Writ. |
 | Nomos | `origin: nomos_review`, the host's `approval_id`, and `approval_request_id` | The worker account has `host_approval:attest`. The referenced Nomos decision asked for approval for this account, Council, operation, and admitted runtime context. The service then performs the same policy rechecks. |
@@ -259,6 +259,24 @@ operation, expected runtime, recipient, Council, expiry and replay protection be
 proceeding. The approval basis and runtime facts are both covered by the Council
 signature. No Council-member votes or chairman assessment are invented. The grant lasts
 at most 30 seconds and cannot outlive the assertion.
+
+## Intended replay semantics
+
+For `origin: nomos_review`, the intended contract is to honor the original
+Nomos review until its pending approval request expires. The Council Service
+can complete that review after verified human approval for the exact operation
+and admitted runtime context. It still checks the worker account's current
+permissions and consumes the approval request and host approval ID together
+before signing. The pending request is valid for up to 24 hours. An expired
+request requires a fresh review.
+
+For `origin: host_policy`, the host asked before the first Nomos review. The
+Council Service evaluates OPA, configured deny screening, and deterministic
+Council policy during replay before it can sign a Writ.
+
+The implementation described below validates and consumes the pending request.
+It currently rechecks policy for both origins. Reusing the original
+`nomos_review` result requires a separate implementation change.
 
 ## Policy, consumption and signing
 
