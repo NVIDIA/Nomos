@@ -30,7 +30,7 @@ class PermissionScope(StrEnum):
     LEDGER_READ = "ledger:read"  # Read signed audit records
     TOOL_WRITE = "tool:write"  # Invoke an external application tool
     HOST_APPROVAL_ATTEST = "host_approval:attest"  # Vouch for verified host human approval
-    # Also accept host-first or legacy approvals without a pending Nomos request.
+    # Also accept host-first approvals without a pending Nomos request.
     HOST_FIRST_APPROVAL_ATTEST = "host_approval:attest_host_first"
     # Permit host runtime reporting, not execution or human-approval attestation.
     RUNTIME_CONTEXT_ATTEST = "runtime_context:attest"

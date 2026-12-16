@@ -92,9 +92,10 @@ def request(*, approval_id="approval-1", runtime=False, command="rm note.txt", *
         justification="The host verified saved approval",
     )
     approval = HostApprovalAttestation(
-        version=1,
+        version=2,
         source="example.application",
         approval_id=approval_id,
+        origin="host_policy",
         operation=ordinary.tool_call.to_operation(),
         attested_at=time.time(),
         expires_at=time.time() + 60,
@@ -157,8 +158,17 @@ def test_nomos_review_assertion_requires_an_original_decision():
                 "approval_request_id": "intent-reviewed",
             }
         )
-    assert "origin" not in fields
+    assert fields["origin"] == "host_policy"
     assert "approval_request_id" not in fields
+
+
+def test_authorize_rejects_an_approval_without_version_two_provenance():
+    fields = request().model_dump(mode="json")
+    original = fields["host_approval"]
+    without_origin = {key: value for key, value in original.items() if key != "origin"}
+    for proof in ({**without_origin, "version": 1}, without_origin):
+        with pytest.raises(ValidationError):
+            AuthorizeInput.model_validate({**fields, "host_approval": proof})
 
 
 def test_approval_rejects_an_obsolete_runtime_digest_field():
@@ -1030,15 +1040,7 @@ async def test_explicit_host_policy_origin_requires_host_policy_grant(
     tmp_path, monkeypatch, direct_grant
 ):
     svc = service(tmp_path, monkeypatch, direct=direct_grant)
-    legacy = request()
-    proof = HostApprovalAttestation.model_validate(
-        {
-            **legacy.host_approval.model_dump(),
-            "version": 2,
-            "origin": "host_policy",
-        }
-    )
-    reply = await svc.authorize(legacy.model_copy(update={"host_approval": proof}))
+    reply = await svc.authorize(request())
     if not direct_grant:
         assert reply.status == "denied"
         assert reply.missing_permissions == ["host_approval:attest_host_first"]

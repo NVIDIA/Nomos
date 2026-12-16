@@ -4154,11 +4154,11 @@ class CouncilService:
                     error="Authenticated host_approval:attest permission required",
                     missing_permissions=["host_approval:attest"],
                 )
-            # Host-first and legacy v1 attestations lack a pending Nomos request.
-            # Both require an explicit additional grant.
+            # Host-first attestations lack a pending Nomos request and need an
+            # explicit additional grant.
             host_first_permission = PermissionScope.HOST_FIRST_APPROVAL_ATTEST.value
             if (
-                approval.origin != "nomos_review"
+                approval.origin == "host_policy"
                 and host_first_permission not in identity.permissions
             ):
                 return AuthorizeOutput(
@@ -4251,7 +4251,7 @@ class CouncilService:
                 or current.agent_id != identity.agent_id
                 or PermissionScope.HOST_APPROVAL_ATTEST.value not in current.permissions
                 or (
-                    approval.origin != "nomos_review"
+                    approval.origin == "host_policy"
                     and host_first_permission not in current.permissions
                 )
             ):

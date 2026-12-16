@@ -303,9 +303,8 @@ context, it independently needs
 [`runtime_context:attest`](tool-runtime-context.md#grant-runtime-reporting-through-the-account-cli).
 Both approval paths require `host_approval:attest`. The additional
 `host_approval:attest_host_first` grant lets the worker attest a host-requested
-approval without a pending Nomos request. It also covers legacy version 1
-assertions, which carry no origin. Account presets, including `admin`, omit
-both approval grants.
+approval without a pending Nomos request. Account presets, including
+`admin`, omit both approval grants.
 
 **Example A — The worker completes approvals requested by Nomos.** This
 worker also invokes the tool and reports runtime context. Its only approval
@@ -685,22 +684,17 @@ migration mechanism. It adds the pending approval request records. The
 `host_approval_claims` setting enables this storage alongside migration 0009's
 existing consumption records.
 
-Update the Council Service, worker, and host application together to enable
-origin-bound approvals. **A Nomos approval card created before the upgrade
-needs a fresh review before it can use version 2.** A decision ID from an
-older Council Service may have no corresponding pending request. In that
-case, the upgraded service returns `host_approval_request_invalid`. Submit
-the original operation for review again. If Nomos still requests human
-approval, present a new card and use the new `decision_id` as
-`host_approval.approval_request_id`.
+Update the Council Service, worker, and host application together. The
+`host_approval` object and the Writ's host approval basis require
+`version: 2` and an explicit `origin`. Version 1 assertions are rejected.
 
-Version 1 assertions carry no Nomos decision reference. They remain available
-to accounts explicitly granted `host_approval:attest_host_first`, provided
-the assertion omits both `origin` and `approval_request_id`. For an account
-that should only complete Nomos-issued requests, grant
-`host_approval:attest` alone and use version 2. If a pending card's original
-approval source is unknown, create a fresh prompt through the appropriate
-approval flow.
+**Ask for approval again for cards from before the upgrade.** For a
+Nomos-requested card, submit the original operation for a fresh Nomos review.
+If it still requires human approval, present a new card and use its
+`decision_id` as `host_approval.approval_request_id`. The Council Service
+returns `host_approval_request_invalid` when a referenced decision has no
+matching pending request. For an approval required by the host's own policy,
+follow the host approval flow again and send `origin: host_policy`.
 
 The worker requires
 `approved` **and** a valid signed Writ carrying the matching approval basis; inspection
