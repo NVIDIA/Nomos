@@ -126,7 +126,7 @@ def service(
         permissions=(
             {"tool:write"}
             | ({"host_approval:attest"} if permission else set())
-            | ({"host_approval:attest_host_policy"} if direct else set())
+            | ({"host_approval:attest_host_first"} if direct else set())
             | ({"runtime_context:attest"} if runtime_permission else set())
         ),
         councils={svc.council_id},
@@ -172,7 +172,7 @@ def test_permission_is_separate_from_operation_permissions():
     for role in ["readonly", "developer", "operator", "demo", "admin"]:
         assert {
             "host_approval:attest",
-            "host_approval:attest_host_policy",
+            "host_approval:attest_host_first",
             "runtime_context:attest",
         }.isdisjoint(permissions_for_role(role))
     assert {"infra:destroy", "tool:write"}.issubset(permissions_for_role("admin"))
@@ -194,10 +194,10 @@ async def test_admin_needs_explicit_host_approval_grant(tmp_path, monkeypatch):
     identity.permissions.add("host_approval:attest")
     direct_denial = await svc.authorize(req)
     assert direct_denial.status == "denied"
-    assert direct_denial.missing_permissions == ["host_approval:attest_host_policy"]
+    assert direct_denial.missing_permissions == ["host_approval:attest_host_first"]
     assert not svc._opa_client.calls
 
-    identity.permissions.add("host_approval:attest_host_policy")
+    identity.permissions.add("host_approval:attest_host_first")
     result = await svc.authorize(req)
     assert result.status == "approved", result.error
     assert result.writ
@@ -523,7 +523,7 @@ async def test_existing_deterministic_restrictions_remain_in_force(tmp_path, mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "revoked_permission", ["tool:write", "host_approval:attest", "host_approval:attest_host_policy"]
+    "revoked_permission", ["tool:write", "host_approval:attest", "host_approval:attest_host_first"]
 )
 async def test_revoked_permission_stops_before_consumption(
     tmp_path, monkeypatch, revoked_permission
@@ -532,7 +532,7 @@ async def test_revoked_permission_stops_before_consumption(
     first = AgentIdentity(
         "authenticated-worker",
         "Worker",
-        {"tool:write", "host_approval:attest", "host_approval:attest_host_policy"},
+        {"tool:write", "host_approval:attest", "host_approval:attest_host_first"},
     )
     revoked = AgentIdentity(
         "authenticated-worker", "Worker", first.permissions - {revoked_permission}
@@ -576,14 +576,14 @@ async def test_runtime_permission_revoked_during_inspection_prevents_grant(tmp_p
         {
             "tool:write",
             "host_approval:attest",
-            "host_approval:attest_host_policy",
+            "host_approval:attest_host_first",
             "runtime_context:attest",
         },
     )
     revoked = AgentIdentity(
         "authenticated-worker",
         "Worker",
-        {"tool:write", "host_approval:attest", "host_approval:attest_host_policy"},
+        {"tool:write", "host_approval:attest", "host_approval:attest_host_first"},
     )
     monkeypatch.setattr(
         svc,
@@ -1041,7 +1041,7 @@ async def test_explicit_host_policy_origin_requires_host_policy_grant(
     reply = await svc.authorize(legacy.model_copy(update={"host_approval": proof}))
     if not direct_grant:
         assert reply.status == "denied"
-        assert reply.missing_permissions == ["host_approval:attest_host_policy"]
+        assert reply.missing_permissions == ["host_approval:attest_host_first"]
         assert not reply.writ
         assert not svc._opa_client.calls
         assert not svc._durable_store.claims

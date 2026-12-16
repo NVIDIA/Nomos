@@ -4154,19 +4154,19 @@ class CouncilService:
                     error="Authenticated host_approval:attest permission required",
                     missing_permissions=["host_approval:attest"],
                 )
-            # Existing v1 attestations have no origin. Only deployments that
-            # explicitly trust first-time host assertions can accept that format.
-            host_policy_permission = PermissionScope.HOST_POLICY_APPROVAL_ATTEST.value
+            # Host-first and legacy v1 attestations lack a pending Nomos request.
+            # Both require an explicit additional grant.
+            host_first_permission = PermissionScope.HOST_FIRST_APPROVAL_ATTEST.value
             if (
                 approval.origin != "nomos_review"
-                and host_policy_permission not in identity.permissions
+                and host_first_permission not in identity.permissions
             ):
                 return AuthorizeOutput(
                     api_version=request.api_version,
                     council_id=request.council_id,
                     status="denied",
-                    error="Authenticated host_approval:attest_host_policy permission required",
-                    missing_permissions=[host_policy_permission],
+                    error=f"Authenticated {host_first_permission} permission required",
+                    missing_permissions=[host_first_permission],
                 )
             store = self._durable()
             approval_key = approval.consumption_key(identity.agent_id)
@@ -4252,7 +4252,7 @@ class CouncilService:
                 or PermissionScope.HOST_APPROVAL_ATTEST.value not in current.permissions
                 or (
                     approval.origin != "nomos_review"
-                    and host_policy_permission not in current.permissions
+                    and host_first_permission not in current.permissions
                 )
             ):
                 raise ValueError("host approval authority changed during policy review")

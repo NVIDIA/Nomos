@@ -30,8 +30,8 @@ class PermissionScope(StrEnum):
     LEDGER_READ = "ledger:read"  # Read signed audit records
     TOOL_WRITE = "tool:write"  # Invoke an external application tool
     HOST_APPROVAL_ATTEST = "host_approval:attest"  # Vouch for verified host human approval
-    # Trust an application to request approval before Nomos evaluates the operation.
-    HOST_POLICY_APPROVAL_ATTEST = "host_approval:attest_host_policy"
+    # Also accept host-first or legacy approvals without a pending Nomos request.
+    HOST_FIRST_APPROVAL_ATTEST = "host_approval:attest_host_first"
     # Permit host runtime reporting, not execution or human-approval attestation.
     RUNTIME_CONTEXT_ATTEST = "runtime_context:attest"
 
@@ -71,7 +71,7 @@ ROLE_PERMISSIONS: dict[str, tuple[str, ...]] = {
         not in {
             PermissionScope.LEDGER_READ,
             PermissionScope.HOST_APPROVAL_ATTEST,
-            PermissionScope.HOST_POLICY_APPROVAL_ATTEST,
+            PermissionScope.HOST_FIRST_APPROVAL_ATTEST,
             PermissionScope.RUNTIME_CONTEXT_ATTEST,
         }
     ),

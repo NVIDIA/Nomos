@@ -77,7 +77,7 @@ created the prompt and passes that origin through the worker after approval.
 
 | Who asks first | Version 2 assertion | What the Council Service checks |
 | --- | --- | --- |
-| Host application | `origin: host_policy` and the host's `approval_id` | The worker account has both `host_approval:attest` and `host_approval:attest_host_policy`. The service rechecks OPA, hard-denial screening, and deterministic Council policy before issuing a Writ. |
+| Host application | `origin: host_policy` and the host's `approval_id` | The worker account has both `host_approval:attest` and `host_approval:attest_host_first`. The service rechecks OPA, hard-denial screening, and deterministic Council policy before issuing a Writ. |
 | Nomos | `origin: nomos_review`, the host's `approval_id`, and `approval_request_id` | The worker account has `host_approval:attest`. The referenced Nomos decision asked for approval for this account, Council, operation, and admitted runtime context. The service then performs the same policy rechecks. |
 
 The Council Service returns a `decision_id` on the first review. If it returns
@@ -301,7 +301,15 @@ existing operation permissions and Council memberships. This is the worker's
 service account, not the human user's sign-in account. If that worker also reports runtime
 context, it independently needs
 [`runtime_context:attest`](tool-runtime-context.md#grant-runtime-reporting-through-the-account-cli).
-For example, a worker that only attests Nomos-requested approvals and also reports runtime context can use these three scopes:
+Both approval paths require `host_approval:attest`. The additional
+`host_approval:attest_host_first` grant lets the worker attest a host-requested
+approval without a pending Nomos request. It also covers legacy version 1
+assertions, which carry no origin. Account presets, including `admin`, omit
+both approval grants.
+
+**Example A — The worker completes approvals requested by Nomos.** This
+worker also invokes the tool and reports runtime context. Its only approval
+grant is `host_approval:attest`.
 
 ```sh
 python scripts/agent_accounts.py set-permissions example-worker \
@@ -310,16 +318,25 @@ python scripts/agent_accounts.py set-permissions example-worker \
   --permission runtime_context:attest
 ```
 
-For an account that also attests approvals requested by the host, include
-`--permission host_approval:attest_host_policy` in the same command.
+**Example B — The worker also attests approvals requested by the host.**
+The account needs both approval grants. The payload for this path still uses
+`origin: host_policy`.
+
+```sh
+python scripts/agent_accounts.py set-permissions example-worker \
+  --permission tool:write \
+  --permission host_approval:attest \
+  --permission host_approval:attest_host_first \
+  --permission runtime_context:attest
+```
+
 `set-permissions` replaces the set. Retain every permission the account still needs.
 Council uses the existing account store and permissions for this delegation; there is no
 separate Council-side trusted-worker registry. Enable approval-claim storage separately
 below, and configure the [worker's trusted application source and
 tools](https://github.com/NVIDIA/Nomos/blob/feat/relay-host-approved-writ/integrations/nemo-relay/docs/host-human-approval.md).
-Existing tool permissions still apply. The runtime-reporting permission is unnecessary
-for calls without runtime context; neither attestation permission substitutes for the
-other. Account presets, including `admin`, omit the attestation permissions.
+Existing tool permissions still apply. The separate runtime grant applies when
+the worker supplies runtime context.
 Grant each permission explicitly to the accounts that need it. The preset
 change applies when provisioning or resetting a role, and existing account grants persist.
 
@@ -678,7 +695,7 @@ approval, present a new card and use the new `decision_id` as
 `host_approval.approval_request_id`.
 
 Version 1 assertions carry no Nomos decision reference. They remain available
-to accounts explicitly granted `host_approval:attest_host_policy`, provided
+to accounts explicitly granted `host_approval:attest_host_first`, provided
 the assertion omits both `origin` and `approval_request_id`. For an account
 that should only complete Nomos-issued requests, grant
 `host_approval:attest` alone and use version 2. If a pending card's original
