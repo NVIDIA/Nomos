@@ -15,6 +15,11 @@ Direct mode uses the three components below. The experimental Claude Code and Co
 | a `nomos.council` entry in **`plugins.toml`**: Council and Executor, agent identity, guarded tools, trusted keys, optional signing key | read at every start (C3) |
 | **secret files**, owner-only; `plugins.toml` only points at them | read at worker start only (validate, then register), never per call (C7) |
 
+[Host-verified human approval](../host-human-approval.md) remains off by default.
+It uses the published Relay 1.0 runtime and worker SDK and requires a verified
+HTTPS connection to the Council. See [Relay 1.0 testing](../relay-1-source-testing.md)
+for installation and test commands.
+
 ## Startup, event by event
 
 ```mermaid

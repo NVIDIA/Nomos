@@ -19,6 +19,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from jsonschema import Draft202012Validator
 
+from .runtime_context import RuntimeContextError, normalize_runtime_context
 from .wire import canonical, sha256_hex
 
 MAX_WRIT_BYTES = 65_536
@@ -95,6 +96,9 @@ TOOL_CALL_PAYLOAD_SCHEMA = _object(
         "ledger_entry_hash": S,
     }
 )
+# Optional signed execution condition; the remaining payload stays strict.
+# Shape and bounded path validation are shared with host-runtime admission.
+TOOL_CALL_PAYLOAD_SCHEMA["properties"]["runtime_context"] = {"type": "object"}
 TOOL_CALL_WRIT_SCHEMA = _object(
     {
         "writ_version": {"const": 2, "type": "integer"},
@@ -288,6 +292,7 @@ def verify_tool_call_writ(
     council_id: str,
     operation: dict,
     writ_id: str,
+    runtime_context: dict | None = None,
     dispatch: bool = False,
     issued_after: float | None = None,
     now: float | None = None,
@@ -318,6 +323,18 @@ def verify_tool_call_writ(
     }
     if any(payload[key] != value for key, value in expected.items()):
         raise EvidenceError("writ_binding_mismatch")
+    # Match the condition whose host facts were reviewed, before claiming or
+    # dispatching. Neither an absent binding nor an unexpected condition grants
+    # permission to execute at a different runtime location.
+    try:
+        signed_runtime = (
+            normalize_runtime_context(payload["runtime_context"]) if "runtime_context" in payload else None
+        )
+        expected_runtime = normalize_runtime_context(runtime_context) if runtime_context is not None else None
+    except RuntimeContextError as exc:
+        raise EvidenceError("invalid_writ_runtime_context") from exc
+    if signed_runtime != expected_runtime:
+        raise EvidenceError("writ_runtime_context_mismatch")
     issued_at, expires_at = payload["issued_at"], payload["expires_at"]
     try:
         finite_times = math.isfinite(issued_at) and math.isfinite(expires_at)

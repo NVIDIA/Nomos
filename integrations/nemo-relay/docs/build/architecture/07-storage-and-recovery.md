@@ -12,6 +12,11 @@ The plugin's memory and audit trail: **one SQLite `:memory:` database in the wor
 it lives as long as the worker process. A Relay 1.0 replacement starts empty. Everything but the nonce
 ledger and the (opt-in) tool lists belongs to one conversation. Every access is **C6**.
 
+[Host-approved replay](../host-human-approval.md) keeps a process-local approval journal
+scoped to the configured source and subject. It records `continuation_returned` with
+`execution_status: unverified` when downstream middleware returns. The host retains durable
+approval consumption and effect records across worker replacements and replicas.
+
 ## Where it lives, and who touches what
 
 The worker owns one in-memory store. Snapshot content and its live call associations
@@ -204,8 +209,7 @@ worker dies, Relay can replace it with a process that starts empty.
 
 | Why | |
 |---|---|
-| strict | confirm the operation's outcome before restarting the worker to clear the block. Before resuming dispatch, the host must discard pending callbacks from the old worker or give the Agent a new UUID. Trimming messages leaves Agent ownership and the block in place. |
-| a dead worker | its evidence is lost and re-created through the Council; a call retried after dying mid-dispatch gets a new writ (the Executor's nonce stops only the same one). Accepted ([limits](10-limits-and-open-items.md)) |
+| Interrupted dispatch | Reconcile the operation at the host or Executor before asking for fresh authorization. A new Writ for the same operation can repeat the effect. Before resuming dispatch after worker replacement, discard pending callbacks from the old worker or give the Agent a new UUID. |
 
 ## Retention
 

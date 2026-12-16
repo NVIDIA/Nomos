@@ -199,6 +199,36 @@ requests finishing out of order keep their own context; request association stay
 
 [Before/after examples, sequence diagram, streaming configuration and replay requirements](docs/native-correlation.md).
 
+### Optional host-verified human approval (prototype)
+
+An application that already verified human approval can pass an exact-operation
+assertion through Relay's separate execution context. With explicit operator
+trust, H3 validates and journals it, rechecks central OPA policy, then calls the
+remaining chain without Council-member review or a Council writ. A hard policy
+denial cannot be overridden by human approval. Invalid supplied claims are refused; calls
+without a claim retain ordinary Council review. The host still owns principal,
+expiry, mandatory-policy and final-argument checks.
+
+The response status distinguishes `denied` operations from those requiring
+human approval. Only `requires_human_approval` requests the application's
+existing approval flow. Errors fail closed and never request human approval.
+Approved replay requires the core policy-only API and
+enabled, healthy OPA; older services cannot silently bypass that check.
+
+This path is **disabled by default** and uses the published Relay 1.0 execution
+context. It requires verified HTTPS to the Council. A downstream reply is recorded
+as `continuation_returned` with `execution_status: unverified`. See the
+[host-approval contract and example](docs/host-human-approval.md).
+
+### Optional host-reported runtime facts
+
+A host can report an effective working directory and mappings between logical
+workspace roots and execution roots through `execution_context.data.runtime_context`.
+The worker checks the configured source, exact tool, native call ID and argument
+snapshot; Council independently checks the authenticated issuer. This defaults
+to disabled and never implies human approval. See [runtime context](docs/runtime-context.md)
+for the contract, examples, trust configuration and privacy limits.
+
 ### What H3 does to a guarded tool call
 
 Before anything may run: the plugin's own checks, the journal row (T1), the citations and the denial cap, then the

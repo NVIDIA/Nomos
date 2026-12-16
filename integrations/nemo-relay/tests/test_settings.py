@@ -321,3 +321,37 @@ def test_direct_worker_requires_account_token(token):
         config["connection"]["auth_token"] = token
     with pytest.raises(SettingsError, match=r"connection\.auth_token.*required in direct mode"):
         Settings.from_config(config)
+
+
+def test_host_approval_and_runtime_settings_can_be_loaded_together():
+    settings = Settings.from_config(
+        base_config(
+            connection={**base_config()["connection"], "mcp_url": "https://council.example/mcp"},
+            guard={"include": ["read_file"]},
+            tools={"read_file": {"executor": "local"}},
+            host_approval={"source": "example.application", "tools": ["read_file"]},
+            runtime_context={"source": "example.application", "tools": ["read_file"]},
+        )
+    )
+    assert settings.host_approval.source == settings.runtime_context.source == "example.application"
+    assert settings.host_approval.tools == settings.runtime_context.tools == ("read_file",)
+    assert not settings.native.enabled
+
+
+@pytest.mark.parametrize("setting", ["host_approval", "runtime_context"])
+def test_native_worker_rejects_direct_application_context_settings(tmp_path, setting):
+    cfg = native_config(tmp_path)
+    cfg[setting] = {"source": "example.application", "tools": ["read_file"]}
+    with pytest.raises(SettingsError, match=rf"{setting}.*supported only in direct worker mode"):
+        Settings.from_config(cfg)
+
+
+@pytest.mark.parametrize("source", ["example.application\n", {"env": "RUNTIME_SOURCE"}])
+def test_runtime_source_requires_a_complete_identifier(source):
+    cfg = base_config(
+        guard={"include": ["read_file"]},
+        tools={"read_file": {"executor": "local"}},
+        runtime_context={"source": source, "tools": ["read_file"]},
+    )
+    with pytest.raises(SettingsError, match=r"runtime_context\.source"):
+        Settings.from_config(cfg, environ={"RUNTIME_SOURCE": "example.application\n"})

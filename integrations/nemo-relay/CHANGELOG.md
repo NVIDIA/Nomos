@@ -9,6 +9,17 @@ What changed for operators and integrators. Interface-level detail: [`DESIGN.md`
 
 ## 0.1.0 (unreleased)
 
+- **Optional host-verified human approval (prototype).** Explicit operator trust
+  can accept a host's exact-operation approval through separate execution
+  context, retaining the remaining middleware chain without another Council
+  review or a fabricated writ. Invalid claims and replay are refused. Disabled
+  by default and requires released Relay 1.0 execution context and verified HTTPS
+  to the Council. Ordinary proposals still use Council review.
+  Exact approved replays recheck current central OPA policy without Council
+  votes. Hard denials and unavailable policy block execution. Explicit
+  policy-required human review is separate from Council refusal and errors.
+  [Contract, trust responsibilities and release dependency](docs/host-human-approval.md).
+
 The first release, from NVIDIA/Nomos. The versions under [development history](#development-history-standalone-repository-unpublished)
 were never published.
 

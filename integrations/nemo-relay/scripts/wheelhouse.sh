@@ -17,7 +17,8 @@ WHEELHOUSE="${WHEELHOUSE:-$ROOT/.cache/wheelhouse/py$PYTHON_VERSION}"
 mkdir -p "$WHEELHOUSE"
 reqs="$(mktemp)"
 trap 'rm -f "$reqs"' EXIT
-env -u VIRTUAL_ENV uv export --project "$ROOT" --frozen --no-dev --no-emit-project --no-hashes -q > "$reqs"
+env -u VIRTUAL_ENV uv export --project "$ROOT" --frozen --no-default-groups --no-dev --no-emit-project \
+  --no-hashes -q > "$reqs"
 echo "setuptools>=77" >> "$reqs"
 echo "==> downloading (Python $PYTHON_VERSION) $(grep -c '==' "$reqs") pinned wheels into $WHEELHOUSE"
 env -u VIRTUAL_ENV uv run --no-project --python "$PYTHON_VERSION" --with pip python -m pip download -q \

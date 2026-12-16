@@ -5,6 +5,12 @@ SPDX-License-Identifier: Apache-2.0
 
 # `nemo_relay_nomos`: physical design
 
+The ordinary authorization path below uses Council and native request
+correlation. An optional, default-off
+[host-verified human-approval path](docs/host-human-approval.md) accepts a trusted
+host assertion for exact local operations. It rechecks current policy and
+continues through downstream middleware using Relay 1.0 execution context.
+
 The contract the implementation and the QA suite are both held to. **must**, **never** and **always** mark a
 promise, and every promise has a test. Code: [`nemo_relay_nomos/`](nemo_relay_nomos/).
 
@@ -112,12 +118,19 @@ Captured data at every step: [How data moves through one call](docs/architecture
 
 ## The evidence store
 
-One SQLite `:memory:` database lives inside the worker for that process's lifetime. Relay can replace a dead
-worker within the same activation. The replacement starts empty, and older evidence IDs read `evidence_not_found`.
-Records are kept only
-with a [`signing_key`](#the-plugins-signing-key). Every table except `writ_claims` and `tool_lists` is per
-[conversation](#conversations-sharing-one-worker); a tool list is stored once and charged to each conversation whose
-turns keep it.
+One SQLite `:memory:` database lives inside each worker process. Relay 1.0 can replace
+a dead worker within the same activation. The replacement starts empty and refuses
+old model proposals whose request bindings it lost. Older evidence IDs return
+`evidence_not_found`. Fresh proposals can be reviewed once the worker is ready.
+The host retains durable approval and effect records.
+Records are kept with a [`signing_key`](#the-plugins-signing-key). Every table except
+`writ_claims` and `tool_lists` is per [conversation](#conversations-sharing-one-worker).
+A tool list is stored once and charged to each conversation whose turns keep it.
+
+A verified host approval can route directly to current policy inspection. When
+downstream middleware returns, the worker records `continuation_returned` with
+`execution_status: unverified`. The host's own callback and effect ledger establish
+whether it ran. See [host-verified human approval](docs/host-human-approval.md).
 
 | Table | Columns | Written by | Read by |
 |---|---|---|---|
@@ -811,6 +824,11 @@ answer's structured parts, never the Council's free text:
   because it says what would change the answer, and it is the only free text carried.
 
 ## Change history
+
+- Relay 1.0 source migration (2026-11-19): pin the runtime/SDK source revision,
+  declare `nvidia.nemo.relay.worker.v1`, and require a matching source-built CLI
+  for managed-worker tests. Keep the feature draft until published-package
+  clean installation passes; see `docs/relay-1-source-testing.md`.
 
 - Native execution correlation (2026-11-09): remove model-carried turn tokens, transcript attribution and
   supersession; bind completed provider IDs to immutable request snapshots using native Agent UUIDs. Require

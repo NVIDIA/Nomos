@@ -13,6 +13,11 @@ The plugin's memory and audit trail: **one SQLite `:memory:` database in the wor
 it lives as long as the worker process. A Relay 1.0 replacement starts empty. Everything but the nonce
 ledger and the (opt-in) tool lists belongs to one conversation. Every access is **C6**.
 
+[Host-approved replay](../host-human-approval.md) keeps a process-local approval journal
+scoped to the configured source and subject. It records `continuation_returned` with
+`execution_status: unverified` when downstream middleware returns. The host retains durable
+approval consumption and effect records across worker replacements and replicas.
+
 ## Where it lives, and who touches what
 
 The worker owns one in-memory store. Snapshot content and its live call associations
@@ -22,7 +27,7 @@ retention windows.
 
 Created when the plugin registers; two activations never share records.
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.__init__` · lines 54–90](../../nemo_relay_nomos/repository.py#L54-L90)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.__init__` · lines 54–91](../../nemo_relay_nomos/repository.py#L54-L91)
 
 ```python
 def __init__(self, owner: tuple[str, str, str], limits: Limits):
@@ -34,6 +39,7 @@ def __init__(self, owner: tuple[str, str, str], limits: Limits):
         CREATE TABLE conversations (
             id TEXT PRIMARY KEY, created REAL NOT NULL,
             denials INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE host_scopes (conversation TEXT PRIMARY KEY, expires REAL NOT NULL);
         CREATE TABLE turns (
             token TEXT PRIMARY KEY, conversation TEXT NOT NULL, citable TEXT NOT NULL,
             user_request TEXT NOT NULL, user_request_truncated INTEGER NOT NULL,
@@ -152,7 +158,7 @@ column records the model-facing tool name, and `ambiguous` invalidates reused ID
 On expiry the worker keeps the Agent and ID hash, and clears the snapshot reference and tool name.
 This reuse history is charged to the storage budget for the life of the worker process.
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.open_native_turn` · lines 107–128](../../nemo_relay_nomos/repository.py#L107-L128)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.open_native_turn` · lines 108–129](../../nemo_relay_nomos/repository.py#L108-L129)
 
 ```python
 def open_native_turn(
@@ -179,7 +185,7 @@ def open_native_turn(
         )
 ```
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.native_turn` · lines 225–239](../../nemo_relay_nomos/repository.py#L225-L239)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.native_turn` · lines 239–253](../../nemo_relay_nomos/repository.py#L239-L253)
 
 ```python
 def native_turn(self, agent: str, call_id: str) -> Turn | None:
@@ -219,7 +225,7 @@ def native_turn(self, agent: str, call_id: str) -> Turn | None:
 
 Refusals are a ring of the latest 200 per conversation, so they can never exhaust the quota.
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.put` · lines 376–390](../../nemo_relay_nomos/repository.py#L376-L390)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.put` · lines 390–404](../../nemo_relay_nomos/repository.py#L390-L404)
 
 ```python
 def put(self, record: dict, conversation: str | None = None) -> None:
@@ -262,7 +268,7 @@ repeat. Four rows for five calls: the missing-intent call was refused before the
 
 Three approvals, three claims; every writ is claimed here before dispatch (and by the Executor for `nomos_http`).
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.claim_writ` · lines 438–443](../../nemo_relay_nomos/repository.py#L438-L443)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.claim_writ` · lines 452–457](../../nemo_relay_nomos/repository.py#L452-L457)
 
 ```python
 def claim_writ(self, writ_id: str, nonce: str) -> bool:
@@ -278,7 +284,7 @@ def claim_writ(self, writ_id: str, nonce: str) -> bool:
 The catalog takes the newest valid records among the ids the messages show and the turn's citable conversations;
 each passes `get` (expiry, row digest) and the receipt check. A citation reads through the same `get`.
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.catalog` · lines 410–429](../../nemo_relay_nomos/repository.py#L410-L429)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.catalog` · lines 424–443](../../nemo_relay_nomos/repository.py#L424-L443)
 
 ```python
 def catalog(self, visible: list[str], citable: frozenset[str], limit: int) -> list[dict]:
@@ -303,7 +309,7 @@ def catalog(self, visible: list[str], citable: frozenset[str], limit: int) -> li
     return out
 ```
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.get` · lines 392–408](../../nemo_relay_nomos/repository.py#L392-L408)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.get` · lines 406–422](../../nemo_relay_nomos/repository.py#L406-L422)
 
 ```python
 def get(self, evidence_id: str, citable: frozenset[str] | None = None) -> dict:
@@ -355,7 +361,7 @@ worker dies, Relay can replace it with a process that starts empty.
 **T1** before C4: `begin` ([shown in H3, E3](03-governed-tool-call-h3.md#e3--the-journal-entry--c6-transaction-t1)).
 **T2** before C5: claim, then `dispatching`:
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.dispatch` · lines 355–359](../../nemo_relay_nomos/repository.py#L355-L359)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.dispatch` · lines 369–373](../../nemo_relay_nomos/repository.py#L369-L373)
 
 ```python
 def dispatch(self, conversation: str, call_id: str) -> None:
@@ -367,7 +373,7 @@ def dispatch(self, conversation: str, call_id: str) -> None:
 
 **T3** before the model sees anything: record + outcome together (an unknown outcome also sets `blocked`):
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 361–372](../../nemo_relay_nomos/repository.py#L361-L372)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 375–386](../../nemo_relay_nomos/repository.py#L375-L386)
 
 ```python
 def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | None = None) -> None:
@@ -396,8 +402,7 @@ def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | 
 
 | Why | |
 |---|---|
-| strict | confirm the operation's outcome before restarting the worker to clear the block. Before resuming dispatch, the host must discard pending callbacks from the old worker or give the Agent a new UUID. Trimming messages leaves Agent ownership and the block in place. |
-| a dead worker | its evidence is lost and re-created through the Council; a call retried after dying mid-dispatch gets a new writ (the Executor's nonce stops only the same one). Accepted ([limits](10-limits-and-open-items.md)) |
+| Interrupted dispatch | Reconcile the operation at the host or Executor before asking for fresh authorization. A new Writ for the same operation can repeat the effect. Before resuming dispatch after worker replacement, discard pending callbacks from the old worker or give the Agent a new UUID. |
 
 ## Retention
 
@@ -422,7 +427,7 @@ clears the whole store. Trimming a transcript leaves Agent state in place.
 | an Agent conversation | when unblocked, with no live request snapshot and no unfinished call |
 | a writ claim | never, while the worker lives |
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore._purge` · lines 464–487](../../nemo_relay_nomos/repository.py#L464-L487)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore._purge` · lines 478–503](../../nemo_relay_nomos/repository.py#L478-L503)
 
 ```python
 def _purge(self, now: float) -> None:
@@ -442,11 +447,13 @@ def _purge(self, now: float) -> None:
         (now,),
     )
     self.db.execute("DELETE FROM turns WHERE expires<=?", (now,))
+    self.db.execute("DELETE FROM host_scopes WHERE expires<=?", (now,))
     self._drop_unnamed_tool_lists()
     # Agent IDs can appear in new turns after the old snapshots expire. Keep an
     # unresolved outcome blocked for this activation even after its journal expires.
     self.db.execute(
         "DELETE FROM conversations WHERE blocked=0 AND id NOT IN (SELECT conversation FROM turns) "
+        "AND id NOT IN (SELECT conversation FROM host_scopes) "
         "AND id NOT IN (SELECT conversation FROM calls WHERE state!='complete')"
     )
 ```

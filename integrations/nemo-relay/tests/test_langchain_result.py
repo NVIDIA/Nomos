@@ -7,7 +7,7 @@ import pytest
 from support import Next, call, turn
 from test_local_results import GUARDED, local_call
 
-from nemo_relay_nomos.langchain_result import SCHEMA
+from nemo_relay_nomos.langchain_result import SCHEMA, project
 
 
 def continuation(*, content="visible output", error=False, replayable=True, private="private artifact"):
@@ -19,6 +19,20 @@ def continuation(*, content="visible output", error=False, replayable=True, priv
         "result": {"kind": "opaque-host-data", "value": private},
         "cache": {"tool_call_id": "c1", "replayable": replayable},
     }
+
+
+@pytest.mark.parametrize("error", [True, False])
+def test_unverified_host_continuation_keeps_the_original_message_status(error):
+    original = continuation(error=error)
+    receipt = {
+        "status": "continuation_returned",
+        "execution_status": "unverified",
+        "output": original["content"],
+    }
+    projected = project(receipt, "c1", "read_file", original)
+    assert projected["is_error"] is error
+    assert projected["result"] == original["result"]
+    assert json.loads(projected["content"]) == receipt
 
 
 @pytest.mark.parametrize("error", [True, False])

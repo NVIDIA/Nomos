@@ -179,3 +179,15 @@ def test_expired_bindings_release_active_budget_but_retain_accounted_reuse_histo
         store.bind_native_calls(origin, [("third", "read_file")])
     with pytest.raises(StoreError, match="native_call_id_reused"):
         store.bind_native_calls(origin, [("first", "read_file")])
+
+
+def test_host_approval_scope_survives_expiry_of_an_unrelated_native_turn(store, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("nemo_relay_nomos.repository.time.time", lambda: now[0])
+    store.open_native_turn("agent-a", "first request")
+    now[0] += 1
+    scope = store.host_approval_scope("example.application", "subject")
+    now[0] += store.limits.retention_seconds - 0.5
+    store.open_native_turn("agent-b", "independent request")
+    assert store.db.execute("SELECT id FROM conversations WHERE id=?", (scope,)).fetchone()["id"] == scope
+    assert store.db.execute("SELECT id FROM conversations WHERE id=?", ("agent-a",)).fetchone() is None

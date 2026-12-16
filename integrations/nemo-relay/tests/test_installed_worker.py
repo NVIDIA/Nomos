@@ -6,15 +6,15 @@
 An application with no Nomos code makes ordinary ``llm.execute`` / ``tools.execute``
 calls. Loopback MCP (Council) and HTTP (Executor) services sign with test-only keys.
 
-Set NOMOS_TEST_RELAY_BIN to the Relay CLI matching the installed ``nemo-relay``
-binding (the test group installs both at 1.0.0). ``plugins install`` verifies and installs the
-bundle into a fresh environment; set NOMOS_TEST_WHEELHOUSE to a directory of wheels
-(``scripts/wheelhouse.sh``) to install offline.
+Set NOMOS_TEST_RELAY_BIN to the Relay 1.0 CLI matching the installed ``nemo-relay``
+binding. ``plugins install`` verifies and installs the bundle into a fresh environment.
+Set NOMOS_TEST_WHEELHOUSE to a directory of wheels (``scripts/wheelhouse.sh``) to install offline.
 """
 
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import shutil
@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,9 @@ if not os.getenv("NOMOS_TEST_RELAY_BIN"):
 
 import tomli_w
 import uvicorn
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from mcp.server.fastmcp import FastMCP
 from nemo_relay import (
     LLMRequest,
@@ -143,6 +147,36 @@ def write_config(registry: Path, cfg: dict) -> None:
     registry.write_text(tomli_w.dumps(document))
 
 
+def loopback_certificate(directory: Path) -> tuple[Path, Path]:
+    """Generate a test-only TLS certificate for the loopback server and its clients."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), False
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), True)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path, key_path = directory / "loopback.crt", directory / "loopback.key"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
+    key_path.chmod(0o600)
+    return cert_path, key_path
+
+
 def require_mcp_bearer(app, account_token):
     """The loopback Council requires its account token starting at MCP initialization."""
 
@@ -159,7 +193,8 @@ def require_mcp_bearer(app, account_token):
 class Services:
     """A loopback Council (MCP) and Executor (HTTP) with test-only signing keys."""
 
-    def __init__(self, *, account_token: str = FIXTURE_ACCOUNT_TOKEN):
+    def __init__(self, *, account_token: str = FIXTURE_ACCOUNT_TOKEN, tls: tuple[Path, Path] | None = None):
+        self.tls = tls
         self.council, self.results = Council(), []
         self.tamper_next = False
         self.council_delay_s = 0.0
@@ -169,17 +204,18 @@ class Services:
         async def council_authorize(
             agent_id: str,
             council_id: str,
-            description: str,
-            justification: str,
-            target_resource: str,
-            blast_radius: str,
-            evidence: list[str],
-            certified_evidence: list[dict],
+            description: str = "",
+            justification: str = "",
+            target_resource: str = "",
+            blast_radius: str = "",
+            evidence: list[str] | None = None,
+            certified_evidence: list[dict] | None = None,
             command: str = "",
             working_directory: str = "",
             context: str = "",
             api_version: str = "v1",
             tool_call: dict | None = None,
+            policy_only: bool = False,
         ) -> dict:
             fields = {k: v for k, v in locals().items() if k != "self"}
             await asyncio.sleep(self.council_delay_s)
@@ -207,8 +243,12 @@ class Services:
     async def __aenter__(self):
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
-        self.url = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        self.server = uvicorn.Server(uvicorn.Config(self.app, log_level="error"))
+        scheme = "https" if self.tls else "http"
+        self.url = f"{scheme}://127.0.0.1:{sock.getsockname()[1]}"
+        cert, key = self.tls or (None, None)
+        self.server = uvicorn.Server(
+            uvicorn.Config(self.app, log_level="error", ssl_certfile=cert, ssl_keyfile=key)
+        )
         self.task = asyncio.create_task(self.server.serve(sockets=[sock]))
         while not self.server.started:
             if self.task.done():
