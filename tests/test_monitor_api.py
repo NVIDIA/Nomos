@@ -1209,6 +1209,7 @@ async def test_ledger_api_full_walk_rejects_cursor_past_genesis(next_cursor):
         {"head_sequence": "0", "entries": []},
         {"head_sequence": True, "entries": []},
         {"head_sequence": 0, "entries": []},
+        {"head_sequence": -1},
         {"head_sequence": -1, "entries": [{}]},
         {"head_sequence": 0, "entries": [{"sequence": True}]},
         {"head_sequence": 0, "entries": [{"sequence": 1}]},
