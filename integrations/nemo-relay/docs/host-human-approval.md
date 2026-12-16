@@ -95,16 +95,22 @@ After the user approves, replay uses version 2 and adds two fields in
    "tool_name": "write_file",
 ```
 
-| Who requested approval | Fields on the application's replay | Council Service requirement |
+| Who requested approval | Fields on the application's replay | Approval grants on the worker account |
 | --- | --- | --- |
-| The application's own approval gate | `origin: "host_policy"` | The worker account has the supplemental `host_approval:attest_host_policy` grant. |
-| Nomos, through OPA, screening, or Council review | `origin: "nomos_review"` and `approval_request_id` | The cited Nomos decision requested approval for the same operation. The request is still pending and unconsumed. |
+| The application's own approval gate | `origin: "host_policy"` | `host_approval:attest` and `host_approval:attest_host_first`. |
+| Nomos, through OPA, screening, or Council review | `origin: "nomos_review"` and `approval_request_id` | `host_approval:attest`. The Council Service also checks the pending Nomos request. |
+| Unknown origin in a legacy version 1 proof | Omit both fields | `host_approval:attest` and `host_approval:attest_host_first`. |
 
 `approval_id` identifies the saved decision in the application.
 `approval_request_id` identifies the original Nomos review. It is required for
 `nomos_review` and must be absent for `host_policy`. A previously denied Nomos
 decision cannot serve as an approval request. The application's approval record
 determines the origin, regardless of user text or model-supplied tool arguments.
+
+The base grant lets a worker attest the application's saved human approval.
+The host-first grant also permits attestations without a pending Nomos approval
+request. Both grants are assigned explicitly to the worker account, including
+when the account uses the `admin` preset.
 
 A valid claim always asserts completed affirmative human approval. The obsolete
 `decision` property is reserved and rejected regardless of value, so a denial
@@ -155,7 +161,7 @@ request-origin correlation. The worker constructs a short-lived, exact-operation
 inspection remains separate and never grants execution authority. Council must
 find `host_approval:attest` on the authenticated account in addition to its
 ordinary operation permissions and Council membership. An account that also
-reports host-first or legacy approvals needs `host_approval:attest_host_policy`.
+reports host-first or legacy approvals needs `host_approval:attest_host_first`.
 
 Council reuses current-policy inspection, admits any runtime context, checks
 applicable deterministic restrictions and consumes the approval ID in shared
