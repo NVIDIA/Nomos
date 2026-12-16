@@ -17,12 +17,12 @@ from nomos.auth.authenticator import AgentIdentity
 from nomos.auth.permissions import PermissionScope, permissions_for_role
 from nomos.auth.writ_factory import WritFactory
 from nomos.config import settings
-from nomos.config.settings import OPAConfig
+from nomos.config.settings import OPAConfig, StorageConfig
 from nomos.level_0.types import CouncilMember
 from nomos.level_0.types.host_approval import HostApprovalAttestation
 from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_1.ledger import LedgerEntryType
-from nomos.llm.council_agent import IntentEvaluation
+from nomos.llm.council_agent import ChairmanPreAuthDecision, IntentEvaluation, ReviewFailure
 from nomos.opa import OPAEvaluationError, OPAPolicyDecision
 from nomos.opa.client import parse_opa_decision
 from nomos.opa.shell_parser import ShellParser, ShellParserResult
@@ -121,6 +121,35 @@ def service(
     return svc
 
 
+def configure_signed_handoff(svc):
+    svc._settings.storage = StorageConfig(
+        mode="postgres",
+        dsn="postgresql://localhost/nomos_test",
+        host_approval_claims="enabled",
+    )
+
+
+def add_reviewer(svc, member_id, decision):
+    evaluation = (
+        IntentEvaluation(decision=decision, reasoning=f"Reviewer chose {decision}.")
+        if decision is not None
+        else ReviewFailure("timeout", {}, None)
+    )
+    evaluate = AsyncMock(return_value=evaluation)
+    svc._agents.append(
+        SimpleNamespace(
+            member_id=member_id,
+            display_name=member_id,
+            provider_name="fixture",
+            evaluate_intent=evaluate,
+        )
+    )
+    svc.council.register_council_member(
+        CouncilMember(member_id=member_id, public_key_hex="", display_name=member_id, weight=1)
+    )
+    return evaluate
+
+
 def test_approval_rejects_an_obsolete_runtime_digest_field():
     fields = request(runtime=True).host_approval.model_dump()
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
@@ -209,25 +238,10 @@ async def test_council_human_approval_waits_for_verified_host_and_current_policy
     tmp_path, monkeypatch, replay_verdict
 ):
     svc = service(tmp_path, monkeypatch, verdict="allow")
+    configure_signed_handoff(svc)
     replay = request()
     review = replay.model_copy(update={"host_approval": None})
-    evaluate = AsyncMock(
-        return_value=IntentEvaluation(
-            decision="requires_human_approval",
-            reasoning="This tool call changes a file and requires the user's consent.",
-        )
-    )
-    svc._agents.append(
-        SimpleNamespace(
-            member_id="reviewer",
-            display_name="Reviewer",
-            provider_name="fixture",
-            evaluate_intent=evaluate,
-        )
-    )
-    svc.council.register_council_member(
-        CouncilMember(member_id="reviewer", public_key_hex="", display_name="Reviewer", weight=1)
-    )
+    evaluate = add_reviewer(svc, "reviewer", "requires_human_approval")
 
     result = await svc.authorize(review)
 
@@ -253,6 +267,125 @@ async def test_council_human_approval_waits_for_verified_host_and_current_policy
     assert replay_result.status == ("approved" if replay_verdict == "allow" else "denied")
     assert bool(replay_result.writ) == (replay_verdict == "allow")
     evaluate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unavailable", "reason"),
+    [
+        ("redis", "PostgreSQL"),
+        ("claims_disabled", "PostgreSQL"),
+        ("store_unavailable", "PostgreSQL"),
+        ("unauthenticated", "host_approval:attest"),
+        ("missing_scope", "host_approval:attest"),
+        ("opa_disabled", "OPA allow verdict"),
+        ("opa_fail_open", "OPA allow verdict"),
+        ("opa_undefined", "OPA allow verdict"),
+        ("signer_missing", "Council signer"),
+    ],
+)
+async def test_conditional_vote_denied_when_signed_handoff_is_unavailable(
+    tmp_path, monkeypatch, unavailable, reason
+):
+    svc = service(tmp_path, monkeypatch, verdict="allow", permission=unavailable != "missing_scope")
+    if unavailable != "redis":
+        configure_signed_handoff(svc)
+    if unavailable == "claims_disabled":
+        svc._settings.storage.host_approval_claims = "disabled"
+    elif unavailable == "store_unavailable":
+        svc._durable_store = None
+    elif unavailable == "unauthenticated":
+        svc._resolve_pre_intent_agent.return_value = (None, None)
+    elif unavailable == "opa_disabled":
+        svc._opa_client = None
+    elif unavailable in {"opa_fail_open", "opa_undefined"}:
+        svc._opa_client = RecordingOPAClient(
+            OPAPolicyDecision(
+                allow=True,
+                evaluation_state="error" if unavailable == "opa_fail_open" else "undefined",
+            )
+        )
+    elif unavailable == "signer_missing":
+        svc._key_manager = None
+    add_reviewer(svc, "reviewer", "requires_human_approval")
+
+    result = await svc.authorize(request().model_copy(update={"host_approval": None}))
+
+    assert result.status == "denied"
+    assert result.writ is None
+    assert reason in result.error
+    workflow = svc.council.get_workflow(result.decision_id)
+    assert workflow.state.value == "denied"
+    audit = svc.council.ledger.get_review_by_intent(result.decision_id).payload
+    assert audit["final"]["decision"] == "deny"
+    assert audit["final"]["denial_reason"] == result.error
+    assert audit["quorum"]["outcome"] == "requires_human_approval"
+    assert workflow.to_durable_dict()["state"] == "denied"
+    if svc._durable_store is not None:
+        assert not svc._durable_store.claims and not svc._durable_store.writs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signed_ready", [True, False])
+async def test_failed_conditional_audit_retries_original_ballot(
+    tmp_path, monkeypatch, signed_ready
+):
+    svc = service(tmp_path, monkeypatch, verdict="allow")
+    if signed_ready:
+        configure_signed_handoff(svc)
+    add_reviewer(svc, "approver", "approve")
+    add_reviewer(svc, "conditional", "requires_human_approval")
+    add_reviewer(svc, "unavailable", None)
+    svc._chairman = SimpleNamespace(
+        provider_name="fixture",
+        pre_authorize=AsyncMock(
+            return_value=ChairmanPreAuthDecision(
+                authorized=True, threshold="quorum", risk_level="low"
+            )
+        ),
+    )
+    monkeypatch.setattr(svc, "start_workflow_maintenance", lambda: None)
+    original_append = svc._append_review_entry
+    attempts = []
+
+    def append(payload, intent_id):
+        attempts.append((payload, intent_id))
+        if len(attempts) == 1:
+            raise RuntimeError("test audit append failed")
+        return original_append(payload, intent_id)
+
+    monkeypatch.setattr(svc, "_append_review_entry", append)
+    try:
+        with pytest.raises(RuntimeError, match="test audit append failed"):
+            await svc.authorize(request().model_copy(update={"host_approval": None}))
+
+        [(original_payload, intent_id)] = attempts
+        assert intent_id in svc.council._record_owed
+        workflow = svc.council.get_workflow(intent_id)
+        assert workflow.state.value == ("requires_human_approval" if signed_ready else "denied")
+        assert svc.council.ledger.get_review_by_intent(intent_id) is None
+
+        await svc._record_expired_reviews()
+        await svc._record_expired_reviews()
+
+        assert attempts == [(original_payload, intent_id)] * 2
+        assert attempts[1][0] is original_payload
+        assert workflow.metadata["audit_committed"]
+        assert intent_id not in svc.council._record_owed
+        assert intent_id not in svc._undecided_reviews
+        record = svc.council.ledger.get_review_by_intent(intent_id).payload
+        assert record == original_payload
+        assert record["final"]["decision"] == (
+            "requires_human_approval" if signed_ready else "deny"
+        )
+        assert record["quorum"]["outcome"] == "requires_human_approval"
+        assert {vote["decision"] for vote in record["quorum"]["member_votes"]} == {
+            "approve",
+            "requires_human_approval",
+        }
+        assert not svc._durable_store.claims and not svc._durable_store.writs
+    finally:
+        await svc.aclose()
 
 
 @pytest.mark.asyncio

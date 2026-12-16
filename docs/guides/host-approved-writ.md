@@ -115,6 +115,20 @@ preserves the individual ballots and explains the native policy requirement.
 A tally of outright approvals that meets the native quorum can still authorize
 the operation through the ordinary Council flow.
 
+For `council_authorize` to return a Council-originated approval request, the
+caller needs an authenticated `host_approval:attest` grant, the current proposal
+needs an evaluated OPA `allow`, and the Council needs a signer and PostgreSQL
+with [durable approval claims enabled](#enable-durable-approval-claims). If a
+prerequisite is missing, Council records the conditional votes and returns a
+denial explaining what blocks signed replay. An outright Council approval still
+follows the ordinary authorization path. Existing OPA and screening approvals
+retain their own continuation rules.
+
+If the conditional review is decided but its ledger append fails, the service
+withholds the authorization response and retries the original audit payload
+while the process is running. The retry uses the same decision ID, votes and
+review context.
+
 ### When a reviewer times out
 
 While reviewers are still responding, a conditional majority stays open.

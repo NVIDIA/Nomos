@@ -510,13 +510,15 @@ class SecurityCouncil:
 
         if status == QuorumStatus.REQUIRES_HUMAN_APPROVAL:
             evaluation = workflow.evaluation_result
+            block_reason = workflow.intent._host_approval_handoff_block_reason
             if evaluation is None or not evaluation.decision.permits_host_approval():
-                # Keep the recorded ballot. The workflow denies because the
-                # applicable native policy would also refuse host-approved replay.
-                status = QuorumStatus.DENIED
-                denial_reason = (
+                block_reason = (
                     "Council policy requires further authorization beyond a single human approval."
                 )
+            if block_reason:
+                # Keep the recorded ballot and publish the reason replay cannot proceed.
+                status = QuorumStatus.DENIED
+                denial_reason = block_reason
 
         if status == QuorumStatus.APPROVED:
             workflow.transition_to(WorkflowState.APPROVED)

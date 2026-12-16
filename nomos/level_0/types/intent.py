@@ -185,6 +185,9 @@ class Intent(BaseModel):
     _opa_shell_parser_failure: Literal["limit_exceeded", "unavailable"] | None = PrivateAttr(
         default=None
     )
+    # CouncilService sets this before structured voting when signed approval
+    # replay cannot be offered for the request.
+    _host_approval_handoff_block_reason: str = PrivateAttr(default="")
     # Set only by the council service from its own system one call. The chairman and the
     # read-only fast path read it here, never from agent-reachable fields.
     _attestation: AttestationVector | None = PrivateAttr(default=None)
