@@ -522,15 +522,21 @@ async def test_existing_deterministic_restrictions_remain_in_force(tmp_path, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("remaining", [{"tool:write"}, {"host_approval:attest"}])
-async def test_revoked_permission_stops_before_consumption(tmp_path, monkeypatch, remaining):
+@pytest.mark.parametrize(
+    "revoked_permission", ["tool:write", "host_approval:attest", "host_approval:attest_host_policy"]
+)
+async def test_revoked_permission_stops_before_consumption(
+    tmp_path, monkeypatch, revoked_permission
+):
     svc = service(tmp_path, monkeypatch)
     first = AgentIdentity(
         "authenticated-worker",
         "Worker",
         {"tool:write", "host_approval:attest", "host_approval:attest_host_policy"},
     )
-    revoked = AgentIdentity("authenticated-worker", "Worker", remaining)
+    revoked = AgentIdentity(
+        "authenticated-worker", "Worker", first.permissions - {revoked_permission}
+    )
     monkeypatch.setattr(
         svc,
         "_resolve_pre_intent_agent",
@@ -545,7 +551,9 @@ async def test_revoked_permission_stops_before_consumption(tmp_path, monkeypatch
     result = await svc.authorize(request())
     assert result.status == "error"
     assert result.writ is None
+    assert len(svc._opa_client.calls) == 1
     assert not svc._durable_store.claims
+    assert not svc._durable_store.writs
 
 
 @pytest.mark.asyncio
@@ -853,6 +861,80 @@ async def test_bound_request_is_issued_and_consumed_only_once(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"approval_request_id": "intent-different-review"},
+        {"origin": "host_policy", "approval_request_id": None},
+    ],
+    ids=["request-id", "origin"],
+)
+async def test_signed_bound_writ_rejects_changed_approval_provenance(tmp_path, monkeypatch, change):
+    svc = service(tmp_path, monkeypatch, direct=False)
+    enable_approval_requests(svc)
+    original = request().model_copy(update={"host_approval": None})
+    asked = await svc.authorize(original)
+    assert asked.status == "requires_human_approval"
+    approved = await svc.authorize(bound_replay(original, asked.decision_id))
+    assert approved.status == "approved", approved.error
+    writ = WritFactory.deserialize_writ(approved.writ)
+    key = svc._key_manager.key_pair.public_key
+    assert writ.verify(key)
+
+    payload = writ.payload()
+    basis = payload.authorization_basis
+    assert basis is not None and basis.version == 2
+    changed_basis = basis.model_copy(update=change)
+    changed_payload = payload.model_copy(update={"authorization_basis": changed_basis})
+    encoded = base64.b64encode(changed_payload.canonical_bytes()).decode("ascii")
+    tampered = writ.model_copy(update={"payload_base64": encoded})
+
+    assert tampered.payload().authorization_basis == changed_basis
+    assert tampered.signature == writ.signature
+    assert not tampered.verify(key)
+
+
+@pytest.mark.asyncio
+async def test_consumed_bound_approval_without_review_audit_rejects_retry_before_opa(
+    tmp_path, monkeypatch
+):
+    svc = service(tmp_path, monkeypatch, direct=False)
+    enable_approval_requests(svc)
+    original = request().model_copy(update={"host_approval": None})
+    asked = await svc.authorize(original)
+    assert asked.status == "requires_human_approval"
+    replay = bound_replay(original, asked.decision_id)
+    record_review = svc._record_consolidated_review
+
+    async def record(intent, **kwargs):
+        if kwargs.get("request_type") == "host_approved":
+            raise RuntimeError("private audit failure")
+        return await record_review(intent, **kwargs)
+
+    monkeypatch.setattr(svc, "_record_consolidated_review", record)
+    sign = AsyncMock()
+    monkeypatch.setattr(svc._writ_signing, "sign", sign)
+    failed = await svc.authorize(replay)
+    assert failed.status == "error"
+    assert not failed.writ
+    assert len(svc._durable_store.claims) == 1
+    assert not svc._durable_store.requests
+    assert not svc._durable_store.writs
+    checked = len(svc._opa_client.calls)
+
+    retry = await svc.authorize(replay)
+
+    assert retry.status == "error"
+    assert retry.error_code == "host_approval_already_consumed"
+    assert retry.decision_id == ""
+    assert not retry.writ and not retry.writ_id
+    assert len(svc._opa_client.calls) == checked
+    assert len(svc._durable_store.claims) == 1
+    assert not svc._durable_store.writs
+    sign.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("original_kind", ["denial", "inspection"])
 async def test_denied_or_policy_only_review_cannot_be_replayed(
     tmp_path, monkeypatch, original_kind
@@ -943,8 +1025,11 @@ async def test_nominal_approval_requirement_needs_durable_binding_when_enabled(
 
 
 @pytest.mark.asyncio
-async def test_explicit_host_policy_origin_still_allows_first_time_approval(tmp_path, monkeypatch):
-    svc = service(tmp_path, monkeypatch)
+@pytest.mark.parametrize("direct_grant", [True, False], ids=["granted", "ungranted"])
+async def test_explicit_host_policy_origin_requires_host_policy_grant(
+    tmp_path, monkeypatch, direct_grant
+):
+    svc = service(tmp_path, monkeypatch, direct=direct_grant)
     legacy = request()
     proof = HostApprovalAttestation.model_validate(
         {
@@ -954,6 +1039,13 @@ async def test_explicit_host_policy_origin_still_allows_first_time_approval(tmp_
         }
     )
     reply = await svc.authorize(legacy.model_copy(update={"host_approval": proof}))
+    if not direct_grant:
+        assert reply.status == "denied"
+        assert reply.missing_permissions == ["host_approval:attest_host_policy"]
+        assert not reply.writ
+        assert not svc._opa_client.calls
+        assert not svc._durable_store.claims
+        return
     assert reply.status == "approved", reply.error
     basis = WritFactory.deserialize_writ(reply.writ).payload().authorization_basis.model_dump()
     assert basis["origin"] == "host_policy"

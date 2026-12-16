@@ -123,6 +123,10 @@ missing, expired, mismatched or previously consumed Nomos request cannot
 authorize execution. The original request and the new policy inspection are
 separate records. In the signed authorization basis, `approval_request_id`
 names the first review and `policy_check_id` names the replay check.
+If the transaction commits and the review audit is still unavailable on retry,
+the service can report that the authenticated account's approval ID was
+consumed. It supplies a decision reference only when it can verify the
+matching audit record. A consumption response grants no execution authority.
 
 ## Request: assert approval for the exact structured operation
 

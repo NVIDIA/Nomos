@@ -4090,6 +4090,24 @@ class CouncilService:
             return ""
         return intent_id
 
+    def _host_approval_consumed(
+        self,
+        request: AuthorizeInput,
+        *,
+        decision_id: str = "",
+        inspection: AuthorizeOutput | None = None,
+    ) -> AuthorizeOutput:
+        """Report consumption without claiming that a Writ was issued or used."""
+        return AuthorizeOutput(
+            api_version=request.api_version,
+            council_id=self.council_id,
+            status="error",
+            decision_id=decision_id,
+            error="Host approval already consumed. Reconcile the original attempt.",
+            error_code="host_approval_already_consumed",
+            opa_evaluation=inspection.opa_evaluation if inspection is not None else None,
+        )
+
     async def _authorize_host_approved(self, input_data: AuthorizeInput) -> AuthorizeOutput:
         """Issue signed authority from a separately permissioned worker assertion.
 
@@ -4168,14 +4186,7 @@ class CouncilService:
                         for permission in categorize_intent(recovery_intent)
                     ):
                         approval.validate_for(call, time.time())
-                        return AuthorizeOutput(
-                            api_version=request.api_version,
-                            council_id=self.council_id,
-                            status="error",
-                            decision_id=original_id,
-                            error="Host approval already consumed. Reconcile the original attempt.",
-                            error_code="host_approval_already_consumed",
-                        )
+                        return self._host_approval_consumed(request, decision_id=original_id)
             approval_request = None
             if approval.approval_request_id is not None:
                 runtime, runtime_error = self._trusted_runtime_context(request, identity)
@@ -4191,6 +4202,21 @@ class CouncilService:
                     runtime,
                 )
                 if not await store.host_approval_request_matches(approval_request):
+                    # The durable claim and the receipt are changed atomically.
+                    # The audit can still be missing, so recover only the fact
+                    # that this account's host approval ID is consumed.
+                    if (
+                        request.council_id == self.council_id
+                        and await store.get_host_approval_intent_id(approval_key) is not None
+                    ):
+                        retry_intent = Intent.create(
+                            **self._build_authorize_intent_kwargs(request, identity.agent_id)
+                        )
+                        if all(
+                            permission.value in identity.permissions
+                            for permission in categorize_intent(retry_intent)
+                        ):
+                            return self._host_approval_consumed(request)
                     return AuthorizeOutput(
                         api_version=request.api_version,
                         council_id=self.council_id,
@@ -4352,14 +4378,8 @@ class CouncilService:
                 original_id = await self._recover_host_approval_decision_id(
                     store, approval_key, approval, current.agent_id
                 )
-                result = AuthorizeOutput(
-                    api_version=request.api_version,
-                    council_id=self.council_id,
-                    status="error",
-                    decision_id=original_id,
-                    error="Host approval already consumed. Reconcile the original attempt.",
-                    error_code="host_approval_already_consumed",
-                    opa_evaluation=inspection.opa_evaluation,
+                result = self._host_approval_consumed(
+                    request, decision_id=original_id, inspection=inspection
                 )
         except asyncio.CancelledError:
             raise
