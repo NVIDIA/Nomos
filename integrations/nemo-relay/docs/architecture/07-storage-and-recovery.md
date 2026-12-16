@@ -15,8 +15,10 @@ ledger and the (opt-in) tool lists belongs to one conversation. Every access is 
 
 ## Where it lives, and who touches what
 
-The worker owns one in-memory store. Request snapshots and their call-ID bindings expire together;
-evidence content and tombstones have separate retention windows. Restarting the worker discards all of them.
+The worker owns one in-memory store. Snapshot content and its live call associations
+expire together. A bounded digest reservation for each provider ID stays in the
+worker until it exits. Evidence content and other tombstones have separate
+retention windows.
 
 Created when the plugin registers; two activations never share records.
 
