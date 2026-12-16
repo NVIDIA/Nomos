@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from support import Next, base_config, call, turn
 
+from nemo_relay_nomos.repository import StoreError
 from nemo_relay_nomos.runtime_context import RuntimeContextError, runtime_context
 from nemo_relay_nomos.settings import Settings, diagnostics
 
@@ -185,6 +186,31 @@ async def test_runtime_facts_follow_normal_council_flow_and_do_not_reach_busines
     sent = council.calls[0]["tool_call"]["runtime_context"]
     assert sent == {"version": 1, "source": "example.application", "runtime": RUNTIME}
     assert "runtime_context" not in council.calls[0]["tool_call"]["arguments"]
+
+
+async def test_recovering_a_completed_call_after_origin_collision_requires_the_same_runtime(setup):
+    plugin, council, _, _ = setup(config=config())
+    origin = turn(plugin)
+    context = call(name=TOOL, turn=origin, **ARGS)
+    context.execution_context = assertion()
+    callback = Next(result="file")
+    first = await plugin.h3(context, callback)
+    assert first.result["status"] == "executed"
+    assert callback.calls == [ARGS]
+
+    later = plugin.store.open_native_turn(origin.snapshot.conversation, "A separate request")
+    with pytest.raises(StoreError, match="native_call_id_reused"):
+        plugin.store.bind_native_calls(later, [(context.tool_call_id, TOOL)])
+
+    neither_callback = Next()
+    exact = await plugin.h3(context, neither_callback)
+    assert exact.result == first.result
+
+    runtime = context.execution_context["data"]["runtime_context"]["runtime"]
+    runtime["working_directory"] = "/host/demo/subdirectory"
+    conflict = await plugin.h3(context, neither_callback)
+    assert conflict.result["status"] == "tool_call_id_conflict"
+    assert len(council.calls) == 1 and not neither_callback.calls
 
 
 async def test_runtime_facts_without_native_origin_do_not_bypass_model_review(setup):

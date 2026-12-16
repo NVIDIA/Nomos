@@ -243,7 +243,8 @@ Every ending reaches the application as an ordinary tool result. The model sees 
 the Council's reasons, and `evidence_id` when a record was stored); timings, the conversation id and the Council's votes on an approval go only to
 the host, in the `{"nomos": …}` annotation ([what each side receives](docs/architecture/03-governed-tool-call-h3.md)).
 A call that may have run (`execution_unknown`, `evidence_invalid`) is never retried: its conversation is blocked
-until the worker restarts or its retained native request bindings have expired ([what ends a block](docs/architecture/04-outcomes.md)).
+for the worker's lifetime. Reconcile the original operation before restarting the worker and resuming guarded
+dispatch. Expiring the request binding or journal entry leaves the block in place ([recovery](docs/architecture/07-storage-and-recovery.md)).
 
 Every ending and what it leaves behind: [every outcome](docs/architecture/04-outcomes.md). Who signs what:
 [evidence and citation](docs/architecture/05-evidence-and-citation.md).

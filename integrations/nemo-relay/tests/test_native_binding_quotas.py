@@ -84,6 +84,15 @@ def test_binding_counts_remain_bounded_globally_and_per_agent():
         assert store.native_turn("second-agent", "a") == second
 
 
+def test_fractional_share_preserves_one_invocation():
+    """Use the same minimum allowance for snapshots, bindings and guarded dispatch."""
+    with store_with(max_invocations=1, conversation_share_percent=50) as store:
+        origin = store.open_native_turn("agent", "request")
+        store.bind_native_calls(origin, [("proposal", "read_file")])
+        assert store.native_turn("agent", "proposal") == origin
+        assert store.begin("agent", "proposal", "hash") is None
+
+
 def test_request_admission_preserves_other_agents_and_active_origins(monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr("nemo_relay_nomos.repository.time.time", lambda: clock[0])

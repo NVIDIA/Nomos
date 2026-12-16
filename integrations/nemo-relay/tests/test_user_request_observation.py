@@ -80,7 +80,13 @@ async def test_request_completeness_is_explicit_and_serialized_whole(setup, cont
 async def test_later_request_does_not_replace_the_original_certified_observation(setup):
     plugin, council, _, _ = setup()
     first = turn(plugin, user="old")
-    turn(plugin, {"role": "assistant", "content": first}, {"role": "user", "content": "new"})
+    later = prepare(
+        plugin,
+        "model",
+        {"content": {"tools": [], "messages": [{"role": "user", "content": "new"}]}},
+        agent=first.snapshot.conversation,
+    )
+    assert later.origin.snapshot.conversation == first.snapshot.conversation
     result = await plugin.h3(call(turn=first), Next())
     assert result.result["status"] == "executed"
     assert observed_user_request(council.calls[-1]) == "old"

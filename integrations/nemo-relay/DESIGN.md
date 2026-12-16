@@ -120,8 +120,9 @@ Captured data at every step: [How data moves through one call](docs/architecture
 
 One SQLite `:memory:` database lives inside each worker process. Relay 1.0 can replace
 a dead worker within the same activation. The replacement starts empty and refuses
-old model proposals whose request bindings it lost. Fresh proposals can be reviewed
-once the worker is ready. The host retains durable approval and effect records.
+old model proposals whose request bindings it lost. Older evidence IDs return
+`evidence_not_found`. Fresh proposals can be reviewed once the worker is ready.
+The host retains durable approval and effect records.
 Records are kept with a [`signing_key`](#the-plugins-signing-key). Every table except
 `writ_claims` and `tool_lists` is per [conversation](#conversations-sharing-one-worker).
 A tool list is stored once and charged to each conversation whose turns keep it.
@@ -179,6 +180,9 @@ separate.
 `(Agent UUID, tool_call_id)` resolves to exactly one live request snapshot. A reused ID from another response in
 the same Agent invalidates the old binding and fails publication. Different Agents may reuse the same ID. H3
 reviews its actual operation: a stored model-facing wrapper name is provenance, not authorization of a leaf tool.
+An exact completed journal outcome is returned to the same authenticated Agent during journal retention even if
+the origin is expired or ambiguous. Only new authorization requires a live origin. A read of a prior outcome
+never submits to Council or invokes the tool.
 
 Text-only responses publish no bindings and do not fail because their snapshot expired or evidence capacity
 is full. Nonempty binding publication enforces its own global/per-Agent count caps and shared storage-byte
@@ -443,6 +447,8 @@ Each raises `EvidenceError` with a stable reason code. They never trust a key th
 - `bind_native_calls(snapshot, calls)` atomically publishes completed provider IDs; collisions mark the previous
   binding ambiguous and refuse. Count and byte quotas are enforced globally and per Agent.
 - `native_turn(agent, call_id)` resolves a live origin, returns None when missing/expired, raises on ambiguity.
+- `completed_outcome(conversation, call_id, request_hash)` reads a completed journal entry before expiry.
+  It verifies the exact request hash and stored outcome digest and never opens a journal entry.
 - `turn(token)` reads an internal snapshot by its `rq_` database key, never a value supplied by the model.
 - `tool_list(sha256: str) -> list | None`: a kept tool list by its digest; None when none is kept.
 - `denials(conversation) -> int`, `set_denials(conversation, count) -> None`.
@@ -455,7 +461,8 @@ Each raises `EvidenceError` with a stable reason code. They never trust a key th
     share).
 - `dispatch(conversation, call_id) -> None`
 - `finish(conversation, call_id, outcome: dict, record: dict | None = None) -> None`: stores the outcome and the
-  record atomically. An outcome with `execution_status == "unknown"` blocks the conversation.
+  record atomically. An outcome with `execution_status == "unknown"` blocks the Agent for the worker lifetime,
+  including after its snapshots and completed journal entries expire.
 - `put(record: dict, conversation: str | None = None) -> None`: stores a record outside a journaled call (H2
   never does this; H3 does it for refusals).
 - `get(evidence_id, citable: frozenset[str] | None = None) -> dict`: raises `StoreError("evidence_not_found" |
@@ -511,7 +518,8 @@ and publishes all proposal IDs before returning the response unchanged. Request 
 
 `native_stream(...)` requires an identified OpenAI chat codec or `stream_format="openai_chat"`. The explicit
 setting is an operator declaration of format, useful for host callback codecs; it does not disable chunk checks.
-Source chunks pass through unchanged. Binding occurs only after normal exhaustion and successful cleanup.
+Source chunks pass through unchanged. Binding requires a terminal marker for every observed choice, normal
+exhaustion, and successful cleanup. Each choice containing a tool proposal must finish with `tool_calls`.
 
 `council_context.include_user_request` (default true) controls retention of the latest user text (up to 800 chars)
 and its inclusion in Council context. False omits the text and label; operational context remains. Offered tool
@@ -523,10 +531,11 @@ lists are retained only with `tool_definitions` enabled and a signing key, befor
 2. Missing, incomplete or extra `nomos` (including the removed `turn` field, and any `evidence` when the
    plugin has no signing key) → `status="missing_intent"` with teaching text. A `plugin_refusal` record is stored
    (with a signing key; without one, nothing is stored anywhere in H3). The Council is never called.
-3. A missing, expired, foreign-Agent or ambiguous native binding → `native_context_unavailable`, with no
-   token-copy instruction and no Council request. Everything below runs in the resolved snapshot's Agent.
-4. A second guarded call in a conversation while one is in progress → `session_busy`, not stored. Calls in other
-   conversations proceed.
+3. Resolve the native Agent and validate the call ID. A second guarded call in the Agent while one is in progress
+   returns `session_busy`. Calls in other Agents proceed.
+4. An exact completed journal entry returns its stored outcome under the same Agent and valid trust policy.
+   Otherwise a missing, expired, foreign-Agent or ambiguous binding returns `native_context_unavailable`,
+   without contacting Council. New calls must still have a live origin at journal admission.
 5. The trust snapshot has expired → `trust_policy_expired`. With `trust.council_public_key_source = "council"`
    and no key yet, the Council's key is fetched first (`Council.public_key`); a failure, an `error`, another
    `council_id` or a malformed key → `council_key_unavailable`, and the next call fetches again. Once fetched, the

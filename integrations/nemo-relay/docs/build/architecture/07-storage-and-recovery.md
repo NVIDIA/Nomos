@@ -209,14 +209,18 @@ worker dies, Relay can replace it with a process that starts empty.
 
 | Why | |
 |---|---|
-| Interrupted dispatch | A restart clears local state. Reconcile the operation at the host or Executor before asking for fresh authorization. A new Writ for the same operation can repeat the effect. |
+| Interrupted dispatch | Reconcile the operation at the host or Executor before asking for fresh authorization. A new Writ for the same operation can repeat the effect. Before resuming dispatch after worker replacement, discard pending callbacks from the old worker or give the Agent a new UUID. |
 
 ## Retention
 
-A worker may live for weeks; nothing grows without bound. Retention cleanup removes an Agent conversation
-only when it has no live request snapshot and no unfinished journal entry. Completed outcomes can be replayed
-within their retention window; this is not an automatic retry or external result-recovery mechanism.
-A worker restart clears the whole store. Trimming a transcript does not clear Agent state.
+Snapshot and journal retention use separate clocks. With one-hour retention, a snapshot opened at 12:00
+expires at 13:00. A call admitted at 12:30 can still return an exact completed outcome until 13:30.
+During that window the same Agent can recover the result without a live snapshot, including when the
+binding became ambiguous. Reading the journal does not authorize or dispatch anything.
+
+Retention cleanup removes an unblocked Agent conversation once it has no live request snapshot and no
+unfinished journal entry. A blocked Agent stays blocked for the worker's lifetime. Restarting the worker
+clears the whole store. Trimming a transcript leaves Agent state in place.
 
 | Row | Removed |
 |---|---|
@@ -224,8 +228,8 @@ A worker restart clears the whole store. Trimming a transcript does not clear Ag
 | a record's tombstone | one more retention period later |
 | a completed journal entry | one retention period after the call began |
 | a request snapshot (`turns`) | at its expiry. New snapshots are refused when they would exceed the Agent's share or the worker cap |
-| a native call-ID binding | when its request snapshot is removed |
-| an Agent conversation | when no live request snapshot names it and it has no unfinished call |
+| a native call-ID binding | the origin is removed with its request snapshot. The retired ID remains reserved for the worker's lifetime. |
+| an Agent conversation | when unblocked, with no live request snapshot and no unfinished call |
 | a writ claim | never, while the worker lives |
 
 {{code nemo_relay_nomos/repository.py EvidenceStore._purge}}
@@ -241,7 +245,7 @@ Store-wide, and per conversation at most `conversation_share_percent` of request
 | `max_records` | 1,000 | live records |
 | `max_invocations` | 10,000 | journal entries within one retention period; also the most live turns |
 | `retention_seconds` | 1 hour | record content erased at expiry; the id tombstone stays one more period |
-| `conversation_share_percent` | 25 | each conversation's share of snapshots, records, journal entries and storage |
+| `conversation_share_percent` | 25 | each conversation's share of snapshots, live bindings, records, journal entries and storage. The per-Agent invocation limit allows at least one snapshot, binding, and journal entry, subject to the global and storage caps. |
 | `max_citation_bytes` | 4 MiB | total size of certified originals in one request |
 | `max_output_chars` | 65,536 | stdout / stderr / local output in the model-visible result (the stored record is whole, except a `local` result whose encoding exceeds `max_result_bytes`: it is stored as a string bounded to this) |
 
