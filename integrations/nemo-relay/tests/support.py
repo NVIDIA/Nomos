@@ -206,6 +206,32 @@ def sign_result(writ, stdout="hello\nsecond\n", stderr="", key=EXECUTOR_KEY):
     return result
 
 
+class DurableClaims:
+    """Shared state double; backend atomicity is covered in Council storage tests."""
+
+    def __init__(self):
+        self.keys = set()
+        self.attempts = []
+        self.writs = {}
+
+    async def claim_host_approval(self, key, intent_id):
+        if key in self.keys:
+            self.attempts.append((key, False))
+            return False
+        self.keys.add(key)
+        self.attempts.append((key, True))
+        return True
+
+    async def close(self):
+        pass
+
+    async def store_writ(self, key, value):
+        self.writs[key] = value
+
+    async def store_intent(self, *args):
+        pass
+
+
 class Council:
     """Programmable council: approved | denied | error | raise."""
 

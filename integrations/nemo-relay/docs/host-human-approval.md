@@ -12,15 +12,12 @@ when `host_approval` is omitted.
 
 ## Compatibility and release status
 
-This opt-in path requires matching core host-approved Writ support. The transport
-was introduced by [NeMo Relay #1826](https://github.com/NVIDIA/NeMo-Relay/pull/1826).
-The package retains its matching Relay 1.0 SDK/runtime source pins and manifest
-protocol `nvidia.nemo.relay.worker.v1`; no new Relay capability is introduced here.
-
-See [Relay 1.0 source-build testing](relay-1-source-testing.md) for prerequisites,
-fresh worker installation and the release gate. Source builds do not establish
-published-package compatibility. Replace the draft source overrides with the
-matching released packages and rerun the clean-install tier before release.
+This opt-in path uses the host-approved Writ support in Council Service
+[#196](https://github.com/NVIDIA/Nomos/pull/196). It requires the tool
+execution context from [Relay #1826](https://github.com/NVIDIA/NeMo-Relay/pull/1826),
+included in [Relay 1.0.0](https://github.com/NVIDIA/NeMo-Relay/releases/tag/1.0.0).
+See [Verify the published worker packages](relay-1-source-testing.md) for
+the isolated installation and signed-grant tests.
 
 ## What the operator trusts
 
@@ -218,47 +215,27 @@ from a result cache. The host's final callback must still verify the exact paylo
 
 ## Validation
 
-Focused tests cover disabled trust, SDK compatibility, malformed and spoofed
-assertions, exact argument matching, ordinary Council denial, replay, cancellation
-and result annotations. An opt-in regression enables the real Relay tool cache
-and verifies that a cached answer cannot bypass a rejected assertion:
+Run the [published Relay 1.0 tests](relay-1-source-testing.md) for the worker,
+including the opt-in Response Cache check. The installed-worker test verifies
+approval transport, exact arguments, replay protection, downstream execution,
+and refusal when the Council denies the operation or returns no signed grant.
 
-```sh
-NOMOS_TEST_SOURCE_RELAY=1 python -m pytest -q tests/test_host_approval_runtime.py
-```
+For the combined policy contract, use a current Nomos core checkout and an OPA
+binary. From `integrations/nemo-relay`:
 
-Run that test in the isolated source-matched prototype environment. Existing
-installed-worker and live-service tiers remain separate opt-in checks.
-
-Unit tests use small deterministic context doubles; these do not demonstrate
-remote transport. The package now uses the pinned Relay 1.0 source SDK. Activation
-still rejects configured host approval when the SDK lacks the required field.
-The opt-in runtime tier requires the matching source-built host and worker SDK;
-it is not included in claims about the locked-package test suite.
-
-The managed-worker acceptance test is
-`tests/test_installed_host_approval.py`. It uses a fresh CLI-installed Python
-worker and verifies the `data.host_approval` envelope, exact arguments, invalid
-assertions, replay protection, downstream execution and current policy denial.
-Its Council responses and business effects are fixtures, not live model calls.
-
-For the combined policy contract, use a core checkout containing the structured
-tool-policy API and an OPA binary, in that same isolated source-Relay environment:
-
-```sh
-export NOMOS_TEST_CORE_POLICY=1
-export NOMOS_TEST_NOMOS_SOURCE=/path/to/nomos-policy-checkout
+```bash
+export NOMOS_TEST_NOMOS_SOURCE=/path/to/current-nomos
 export NOMOS_TEST_OPA_BIN=/path/to/opa
-uv run --frozen --with "$NOMOS_TEST_NOMOS_SOURCE" pytest -q tests/test_core_policy_runtime.py
+NOMOS_TEST_CORE_POLICY=1 NOMOS_TEST_HOST_APPROVED_CORE=1 \
+  uv run --locked --with "$NOMOS_TEST_NOMOS_SOURCE" \
+  pytest -q tests/test_core_policy_runtime.py tests/test_host_approved_core.py
 ```
 
-This tier runs the real core service and loopback OPA, and passes execution
-context through the real Relay runtime. Callback effects are synthetic: no
-shell command, model inference or live connector call runs. It covers ordinary
-human-required/forbidden decisions, policy-allowed approved replay, a satisfied
-human-review requirement, and a hard denial that still blocks approved replay.
-Middleware runs in process; this does not assert remote worker-protocol coverage.
-
+These checks use the real Council and a verified HTTPS connection to loopback
+OPA. They cover an ordinary OPA approval requirement, a signed grant after
+human approval, a policy denial after human approval, and duplicate approval
+claims. The in-process middleware and synthetic callback keep model inference,
+shell commands, and live connectors out of the test.
 
 ### Explain why human review is required
 

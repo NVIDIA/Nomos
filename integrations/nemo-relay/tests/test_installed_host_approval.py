@@ -13,7 +13,7 @@ from copy import deepcopy
 import pytest
 
 if not os.getenv("NOMOS_TEST_RELAY_BIN"):
-    pytest.skip("requires the matching source-built Relay CLI", allow_module_level=True)
+    pytest.skip("requires the matching published Relay CLI", allow_module_level=True)
 
 from nemo_relay import ToolExecutionInterceptOutcome, ToolExecutionResult, intercepts, plugin, tools
 from support import base_config
@@ -91,8 +91,10 @@ async def test_installed_worker_preserves_approval_context_and_current_policy(tm
             allowed = await execute("approved-1")
             assert allowed.result["status"] == "executed", allowed.result
             assert calls == ["downstream", "business"]
-            assert services.council.policy_calls[0]["tool_call"]["arguments"] == arguments
-            assert not services.council.calls  # No ordinary Council review or invented writ.
+            assert services.council.host_approval_calls[0]["tool_call"]["arguments"] == arguments
+            assert allowed.result["writ_id"]
+            assert not services.council.policy_calls
+            assert not services.council.calls  # The approval replay has its own authorization path.
 
             replay = await execute("approved-1")
             assert replay.result["status"] == "host_approval_replayed"
@@ -129,24 +131,42 @@ async def test_installed_worker_preserves_approval_context_and_current_policy(tm
                 assert refused.result["status"] == expected
                 assert refused.result["execution_status"] == "not_executed"
             assert calls == ["downstream", "business"]
-            assert len(services.council.policy_calls) == 1
+            assert len(services.council.host_approval_calls) == 1
 
-            services.council.policy_reply = {"status": "requires_human_approval", "decision_id": "policy-2"}
-            satisfied = await execute("approved-2")
-            assert satisfied.result["status"] == "executed"
-            assert calls == ["downstream", "business"] * 2
+            services.council.host_approval_reply = {"status": "approved"}
+            missing = await execute("missing-grant")
+            assert missing.result["status"] == "policy_unavailable"
+            assert missing.result["execution_status"] == "not_executed"
+            assert calls == ["downstream", "business"]
 
-            services.council.policy_reply = {
+            services.council.host_approval_reply = "approved"
+            authorize = services.council.authorize
+
+            async def sign_different_approval(**fields):
+                assertion = fields["host_approval"]
+                if assertion["approval_id"] == "mismatched-grant":
+                    fields["host_approval"] = {**assertion, "approval_id": "different-approved-operation"}
+                return await authorize(**fields)
+
+            monkeypatch.setattr(services.council, "authorize", sign_different_approval)
+            mismatch = await execute("mismatched-grant")
+            assert mismatch.result["status"] == "writ_host_approval_mismatch"
+            assert mismatch.result["execution_status"] == "not_executed"
+            assert calls == ["downstream", "business"]
+
+            services.council.host_approval_reply = {
                 "status": "denied",
                 "error": "Current policy forbids this operation",
             }
             denied = await execute("approved-3")
             assert denied.result["status"] == "denied"
             assert denied.result["execution_status"] == "not_executed"
-            assert calls == ["downstream", "business"] * 2
-            assert len(services.council.policy_calls) == 3
-            assert all(call["policy_only"] for call in services.council.policy_calls)
-            for call in services.council.policy_calls:
+            assert calls == ["downstream", "business"]
+            assert len(services.council.host_approval_calls) == 4
+            assert not services.council.policy_calls
+            for call in services.council.host_approval_calls:
+                assert not call["policy_only"]
+                assert call["host_approval"]["operation"]["tool_name"] == name
                 submitted = call["tool_call"]
                 assert submitted["arguments"] == arguments
                 assert submitted["runtime_context"] == {

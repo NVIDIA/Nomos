@@ -300,7 +300,7 @@ Every governed result: `contract_version: "nomos-plugin/v1"`, `status`, `executi
 
 ## Requirements and limits
 
-- NeMo Relay `>=1.0.0,<1.1`, with matching source-built runtime, CLI and worker SDK; Python 3.11+; Linux or macOS. See [source-build testing](docs/relay-1-source-testing.md) and its release gate.
+- NeMo Relay `>=1.0.0,<1.1`, with matching published runtime, CLI and worker SDK; Python 3.11+; Linux or macOS. See [Relay 1.0 testing](docs/relay-1-source-testing.md) and its release gate.
 - No disk or extra service: evidence lives in the worker's memory and is lost if the worker dies.
 - Guarded calls are sequential within a native Agent; different Agents may run at once. The host must preserve
   native Agent ownership and provider call IDs between model and tool execution; missing origins refuse.
@@ -344,7 +344,7 @@ make docs        # redraw docs/figures, re-render docs/architecture
 make build       # sdist and wheel into dist/
 ```
 
-`make test` installs the bundle through the matching source-built Relay CLI (`NOMOS_TEST_RELAY_BIN`), offline
+`make test` installs the bundle through the matching Relay CLI (`NOMOS_TEST_RELAY_BIN`), offline
 from a wheelhouse it builds on first use ([`scripts/wheelhouse.sh`](scripts/wheelhouse.sh)). The end-to-end tier uses the enclosing Nomos
 (`NOMOS_TEST_NOMOS_SOURCE` points it elsewhere). `scripts/test.sh -k <expr>` runs a subset without the coverage floor.
 

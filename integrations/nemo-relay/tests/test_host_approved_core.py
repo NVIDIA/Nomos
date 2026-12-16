@@ -11,7 +11,7 @@ import os
 from unittest.mock import AsyncMock
 
 import pytest
-from support import Next
+from support import DurableClaims, Next
 from test_host_approval import ARGS, SOURCE, TOOL, config, context, sdk_with_execution_context  # noqa: F401
 
 if os.getenv("NOMOS_TEST_HOST_APPROVED_CORE") != "1":
@@ -19,34 +19,9 @@ if os.getenv("NOMOS_TEST_HOST_APPROVED_CORE") != "1":
 
 from nomos.auth.authenticator import AgentIdentity  # noqa: E402
 from nomos.config.settings import CouncilSettings  # noqa: E402
-from nomos.nat.functions import AuthorizeInput, CouncilService  # noqa: E402
 from nomos.opa import OPAPolicyDecision  # noqa: E402
-
-
-class DurableClaims:
-    """Shared state double; actual backend atomicity is covered in core store tests."""
-
-    def __init__(self):
-        self.keys = set()
-        self.attempts = []
-        self.writs = {}
-
-    async def claim_host_approval(self, key, intent_id):
-        if key in self.keys:
-            self.attempts.append((key, False))
-            return False
-        self.keys.add(key)
-        self.attempts.append((key, True))
-        return True
-
-    async def close(self):
-        pass
-
-    async def store_writ(self, key, value):
-        self.writs[key] = value
-
-    async def store_intent(self, *args):
-        pass
+from nomos.service.council_service import CouncilService  # noqa: E402
+from nomos.service.schemas import AuthorizeInput  # noqa: E402
 
 
 class Policy:

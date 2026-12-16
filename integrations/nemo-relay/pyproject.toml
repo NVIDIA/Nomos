@@ -42,8 +42,9 @@ test = [
   "pytest>=8",
   "pytest-asyncio>=0.26",
   "tomli-w>=1",
-  # The managed-worker tier uses the matching source-built CLI via NOMOS_TEST_RELAY_BIN.
+  # The installed-worker tests use the matching public Relay CLI and runtime.
   "nemo-relay==1.0.0",
+  "nemo-relay-cli-bin==1.0.0",
   "uvicorn>=0.30",
   "pytest-cov>=5",
 ]
@@ -62,10 +63,6 @@ prerelease = "disallow"
 
 # Draft source pins: execution context is not in a published Relay release yet.
 # Replace these with published packages after validating the matching 1.0 release.
-[tool.uv.sources]
-nemo-relay = { git = "https://github.com/nathankw/NeMo-Relay.git", rev = "101e1e9ed43175b80cfd253c9ed3ba37b9395f18" } # pragma: allowlist secret -- public Git commit SHA
-nemo-relay-plugin = { git = "https://github.com/nathankw/NeMo-Relay.git", rev = "101e1e9ed43175b80cfd253c9ed3ba37b9395f18", subdirectory = "python/plugin" } # pragma: allowlist secret -- public Git commit SHA
-
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]

@@ -5,16 +5,16 @@
 # Run the tests with branch coverage of nemo_relay_nomos (make test).
 #   scripts/test.sh                  every offline tier; fails under the coverage floor in pyproject.toml
 #   scripts/test.sh -k citation      a subset: extra arguments go to pytest, and the floor is not applied
-# The installed-worker and end-to-end tiers use the matching source-built Relay CLI and install
+# The installed-worker and end-to-end tiers use the locked Relay CLI and install
 # the bundle offline from a wheelhouse made on first use (scripts/wheelhouse.sh). NOMOS_TEST_WHEELHOUSE= (empty)
 # installs from the package index instead. The end-to-end tier uses the enclosing Nomos (or NOMOS_TEST_NOMOS_SOURCE).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 uvr() { env -u VIRTUAL_ENV uv run --frozen "$@"; }
-# Relay 1.0 is not published yet; a source dependency on python/cli-bin would
-# install its development placeholder, not an executable. Require the real build.
-: "${NOMOS_TEST_RELAY_BIN:?Set NOMOS_TEST_RELAY_BIN to the matching Relay 1.0 CLI; see docs/relay-1-source-testing.md}"
+if [ -z "${NOMOS_TEST_RELAY_BIN:-}" ]; then
+  NOMOS_TEST_RELAY_BIN="$(uvr python -c 'import sysconfig; from pathlib import Path; print(Path(sysconfig.get_path("scripts")) / "nemo-relay")')"
+fi
 [ -x "$NOMOS_TEST_RELAY_BIN" ] || { echo "Relay CLI is not executable: $NOMOS_TEST_RELAY_BIN" >&2; exit 2; }
 export NOMOS_TEST_RELAY_BIN
 if [ -z "${NOMOS_TEST_WHEELHOUSE+set}" ]; then

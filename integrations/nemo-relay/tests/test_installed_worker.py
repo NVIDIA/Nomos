@@ -23,6 +23,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tomllib
 from pathlib import Path
 
@@ -74,28 +75,39 @@ def build_bundle(directory: Path) -> Path:
     return manifest
 
 
-def relay(directory: Path, *args: str, timeout: int = 600) -> subprocess.CompletedProcess:
-    cli = [os.environ["NOMOS_TEST_RELAY_BIN"], "--config", str(directory / "config.toml")]
-    cli += ["--plugin-config-path", str(directory / "plugins.toml"), *args]
-    return subprocess.run(cli, capture_output=True, text=True, timeout=timeout)
-
-
 def install(directory: Path, cfg: dict, monkeypatch) -> Path:
     manifest = build_bundle(directory)
-    (directory / "config.toml").write_text("")
-    registry = directory / "plugins.toml"
-    policy = {"plugins": {"policy": {"defaults": {"attestation": "integrity_only", "startup": "required"}}}}
+    archive = directory / "nomos-worker.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(manifest.parent, arcname="nomos-worker")
+    digest = "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()
+    xdg = directory / "xdg"
+    config_dir = xdg / "nemo-relay"
+    config_dir.mkdir(parents=True)
+    registry = config_dir / "plugins.toml"
+    policy = {"plugins": {"policy": {"defaults": {"startup": "required"}}}}
     registry.write_text(tomli_w.dumps(policy))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(directory / "xdg"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     monkeypatch.setenv("NEMO_RELAY_TEST_SKIP_IMPLICIT_CONFIG", "1")
     monkeypatch.setenv("NEMO_RELAY_PYTHON", sys.executable)
     if os.getenv("NOMOS_TEST_WHEELHOUSE"):
         monkeypatch.setenv("PIP_NO_INDEX", "1")
         monkeypatch.setenv("PIP_FIND_LINKS", os.environ["NOMOS_TEST_WHEELHOUSE"])
-    added = relay(directory, "plugins", "add", str(manifest))
-    assert added.returncode == 0, added.stderr[-4000:] + added.stdout[-2000:]
+    cli = os.environ["NOMOS_TEST_RELAY_BIN"]
+    installed = subprocess.run(
+        [cli, "plugins", "install", f"file:{archive}", "--user", "--no-enable", "--approve-sha256", digest],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert installed.returncode == 0, installed.stderr[-4000:] + installed.stdout[-2000:]
     write_config(registry, cfg)
-    enabled = relay(directory, "plugins", "enable", "nomos.council", timeout=60)
+    enabled = subprocess.run(
+        [cli, "--plugin-config-path", str(registry), "plugins", "enable", "nomos.council"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert enabled.returncode == 0, enabled.stderr
     return registry
 
@@ -132,6 +144,7 @@ class Services:
             api_version: str = "v1",
             tool_call: dict | None = None,
             policy_only: bool = False,
+            host_approval: dict | None = None,
         ) -> dict:
             fields = {k: v for k, v in locals().items() if k != "self"}
             await asyncio.sleep(self.council_delay_s)
