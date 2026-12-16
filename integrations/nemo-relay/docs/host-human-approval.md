@@ -106,14 +106,6 @@ After the user approves, replay uses version 2 and adds two fields in
 decision cannot serve as an approval request. The application's approval record
 determines the origin, regardless of user text or model-supplied tool arguments.
 
-Both explicit origins use version 2 in the Relay proof and the separate
-Council assertion. The worker verifies that the signed Writ repeats the
-assertion exactly. Older workers reject a version 2 proof at the boundary
-before any authorization. Version 1 remains available to legacy applications
-that send neither field. An updated Council Service accepts it only from
-accounts explicitly permitted to attest host-first approvals. Upgrade the
-Council Service and worker before applications send version 2.
-
 A valid claim always asserts completed affirmative human approval. The obsolete
 `decision` property is reserved and rejected regardless of value, so a denial
 cannot become an ignored extension on an approval. Use namespaced extension keys
@@ -130,6 +122,30 @@ present. The comparison is structural: object-key order is immaterial, array
 order matters, strings differ from numbers, and booleans differ from numbers.
 `1` and `1.0` represent the same JSON number. Nonfinite numbers are rejected. This
 avoids imposing a second, incompatible cross-language hashing format.
+
+### Upgrade with outstanding approval cards
+
+1. Upgrade the Council Service and enable durable approval claims. Upgrade the
+   Relay worker before the application sends version 2 proofs. The updated
+   worker sends a separate version 2 assertion to the Council Service. An older
+   worker rejects a version 2 proof before requesting authorization.
+2. For an open Nomos approval card from before the upgrade, submit a fresh review
+   of the original operation. If Nomos still returns `requires_human_approval`,
+   present a new card and save the new `policy.decision_id`. An old decision ID
+   alone cannot satisfy the version 2 replay check. The Council Service needs a
+   pending approval request saved by the initial review.
+3. Check any version 1 integration for custom metadata named `origin` or
+   `approval_request_id` inside `execution_context.data.host_approval`. Move
+   that metadata to the application's own record. The updated worker rejects
+   either key inside a version 1 proof with `host_approval_invalid`. Version 1
+   proofs without these keys still need a worker account authorized to attest
+   host-first approvals.
+
+For example, the application may have saved `intent-old` with a card created
+before the upgrade. If a fresh review asks again with
+`policy.decision_id: intent-new`, present a new card. After the person approves,
+send `origin: nomos_review` and `approval_request_id: intent-new`. Keep the
+original approval origin when migrating application data.
 
 ## Execution and replay behavior
 
