@@ -404,7 +404,9 @@ def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | 
 Snapshot and journal retention use separate clocks. With one-hour retention, a snapshot opened at 12:00
 expires at 13:00. A call admitted at 12:30 can still return an exact completed outcome until 13:30.
 During that window the same Agent can recover the result without a live snapshot, including when the
-binding became ambiguous. Reading the journal does not authorize or dispatch anything.
+binding became ambiguous. An exact retry can also read an unfinished entry after its snapshot has expired.
+An entry in `dispatching` reports `execution_unknown` until the worker is replaced or stopped. Reading the
+journal makes no Council request and dispatches no tool.
 
 Retention cleanup removes an unblocked Agent conversation once it has no live request snapshot and no
 unfinished journal entry. A blocked Agent stays blocked for the worker's lifetime. Restarting the worker

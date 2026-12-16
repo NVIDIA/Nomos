@@ -17,8 +17,10 @@ After [H2](02-request-path-h1.md) binds the completed proposal IDs, H3 checks th
 ```mermaid
 flowchart TD
   call[Tool call] --> intent[Validate arguments and review intent]
-  intent --> origin[Resolve Agent UUID + tool-call ID to request snapshot]
-  origin --> journal[T1: journal / replay / quota checks]
+  intent --> replay[Check the Agent's journal for this exact call]
+  replay -->|retained entry| outcome[Return its result or interrupted status]
+  replay -->|no retained entry| origin[Resolve the tool-call ID to a live request snapshot]
+  origin --> journal[T1: reserve space for this call]
   journal --> evidence[Validate citations and denial cap]
   evidence --> council[Ask Council]
   origin -->|missing, expired or ambiguous| refuse[native_context_unavailable: nothing runs]
@@ -104,7 +106,7 @@ if not isinstance(call_id, str) or not 1 <= len(call_id) <= 256:
 if agent in self._busy:
     return response("session_busy", message="Serialize tool calls; this call was not run."), None
 request_hash = sha256_hex(canonical({"tool": ctx.tool_name, "args": args}))
-previous = store.completed_outcome(agent, call_id, request_hash)
+previous = store.recover_outcome(agent, call_id, request_hash)
 if previous is not None:
     trace["conversation"] = agent
     try:

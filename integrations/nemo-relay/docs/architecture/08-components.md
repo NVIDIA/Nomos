@@ -242,7 +242,7 @@ async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
     if agent in self._busy:
         return response("session_busy", message="Serialize tool calls; this call was not run."), None
     request_hash = sha256_hex(canonical({"tool": ctx.tool_name, "args": args}))
-    previous = store.completed_outcome(agent, call_id, request_hash)
+    previous = store.recover_outcome(agent, call_id, request_hash)
     if previous is not None:
         trace["conversation"] = agent
         try:

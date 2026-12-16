@@ -318,10 +318,10 @@ class EvidenceStore:
             raise StoreError("journal_integrity_failure")
         return json.loads(row["outcome"])
 
-    def completed_outcome(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
-        """Read an exact completed outcome without reserving a call or consulting its origin."""
+    def recover_outcome(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
+        """Read a retained result or report an unfinished attempt without opening a new call."""
         row = self.db.execute(
-            "SELECT * FROM calls WHERE conversation=? AND id=? AND state='complete' AND created>?",
+            "SELECT * FROM calls WHERE conversation=? AND id=? AND (state!='complete' OR created>?)",
             (conversation, call_id, time.time() - self.limits.retention_seconds),
         ).fetchone()
         return self._journal_outcome(row, request_hash) if row else None

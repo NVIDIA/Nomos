@@ -167,9 +167,10 @@ separate.
 `(Agent UUID, tool_call_id)` resolves to exactly one live request snapshot. A reused ID from another response in
 the same Agent invalidates the old binding and fails publication. Different Agents may reuse the same ID. H3
 reviews its actual operation: a stored model-facing wrapper name is provenance, not authorization of a leaf tool.
-An exact completed journal outcome is returned to the same authenticated Agent during journal retention even if
-the origin is expired or ambiguous. Only new authorization requires a live origin. A read of a prior outcome
-never submits to Council or invokes the tool.
+An exact retry by the same authenticated Agent can recover a completed result within journal retention even if
+the origin expired or became ambiguous. An unfinished entry still reports whether authorization was interrupted
+or the execution outcome is unknown. New authorization requires a live origin. Journal recovery makes no Council
+request and invokes no tool.
 
 Text-only responses publish no bindings and do not fail because their snapshot expired or evidence capacity
 is full. Nonempty binding publication enforces its own global/per-Agent count caps and shared storage-byte
@@ -434,8 +435,8 @@ Each raises `EvidenceError` with a stable reason code. They never trust a key th
 - `bind_native_calls(snapshot, calls)` atomically publishes completed provider IDs; collisions mark the previous
   binding ambiguous and refuse. Count and byte quotas are enforced globally and per Agent.
 - `native_turn(agent, call_id)` resolves a live origin, returns None when missing/expired, raises on ambiguity.
-- `completed_outcome(conversation, call_id, request_hash)` reads a completed journal entry before expiry.
-  It verifies the exact request hash and stored outcome digest and never opens a journal entry.
+- `recover_outcome(conversation, call_id, request_hash)` checks the exact request hash before reading a retained
+  completed result (with its digest) or reporting an unfinished attempt. It never opens a journal entry.
 - `turn(token)` reads an internal snapshot by its `rq_` database key, never a value supplied by the model.
 - `tool_list(sha256: str) -> list | None`: a kept tool list by its digest; None when none is kept.
 - `denials(conversation) -> int`, `set_denials(conversation, count) -> None`.
