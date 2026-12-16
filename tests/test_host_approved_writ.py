@@ -7,6 +7,7 @@ import asyncio
 import base64
 import json
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,11 +16,14 @@ from pydantic import ValidationError
 from nomos.auth.authenticator import AgentIdentity
 from nomos.auth.permissions import PermissionScope, permissions_for_role
 from nomos.auth.writ_factory import WritFactory
+from nomos.config import settings
+from nomos.config.settings import OPAConfig
 from nomos.level_0.types.host_approval import HostApprovalAttestation
 from nomos.level_0.types.runtime_context import ToolRuntimeContext
 from nomos.level_1.ledger import LedgerEntryType
 from nomos.opa import OPAEvaluationError, OPAPolicyDecision
 from nomos.opa.client import parse_opa_decision
+from nomos.opa.shell_parser import ShellParser, ShellParserResult
 from nomos.service.errors import DependencyUnavailableError
 from nomos.service.schemas import AuthorizeInput
 from tests.opa_test_support import RecordingOPAClient, make_opa_service
@@ -48,8 +52,11 @@ class ClaimStore:
     async def store_intent(self, *args):
         pass
 
+    async def close(self):
+        pass
 
-def request(*, approval_id="approval-1", runtime=False, **updates):
+
+def request(*, approval_id="approval-1", runtime=False, command="rm note.txt", **updates):
     context = (
         ToolRuntimeContext.model_validate(
             {
@@ -61,7 +68,7 @@ def request(*, approval_id="approval-1", runtime=False, **updates):
         if runtime
         else None
     )
-    call = {"tool_name": "shell.run", "arguments": {"command": "rm note.txt"}, "subject": "user"}
+    call = {"tool_name": "shell.run", "arguments": {"command": command}, "subject": "user"}
     if context is not None:
         call["runtime_context"] = context
     ordinary = AuthorizeInput(
@@ -334,6 +341,48 @@ async def test_host_grant_checks_execution_policy_while_standalone_inspection_st
         writ = WritFactory.deserialize_writ(result.writ)
         assert writ.verify(svc._key_manager.key_pair.public_key)
         assert writ.payload().authorization_basis.policy_decision == execution_verdict
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parser_outcome", ["limit_exceeded", "unavailable"])
+@pytest.mark.parametrize("verdict", ["allow", "requires_human_approval", "deny"])
+async def test_host_replay_cannot_mint_when_the_shell_fallback_loses_facts(
+    tmp_path, monkeypatch, parser_outcome, verdict
+):
+    monkeypatch.setattr(settings, "sys", SimpleNamespace(platform="linux"))
+    svc = service(tmp_path, monkeypatch, verdict=verdict)
+    svc._settings.opa = OPAConfig(
+        url="https://opa.example",
+        policy_id="local-bash",
+        forward_tool_arguments=True,
+        shell_command_arguments={"shell.run": "command"},
+    )
+    svc._shell_parser = AsyncMock(spec=ShellParser)
+    facts = (
+        [{"executable": "rm", "name": "rm", "argv": ["note.txt"]}]
+        if parser_outcome == "limit_exceeded"
+        else []
+    )
+    svc._shell_parser.analyze.return_value = ShellParserResult(parser_outcome, facts)
+    command = "if [ -n fixture ]; then rm note.txt; fi"
+
+    result = await svc.authorize(request(command=command))
+
+    svc._shell_parser.analyze.assert_awaited_once_with(command)
+    (policy_input,) = svc._opa_client.calls
+    assert policy_input["request"]["type"] == "authorize"
+    assert policy_input["intent"]["shell_analysis"]["fully_parsed"] is False
+    assert policy_input["intent"]["shell_analysis"]["commands"] == facts
+    assert result.writ is None
+    assert not svc._durable_store.claims
+    assert not svc._durable_store.writs
+    if verdict == "deny":
+        assert result.status == "denied"
+        assert result.error_code is None
+    else:
+        assert result.status == "error"
+        assert result.error_code == f"shell_parser_{parser_outcome}"
+        assert result.retryable is (parser_outcome == "unavailable")
 
 
 @pytest.mark.asyncio

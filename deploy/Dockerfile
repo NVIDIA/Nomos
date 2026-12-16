@@ -29,6 +29,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         curl \
         git \
+        libseccomp2 \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Install uv ───────────────────────────────────────────────
@@ -39,7 +40,7 @@ RUN pip install --no-cache-dir uv
 # We install the heavy deps before copying source so this layer is cached.
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project \
-        --extra anthropic --extra openai --extra grpc --extra postgres
+        --extra anthropic --extra openai --extra grpc --extra postgres --extra shell-parser
 
 # ── Copy application code ────────────────────────────────────
 COPY nomos/ ./nomos/
@@ -54,7 +55,7 @@ COPY README.md ./
 # Install the package (registers console script entry points)
 RUN chmod -R a+rX ./nomos ./nomos_runtime ./trusted_executor_contract ./configs ./scripts && \
     uv sync --frozen --no-dev \
-        --extra anthropic --extra openai --extra grpc --extra postgres
+        --extra anthropic --extra openai --extra grpc --extra postgres --extra shell-parser
 
 # Block incompatible dependency overrides and broken runtime crypto integrations.
 RUN uv pip check --python /app/.venv/bin/python && python - <<'PY'

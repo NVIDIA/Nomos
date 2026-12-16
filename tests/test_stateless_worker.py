@@ -17,6 +17,8 @@ from nomos.mcp_server import app as mcp_app
 from nomos.mcp_server import delivery_trace
 from nomos.mcp_server.delivery_trace import DeliverySink
 from nomos.service import registry as service_registry
+from nomos.service.council_service import CouncilService
+from tests.fixtures.mcp_account import MCP_ACCOUNT_HEADERS, init_test_account
 
 
 def _write_catalog(tmp_path) -> str:
@@ -80,6 +82,7 @@ async def _run_asgi_lifespan(app):
 async def test_mcp_server_enables_stateless_http(monkeypatch, tmp_path) -> None:
     """The server configures StreamableHTTPSessionManager in stateless SSE mode so any
     council replica can serve any request (horizontal scale-out, no session affinity)."""
+    monkeypatch.setattr(CouncilService, "init_stores", init_test_account)
     monkeypatch.setattr(service_registry, "_registries", {})
     monkeypatch.delenv("NOMOS_DELIVERY_TRACE", raising=False)
     catalog = _write_catalog(tmp_path)
@@ -92,7 +95,9 @@ async def test_mcp_server_enables_stateless_http(monkeypatch, tmp_path) -> None:
     app = mcp_app.create_asgi_app(catalog, host="127.0.0.1", port=9901)
     async with _run_asgi_lifespan(app):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:9901") as http:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:9901", headers=MCP_ACCOUNT_HEADERS
+        ) as http:
             init_resp = await http.post(
                 "/mcp",
                 headers={

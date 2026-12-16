@@ -685,10 +685,10 @@ comments, control constructs, line continuations and malformed syntax can
 produce `fully_parsed: false`. At the first unsupported construct, analysis
 stops collecting later commands and retains only established prefix facts.
 For example, `echo "$TARGET"; sudo id` remains incomplete: the later `sudo`
-is not extracted after that dynamic tail. Quoted script arguments and script
-files are not recursively analyzed. These are analysis limits, not automatic
-human-approval rules. The full proposed command still goes to Council review
-when no explicit denial or human-review rule applies. The character and word
+is not extracted after that dynamic tail. The primary analyzer leaves quoted
+script text and script files unexpanded. The optional Bash fallback can inspect
+one level of a direct literal Bash inline script. The full proposed command still
+goes to Council review when no explicit denial or human-review rule applies. The character and word
 limits apply to the whole list, not separately to each command.
 Fully parsed literal pipelines and background lists may qualify for an optional
 approval fast path only when every other policy and fast-path condition passes;
@@ -715,16 +715,15 @@ same text; they do not enable legacy projection for a structured request.
 | `cat "$TARGET"; sudo id` | `cat`, `sudo` | Only the literal `cat` prefix; incomplete at expansion. No later command is inferred. |
 | `MODE=test sudo id` | `sudo` | No command facts; assignment prefixes remain incomplete. |
 | `echo '\|' sudo id` | `echo`, `sudo` | Only `echo`, with literal arguments `\|`, `sudo`, `id`; complete. The quoted pipe does not invoke `sudo`. |
-| `bash -lc 'sudo id'` | Only `bash` | Only `bash` and its literal arguments; complete. Neither helper inspects the script body. |
+| `bash -lc 'printf sample'` | Only `bash` | The primary analyzer records `bash` and marks the script for fallback analysis. The fallback can add `printf`. |
 
 Here, **complete** means `fully_parsed: true` within the bounded grammar, not
 permission to execute. The structured analyzer intentionally stops at dynamic
 or unsupported syntax instead of guessing about later commands. A retained
 prefix can still trigger an explicit denial. Otherwise, incomplete analysis
 for a bound tool rules out both model approval fast paths and leaves the full
-proposal to Council review. Literal script arguments and script filenames can
-be complete without revealing what the script does; they still require every
-other authorization check. This PR leaves the legacy helper unchanged.
+proposal to Council review. A script filename supplies an argument while the
+contents of the file remain unknown to the analyzer.
 
 The supplied Rego rules make the command-policy decisions. They match the
 parsed basename, so `/workspace/project/build/rm -rf output` is subject to the
@@ -740,11 +739,10 @@ Completed words survive a later parse error or analysis limit; unfinished words
 are not treated as executable names or options. A retained prefix is never
 sufficient to authorize execution.
 
-For wrappers and shell inline-code invocations, the analyzer identifies only
-the outer command. For example, `env sudo id` has outer executable `env`, while
-`bash -lc 'rm -rf output'` has outer executable `bash`. It does not recursively
-analyze the nested operation, so recognizing the outer command does not mean
-the inner command passed the deny or human-review rules.
+The primary analyzer records the outer executable and its arguments. For a
+direct Bash inline script, the fallback can inspect one level of literal script
+text and add the inner commands. Other wrapper arguments are recorded as
+arguments to the outer executable.
 
 A matching hard-denial rule blocks the call. A matching human-approval rule
 requires a person before execution. Otherwise, OPA allows normal authorization
@@ -763,6 +761,137 @@ it or widen the host's filesystem permissions. The profile does not promise to
 detect every prohibited effect inside an arbitrary program; runtime isolation
 and host environment integrity, including inherited shell functions, remain
 separate controls.
+
+### Bash parser fallback for incomplete analysis
+
+The `local-bash` profile enables the fallback by default when OPA is enabled
+and the Council Service runs on Linux. On other operating systems the fallback
+defaults to off, and an explicit `opa.shell_parser_fallback: true` is rejected.
+A client on macOS or Windows can use this feature through a Linux Council.
+The Council Service asks a separate Bash parser for command facts when the
+existing analyzer returns `fully_parsed: false`. The Council image
+includes the Python bindings for Tree-sitter, its Bash grammar, and the Linux
+`libseccomp2` runtime. For a direct Linux installation, install
+`nomos[shell-parser]` into the same virtual environment that starts Council, and
+install `libseccomp.so.2` through your system package manager. The helper runs
+with Python's `-I` flag, which excludes packages installed only in the user site
+and entries from `PYTHONPATH`.
+
+To check readiness on Linux, run this with the same Python executable and OS
+user as the Council Service. Replace the example path with your environment's
+Python path. The helper prints `ready` after loading Tree-sitter and activating
+seccomp, then exits on end of input.
+
+```bash
+/opt/nomos/.venv/bin/python -I -m nomos.opa.shell_parser_worker </dev/null
+```
+
+```yaml
+opa:
+  enabled: true
+  url: https://opa.example.com
+  policy_id: local-bash
+  forward_tool_arguments: true
+  shell_command_arguments:
+    shell.run: command
+```
+
+Set `opa.shell_parser_fallback: false` to turn off the helper for this profile.
+The primary analyzer still marks direct Bash inline invocations as incomplete,
+so they remain ineligible for both approval fast paths.
+
+For example, a conditional file check followed by a literal `rm` can stop
+the original analyzer at the conditional. The helper can identify the later
+`rm` and add it to `intent.shell_analysis.commands`. OPA can then request
+human approval under the existing deletion rule. The service preserves the
+original `fully_parsed: false` and keeps both approval fast paths unavailable
+for that request. No Rego change or new OPA input fields are needed.
+
+The helper inspects the submitted text. It can recognize literal commands in
+supported conditionals, subshells, and command lists. For direct Bash `-c`,
+`-lc`, and `-cl` invocations with a literal script directly after the option,
+it also inspects one level of inline script text within the same node and
+command limits. Unresolved script arguments, deeper nesting, function bodies,
+and script files remain for normal review.
+Syntax recovery, resource limits, a crash, or an unavailable helper can leave
+analysis incomplete. OPA still evaluates any command facts the original
+analyzer established, and eligible requests continue through normal review.
+
+Each enabled Linux Council Service instance starts one subprocess during startup.
+Separate instances can parse in parallel. Within an instance, one request at a
+time uses the helper over local pipes with a 25 ms deadline. The Council Service
+retires a timed-out helper to stop the parse and discard its pending reply. It
+can start a replacement after a short cooldown. Linux seccomp
+restricts the helper's system calls after it loads the parser. The helper starts
+with an empty environment and no inherited application file descriptors. It
+reads command text from its input pipe without running Bash or opening script
+files.
+
+**Policy-only rechecks.** OPA checks the available facts, including facts the
+helper collected before reaching a limit. When the reply hits its byte limit,
+the helper retains the first complete command records that fit. A hard denial
+still blocks the request. If OPA would otherwise allow the operation or request
+human approval, these outcomes apply both to an authenticated `policy_only: true`
+request and to the policy recheck inside signed host approval:
+
+| Helper outcome | Recheck result |
+| --- | --- |
+| Busy, unavailable, timeout, or error | Retryable `shell_parser_unavailable`. Retry the same recheck before dispatch. |
+| Input, node, command, or response limit reached | `shell_parser_limit_exceeded`. Submit a simpler operation for fresh authorization. |
+| Unsupported syntax | OPA uses the facts it can establish and returns its normal policy result. |
+
+**Rollout prerequisite.** The fallback can surface a human-approval requirement
+for a command that previously reached Council review. Before upgrading a
+`local-bash` Council used by clients that require a signed Writ, verify that the
+deployment supports [signed continuation after host approval](https://github.com/NVIDIA/Nomos/pull/196).
+Keep `opa.shell_parser_fallback: false` for that profile until this check passes.
+An authenticated policy-only recheck alone does not issue a Writ. The host-owned
+continuation described in the [human approval guide](opa-human-approval.md)
+requires a separate application authorization before dispatch.
+
+Council timing records and Monitor's existing stage metrics report these
+durations in milliseconds:
+
+| Stage | What it measures |
+| --- | --- |
+| `shell_analysis` | Time in the original analyzer. |
+| `shell_parser_parse` | Time spent parsing the command and walking its syntax tree inside the helper. |
+| `shell_parser_fallback` | Total time spent on the fallback, including the round trip to the helper. |
+| `shell_parser_fallback_<outcome>` | The same duration grouped by parser outcome. Use each stage's sample count to see how often that outcome occurred in the selected window. |
+
+The `opa` stage includes analysis and the subsequent policy evaluation.
+
+#### Collect parser timings in Monitor
+
+Council publishes the per-request durations in the telemetry record's `stages`
+object. The Monitor deployment determines where those samples are read from:
+
+| Monitor stats source | Sample storage |
+| --- | --- |
+| Redis (`MONITOR_STATS_SOURCE=redis`) | Council appends the record to a capped Redis stream. The default key is `nomos:council:telemetry`, built from `redis.key_prefix` and `telemetry.redis_stream`. Monitor reads its configured `MONITOR_STATS_STREAM`, which must match that key. |
+| Inline (`MONITOR_STATS_SOURCE=inline`) | When Council's HTTP telemetry sink is configured, Monitor receives the records at `/internal/council-latency` and keeps a bounded set of samples in memory. |
+
+In the Monitor dashboard, open **Council Latency Tables → Council stages**.
+The table shows count, average, p95, maximum, and latest duration for each
+retained stage. A simple command that the original analyzer fully parses
+will not produce a fallback stage.
+
+For sub-millisecond values or automated collection, query the Monitor
+Service's `GET /api/metrics` endpoint. Use `council_stage_latency_window` for
+the rolling window or `council_stage_latency` for all retained samples.
+The dashboard currently displays values below 1 ms as `0ms`.
+
+```bash
+curl --fail --silent --show-error "$MONITOR_URL/api/metrics" |
+  jq '.council_stage_latency_window | with_entries(select(.key | startswith("shell_parser_")))'
+```
+
+Set `MONITOR_URL` to your Monitor URL and use the authentication configured
+for that deployment. Each `shell_parser_fallback_<outcome>` record's `count`
+shows how many samples Monitor received for that outcome in the chosen view.
+
+Search Council logs for `council_shell_parser` to correlate the fallback timing
+with its outcome by intent ID. These entries omit the command text and arguments.
 
 ### Shell analysis and approval fast paths
 

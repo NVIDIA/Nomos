@@ -10,6 +10,7 @@ execution paths for which the behavior was observed.
 
 | Area | Finding | Date |
 |---|---|---|
+| Nomos MCP | [The account bearer is required on the first MCP request](#the-account-bearer-is-required-on-the-first-mcp-request-2026-12-15) | 2026-12-15 |
 | Wrapped Claude Code | [Receipt verification and the live Council deadline](#receipt-verification-and-the-live-council-deadline-2026-12-08) | 2026-12-08 |
 | Wrapped CLIs | [Receipt discovery in the pinned clients](#wrapped-clis-can-carry-citable-observation-ids-across-tool-calls-2026-12-03) | 2026-12-03 |
 | Relay | [R13 (new): Relay's codecs cannot patch back more than one edited tool per request](#r13-new-relays-codecs-cannot-patch-back-more-than-one-edited-tool-per-request) | — |
@@ -30,6 +31,17 @@ execution paths for which the behavior was observed.
 | Nomos | [The live Council rejects certified evidence it cannot validate, as an error](#the-live-council-rejects-certified-evidence-it-cannot-validate-as-an-error-2026-10-13) | 2026-10-13 |
 | Nomos | [This deployment accepts uncertified evidence](#this-deployment-accepts-uncertified-evidence-2026-10-13) | 2026-10-13 |
 | identity | [Structured tool authorization needs a trusted subject boundary](#structured-tool-authorization-needs-a-trusted-subject-boundary-2026-10-13) | 2026-10-13 |
+
+## The account bearer is required on the first MCP request (2026-12-15)
+
+The Council Gateway authenticates each MCP HTTP request, starting with
+initialization. The plugin sends its existing account token in the
+`Authorization: Bearer` header on initialization and the first tool call.
+The authorization tool arguments carry the agent ID without a second
+copy of the account credential.
+
+**Pinned by:** [`test_first_council_call_authenticates_mcp_initialization`](../tests/test_nomos_client.py),
+which exercises the SDK transport against a local MCP server.
 
 ## Structured tool authorization needs a trusted subject boundary (2026-10-13)
 

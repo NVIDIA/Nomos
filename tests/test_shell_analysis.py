@@ -338,9 +338,21 @@ def test_malformed_lists_do_not_claim_completion_or_invent_later_commands(comman
 )
 def test_unsupported_tail_stops_facts_before_nested_or_unproven_commands(command, expected_names):
     result = analyze_shell_command(command)
-    # Quoted inline code is literal shell argument data, not recursively parsed.
-    assert result["fully_parsed"] is command.startswith("echo ok; bash -c")
+    assert result["fully_parsed"] is False
     assert [item["name"] for item in result["commands"]] == expected_names
+
+
+@pytest.mark.parametrize("option", ["-c", "-lc", "-cl"])
+def test_inline_bash_requires_deeper_analysis_and_retains_later_literal_commands(option):
+    result = analyze_shell_command(f"bash {option} 'printf inside'; printf outside")
+
+    assert result["fully_parsed"] is False
+    assert result["reason"] == "A Bash inline script requires separate analysis."
+    assert result["commands"] == [
+        {"executable": "bash", "name": "bash", "argv": [option, "printf inside"]},
+        {"executable": "printf", "name": "printf", "argv": ["outside"]},
+    ]
+    assert analyze_shell_command("bash --version")["fully_parsed"] is True
 
 
 @pytest.mark.parametrize("separator", [";", "|", "|&", "&"])

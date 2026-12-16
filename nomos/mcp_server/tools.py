@@ -152,7 +152,7 @@ async def _handle_check_status(
 ) -> str:
     assert registry is not None
     service = await registry.get(input_data.council_id)
-    result = await service.check_intent_status_async(input_data)
+    result = await service.read_intent_status(input_data)
     return result.model_dump_json()
 
 
@@ -170,7 +170,7 @@ async def _handle_pending_approvals(
             council_id=input_data.council_id,
             error=str(exc),
         ).model_dump_json()
-    result = await service.get_pending_approvals_async()
+    result = await service.read_pending_approvals()
     return result.model_dump_json()
 
 
@@ -295,7 +295,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="council_pending_approvals",
-        description="List all intents currently awaiting council approval.",
+        description="List intents awaiting approval in a Council the caller can access.",
         input_model=PendingApprovalsInput,
         handler=_handle_pending_approvals,
     ),
@@ -354,7 +354,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="council_validate_catalog",
-        description="Validate the dynamic council catalog and referenced profiles.",
+        description="Validate the Council catalog and profiles. Requires a management token.",
         input_model=CouncilCatalogValidateInput,
         handler=_make_management_handler("validate_catalog"),
         uses_runtime=False,

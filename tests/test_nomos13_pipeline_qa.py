@@ -1055,6 +1055,9 @@ async def test_p08_grpc_forwards_to_same_authorization_service(harness, entry, e
             return MCPToolResult(data=payload, raw_json=json.dumps(payload))
 
     class Context:
+        def invocation_metadata(self) -> tuple[tuple[str, str], ...]:
+            return ()
+
         async def abort(self, code, details):
             raise AssertionError(f"Unexpected gRPC abort: {code}: {details}")
 

@@ -403,13 +403,11 @@ def startup_files(fixture, native_test_dir):
     )
     seed = write("seed", SIGNING_KEY, False)
     auth = write("auth", "dummy-council-secret", False)
-    proxy = write("proxy", "dummy-proxy-secret", False)
     council = {
         "connection": {
             "agent_id": settings.agent_id,
             "council_id": settings.council_id,
             "auth_token": auth,
-            "proxy_token": proxy,
         },
         "trust": trust,
         "tool_call": {"subject": settings.subject},
