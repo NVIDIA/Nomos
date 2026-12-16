@@ -1045,7 +1045,7 @@
     },
     "runtime_context": {
       "type": "object",
-      "description": "Disabled when omitted. Trust this application's per-call runtime resolution facts for exact guarded local tools. This does not grant human approval or bypass review. Council must separately trust the authenticated issuer/source/tool.",
+      "description": "Disabled when omitted. Trust this application's per-call runtime resolution facts for exact guarded local tools. This does not grant human approval or bypass review. Council separately checks runtime_context:attest on the authenticated worker account.",
       "additionalProperties": false,
       "properties": {
         "source": {
