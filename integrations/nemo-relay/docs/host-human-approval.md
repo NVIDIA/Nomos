@@ -105,6 +105,11 @@ an older service, disabled policy, malformed response or unavailable service
 blocks execution. Ordinary authorization's fail-open setting cannot authorize
 this replay.
 
+OPA receives `request.type: policy_only` during replay inspection and
+`request.type: authorize` during an ordinary tool review. The shipped Bash
+policy applies its hard denials in both cases. Before enabling host approval
+with a custom policy, verify that its hard denials apply to both request types.
+
 An explicit `policy_allowed` or `requires_human_approval` response status can proceed,
 because the worker has already verified the host's exact human-approval claim.
 A `denied` status still blocks the call: human approval cannot
@@ -131,6 +136,10 @@ before the host callback runs. The worker records the outcome it can observe:
 The worker preserves the downstream output and annotation. The host can use
 its execution callback and effect record to determine whether the action ran.
 For this path the worker provides no Council Writ or certified result.
+With a typed LangChain result, only the model-visible message content goes into
+the receipt and journal. Relay returns the original graph state and artifacts to
+the host codec. A graph command that does not carry a tool message passes through
+without a synthetic message.
 
 An absent context, absent `data`, or valid `data` without `host_approval` leaves
 the ordinary Council path unchanged. A present null or malformed claim, malformed
@@ -144,11 +153,14 @@ approval ID. A repeated identical approval returns `host_approval_replayed` with
 `execution_status = "not_executed"` and the journal's `prior_execution_status`.
 The replay never invokes the continuation again. A changed payload under the
 same ID conflicts. A cancellation or exception can leave the callback outcome
-unknown and require reconciliation.
+unknown once dispatch has started. In that case the current worker blocks new
+approvals for the same configured source and subject, including approvals for a
+different guarded tool. The application must use its own durable approval and
+effect records to reconcile the outcome, including after a worker restart.
 
-A policy failure also closes that journal attempt without dispatch. Retrying
-requires a fresh host approval ID; the worker does not retry automatically or
-turn a service outage into a request for human approval.
+A policy failure or cancellation during inspection closes the journal attempt
+without dispatch. A fresh attempt requires a new host approval ID. An outage
+never turns into a request for human approval.
 
 ## Decisions before human approval
 

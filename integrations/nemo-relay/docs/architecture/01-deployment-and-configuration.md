@@ -256,7 +256,7 @@ The host must discard callbacks from the old worker or renew the Agent identity.
 | `correlate-stream` (H2) | LLM stream execution intercept | 10 | captures the request and binds tool-call IDs after successful stream completion |
 | `authorize-execution` | tool execution intercept | 90 | before Relay caches and guardrails: a cache hit must not skip Council review |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 222–266](../../nemo_relay_nomos/plugin.py#L222-L266)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 223–267](../../nemo_relay_nomos/plugin.py#L223-L267)
 
 ```python
 def register(self, context: Any, plugin_config: dict) -> None:

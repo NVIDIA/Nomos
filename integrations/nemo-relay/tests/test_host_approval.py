@@ -4,6 +4,7 @@
 """Host assertions are accepted only under explicit operator trust."""
 
 import asyncio
+import json
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -88,6 +89,38 @@ async def test_host_approval_needs_neither_model_intent_nor_a_native_origin(setu
     assert result.annotation["tool"] == {"original": True}
     assert "writ_id" not in result.result and "council" not in result.annotation["nomos"]
     assert plugin.store.db.execute("SELECT count(*) FROM turns").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("mode", ["auto", "langchain"])
+@pytest.mark.parametrize("content,is_error", [(None, False), ("tool output", False), ("tool error", True)])
+async def test_host_approval_preserves_typed_results_without_journaling_host_state(
+    setup, mode, content, is_error
+):
+    plugin, council, _, _ = setup(config=config(tool_result_format=mode))
+    original = {
+        "schema": "nemo.relay.tool_result@1",
+        "content": content,
+        "is_error": is_error,
+        "result": {"kind": "opaque-host-data", "value": "private graph state"},
+        "cache": {"tool_call_id": "provider-call", "replayable": True},
+    }
+    nxt = Next(result=original)
+    result = await plugin.h3(context(), nxt)
+    assert result.result["result"] == original["result"]
+    assert result.result["is_error"] is is_error
+    assert result.annotation["nomos"]["execution_status"] == "unverified"
+    assert result.annotation["tool"] == {"original": True}
+    if content is None:
+        assert result.result == original
+    else:
+        receipt = json.loads(result.result["content"])
+        assert receipt["output"] == content and receipt["status"] == "continuation_returned"
+        assert "private graph state" not in result.result["content"]
+    stored = plugin.store.db.execute("SELECT outcome FROM calls").fetchone()[0]
+    assert "private graph state" not in stored.decode()
+    replay = await plugin.h3(context(), nxt)
+    assert "private graph state" not in json.dumps(replay.result)
+    assert len(nxt.calls) == len(council.policy_calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -199,7 +232,7 @@ async def test_host_approval_is_disabled_by_default(setup):
     nxt = Next()
     result = await plugin.h3(context(), nxt)
     assert result.result["status"] == "host_approval_untrusted"
-    assert not nxt.calls and not council.calls
+    assert not nxt.calls and not council.calls and not council.policy_calls
 
 
 @pytest.mark.parametrize(
@@ -222,7 +255,7 @@ async def test_invalid_host_approval_never_calls_council_or_tool(setup, changes)
     nxt = Next()
     result = await plugin.h3(context(assertion=proof(**changes)), nxt)
     assert result.result["execution_status"] == "not_executed"
-    assert not nxt.calls and not council.calls
+    assert not nxt.calls and not council.calls and not council.policy_calls
 
 
 @pytest.mark.parametrize(
@@ -240,7 +273,7 @@ async def test_malformed_or_oversized_context_fails_closed(setup, assertion):
     nxt = Next()
     result = await plugin.h3(context(assertion=assertion), nxt)
     assert result.result["execution_status"] == "not_executed"
-    assert not nxt.calls and not council.calls
+    assert not nxt.calls and not council.calls and not council.policy_calls
 
 
 @pytest.mark.parametrize(
@@ -305,7 +338,7 @@ async def test_putting_approval_in_model_arguments_does_not_grant_it(setup):
     nxt = Next()
     result = await plugin.h3(ContextWithExecutionContext(TOOL, {**ARGS, **proof()}, "call"), nxt)
     assert result.result["status"] == "missing_intent"
-    assert not nxt.calls and not council.calls
+    assert not nxt.calls and not council.calls and not council.policy_calls
 
 
 async def test_approval_id_consumed_once_even_with_a_different_provider_id(setup):
@@ -326,6 +359,23 @@ async def test_reusing_an_approval_for_a_different_payload_is_a_conflict(setup):
     nxt = Next()
     result = await plugin.h3(context(changed, proof(changed)), nxt)
     assert result.result["status"] == "tool_call_id_conflict" and not nxt.calls
+
+
+async def test_replay_journal_uses_the_same_numeric_equality_as_approval_validation(setup):
+    plugin, council, _, _ = setup(config=config())
+    integers = {**ARGS, "values": [1, {"zero": 0}]}
+    decimals = {**ARGS, "values": [1.0, {"zero": -0.0}]}
+    nxt = Next()
+    first = await plugin.h3(context(decimals, proof(integers)), nxt)
+    assert first.result["status"] == "continuation_returned"
+    assert type(council.policy_calls[0]["tool_call"]["arguments"]["values"][0]) is float
+    assert type(nxt.calls[0]["values"][0]) is float
+    replay = await plugin.h3(context(integers, proof(integers)), nxt)
+    assert replay.result["status"] == "host_approval_replayed"
+    different = {**ARGS, "values": [True, {"zero": 0}]}
+    conflict = await plugin.h3(context(different, proof(different)), nxt)
+    assert conflict.result["status"] == "tool_call_id_conflict"
+    assert len(nxt.calls) == len(council.policy_calls) == 1
 
 
 async def test_ordinary_denied_call_still_reaches_council(setup):
@@ -387,6 +437,37 @@ def test_feature_activation_rejects_an_sdk_without_context_support(monkeypatch):
         NomosPlugin().register(Context(), config())
 
 
+async def test_cancelled_host_policy_inspection_completes_without_dispatch(setup):
+    plugin, council, _, _ = setup(config=config())
+    original_authorize = council.authorize
+    started = asyncio.Event()
+    paused = asyncio.Event()
+
+    async def inspect(**fields):
+        started.set()
+        await paused.wait()
+        return await original_authorize(**fields)
+
+    council.authorize = inspect
+    nxt = Next()
+    pending = asyncio.create_task(plugin.h3(context(), nxt))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert not nxt.calls
+    assert plugin.store.db.execute("SELECT state FROM calls").fetchone()[0] == "complete"
+
+    council.authorize = original_authorize
+    replay = await plugin.h3(context(), nxt)
+    assert replay.result["status"] == "host_approval_replayed"
+    assert replay.result["prior_execution_status"] == "not_executed"
+    assert not nxt.calls and not council.policy_calls
+    fresh = await plugin.h3(context(assertion=proof(approval_id="new-approval")), nxt)
+    assert fresh.result["status"] == "continuation_returned"
+    assert len(nxt.calls) == len(council.policy_calls) == 1
+
+
 async def test_cancelled_dispatch_cannot_be_retried(setup):
     plugin, _, _, _ = setup(config=config())
 
@@ -401,7 +482,7 @@ async def test_cancelled_dispatch_cannot_be_retried(setup):
     assert result.result["execution_status"] == "unknown" and not nxt.calls
 
 
-@pytest.mark.parametrize("failure", ["exception", "oversized", "non_json"])
+@pytest.mark.parametrize("failure", ["exception", "oversized", "non_json", "mismatched_typed_result"])
 async def test_uncertain_host_dispatch_blocks_replay_and_further_approvals(setup, failure):
     plugin, council, _, _ = setup(config=config())
     dispatched = []
@@ -411,13 +492,25 @@ async def test_uncertain_host_dispatch_blocks_replay_and_further_approvals(setup
             dispatched.append(arguments)
             if failure == "exception":
                 raise RuntimeError("private callback detail")
-            value = "x" * plugin.settings.limits.max_result_bytes if failure == "oversized" else object()
+            if failure == "oversized":
+                value = "x" * plugin.settings.limits.max_result_bytes
+            elif failure == "mismatched_typed_result":
+                value = {
+                    "schema": "nemo.relay.tool_result@1",
+                    "content": "tool output",
+                    "is_error": False,
+                    "result": {"value": "private graph state"},
+                    "cache": {"tool_call_id": "different-call", "replayable": False},
+                }
+            else:
+                value = object()
             return type("Result", (), {"result": value, "annotation": None})()
 
     result = await plugin.h3(context(), FailingContinuation())
     assert result.result["status"] == "execution_unknown"
     assert result.result["execution_status"] == "unknown"
     assert "private callback detail" not in str(result.result)
+    assert "private graph state" not in str(result.result)
     later = Next()
     repeated = await plugin.h3(context(), later)
     different = await plugin.h3(context(assertion=proof(approval_id="another-approval")), later)
@@ -437,7 +530,7 @@ async def test_expired_operator_trust_rejects_host_approval(setup):
     nxt = Next()
     result = await plugin.h3(context(), nxt)
     assert result.result["status"] == "trust_policy_expired"
-    assert not nxt.calls and not council.calls
+    assert not nxt.calls and not council.calls and not council.policy_calls
 
 
 async def test_opening_an_ordinary_turn_preserves_host_replay_protection(setup):

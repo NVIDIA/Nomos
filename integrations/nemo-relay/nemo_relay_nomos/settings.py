@@ -31,6 +31,7 @@ EXECUTORS = ("nomos_http", "local")
 CLAIMS = ("auto", "executor", "local_ledger", "council")
 COUNCIL_KEY_SOURCES = ("pinned", "council")
 TOOL_DEFINITIONS = ("off", "called", "all")
+RUNTIME_SOURCE_IDENTIFIER = r"[A-Za-z][A-Za-z0-9_.:-]{0,127}"
 HEX64 = "^[0-9a-f]{64}$"
 _REFERENCE = {"$ref": "#/$defs/reference"}
 
@@ -457,7 +458,7 @@ SCHEMA: dict[str, Any] = {
                     "Exact trusted runtime-facts source identifier.",
                     minLength=1,
                     maxLength=128,
-                    pattern=r"^[A-Za-z][A-Za-z0-9_.:-]*$",
+                    pattern=rf"^{RUNTIME_SOURCE_IDENTIFIER}(?![\s\S])",
                 ),
                 "tools": {
                     "type": "array",
@@ -915,6 +916,9 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
             )
         if cfg.get("signing_key"):
             out.append(Diagnostic("signing_key", "native worker cannot hold the broker-only signing key"))
+        for key in ("host_approval", "runtime_context"):
+            if key in cfg:
+                out.append(Diagnostic(key, "supported only in direct worker mode"))
     elif not auth_token.strip():
         out.append(Diagnostic("connection.auth_token", "a Council account token is required in direct mode"))
     tools = cfg.get("tools", DIRECT_SHELL_TOOLS)

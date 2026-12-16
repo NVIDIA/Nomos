@@ -29,8 +29,9 @@ from nemo_relay_plugin import (
     WorkerPlugin,
 )
 
-from .host_approval import HostApprovalError, approval_id, host_approval_requested
-from .langchain_result import project
+from .host_approval import HostApprovalError, approval_id, host_approval_requested, journal_arguments
+from .langchain_result import SCHEMA as RELAY_RESULT_SCHEMA
+from .langchain_result import project, valid_continuation
 from .llm_request import (
     MAX_CITATIONS,
     append_message,
@@ -544,9 +545,10 @@ class NomosPlugin(WorkerPlugin):
         self._busy.add(conversation)
         trace["authorization_source"] = "host_human_approval"
         try:
-            previous = store.begin(
-                conversation, identity, sha256_hex(canonical({"tool": ctx.tool_name, "args": arguments}))
+            request_hash = sha256_hex(
+                canonical({"tool": ctx.tool_name, "args": journal_arguments(arguments)})
             )
+            previous = store.begin(conversation, identity, request_hash)
             if previous is not None:
                 return response(
                     "host_approval_replayed",
@@ -554,7 +556,19 @@ class NomosPlugin(WorkerPlugin):
                     prior_execution_status=previous["execution_status"],
                     message="This host approval was already consumed; no new call was dispatched.",
                 ), None
-            refusal, policy_inspection = await self._host_approval_policy(ctx, arguments, runtime)
+            try:
+                refusal, policy_inspection = await self._host_approval_policy(ctx, arguments, runtime)
+            except asyncio.CancelledError:
+                store.finish(
+                    conversation,
+                    identity,
+                    response(
+                        "authorization_interrupted",
+                        authorization_source="host_human_approval",
+                        message="Policy inspection was cancelled before dispatch.",
+                    ),
+                )
+                raise
             trace["policy"] = policy_inspection
             if refusal is not None:
                 store.finish(conversation, identity, refusal)
@@ -568,11 +582,22 @@ class NomosPlugin(WorkerPlugin):
                 store.finish(conversation, identity, out)
                 return out, None
             store.dispatch(conversation, identity)
+            framework = None
             try:
                 inner = await next_.call(arguments)
                 output = inner.result
                 if len(canonical(output)) > s.limits.max_result_bytes:
                     raise ValueError("host-approved result exceeds the configured bound")
+                if s.tool_result_format == "langchain" or (
+                    s.tool_result_format == "auto"
+                    and isinstance(output, dict)
+                    and output.get("schema") == RELAY_RESULT_SCHEMA
+                ):
+                    call_id = ctx.tool_call_id
+                    if not isinstance(call_id, str) or not valid_continuation(output, call_id):
+                        raise ValueError("invalid Relay LangChain result after host-approved dispatch")
+                    framework = output
+                    output = framework["content"]
             except asyncio.CancelledError:
                 # Leave dispatching in the journal: its outcome cannot be established.
                 raise
@@ -595,6 +620,9 @@ class NomosPlugin(WorkerPlugin):
                 output=output,
             )
             store.finish(conversation, identity, out)
+            if framework is not None:
+                # The host codec needs the original graph state. Keep it out of the receipt and journal.
+                out["_langchain_result"] = framework
             return out, inner.annotation
         finally:
             self._busy.discard(conversation)

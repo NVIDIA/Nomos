@@ -10,6 +10,7 @@ execution paths for which the behavior was observed.
 
 | Area | Finding | Date |
 |---|---|---|
+| Host approval | [Replay inspection and typed continuation results](#replay-inspection-and-typed-continuation-results) | — |
 | Relay | [A finished chat choice cannot send another delta](#a-finished-chat-choice-cannot-send-another-delta) | — |
 | Relay | [An expired provider call ID stays reserved](#an-expired-provider-call-id-stays-reserved) | — |
 | Relay | [R13 (historical): Relay's codecs could not patch back more than one edited tool per request](#r13-historical-relays-codecs-could-not-patch-back-more-than-one-edited-tool-per-request) | — |
@@ -34,6 +35,17 @@ execution paths for which the behavior was observed.
 | Nomos | [The live Council rejects certified evidence it cannot validate, as an error](#the-live-council-rejects-certified-evidence-it-cannot-validate-as-an-error-2026-10-13) | 2026-10-13 |
 | Nomos | [This deployment accepts uncertified evidence](#this-deployment-accepts-uncertified-evidence-2026-10-13) | 2026-10-13 |
 | identity | [Structured tool authorization needs a trusted subject boundary](#structured-tool-authorization-needs-a-trusted-subject-boundary-2026-10-13) | 2026-10-13 |
+
+## Replay inspection and typed continuation results
+
+Cancellation during policy inspection completes the journal entry with
+`not_executed`. Once dispatch starts, the same cancellation leaves execution
+uncertain. The host codec receives typed continuation state without storing it
+in the approval journal or copying it into the model-visible receipt.
+
+Pinned by `test_cancelled_host_policy_inspection_completes_without_dispatch`,
+`test_cancelled_dispatch_cannot_be_retried`, and
+`test_host_approval_preserves_typed_results_without_journaling_host_state`.
 
 ## Relay 1.0 worker installation and approval transport (2026-11-19)
 

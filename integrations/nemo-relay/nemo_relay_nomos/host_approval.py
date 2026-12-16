@@ -43,6 +43,17 @@ def same_json(left: object, right: object) -> bool:
     return left == right
 
 
+def journal_arguments(value: object) -> object:
+    """Normalize equivalent JSON numbers for the replay key without changing the executed arguments."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, dict):
+        return {key: journal_arguments(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [journal_arguments(item) for item in value]
+    return value
+
+
 def _json_value(value: object) -> bool:
     """Bound extension depth and accept only finite, string-keyed JSON values."""
     pending = [(value, 0)]

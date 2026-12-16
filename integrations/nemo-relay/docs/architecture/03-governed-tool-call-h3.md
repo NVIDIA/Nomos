@@ -91,7 +91,7 @@ An unguarded tool passes straight through (`next(args)`, nothing stored). A guar
 
 Every refusal is listed in [every outcome](04-outcomes.md).
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 447–516](../../nemo_relay_nomos/plugin.py#L447-L516)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 448–517](../../nemo_relay_nomos/plugin.py#L448-L517)
 
 ```python
 arguments = json.loads(canonical({k: v for k, v in args.items() if k != "nomos"}))
@@ -166,7 +166,7 @@ finally:
     self._busy.discard(agent)
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 659–680](../../nemo_relay_nomos/plugin.py#L659-L680)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 687–708](../../nemo_relay_nomos/plugin.py#L687-L708)
 
 ```python
 call_id = ctx.tool_call_id
@@ -277,7 +277,7 @@ request: …`, and with a signer sends it only as a certified item (table below)
 | **observed, certified** | with [`tool_definitions`](../../DESIGN.md#observed-tool-definitions) on: the last `certified_evidence` item, the tool definitions H1 saw, signed with the plugin's registered key; without a signer, the same observation goes in `context`, labeled unsigned and cut at 4000 characters |
 | **cited, certified by the plugin** | a cited [local result](../../DESIGN.md#certified-local-results), as the `ExecutionResult` the plugin signed when the tool returned under its verified writ, or a cited [Council decision](../../DESIGN.md#certified-council-decisions), as the one it signed when the answer arrived |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 748–777](../../nemo_relay_nomos/plugin.py#L748-L777)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 776–805](../../nemo_relay_nomos/plugin.py#L776-L805)
 
 ```python
 intent = args["nomos"]
@@ -826,7 +826,7 @@ the conversation id:
 
 The annotation is split off the result here, so it reaches Relay but never the model:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 1139–1161](../../nemo_relay_nomos/plugin.py#L1139-L1161)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 1167–1189](../../nemo_relay_nomos/plugin.py#L1167-L1189)
 
 ```python
 def _out(
