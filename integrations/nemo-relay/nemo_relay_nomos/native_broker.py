@@ -482,9 +482,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         raw = _json_file(_file_reference(config["council_settings_file"]))
         if (raw.get("native") or {}).get("enabled", False):
             raise _refuse("invalid_native_configuration")
-        for key in ("auth_token", "proxy_token"):
-            if key in raw.get("connection", {}):
-                _file_reference(raw["connection"][key])
+        _file_reference(raw["connection"]["auth_token"])
         _file_reference(raw["signing_key"])
         council_settings = Settings.from_config(raw, environ={})
         if (
@@ -503,7 +501,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         store = EvidenceStore((settings.agent_id, settings.council_id, instance), settings.store_limits)
         secrets = [
             council_settings.connection.auth_token,
-            council_settings.connection.proxy_token,
             seed or "",
         ]
         secrets.extend(value.decode("utf-8") for value in credentials.values())

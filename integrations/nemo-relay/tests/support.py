@@ -54,11 +54,14 @@ LOCAL_TOOL = {
 }
 
 
+FIXTURE_ACCOUNT_TOKEN = "test-secret"
+
+
 def base_config(**overrides):
     return {
         "session": {"id": "session-a"},
         "signing_key": SIGNING_KEY,
-        "connection": {"agent_id": "agent", "council_id": "council", "auth_token": "test-secret"},
+        "connection": {"agent_id": "agent", "council_id": "council", "auth_token": FIXTURE_ACCOUNT_TOKEN},
         "tool_call": {"subject": "opaque-test-user"},
         "trust": {
             "policy_version": "test-v1",

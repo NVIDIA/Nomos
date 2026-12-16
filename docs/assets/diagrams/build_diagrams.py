@@ -232,7 +232,7 @@ def request_lifecycle(theme: dict[str, str]) -> Svg:
             "justification",
             "blast_radius",
             "certified_evidence",
-            "agent_id, auth_token",
+            "agent_id",
         ]
     ):
         s.text(ax + 16, row(1) + 56 + i * 17, field, size=10.5, mono=True, color="muted")
@@ -388,7 +388,7 @@ def agent_adapter(theme: dict[str, str]) -> Svg:
     s.text(
         452,
         108,
-        "MCP: /mcp (Bearer proxy token)",
+        "MCP: /mcp (account bearer)",
         size=10.5,
         color="muted",
         anchor="middle",
@@ -424,7 +424,7 @@ def agent_adapter(theme: dict[str, str]) -> Svg:
         (
             2,
             "Authorize",
-            ["council_authorize(...)", "agent_id, auth_token,", "council_id, evidence"],
+            ["council_authorize(...)", "agent_id, council_id,", "evidence"],
         ),
         (3, "Decide", ['status == "approved"?', "no: return guidance", "yes: take the writ"]),
         (4, "Execute", ['POST {"writ": ...}', "header X-Agent-ID", "check success, stage"]),

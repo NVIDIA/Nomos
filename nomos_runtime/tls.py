@@ -16,6 +16,7 @@ import ssl
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -154,7 +155,7 @@ class ClientTLSConfig:
         """Return explicit verification settings for httpx clients."""
         return {"verify": self.ssl_context()} if self.enabled else {}
 
-    def mcp_http_client_factory(self) -> Callable[..., Any]:
+    def mcp_http_client_factory(self, *, trust_env: bool = True) -> Callable[..., Any]:
         """Create an MCP-compatible httpx factory that preserves mTLS settings."""
         context = self.ssl_context()
 
@@ -163,7 +164,7 @@ class ClientTLSConfig:
                 import httpx
             except ImportError as exc:  # pragma: no cover - optional dependency
                 raise TLSConfigurationError("httpx is not installed") from exc
-            kwargs: dict[str, object] = {"follow_redirects": False}
+            kwargs: dict[str, object] = {"follow_redirects": False, "trust_env": trust_env}
             if timeout is not None:
                 kwargs["timeout"] = timeout
             if headers is not None:
@@ -333,17 +334,36 @@ def require_secure_url(
     label: str,
     strict: bool,
     require_verified_https: bool = False,
+    allow_loopback_http: bool = False,
 ) -> None:
     """Reject a TLS/configuration mismatch before credentials can be sent."""
-    scheme = urlparse(url).scheme.lower()
-    if require_verified_https and (scheme != "https" or not tls.verify_hostname):
-        raise TLSConfigurationError(f"{label} must use verified HTTPS for this credential")
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    if require_verified_https:
+        host = parsed.hostname
+        if parsed.username is not None or parsed.password is not None:
+            raise TLSConfigurationError(f"{label} must exclude embedded credentials")
+        local_http = scheme == "http" and allow_loopback_http and _is_loopback_host(host)
+        if not local_http and (scheme != "https" or not host or not tls.verify_hostname):
+            suffix = " (HTTP is allowed on loopback for development)" if allow_loopback_http else ""
+            raise TLSConfigurationError(
+                f"{label} must use verified HTTPS for this credential{suffix}"
+            )
     if tls.enabled and scheme != "https":
         raise TLSConfigurationError(f"{label} must use https:// when TLS is enabled")
     if strict and (scheme != "https" or not tls.mutual or not tls.verify_hostname):
         raise TLSConfigurationError(
             f"{label} must use explicitly configured mTLS in this deployment profile"
         )
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ip_address(host or "").is_loopback
+    except ValueError:
+        return False
 
 
 def require_strict_client(tls: ClientTLSConfig, *, label: str, strict: bool) -> None:

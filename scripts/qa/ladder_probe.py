@@ -58,7 +58,7 @@ def load_config() -> dict[str, str]:
             + "\n  LADDER_EXEC_URL  the executor base URL"
             + "\n  NOMOS_AGENT_ID / NOMOS_AUTH_TOKEN  from deploy/.env"
             + "\n  NOMOS_LEDGER_READ_TOKEN  a dedicated account with ledger:read"
-            + "\n  optional: LADDER_PROXY_TOKEN, LADDER_WORKSPACE, LADDER_COUNCIL_ID"
+            + "\n  optional: LADDER_WORKSPACE, LADDER_COUNCIL_ID"
         )
     workspace = os.environ.get("LADDER_WORKSPACE", "/workspace")
     if not WORKSPACE_RE.fullmatch(workspace):
@@ -84,7 +84,6 @@ def load_config() -> dict[str, str]:
         "agent_id": os.environ["NOMOS_AGENT_ID"],
         "auth_token": os.environ["NOMOS_AUTH_TOKEN"],
         "ledger_read_token": os.environ["NOMOS_LEDGER_READ_TOKEN"],
-        "proxy_token": os.environ.get("LADDER_PROXY_TOKEN", ""),
         "workspace": workspace,
         "council_id": os.environ.get("LADDER_COUNCIL_ID", "council-prod"),
     }
@@ -154,7 +153,7 @@ async def council_stream(url: str, bearer: str):
 
 async def run_ladder(cfg: dict[str, str]) -> int:
     workspace = cfg["workspace"]
-    async with council_stream(cfg["mcp_url"], cfg["proxy_token"]) as (r, w, _):
+    async with council_stream(cfg["mcp_url"], cfg["auth_token"]) as (r, w, _):
         async with ClientSession(r, w) as session:
             await session.initialize()
             tool_names = [t.name for t in (await session.list_tools()).tools]
@@ -168,7 +167,6 @@ async def run_ladder(cfg: dict[str, str]) -> int:
                 session,
                 "council_authorize",
                 {
-                    "auth_token": cfg["auth_token"],
                     "agent_id": cfg["agent_id"],
                     "command": command,
                     "working_directory": workspace,
@@ -235,15 +233,16 @@ async def run_ladder(cfg: dict[str, str]) -> int:
             # L8 — walk the hash chain. council_ledger_page returns entries
             # newest-first with previous_hash/content_hash, so each entry must name
             # its predecessor, and the page must actually start at the head.
-            led = await call(
-                session,
-                "council_ledger_page",
-                {
-                    "council_id": cfg["council_id"],
-                    "limit": 200,
-                    "auth_token": cfg["ledger_read_token"],
-                },
-            )
+            async with (
+                council_stream(cfg["mcp_url"], cfg["ledger_read_token"]) as (read, write, _),
+                ClientSession(read, write) as ledger_session,
+            ):
+                await ledger_session.initialize()
+                led = await call(
+                    ledger_session,
+                    "council_ledger_page",
+                    {"council_id": cfg["council_id"], "limit": 200},
+                )
             entries = led.get("entries", [])
             if not entries:
                 record("L8 ledger chain valid", False, f"no entries returned: {str(led)[:200]}")

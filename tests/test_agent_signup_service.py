@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -185,7 +186,6 @@ def test_generated_signup_example_initializes_through_an_authenticated_gateway(t
 
     peer_certificates = []
 
-    gateway_credential = "fixture-gateway-credential"
     agent_credential = "fixture-agent-credential"
     calls = []
 
@@ -196,7 +196,7 @@ def test_generated_signup_example_initializes_through_an_authenticated_gateway(t
             calls.append((body, authorization))
             if context is not None:
                 peer_certificates.append(self.connection.getpeercert())
-            if authorization != f"Bearer {gateway_credential}":
+            if authorization != f"Bearer {agent_credential}":
                 self.send_error(401)
                 return
             if body["method"] == "notifications/initialized":
@@ -241,7 +241,8 @@ def test_generated_signup_example_initializes_through_an_authenticated_gateway(t
             "/api/skill", json={"agent_id": "reader", "mode": "mcp"}, headers=admin_auth()
         )
         assert result.status_code == 200
-        assert gateway_credential not in result.text and agent_credential not in result.text
+        assert agent_credential not in result.text
+        assert "MONITOR_MCP_PROXY_TOKEN" not in result.text
         code = re.search(r"```python\n(.*?)```", result.text, re.S)
         assert code is not None
         process = subprocess.run(
@@ -259,7 +260,6 @@ def test_generated_signup_example_initializes_through_an_authenticated_gateway(t
                     if not key.startswith("COUNCIL_MCP_TLS_")
                 },
                 **tls_env,
-                "MONITOR_MCP_PROXY_TOKEN": gateway_credential,
                 "NOMOS_AUTH_TOKEN": agent_credential,
             },
             capture_output=True,
@@ -279,9 +279,23 @@ def test_generated_signup_example_initializes_through_an_authenticated_gateway(t
         assert len(peer_certificates) == len(calls)
         assert all(cert["subject"] == ((("commonName", "admin"),),) for cert in peer_certificates)
     assert calls[0][0]["method"] == "initialize"
-    assert all(authorization == f"Bearer {gateway_credential}" for _, authorization in calls)
+    assert all(authorization == f"Bearer {agent_credential}" for _, authorization in calls)
     (tool_call,) = [body for body, _ in calls if body["method"] == "tools/call"]
-    assert tool_call["params"]["arguments"]["auth_token"] == agent_credential
+    assert "auth_token" not in tool_call["params"]["arguments"]
+
+
+def test_signup_example_rejects_remote_http_before_connecting(monkeypatch):
+    monkeypatch.setenv("NOMOS_AUTH_TOKEN", "fixture-agent")
+    (script,) = re.findall(
+        r"```python\n(.*?)```",
+        server._skill_mcp("reader", "council-a", "http://council.example.invalid/mcp"),
+        re.S,
+    )
+    namespace = {}
+    exec("async def example():\n" + indent(script, "    "), namespace)  # noqa: S102
+
+    with pytest.raises(ValueError, match="Remote Council MCP endpoints require verified HTTPS"):
+        asyncio.run(namespace["example"]())
 
 
 def admin_auth() -> dict[str, str]:

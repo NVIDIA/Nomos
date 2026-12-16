@@ -12,6 +12,7 @@ import copy
 import logging
 import math
 import os
+import sys
 import unicodedata
 from collections.abc import Mapping
 from enum import StrEnum
@@ -887,6 +888,16 @@ class OPAConfig(BaseModel):
             "is enabled. Empty adds no shell analysis; command keys are never inferred."
         ),
     )
+    shell_parser_fallback: bool = Field(
+        default_factory=lambda data: (
+            sys.platform == "linux" and data["enabled"] and data["policy_id"] == "local-bash"
+        ),
+        description=(
+            "Use an isolated Linux Bash parser for incomplete analysis. Defaults to true "
+            "on Linux when OPA is enabled and policy_id is local-bash. "
+            "Additional command facts can only supplement the existing policy input."
+        ),
+    )
 
     workspace_arguments: dict[str, str] = Field(
         default_factory=dict,
@@ -942,6 +953,15 @@ class OPAConfig(BaseModel):
             raise ValueError("OPA argument bindings require forward_tool_arguments: true")
         if self.forward_tool_arguments and not self.url.startswith("https://"):
             raise ValueError("OPA forward_tool_arguments requires an https:// URL")
+        if self.shell_parser_fallback and (not self.enabled or self.policy_id != "local-bash"):
+            raise ValueError(
+                "opa.shell_parser_fallback requires enabled OPA with policy_id local-bash"
+            )
+        if self.shell_parser_fallback and sys.platform != "linux":
+            raise ValueError(
+                "opa.shell_parser_fallback requires Linux with seccomp. "
+                "Disable the fallback or run the Council Service on Linux."
+            )
         return self
 
     @field_validator("workspace_arguments")

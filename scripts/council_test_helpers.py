@@ -28,30 +28,19 @@ def _endpoint(url: str) -> tuple[str, str, int | None]:
     return parts.scheme.lower(), host, port
 
 
-def proxy_headers(url: str | None = None) -> dict[str, str]:
-    """Build the gateway bearer header for the configured MCP endpoint.
-
-    Direct Council targets and other origins receive no Gateway credential.
-    The configured Gateway must use HTTPS or local loopback HTTP.
-    """
-    target_type = os.environ.get("NOMOS_MCP_TARGET", "gateway")
-    if target_type == "direct":
-        return {}
-    if target_type != "gateway":
-        raise ValueError("NOMOS_MCP_TARGET must be gateway or direct")
-
-    target = MCP_URL if url is None else url
-    origin = _endpoint(target)
-    if origin != _endpoint(MCP_URL):
-        return {}
-    scheme, host, _ = origin
+def mcp_probe_headers(url: str | None = None, *, agent_token: str | None = None) -> dict[str, str]:
+    """Build an agent bearer header for the configured or explicitly trusted MCP endpoint."""
+    target = _endpoint(MCP_URL if url is None else url)
+    scheme, host, _ = target
     if not host or (scheme != "https" and (scheme, host) != ("http", "localhost")):
-        raise ValueError(
-            "Use HTTPS for a remote Council Gateway or HTTP through a loopback port-forward"
-        )
-    token = os.environ.get("MONITOR_MCP_PROXY_TOKEN", "").strip()
+        raise ValueError("Use HTTPS for a remote Council endpoint or HTTP on loopback")
+    if agent_token is None:
+        if target != _endpoint(MCP_URL):
+            raise ValueError("Set NOMOS_MCP_URL to the intended Council endpoint")
+        agent_token = os.environ.get("NOMOS_AUTH_TOKEN", "")
+    token = agent_token.strip()
     if not token:
-        raise ValueError("Set MONITOR_MCP_PROXY_TOKEN to the Council Gateway credential")
+        raise ValueError("Agent bearer authentication requires an agent account token")
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -64,10 +53,6 @@ def with_council_auth(args: dict, default_agent_id: str) -> dict:
     """Attach standard live-council auth fields when provided by the environment."""
     request = dict(args)
     request["agent_id"] = runtime_agent_id(default_agent_id)
-
-    auth_token = os.environ.get("NOMOS_AUTH_TOKEN", "")
-    if auth_token:
-        request["auth_token"] = auth_token
 
     council_id = os.environ.get("NOMOS_COUNCIL_ID", "")
     if council_id:

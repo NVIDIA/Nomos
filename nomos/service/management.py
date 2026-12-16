@@ -25,14 +25,14 @@ MANAGEMENT_ALLOW_UNAUTHENTICATED_READ_ENV = "COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTI
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
-def _resolve_allow_unauthenticated_read(override: bool | None) -> bool:
+def resolve_allow_unauthenticated_read(override: bool | None, *, default: bool = True) -> bool:
     raw = os.environ.get(MANAGEMENT_ALLOW_UNAUTHENTICATED_READ_ENV, "").strip().lower()
     env_allowed = True if not raw else raw in _TRUE_VALUES
     if not env_allowed:
         return False
     if override is not None:
         return bool(override)
-    return True
+    return env_allowed if raw else default
 
 
 def store_for_config(config_file: str) -> CouncilCatalogStore:
@@ -65,7 +65,7 @@ def authorize_management_call(
             "across council replicas; manage the static catalog instead"
         )
 
-    if not mutating and _resolve_allow_unauthenticated_read(allow_unauthenticated_read):
+    if not mutating and resolve_allow_unauthenticated_read(allow_unauthenticated_read):
         return ""
 
     expected = os.environ.get(management_token_env) or os.environ.get(
