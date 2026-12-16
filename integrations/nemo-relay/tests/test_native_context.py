@@ -151,19 +151,25 @@ def test_fragmented_names_repeated_ids_and_usage_only_chunks():
             "tool_calls",
         )
     )
+    collector.observe({"choices": [], "usage": {"output_tokens": 10}})
     assert collector.complete() == [("call", "read_file")]
     assert "not retained" not in repr(collector.calls)
 
 
-def test_stream_id_change_and_post_finish_delta_are_rejected():
-    """Refuse changing IDs and tool fragments arriving after terminal completion."""
+def test_stream_id_change_is_rejected():
+    """Refuse changed IDs in successive fragments of the same tool call."""
     collector = ChatStreamCalls(2)
     collector.observe(chunk(call_delta()))
     with pytest.raises(NativeContextError, match="ID changed"):
         collector.observe(chunk(call_delta(call_id="different")))
-    collector.observe(chunk({}, "tool_calls"))
+
+
+@pytest.mark.parametrize("late_delta", [call_delta(index=1), {"content": "late text"}, {"role": "assistant"}])
+def test_any_delta_for_a_finished_choice_is_rejected(late_delta):
+    collector = ChatStreamCalls(2)
+    collector.observe(chunk(call_delta(), "tool_calls"))
     with pytest.raises(NativeContextError, match="continued a finished"):
-        collector.observe(chunk(call_delta(index=1)))
+        collector.observe(chunk(late_delta))
 
 
 def test_stream_identity_and_observed_choice_counts_are_bounded():

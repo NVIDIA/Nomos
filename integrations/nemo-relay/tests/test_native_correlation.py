@@ -555,6 +555,18 @@ async def test_incomplete_stream_refuses_before_publishing_bindings(native):
     assert not council.calls and not continuation.calls
 
 
+async def test_late_content_prevents_publication_of_an_earlier_finished_tool_proposal(native):
+    plugin, council, runtime, _ = native
+    late = {"choices": [{"index": 0, "delta": {"content": "late text"}}]}
+    source = Stream([*chunks(), late])
+    with runtime.bind(str(uuid.uuid4())):
+        with pytest.raises(NativeContextError, match="continued a finished choice"):
+            _ = [chunk async for chunk in plugin.native_stream("fixture", request(), codecs(), source)]
+        result, continuation = await execute(plugin, "call_stream")
+    assert source.closed and result["status"] == "native_context_unavailable"
+    assert not council.calls and not continuation.calls
+
+
 @pytest.mark.parametrize("text_finished", [False, True])
 async def test_mixed_stream_requires_terminal_markers_for_every_choice(native, text_finished):
     """A finished tool proposal is usable only when the sibling text choice also finishes."""

@@ -177,7 +177,7 @@ The row at the end of the run (at this moment it is still `authorizing`):
 |---|---|---|---|---|---|
 | `cv_40b6cc3fb5be4075af2df…` | `call_9c3f91f102` | `23c8f73be4c3d66a735fd0d7…` | `complete` | `602` | `2026-10-13 19:01:52.96Z` |
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 329–350](../../nemo_relay_nomos/repository.py#L329-L350)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 332–353](../../nemo_relay_nomos/repository.py#L332-L353)
 
 ```python
 def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
@@ -699,7 +699,7 @@ outcome is written.
 
 The `records` row and the journal row moving to `complete`:
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 358–369](../../nemo_relay_nomos/repository.py#L358-L369)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 361–372](../../nemo_relay_nomos/repository.py#L361-L372)
 
 ```python
 def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | None = None) -> None:

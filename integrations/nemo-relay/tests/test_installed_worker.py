@@ -450,7 +450,9 @@ async def test_installed_worker_governs_an_uninstrumented_application(tmp_path, 
                 (denied_call, denied.result),
             )
             t2 = await ask_model(
-                requests, seen_so_far, proposals=[("second_new", "run_shell"), ("bad", "run_shell")]
+                requests,
+                seen_so_far,
+                proposals=[("second_new", "run_shell"), ("bad", "run_shell"), ("stale", "run_shell")],
             )
             catalog = requests[-1]["messages"][-1]["content"]
             assert eid in catalog and '"command":"echo hello"' in catalog and "second" not in catalog
@@ -491,10 +493,10 @@ async def test_installed_worker_governs_an_uninstrumented_application(tmp_path, 
         try:
             old_turn = await run(cite(t2, eid, call_id="stale", command="echo stale"))
             assert old_turn.result["status"] == "native_context_unavailable", old_turn.result
-            t3 = await ask_model(requests, seen_so_far, proposals=[("stale", "run_shell")])
+            t3 = await ask_model(requests, seen_so_far, proposals=[("fresh", "run_shell")])
             assert eid not in requests[-1]["messages"][-1]["content"], "a new worker lists no old evidence"
-            stale = await run(cite(t3, eid, call_id="stale", command="echo stale"))
-            assert stale.result["status"] == "evidence_not_found", stale.result
+            old_evidence = await run(cite(t3, eid, call_id="fresh", command="echo stale"))
+            assert old_evidence.result["status"] == "evidence_not_found", old_evidence.result
             assert len(services.council.calls) == council_calls, "a stale citation must not reach the Council"
         finally:
             await activation.close()
@@ -651,8 +653,22 @@ async def test_relay_codec_patches_multiple_guarded_tools_in_one_request(tmp_pat
         await activation.close()
 
 
-async def test_downstream_cache_hit_still_requires_council_review(tmp_path, monkeypatch):
-    """Run a cache-like intercept at the released Response Cache's default tool priority."""
+@pytest.mark.parametrize(
+    "published_cache",
+    [
+        pytest.param(False, id="offline-cache-fixture"),
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                os.getenv("NOMOS_TEST_RELAY_RESPONSE_CACHE") != "1",
+                reason="opt-in: installs the published Response Cache plugin",
+            ),
+            id="published-cache-default",
+        ),
+    ],
+)
+async def test_downstream_cache_hit_still_requires_council_review(tmp_path, monkeypatch, published_cache):
+    """Verify both the chain order and the released cache's unmodified default priority."""
     cfg = base_config(
         guard={"include": ["read_file"]},
         tools={"read_file": {"executor": "local"}},
@@ -660,6 +676,7 @@ async def test_downstream_cache_hit_still_requires_council_review(tmp_path, monk
     )
     cached = None
     business_calls = []
+    fixture_name = "fixture-downstream-cache"
 
     async def cache(context, next_call):
         nonlocal cached
@@ -674,8 +691,46 @@ async def test_downstream_cache_hit_still_requires_council_review(tmp_path, monk
     async with Services() as services:
         cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)
         registry = install(tmp_path, cfg, monkeypatch)
+        if published_cache:
+            cli = os.environ["NOMOS_TEST_RELAY_BIN"]
+            installed = subprocess.run(
+                [
+                    cli,
+                    "plugins",
+                    "install",
+                    "github:NVIDIA/NeMo-Relay-Plugins@response-cache-plugin-1.0.0",
+                    "--user",
+                    "--no-enable",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert installed.returncode == 0, installed.stderr
+            document = tomllib.loads(registry.read_text())
+            (entry,) = (
+                item
+                for item in document["plugins"]["dynamic"]
+                if tomllib.loads(Path(item["manifest"]).read_text())["plugin"]["id"]
+                == "nvidia.response_cache"
+            )
+            entry["config"] = {
+                "ttl_seconds": 60,
+                "namespace": "nomos-cache-order-test",
+                "backend": {"kind": "in_memory"},
+                "tools": {"enabled": True, "overrides": {"read_file": {"cacheable": True}}},
+            }
+            registry.write_text(tomli_w.dumps(document))
+            enabled = subprocess.run(
+                [cli, "--plugin-config-path", str(registry), "plugins", "enable", "nvidia.response_cache"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert enabled.returncode == 0, enabled.stderr
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
-        intercepts.register_tool_execution("fixture-downstream-cache", 150, cache)
+        if not published_cache:
+            intercepts.register_tool_execution(fixture_name, 150, cache)
         try:
             await ask_model([], proposals=[("first", "read_file"), ("second", "read_file")])
             for call_id in ("first", "second"):
@@ -684,7 +739,8 @@ async def test_downstream_cache_hit_still_requires_council_review(tmp_path, monk
             assert business_calls == [{"path": "fixture.txt"}]
             assert len(services.council.calls) == 2
         finally:
-            intercepts.deregister_tool_execution("fixture-downstream-cache")
+            if not published_cache:
+                intercepts.deregister_tool_execution(fixture_name)
             await activation.close()
 
 

@@ -330,7 +330,8 @@ included), plus the `llm_request` tests of `nomos_field(False)`.
 - `council_public_key_source = "pinned"` without `council_public_key_hex`, or `"council"` with it;
 - `council_public_key_source = "council"` when `connection.mcp_url` is plain `http://` to a non-loopback host,
   whatever `allow_insecure_http` says (a key fetched in clear can be supplied by anyone on the path);
-- `max_storage_bytes` too small for one result within one conversation's share.
+- `max_storage_bytes` too small for one result within one conversation's share. Direct mode also reserves
+  space for one live tool-call binding before applying the share percentage.
 
 ### `verify`
 - `EvidenceError(ValueError)`
@@ -639,11 +640,12 @@ request: …` (marked when truncated) and placed last, since the text may contai
 `context` also starts `tool=<name>`, because its command and working directory do not carry the wrapper tool's
 identity; a v2 call's `tool_call` operation already names its tool, so its `context` has no `tool=`.
 
-H1 captures the latest user message from the host-provided conversation (annotated messages when available).
+H2 captures the latest user message from the host-provided conversation (annotated messages when available).
 Strings are retained; list content joins valid text parts with spaces and records omitted non-text parts.
 Unsupported or empty latest content never falls back to an older user message. Invalid Unicode discards the
 text. The immutable turn retains at most 800 Python characters and capture omissions. H3 certifies that stored
-snapshot, never the mutable history. Superseded turns are refused before Council; independent live turns remain valid.
+snapshot. Each live proposal keeps its own snapshot across later requests. The host must discard pending
+callbacks for proposals the user withdraws or replaces.
 
 The compact ASCII JSON observation includes `type`, `version: 1`, `source: "host_provided_conversation"`,
 `conversation_id`, `turn_token`, `scope`, `status`, `capture_limit_chars: 800`, `captured_text_chars`,
