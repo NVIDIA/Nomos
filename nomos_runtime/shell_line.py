@@ -22,32 +22,39 @@ def shell_line_problem(command: str) -> str:
 
 
 def _logical_lines(command: str) -> Iterator[str]:
-    """Split legacy command text at unquoted, unescaped line endings."""
+    """Strip word-initial comments and split at unquoted, unescaped line endings."""
     characters = (match[0] for match in re.finditer(r"\r\n|.", command, re.DOTALL))
     line: list[str] = []
     quote = ""
     in_comment = False
+    in_word = False
     for character in characters:
         if character in _LINE_ENDINGS and not quote:
             yield "".join(line)
             line.clear()
             in_comment = False
+            in_word = False
             continue
 
-        if not in_comment:
-            if character == "\\" and quote != "'":
-                escaped = next(characters, "")
-                if escaped not in _LINE_ENDINGS:
-                    line.extend((character, escaped))
-                continue
-            if quote:
-                if character == quote:
-                    quote = ""
-            elif character in {"'", '"'}:
-                quote = character
-            elif character == "#":
-                # Match shlex's comment handling outside quoted text.
-                in_comment = True
+        if in_comment:
+            continue
+        if character == "\\" and quote != "'":
+            escaped = next(characters, "")
+            if escaped not in _LINE_ENDINGS:
+                line.extend((character, escaped))
+                in_word = True
+            continue
+        if quote:
+            if character == quote:
+                quote = ""
+        elif character in {"'", '"'}:
+            quote = character
+            in_word = True
+        elif character == "#" and not in_word:
+            in_comment = True
+            continue
+        else:
+            in_word = character not in " \t|&;()<>"
         line.append(character)
 
     yield "".join(line)
@@ -56,12 +63,13 @@ def _logical_lines(command: str) -> Iterator[str]:
 def control_tokens(command: str, punctuation: str) -> list[str | None]:
     """Tokenize commands, using None for a line boundary and strings for shell tokens."""
     tokens: list[str | None] = []
-    lines = _logical_lines(command) if "\r" in command or "\n" in command else (command,)
+    lines = _logical_lines(command) if any(c in command for c in "\r\n#") else (command,)
     for index, line in enumerate(lines):
         if index:
             tokens.append(None)
         try:
             lexer = shlex.shlex(line, posix=True, punctuation_chars=punctuation)
+            lexer.commenters = ""  # Only the scanner knows whether # starts a word.
             lexer.whitespace_split = True
             tokens.extend(list(lexer))
         except ValueError:
