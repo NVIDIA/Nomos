@@ -168,24 +168,6 @@ async def test_malformed_origin_never_reaches_council_or_continuation(setup, ext
     assert not nxt.calls and not council.calls and not council.host_approval_calls
 
 
-@pytest.mark.parametrize(
-    "changed",
-    [
-        {},
-        {"origin": "host_policy"},
-        {"origin": "nomos_review", "approval_request_id": "intent-other"},
-    ],
-)
-async def test_reusing_host_approval_with_different_provenance_is_a_conflict(setup, changed):
-    plugin, council, _, _ = setup(config=config())
-    first, second = Next(), Next()
-    original = proof(version=2, origin="nomos_review", approval_request_id="intent-original")
-    assert (await plugin.h3(context(assertion=original), first)).result["status"] == "continuation_returned"
-    replay = await plugin.h3(context(assertion=proof(version=2 if changed else 1, **changed)), second)
-    assert replay.result["status"] == "tool_call_id_conflict"
-    assert first.calls == [ARGS] and not second.calls and len(council.host_approval_calls) == 1
-
-
 @pytest.mark.parametrize("variant", ["legacy_basis", "host_origin", "different_request"])
 async def test_worker_rejects_signed_grant_with_different_approval_provenance(setup, variant):
     plugin, council, _, _ = setup(config=config())

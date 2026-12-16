@@ -441,7 +441,8 @@ binds the origin and reference into its replay journal and verifies both in the
 signed Writ. The legacy proof stays wire-compatible for accounts explicitly
 granted host-first attestation by the Council Service.
 
-**Pinned by** `test_approval_origin_selects_council_wire_version`,
-`test_reusing_host_approval_with_different_provenance_is_a_conflict`, and
+**Pinned by** `test_approval_origin_selects_council_wire_version` and
 `test_worker_rejects_signed_grant_with_different_approval_provenance` in
-[the host approval tests](../tests/test_host_approval.py).
+[the host approval tests](../tests/test_host_approval.py), and
+`test_reusing_host_approval_with_different_provenance_is_a_conflict` in
+[the plugin tests](../tests/test_plugin.py).
