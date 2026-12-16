@@ -343,8 +343,6 @@ class EvidenceStore:
     def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
         """Reserve capacity before any network request. None means a new call."""
         with self.db:
-            now = time.time()
-            self._purge(now)
             row = self.db.execute(
                 "SELECT * FROM calls WHERE conversation=? AND id=?", (conversation, call_id)
             ).fetchone()
@@ -357,10 +355,11 @@ class EvidenceStore:
                 "SELECT 1 FROM calls WHERE conversation=? AND state='dispatching' LIMIT 1", (conversation,)
             ).fetchone():
                 raise StoreError("session_requires_reconciliation")
+            self._purge(time.time())
             self._check_quota(conversation, extra_calls=1)
             self.db.execute(
                 "INSERT INTO calls VALUES (?, ?, ?, 'authorizing', NULL, NULL, ?)",
-                (conversation, call_id, request_hash, now),
+                (conversation, call_id, request_hash, time.time()),
             )
         return None
 
