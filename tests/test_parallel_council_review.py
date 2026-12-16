@@ -135,9 +135,12 @@ def _approval(decision: str = "approve") -> IntentEvaluation:
     ],
 )
 async def test_conditional_majority_waits_until_review_round_ends(
-    parallel, threshold, last_vote, status, tmp_path
+    parallel, threshold, last_vote, status, tmp_path, monkeypatch
 ):
     service = _service(parallel=parallel, council_key_path=str(tmp_path))
+    # Isolate vote timing from the signed replay prerequisites, which are
+    # exercised through authorize() in test_host_approved_writ.py.
+    monkeypatch.setattr(service, "_host_approval_handoff_block_reason", lambda *_: "")
     waiting = asyncio.Event()
     finish = asyncio.Event()
 
