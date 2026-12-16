@@ -107,13 +107,18 @@ rule, so two unconditional approvals can still outweigh one reviewer who
 identifies a credential concern. Use a hard-deny rule when an independently
 confirmed condition must always block execution.
 
-A Council vote can ask the host for consent only where the native Council
-policy permits a single human approval. For example, when a native rule
-requires Council quorum and the tally contains only enough weight by counting
-conditional votes, the service returns `denied` with no Writ. The audit
-preserves the individual ballots and explains the native policy requirement.
-A tally of outright approvals that meets the native quorum can still authorize
-the operation through the ordinary Council flow.
+A native `REQUIRE_APPROVAL` rule with one required approver and no extra
+conditions or quorum requirement can be satisfied by one verified host approval.
+If the request goes to Council and conditional votes reach the threshold,
+Council can ask the host to prompt the user. If the host already obtained
+approval, the signed-replay request goes directly through current policy
+checks without another Council vote.
+
+An explicit `REQUIRE_QUORUM` rule still requires Council votes. If the tally
+reaches its threshold only by counting conditional votes, the service returns
+`denied` with no Writ. The audit preserves the ballots and explains the
+native policy requirement. Enough outright approvals can authorize the
+operation through the ordinary Council flow.
 
 For `council_authorize` to return a Council-originated approval request, the
 caller needs an authenticated `host_approval:attest` grant, the current proposal

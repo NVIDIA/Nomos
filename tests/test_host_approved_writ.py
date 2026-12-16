@@ -270,6 +270,49 @@ async def test_council_human_approval_waits_for_verified_host_and_current_policy
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("review_first", [True, False], ids=["council-first", "host-first"])
+async def test_explicit_single_approver_rule_accepts_verified_host_approval(
+    tmp_path, monkeypatch, review_first
+):
+    from nomos.level_1.policy.rules import DecisionType, PolicyRule
+
+    svc = service(tmp_path, monkeypatch, verdict="allow")
+    configure_signed_handoff(svc)
+    svc.council._policy_engine.rules.add(
+        PolicyRule(
+            rule_id="test-single-approver",
+            name="Require one approval",
+            priority=0,
+            decision=DecisionType.REQUIRE_APPROVAL,
+            required_approvers=1,
+        )
+    )
+    evaluate = add_reviewer(svc, "reviewer", "requires_human_approval")
+    replay = request()
+
+    if review_first:
+        review = await svc.authorize(replay.model_copy(update={"host_approval": None}))
+        assert review.status == "requires_human_approval", review.error
+        assert review.writ is None
+        assert not svc._durable_store.claims
+        workflow = svc.council.get_workflow(review.decision_id)
+        assert workflow.evaluation_result.decision.rule_id == "test-single-approver"
+
+    result = await svc.authorize(replay)
+
+    assert result.status == "approved", result.error
+    writ = WritFactory.deserialize_writ(result.writ)
+    assert writ.verify(svc._key_manager.key_pair.public_key)
+    assert writ.payload().threshold_used == "host_human_approval"
+    assert writ.member_votes == []
+    assert len(svc._durable_store.claims) == 1
+    if review_first:
+        evaluate.assert_awaited_once()
+    else:
+        evaluate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("unavailable", "reason"),
     [
