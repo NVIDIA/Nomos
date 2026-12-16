@@ -54,7 +54,7 @@ a human-approval request.
 ## Configure a limited question set
 
 [`configs/screening_questions.yaml`](../../configs/screening_questions.yaml)
-contains five adverse-framed yes/no screening questions plus
+contains six adverse-framed yes/no screening questions plus
 `read_only_operation`, which asks whether the operation only reads information
 or changes state. The existing catalog loader requires exactly one safe-framed
 triage yes/no question, so that question is retained even with fast paths off.
@@ -177,6 +177,35 @@ threshold, the request continues to Council with both fast paths disabled.
 Keep Council review for missing context such as an unseen script. The existing
 approval replay rechecks OPA and effective deny rules. It skips the file-removal
 question when the question's action is `requires_human_approval`.
+
+### Deny recursive forced deletion
+
+Add `recursive_forced_deletion` as a separate rule if the profile should block
+attempts that use recursive traversal and force mode in the same deletion.
+The question checks visible executable behavior, including through a wrapper.
+Recursion alone, force alone, and printed command text each fall outside this
+deny rule. The broader `file_removal` rule can still request approval for an
+ordinary deletion.
+
+```yaml
+# Merge both rules into system_one.screening.rules.
+file_removal:
+  threshold: 0.80
+  action: requires_human_approval
+recursive_forced_deletion:
+  threshold: 0.78
+  action: deny
+```
+
+The `0.78` threshold separated recursive forced deletion from the ordinary,
+force-only, recursive-only, and print-only controls in a limited pilot.
+Evaluate your model with representative requests in `shadow` mode before
+enforcing the rule. The example does not change existing profiles.
+
+If both rules match, the response is `denied` and includes no Writ. Its
+`policy.question_ids` can list both matches. On approval replay, Council still
+checks OPA and asks the recursive forced deletion deny question. It skips
+`file_removal` when that question only requests human approval.
 
 ## Keep screening enforced during rollout and rollback
 
@@ -495,11 +524,14 @@ An incomplete set is still ineligible for automated approval or chairman scoring
 
 If `max_questions_per_request` splits the catalog, a timeout, connection
 failure, or transient HTTP error in an advisory-only batch can leave the
-answers from other batches available. For example, if a batch containing
-`package_installation` succeeds and a separate unconfigured `file_removal`
-batch times out, the installation rule still uses its score. Every configured
-rule must still have a valid answer from its own batch, and replay requires
-all selected answers. The successful responses still undergo full validation.
+answers from other batches available. With a limit of five questions per
+request, the original five questions go in the first batch and the deletion
+questions go in the second. If neither deletion question has a configured rule,
+a transient failure in the second batch leaves the first batch's answers usable
+and records both deletion answers as unavailable. Enabling either deletion rule
+requires a valid answer for it. A failed batch containing a required answer stops
+authorization in enforce mode. Replay requires all selected deny answers. The
+successful responses still undergo full validation.
 
 An unavailable model, missing or ambiguous required answer, wrong answer type,
 or nonnumeric/out-of-range probability cannot establish that an operation is

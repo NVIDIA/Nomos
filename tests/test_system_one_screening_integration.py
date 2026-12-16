@@ -869,6 +869,60 @@ async def test_batch_outage_only_skips_batches_with_no_required_questions(
 
 
 @pytest.mark.asyncio
+async def test_shipped_catalog_keeps_legacy_rules_in_the_first_provider_batch(
+    tmp_path, monkeypatch
+):
+    required_batch = (
+        "read_only_operation",
+        "package_installation",
+        "outside_workspace_access",
+        "sensitive_path_access",
+        "unauthorized_credential_disclosure",
+    )
+    advisory_batch = ("file_removal", "recursive_forced_deletion")
+    rules = {
+        "package_installation": {"threshold": 0.8, "action": "requires_human_approval"},
+        "outside_workspace_access": {"threshold": 0.7, "action": "requires_human_approval"},
+        "sensitive_path_access": {"threshold": 0.85, "action": "requires_human_approval"},
+        "unauthorized_credential_disclosure": {"threshold": 0.9},
+    }
+    catalog_path = str(Path(CATALOG).with_name("screening_questions.yaml"))
+    service, _ = _service(tmp_path, rules=rules, catalog_path=catalog_path)
+    service._settings.system_one.max_questions_per_request = 5
+    client = SystemOneClient(service._settings.system_one)
+    service._system_one_client = client
+    batches = []
+
+    def respond(request):
+        batch = tuple(json.loads(request.content)["questions"])
+        batches.append(batch)
+        if batch == advisory_batch:
+            return httpx.Response(503)
+        assert batch == required_batch
+        return httpx.Response(
+            200, json={"answers": {q: {"type": "noul", "noul": 0.1} for q in batch}}
+        )
+
+    async def reached(intent):
+        evidence = intent.metadata["attestation"]
+        assert evidence["screening"]["enforced_decision"] == "continue"
+        assert evidence["missing_advisory_questions"] == list(advisory_batch)
+        assert intent._attestation is None
+        assert intent._partial_attestation.by_id("unauthorized_credential_disclosure").value == 0.1
+        raise CouncilReachedError
+
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(service, "_evaluate_fast_path", _unexpected)
+    monkeypatch.setattr(service, "_run_code_review", reached)
+    try:
+        with pytest.raises(CouncilReachedError):
+            await service.authorize(_request())
+        assert batches == [required_batch, advisory_batch]
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["shadow", "enforce", "informational"])
 async def test_recovered_batch_cannot_answer_a_question_from_a_failed_batch(mode):
     client = _client(
@@ -1500,6 +1554,67 @@ async def test_file_removal_question_uses_structured_command_and_preserves_opa(
             )
             assert inspection.writ is None
             assert len(requested) == 1
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_recursive_forced_deletion_denies_before_and_after_host_approval(
+    tmp_path, monkeypatch
+):
+    removal = "file_removal"
+    recursive_forced = "recursive_forced_deletion"
+    service = make_host_approval_service(tmp_path, monkeypatch, verdict="allow")
+    service._settings.system_one = SystemOneConfig(
+        enabled=True,
+        api_key="test-authentication",  # pragma: allowlist secret -- offline test fixture
+        base_url="https://backend.example",
+        catalog_path=str(Path(CATALOG).with_name("screening_questions.yaml")),
+        screening={
+            "enabled": True,
+            "mode": "enforce",
+            "rules": {
+                removal: {"threshold": 0.8, "action": "requires_human_approval"},
+                recursive_forced: {"threshold": 0.78, "action": "deny"},
+            },
+        },
+    )
+    client = SystemOneClient(service._settings.system_one)
+    service._system_one_client = client
+    _no_council(monkeypatch, service)
+    command = "rm -rf scratch"
+    requested = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        assert json.loads(body["state"])["tool_arguments"]["command"] == command
+        questions = body["questions"]
+        requested.append(set(questions))
+        assert set(questions[recursive_forced]["criteria"]) == {"true", "false"}
+        scores = {removal: 0.99, recursive_forced: 0.82}
+        return httpx.Response(
+            200,
+            json={"answers": {q: {"type": "noul", "noul": scores.get(q, 0.1)} for q in questions}},
+        )
+
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    request = host_approval_request(command=command)
+    try:
+        initial = await service.authorize(request.model_copy(update={"host_approval": None}))
+        assert initial.status == "denied"
+        assert initial.policy.source == "decision_model"
+        assert set(initial.policy.question_ids) == {removal, recursive_forced}
+        assert initial.writ is None
+
+        replay = await service.authorize(request)
+        assert replay.status == "denied"
+        assert replay.policy.source == "decision_model"
+        assert replay.policy.question_ids == [recursive_forced]
+        assert replay.writ is None
+        assert not service._durable_store.claims
+        assert len(requested) == 2
+        assert {removal, recursive_forced} <= requested[0]
+        assert requested[1] == {recursive_forced}
     finally:
         await service.aclose()
 
