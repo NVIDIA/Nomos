@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import dataclass
 from importlib.resources import files
 
 from jsonschema import Draft202012Validator
@@ -26,6 +27,24 @@ _VALIDATOR = Draft202012Validator(
 
 class HostApprovalError(ValueError):
     """A bounded refusal reason that never contains approval data."""
+
+
+@dataclass(frozen=True)
+class VerifiedHostApproval:
+    """Approved host identity and provenance retained after validation."""
+
+    approval_id: str
+    origin: str | None
+    approval_request_id: str | None
+
+    def provenance(self) -> dict[str, str]:
+        """Project the proof's recognized origin fields into the Council contract."""
+        fields = {}
+        if self.origin is not None:
+            fields["origin"] = self.origin
+        if self.approval_request_id is not None:
+            fields["approval_request_id"] = self.approval_request_id
+        return fields
 
 
 def same_json(left: object, right: object) -> bool:
@@ -95,7 +114,9 @@ def host_approval_requested(context: object) -> bool:
     return "host_approval" in data
 
 
-def approval_id(context: object, tool_name: str, arguments: dict, settings: Settings) -> str:
+def verify_host_approval(
+    context: object, tool_name: str, arguments: dict, settings: Settings
+) -> VerifiedHostApproval:
     """Validate the Nomos-owned claim against configured trust and the held payload."""
     trust = settings.host_approval
     if trust.source is None or tool_name not in trust.tools:
@@ -114,4 +135,4 @@ def approval_id(context: object, tool_name: str, arguments: dict, settings: Sett
         raise HostApprovalError("host_approval_operation_mismatch")
     if not same_json(arguments, proof["approved_arguments"]):
         raise HostApprovalError("host_approval_operation_mismatch")
-    return proof["approval_id"]
+    return VerifiedHostApproval(proof["approval_id"], proof.get("origin"), proof.get("approval_request_id"))

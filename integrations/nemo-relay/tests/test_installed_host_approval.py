@@ -24,9 +24,18 @@ from nemo_relay_nomos.plugin import EXECUTION_PRIORITY
 pytestmark = pytest.mark.installed
 
 
-@pytest.mark.parametrize("trust_certificate", [True, False], ids=["trusted-tls", "untrusted-tls"])
+@pytest.mark.parametrize(
+    "trust_certificate,origin",
+    [
+        pytest.param(True, {}, id="legacy"),
+        pytest.param(
+            True, {"origin": "nomos_review", "approval_request_id": "intent-original"}, id="review-bound"
+        ),
+        pytest.param(False, {}, id="untrusted-tls"),
+    ],
+)
 async def test_installed_worker_preserves_approval_context_and_current_policy(
-    tmp_path, monkeypatch, trust_certificate
+    tmp_path, monkeypatch, trust_certificate, origin
 ):
     """Carry exact approval/runtime assertions without a model snapshot or intent."""
     name = "read_file"
@@ -70,11 +79,12 @@ async def test_installed_worker_preserves_approval_context_and_current_policy(
 
         def proof(identity, actual, runtime_changes=None, **changes):
             assertion = {
-                "version": 1,
+                "version": 2 if origin else 1,
                 "source": "example.application",
                 "approval_id": identity,
                 "tool_name": name,
                 "approved_arguments": deepcopy(arguments),
+                **origin,
                 **changes,
             }
             facts = {
@@ -119,7 +129,7 @@ async def test_installed_worker_preserves_approval_context_and_current_policy(
             assert replay.result["status"] == "host_approval_replayed"
             for identity, changes, expected in [
                 ("untrusted", {"source": "untrusted.application"}, "host_approval_untrusted"),
-                ("malformed", {"version": 2}, "host_approval_invalid"),
+                ("malformed", {"version": 3}, "host_approval_invalid"),
                 (
                     "changed",
                     {"actual": {"path": "/host/project/other.txt"}},
@@ -186,6 +196,8 @@ async def test_installed_worker_preserves_approval_context_and_current_policy(
             for call in services.council.host_approval_calls:
                 assert not call["policy_only"]
                 assert call["host_approval"]["operation"]["tool_name"] == name
+                assert call["host_approval"]["version"] == (2 if origin else 1)
+                assert {key: call["host_approval"][key] for key in origin} == origin
                 submitted = call["tool_call"]
                 assert submitted["arguments"] == arguments
                 assert submitted["runtime_context"] == {

@@ -77,6 +77,43 @@ The schema describes the five required fields and permits additional assertion
 properties. Other application data may coexist alongside `data.host_approval`.
 Extensions never override the trusted source, exact tool or approved arguments.
 
+### Carry the approval request into replay
+
+Save who asked for approval in the application's private approval record when
+the card is created. If Nomos returned `requires_human_approval`, copy its
+`policy.decision_id` into that record alongside the application's approval ID.
+After the user approves, replay uses version 2 and adds two fields in
+`execution_context.data.host_approval`:
+
+```diff
+-  "version": 1,
++  "version": 2,
+   "source": "example.application",
+   "approval_id": "approval-example",
++  "origin": "nomos_review",
++  "approval_request_id": "intent-original-review",
+   "tool_name": "write_file",
+```
+
+| Who requested approval | Fields on the application's replay | Council Service requirement |
+| --- | --- | --- |
+| The application's own approval gate | `origin: "host_policy"` | The worker account has the supplemental `host_approval:attest_host_policy` grant. |
+| Nomos, through OPA, screening, or Council review | `origin: "nomos_review"` and `approval_request_id` | The cited Nomos decision requested approval for the same operation. The request is still pending and unconsumed. |
+
+`approval_id` identifies the saved decision in the application.
+`approval_request_id` identifies the original Nomos review. It is required for
+`nomos_review` and must be absent for `host_policy`. A previously denied Nomos
+decision cannot serve as an approval request. The application's approval record
+determines the origin, regardless of user text or model-supplied tool arguments.
+
+Both explicit origins use version 2 in the Relay proof and the separate
+Council assertion. The worker verifies that the signed Writ repeats the
+assertion exactly. Older workers reject a version 2 proof at the boundary
+before any authorization. Version 1 remains available to legacy applications
+that send neither field. An updated Council Service accepts it only from
+accounts explicitly permitted to attest host-first approvals. Upgrade the
+Council Service and worker before applications send version 2.
+
 A valid claim always asserts completed affirmative human approval. The obsolete
 `decision` property is reserved and rejected regardless of value, so a denial
 cannot become an ignored extension on an approval. Use namespaced extension keys
@@ -101,8 +138,8 @@ request-origin correlation. The worker constructs a short-lived, exact-operation
 `council_authorize(host_approval=...)`. It does **not** set `policy_only`:
 inspection remains separate and never grants execution authority. Council must
 find `host_approval:attest` on the authenticated account in addition to its
-ordinary operation permissions and Council membership. There is no additional
-core tool allowlist or trusted-worker registry.
+ordinary operation permissions and Council membership. An account that also
+reports host-first or legacy approvals needs `host_approval:attest_host_policy`.
 
 Council reuses current-policy inspection, admits any runtime context, checks
 applicable deterministic restrictions and consumes the approval ID in shared
@@ -112,7 +149,7 @@ escalation or additional policy conditions. No Council member votes are invented
 
 Only an `approved` response with a valid signed structured Writ can proceed. The
 worker compares its signed `authorization_basis` with the exact assertion it
-sent, including account, approval ID and operation. The full normalized runtime
+sent, including account, approval IDs, origin and operation. The full normalized runtime
 context is signed as a separate Writ payload field and must match the context
 held for execution before the worker claims its nonce or dispatches. The normal
 recipient/Council, expiry, signature and nonce checks also apply. A bare
@@ -144,8 +181,8 @@ restarts. Claims do not expire with the assertion; retain the shared durable
 records. A separate local journal is scoped to the configured source and subject and keyed by
 approval ID. A repeated identical approval returns `host_approval_replayed` with
 `execution_status = "not_executed"` and the journal's `prior_execution_status`.
-The replay never invokes the continuation again. A changed payload under the
-same ID conflicts. A cancellation or exception can leave the callback outcome
+The replay never invokes the continuation again. Changed arguments, runtime
+facts or origin fields under the same ID conflict. A cancellation or exception can leave the callback outcome
 unknown and require reconciliation.
 
 After worker replacement, Council can recognize a consumed approval even

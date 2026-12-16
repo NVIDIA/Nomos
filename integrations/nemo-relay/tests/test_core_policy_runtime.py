@@ -104,7 +104,10 @@ async def core_policy(tmp_path, monkeypatch):
         )
 
         identity = AgentIdentity(
-            "agent", "Fixture worker", {"tool:write", "host_approval:attest"}, {"council"}
+            "agent",
+            "Fixture worker",
+            {"tool:write", "host_approval:attest", "host_approval:attest_host_policy"},
+            {"council"},
         )
         monkeypatch.setattr(service, "_resolve_pre_intent_agent", AsyncMock(return_value=(identity, None)))
         service._durable_store = DurableClaims()

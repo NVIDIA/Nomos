@@ -119,6 +119,101 @@ async def test_verified_host_approval_satisfies_explicit_human_requirement_witho
     assert nxt.calls == [ARGS] and len(council.host_approval_calls) == 1 and not council.calls
 
 
+@pytest.mark.parametrize(
+    "extensions,expected",
+    [
+        ({}, {"version": 1}),
+        ({"origin": "host_policy"}, {"version": 2, "origin": "host_policy"}),
+        (
+            {"origin": "nomos_review", "approval_request_id": "intent-original-review"},
+            {"version": 2, "origin": "nomos_review", "approval_request_id": "intent-original-review"},
+        ),
+    ],
+)
+async def test_approval_origin_selects_council_wire_version(setup, extensions, expected):
+    plugin, council, _, _ = setup(config=config())
+    nxt = Next()
+    result = await plugin.h3(context(assertion=proof(version=expected["version"], **extensions)), nxt)
+    assert result.result["status"] == "continuation_returned"
+    assert nxt.calls == [ARGS] and len(council.host_approval_calls) == 1
+    assertion = council.host_approval_calls[0]["host_approval"]
+    keys = {"version", "origin", "approval_request_id"}
+    assert {key: assertion[key] for key in keys & assertion.keys()} == expected
+
+
+@pytest.mark.parametrize(
+    "extensions",
+    [
+        {"version": 2},
+        {"version": 2, "origin": "nomos_review"},
+        {"version": 2, "approval_request_id": "intent-1"},
+        {"origin": "host_policy"},
+        {"origin": "nomos_review", "approval_request_id": "intent-1"},
+        {"approval_request_id": "intent-1"},
+        {"version": 2, "origin": "host_policy", "approval_request_id": "intent-1"},
+        {"version": 2, "origin": "unknown"},
+        {"version": 2, "origin": None},
+        {"version": 2, "origin": "nomos_review", "approval_request_id": None},
+        {"version": 2, "origin": "nomos_review", "approval_request_id": ""},
+        {"version": 2, "origin": "nomos_review", "approval_request_id": "intent with space"},
+        {"version": 2, "origin": "nomos_review", "approval_request_id": "intent-with-newline\n"},
+        {"version": 2, "origin": "nomos_review", "approval_request_id": "x" * 257},
+    ],
+)
+async def test_malformed_origin_never_reaches_council_or_continuation(setup, extensions):
+    plugin, council, _, _ = setup(config=config())
+    nxt = Next()
+    result = await plugin.h3(context(assertion=proof(**extensions)), nxt)
+    assert result.result["status"] == "host_approval_invalid"
+    assert not nxt.calls and not council.calls and not council.host_approval_calls
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {},
+        {"origin": "host_policy"},
+        {"origin": "nomos_review", "approval_request_id": "intent-other"},
+    ],
+)
+async def test_reusing_host_approval_with_different_provenance_is_a_conflict(setup, changed):
+    plugin, council, _, _ = setup(config=config())
+    first, second = Next(), Next()
+    original = proof(version=2, origin="nomos_review", approval_request_id="intent-original")
+    assert (await plugin.h3(context(assertion=original), first)).result["status"] == "continuation_returned"
+    replay = await plugin.h3(context(assertion=proof(version=2 if changed else 1, **changed)), second)
+    assert replay.result["status"] == "tool_call_id_conflict"
+    assert first.calls == [ARGS] and not second.calls and len(council.host_approval_calls) == 1
+
+
+@pytest.mark.parametrize("variant", ["legacy_basis", "host_origin", "different_request"])
+async def test_worker_rejects_signed_grant_with_different_approval_provenance(setup, variant):
+    plugin, council, _, _ = setup(config=config())
+    authorize = council.authorize
+
+    async def mismatched_writ(**fields):
+        fields = deepcopy(fields)
+        assertion = fields["host_approval"]
+        if variant in {"legacy_basis", "host_origin"}:
+            assertion.pop("approval_request_id", None)
+            if variant == "legacy_basis":
+                assertion["version"] = 1
+                assertion.pop("origin", None)
+            else:
+                assertion["origin"] = "host_policy"
+        else:
+            assertion["approval_request_id"] = "intent-other"
+        return await authorize(**fields)
+
+    council.authorize = mismatched_writ
+    nxt = Next()
+    original = proof(version=2, origin="nomos_review", approval_request_id="intent-original")
+    result = await plugin.h3(context(assertion=original), nxt)
+    assert result.result["status"] == "writ_host_approval_mismatch"
+    assert result.result["execution_status"] == "not_executed"
+    assert not nxt.calls
+
+
 @pytest.mark.parametrize("status,denial_count", [("denied", 1), ("requires_human_approval", 0)])
 async def test_explicit_status_selects_refusal_without_execution(setup, status, denial_count):
     plugin, council, _, _ = setup(config=config())

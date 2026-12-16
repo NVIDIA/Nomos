@@ -28,12 +28,20 @@ def policy_result(decision: dict[str, Any]) -> dict[str, Any] | None:
     reason = decision.get("error")
     guidance = decision.get("guidance")
     identity = decision.get("decision_id")
+    # The host can send this identifier back as a lookup key. Keep it intact
+    # or omit it so display truncation never changes the identity of a review.
+    if (
+        not isinstance(identity, str)
+        or not 1 <= len(identity) <= 256
+        or any(ord(char) <= 0x20 or char == "\x7f" for char in identity)
+    ):
+        identity = ""
     result = {
         "reason": bounded(reason, 512) if isinstance(reason, str) else "Policy did not permit execution.",
         "guidance": [bounded(item, 320) for item in guidance[:3] if isinstance(item, str)]
         if isinstance(guidance, list)
         else [],
-        "decision_id": bounded(identity, 256) if isinstance(identity, str) else "",
+        "decision_id": identity,
     }
     # Attribution is descriptive. Only the top-level status controls routing;
     # older or unknown sources retain the ordinary Nomos explanation.
