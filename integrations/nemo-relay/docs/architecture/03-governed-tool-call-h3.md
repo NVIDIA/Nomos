@@ -6,16 +6,25 @@ SPDX-License-Identifier: Apache-2.0
 
 # 3. A governed tool call (H3), end to end
 
-[← Architecture index](README.md) · previous: [The model request (H1)](02-request-path-h1.md)
+[← Architecture index](README.md) · previous: [Model execution (H2)](02-request-path-h1.md)
 
 One approved command, from the model's tool call to the result it reads: each step names its connection
 ([map](README.md#the-picture-five-places-eight-connections)), shows the real data (🧪 unless 🌐) and then the code.
 `run_shell` is a `nomos_http` tool: the Executor runs it, never the agent's own function.
 
-Two figures, numbered on from [H1's](02-request-path-h1.md) (1–9). First, what happens before the call may run;
-each mark on the H3 line ends the call there, and every ending still returns to the application as a tool result:
+After [H2](02-request-path-h1.md) binds the completed proposal IDs, H3 checks the proposed operation before it may run:
 
-![Steps 10 to 17, time running down: tools.execute (C1) reaches H3 (C3); refused: invalid_arguments or missing_intent, the result showing the field to send; the turn is looked up (C6), refused if unknown or expired: unknown_turn, the result saying to call again with the latest turn; a second concurrent call of the conversation: session_busy; tool policy, trust snapshot or Council key fails. A line: none of these writes a journal row. 13 T1 writes the journal row authorizing (C6); the same tool_call_id and arguments again in this conversation return its stored outcome; a conflict, blocked conversation or full quota is refused by the store with no journal row and nothing stored. A line: every ending below is journaled at T3 (step 23) first. 14 the cited records, only from conversations this turn may cite, and the denial count (C6): a failed citation, a turn a later request has already shown (with tool_definitions on: unknown_turn) or the denial cap refuses without asking the Council; 15 the cited records are marked submitted_unknown (C6); 16 council_authorize (C4); 17 the decision, with a signed writ if approved; a denial (count + 1) or council_error (count kept): nothing ran, journaled at T3, and the model's tool result (C3) is the Council's whole answer without the writ: reasons, votes, missing permissions](../figures/h3-authorize.png)
+```mermaid
+flowchart TD
+  call[Tool call] --> intent[Validate arguments and review intent]
+  intent --> replay[Check the Agent's journal for this exact call]
+  replay -->|retained entry| outcome[Return its result or interrupted status]
+  replay -->|no retained entry| origin[Resolve the tool-call ID to a live request snapshot]
+  origin --> journal[T1: reserve space for this call]
+  journal --> evidence[Validate citations and denial cap]
+  evidence --> council[Ask Council]
+  origin -->|missing, expired or ambiguous| refuse[native_context_unavailable: nothing runs]
+```
 
 Then, once the Council approves:
 
@@ -54,24 +63,8 @@ What the model sees and what only the host sees (E12):
 
 The agent calls `tools.execute`; Relay opens a tool scope, and subscribers (the dashboard) see the start event:
 
-```json
-{
-  "phase": "start",
-  "tool": "run_shell",
-  "tool_call_id": "call_9c3f91f102",
-  "data": {
-    "command": "/bin/echo demo",
-    "nomos": {
-      "blast_radius": "None: prints one line, touches no files or services.",
-      "description": "Print the marker 'demo' to confirm the workspace shell works.",
-      "justification": "The user asked to check the environment; a read-only echo is the smallest possible probe.",
-      "target_resource": "stdout of the workspace shell",
-      "turn": "nt_34cca5f15d644e83b00eccf6e0eb1ee7"
-    }
-  },
-  "annotation": null
-}
-```
+The event carries the tool name, provider `tool_call_id`, business arguments and review intent.
+The [current intent schema](02-request-path-h1.md#what-the-model-sees) defines the model-facing fields.
 
 ## E2 · Guard, split, validate, find the conversation
 
@@ -80,50 +73,70 @@ An unguarded tool passes straight through (`next(args)`, nothing stored). A guar
 | Step | ⊘ Refused as (the Council is never called) |
 |---|---|
 | split `nomos` from the tool's arguments; the tool never sees it | — |
-| validate the intent: turn `nt_`+32 hex, four non-blank strings ≤ 4096 chars, ≤ 19 unique `ev_` ids (18 with tool definitions), no other keys (no `evidence` without a signing key) | `missing_intent`, with teaching text |
-| look the turn up: everything after runs in [its conversation](02-request-path-h1.md#e2--the-turn-token-and-the-conversation--c3-c6) | `unknown_turn` |
+| validate the intent: four non-blank strings ≤ 4096 chars, ≤ 20 unique `ev_` ids, no other keys (no `evidence` without a signing key) | `missing_intent`, with teaching text |
+| resolve the native Agent UUID and validate the call ID | `native_context_unavailable`, `missing_tool_call_id` |
 | one guarded call at a time per conversation (others proceed) | `session_busy` |
+| read an exact completed journal outcome first, otherwise resolve a live originating snapshot | `tool_call_id_conflict`, `native_context_unavailable` |
 | a local tool has an operator-configured opaque subject and JSON arguments within the 32,000-byte and 640-decimal-digit integer bounds | `missing_tool_subject`, `tool_arguments_too_large` or `tool_integer_too_large` |
 | a `nomos_http` tool carries exactly its `command_argument` | `invalid_command_arguments` |
-| a stable `tool_call_id` | `missing_tool_call_id` |
 
 Every refusal is listed in [every outcome](04-outcomes.md).
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 369–386](../../nemo_relay_nomos/plugin.py#L369-L386)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 437–482](../../nemo_relay_nomos/plugin.py#L437-L482)
 
 ```python
 arguments = json.loads(canonical({k: v for k, v in args.items() if k != "nomos"}))
 problems = intent_problems(
-    args.get("nomos"), evidence=self.evidence, citations=self._citations_allowed
+    args.get("nomos"),
+    evidence=self.evidence,
+    citations=self._citations_allowed,
 )
 if problems:
     message = teach_nomos(ctx.tool_name, evidence=self.evidence) + " Problems: " + "; ".join(problems)
     return self._refuse(ctx, arguments, "missing_intent", message), None
-turn = store.turn(args["nomos"]["turn"])
-if turn is None:  # unknown, expired, or issued by another worker
-    return self._refuse(ctx, arguments, "unknown_turn", TEACH_TURN.format(tool=ctx.tool_name)), None
-trace["conversation"] = turn.conversation
-if turn.conversation in self._busy:
-    return response("session_busy", message="Serialize tool calls; this call was not run."), None
-self._busy.add(turn.conversation)
 try:
-    return await self._in_conversation(ctx, next_, trace, turn, arguments)
-finally:
-    self._busy.discard(turn.conversation)
-```
-
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 392–421](../../nemo_relay_nomos/plugin.py#L392-L421)
-
-```python
+    agent = await self._native_agent()
+except NativeContextError as exc:
+    return self._refuse(ctx, arguments, "native_context_unavailable", str(exc)), None
 call_id = ctx.tool_call_id
 if not isinstance(call_id, str) or not 1 <= len(call_id) <= 256:
     return self._refuse(
+        ctx, arguments, "missing_tool_call_id", "The harness must supply a tool call id.", agent
+    ), None
+if agent in self._busy:
+    return response("session_busy", message="Serialize tool calls; this call was not run."), None
+request_hash = sha256_hex(canonical({"tool": ctx.tool_name, "args": args}))
+previous = store.recover_outcome(agent, call_id, request_hash)
+if previous is not None:
+    trace["conversation"] = agent
+    try:
+        check_trust(s.trust.as_dict())
+    except EvidenceError as exc:
+        return self._refuse(ctx, arguments, str(exc), TRUST_MESSAGES[str(exc)], agent), None
+    return previous, None
+try:
+    turn = store.native_turn(agent, call_id)
+except StoreError as exc:
+    return self._refuse(ctx, arguments, "native_context_unavailable", str(exc)), None
+if turn is None:
+    return self._refuse(
         ctx,
         arguments,
-        "missing_tool_call_id",
-        "The harness must supply a tool call id.",
-        conversation,
+        "native_context_unavailable",
+        "The originating model request is unavailable; nothing ran. Request a fresh proposal.",
     ), None
+trace["conversation"] = agent
+self._busy.add(agent)
+try:
+    return await self._in_conversation(ctx, next_, trace, turn, arguments, request_hash)
+finally:
+    self._busy.discard(agent)
+```
+
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 489–510](../../nemo_relay_nomos/plugin.py#L489-L510)
+
+```python
+call_id = ctx.tool_call_id
 policy = s.policy(ctx.tool_name)
 structured = None
 if policy.executor == "local":
@@ -164,7 +177,7 @@ The row at the end of the run (at this moment it is still `authorizing`):
 |---|---|---|---|---|---|
 | `cv_40b6cc3fb5be4075af2df…` | `call_9c3f91f102` | `23c8f73be4c3d66a735fd0d7…` | `complete` | `602` | `2026-10-13 19:01:52.96Z` |
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 260–287](../../nemo_relay_nomos/repository.py#L260-L287)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 332–353](../../nemo_relay_nomos/repository.py#L332-L353)
 
 ```python
 def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
@@ -174,13 +187,7 @@ def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | No
             "SELECT * FROM calls WHERE conversation=? AND id=?", (conversation, call_id)
         ).fetchone()
         if row:
-            if row["request_hash"] != request_hash:
-                raise StoreError("tool_call_id_conflict")
-            if row["state"] != "complete":
-                raise StoreError(_UNFINISHED.get(row["state"], "journal_integrity_failure"))
-            if sha256_hex(row["outcome"]) != row["digest"]:
-                raise StoreError("journal_integrity_failure")
-            return json.loads(row["outcome"])
+            return self._journal_outcome(row, request_hash)
         blocked = self.db.execute(
             "SELECT blocked FROM conversations WHERE id=?", (conversation,)
         ).fetchone()
@@ -237,7 +244,7 @@ request: …`, and with a signer sends it only as a certified item (table below)
 | **observed, certified** | with [`tool_definitions`](../../DESIGN.md#observed-tool-definitions) on: the last `certified_evidence` item, the tool definitions H1 saw, signed with the plugin's registered key; without a signer, the same observation goes in `context`, labeled unsigned and cut at 4000 characters |
 | **cited, certified by the plugin** | a cited [local result](../../DESIGN.md#certified-local-results), as the `ExecutionResult` the plugin signed when the tool returned under its verified writ, or a cited [Council decision](../../DESIGN.md#certified-council-decisions), as the one it signed when the answer arrived |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 479–508](../../nemo_relay_nomos/plugin.py#L479-L508)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 576–605](../../nemo_relay_nomos/plugin.py#L576-L605)
 
 ```python
 intent = args["nomos"]
@@ -692,7 +699,7 @@ outcome is written.
 
 The `records` row and the journal row moving to `complete`:
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 295–306](../../nemo_relay_nomos/repository.py#L295-L306)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 361–372](../../nemo_relay_nomos/repository.py#L361-L372)
 
 ```python
 def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | None = None) -> None:
@@ -785,7 +792,7 @@ the conversation id:
 
 The annotation is split off the result here, so it reaches Relay but never the model:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 853–875](../../nemo_relay_nomos/plugin.py#L853-L875)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 950–972](../../nemo_relay_nomos/plugin.py#L950-L972)
 
 ```python
 def _out(
@@ -813,6 +820,6 @@ def _out(
     return ToolExecutionInterceptOutcome(result, annotation=annotation)
 ```
 
-The whole guarded path is `NomosPlugin._guarded` and `NomosPlugin._in_conversation`, shown in [Components](08-components.md#the-two-hooks).
+The whole guarded path is `NomosPlugin._guarded` and `NomosPlugin._in_conversation`, shown in [Components](08-components.md#the-execution-hooks).
 
 Next: [every other way a call can end](04-outcomes.md).

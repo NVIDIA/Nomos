@@ -9,10 +9,9 @@ written to disk, and nothing outlives the worker: a new activation starts empty.
 Records are immutable BLOBs written in the same transaction as the journal
 entry that produced them.
 
-One worker can serve many conversations, and Relay tells it nothing about who
-is calling. A conversation is therefore identified by the turn tokens its own
-transcript carries (see ``open_turn``), and every piece of session state (the
-journal, the denial count, the blocked flag, quotas) is kept per conversation.
+One worker can serve many native Agents. Each Agent UUID isolates its evidence,
+journal, denial count, blocked flag and quotas. Completed provider tool-call
+IDs bind immutable request snapshots to H3 without reading identity from prompts.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 from .records import CATALOG_KINDS
-from .settings import Limits
+from .settings import LIVE_CALL_BINDING_BYTES, Limits
 from .wire import canonical, sha256_hex
 
 MAX_REFUSAL_RECORDS = 200
@@ -39,7 +38,7 @@ class StoreError(RuntimeError):
 
 @dataclass(frozen=True)
 class Turn:
-    """One model request: the conversation it belongs to and what the plugin knew about it."""
+    """An immutable request snapshot; ``token`` is an internal database key, never a model field."""
 
     token: str
     conversation: str
@@ -53,6 +52,7 @@ class Turn:
 
 class EvidenceStore:
     def __init__(self, owner: tuple[str, str, str], limits: Limits):
+        """Create the activation-local SQLite schema; no evidence or request state persists to disk."""
         self.owner, self.limits = owner, limits
         self.db: sqlite3.Connection | None = sqlite3.connect(":memory:")
         self.db.row_factory = sqlite3.Row
@@ -64,8 +64,7 @@ class EvidenceStore:
                 token TEXT PRIMARY KEY, conversation TEXT NOT NULL, citable TEXT NOT NULL,
                 user_request TEXT NOT NULL, user_request_truncated INTEGER NOT NULL,
                 created REAL NOT NULL, expires REAL NOT NULL, tools_sha256 TEXT,
-                tools_kept INTEGER NOT NULL DEFAULT 0, superseded INTEGER NOT NULL DEFAULT 0,
-                user_request_omissions TEXT NOT NULL);
+                tools_kept INTEGER NOT NULL DEFAULT 0, user_request_omissions TEXT NOT NULL);
             CREATE TABLE tool_lists (sha256 TEXT PRIMARY KEY, tools BLOB NOT NULL);
             CREATE TABLE records (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, conversation TEXT,
@@ -76,6 +75,10 @@ class EvidenceStore:
             CREATE TABLE calls (
                 conversation TEXT NOT NULL, id TEXT NOT NULL, request_hash TEXT NOT NULL, state TEXT NOT NULL,
                 outcome BLOB, digest TEXT, created REAL NOT NULL, PRIMARY KEY (conversation, id));
+            CREATE TABLE native_calls (
+                conversation TEXT NOT NULL, id_sha256 TEXT NOT NULL, token TEXT, name TEXT,
+                ambiguous INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (conversation, id_sha256));
+            CREATE INDEX live_native_origins ON native_calls(token) WHERE token IS NOT NULL;
             CREATE TABLE writ_claims (
                 nonce TEXT PRIMARY KEY, writ_id TEXT NOT NULL, claimed REAL NOT NULL);
             CREATE TABLE native_state (
@@ -94,92 +97,146 @@ class EvidenceStore:
     # ── turns and conversations ──────────────────────────────────────────
 
     @staticmethod
-    def new_turn_token() -> str:
-        return "nt_" + uuid.uuid4().hex
+    def _new_request_id() -> str:
+        """Create an opaque internal snapshot key that is never sent to the model."""
+        return "rq_" + uuid.uuid4().hex
 
-    def open_turn(
+    def _agent_invocation_limit(self) -> int:
+        return max(1, self.limits.max_invocations * self.limits.conversation_share_percent // 100)
+
+    def open_native_turn(
         self,
-        seen_tokens: list[str],
+        agent: str,
         user_request: str,
         tools: list | None = None,
         *,
         user_request_truncated: bool = False,
         user_request_omissions: tuple[str, ...] = (),
     ) -> Turn:
-        """Issue the token for one model request, in the conversation its transcript shows.
-
-        ``seen_tokens`` are the turn tokens found in the request's messages. None known: a new
-        conversation. One conversation: continue it. Several: a new conversation that inherits the
-        strictest state among them (blocked if any is, the highest denial count) and may cite their
-        evidence; the conversations found are left unchanged. ``tools``, when given, is the request's tool list:
-        the turn records its digest, and the list is kept once (see ``_keep_tool_list``).
-        """
+        """Capture one immutable request inside its host-owned Agent conversation."""
         now = time.time()
         with self.db:
             self._purge(now)
-            found = sorted(
-                {
-                    row["conversation"]
-                    for token in dict.fromkeys(seen_tokens)
-                    for row in self.db.execute("SELECT conversation FROM turns WHERE token=?", (token,))
-                }
+            total, owned = self.db.execute(
+                "SELECT count(*), coalesce(sum(conversation=?), 0) FROM turns", (agent,)
+            ).fetchone()
+            if total >= self.limits.max_invocations or owned >= self._agent_invocation_limit():
+                raise StoreError("native_snapshot_quota")
+            self.db.execute("INSERT OR IGNORE INTO conversations VALUES (?, ?, 0, 0)", (agent, now))
+            return self._issue_turn(
+                agent, user_request, tools, now, user_request_truncated, user_request_omissions
             )
-            if len(found) == 1:
-                conversation, citable = found[0], [found[0]]
-            else:
-                conversation = "cv_" + uuid.uuid4().hex
-                denials, blocked = 0, 0
-                if found:
-                    marks = ",".join("?" * len(found))
-                    denials, blocked = self.db.execute(
-                        f"SELECT max(denials), max(blocked) FROM conversations WHERE id IN ({marks})", found
-                    ).fetchone()
-                self.db.execute(
-                    "INSERT INTO conversations VALUES (?, ?, ?, ?)", (conversation, now, denials, blocked)
-                )
-                citable = [conversation, *found]
-            # This request follows every turn its messages show: a call from those turns' replies is over.
-            # One token per statement: a transcript can show more token-shaped strings than SQLite binds at once.
-            self.db.executemany(
-                "UPDATE turns SET superseded=1 WHERE token=?", ((t,) for t in dict.fromkeys(seen_tokens))
-            )
-            token = self.new_turn_token()
-            tools_sha256, tools_kept = None, False
-            if tools is not None:
-                blob = canonical(tools)
-                tools_sha256 = sha256_hex(blob)
-                tools_kept = self._keep_tool_list(conversation, tools_sha256, blob)
-            self.db.execute(
-                "INSERT INTO turns VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-                (
-                    token,
-                    conversation,
-                    canonical(citable).decode(),
-                    user_request,
-                    int(user_request_truncated),
-                    now,
-                    now + self.limits.retention_seconds,
-                    tools_sha256,
-                    int(tools_kept),
-                    canonical(user_request_omissions).decode(),
-                ),
-            )
-            # Bounded: the oldest tokens go first; a model holding one is taught to use its latest token.
-            self.db.execute(
-                "DELETE FROM turns WHERE rowid IN (SELECT rowid FROM turns ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
-                (self.limits.max_invocations,),
-            )
-            self._drop_unnamed_tool_lists()
+
+    def _issue_turn(
+        self,
+        conversation: str,
+        user_request: str,
+        tools: list | None,
+        now: float,
+        user_request_truncated: bool,
+        user_request_omissions: tuple[str, ...],
+    ) -> Turn:
+        """Allocate a bounded internal request record; its key is never model-visible."""
+        token = self._new_request_id()
+        tools_sha256, tools_kept = None, False
+        if tools is not None:
+            blob = canonical(tools)
+            tools_sha256 = sha256_hex(blob)
+            tools_kept = self._keep_tool_list(conversation, tools_sha256, blob)
+        self.db.execute(
+            "INSERT INTO turns VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                token,
+                conversation,
+                canonical([conversation]).decode(),
+                user_request,
+                int(user_request_truncated),
+                now,
+                now + self.limits.retention_seconds,
+                tools_sha256,
+                int(tools_kept),
+                canonical(user_request_omissions).decode(),
+            ),
+        )
         return Turn(
             token,
             conversation,
-            frozenset(citable),
+            frozenset([conversation]),
             user_request,
             user_request_truncated,
             tools_sha256,
             tools_kept,
             user_request_omissions,
         )
+
+    def bind_native_calls(self, turn: Turn, calls: list[tuple[str, str]]) -> None:
+        """Publish complete response identities atomically within binding count and byte limits.
+
+        Text-only responses need no binding, even if their snapshot expired. Publishing an
+        identity is not guarded admission: journal/record count limits apply later in ``begin``.
+        """
+        if not calls:
+            return
+        identities = [(sha256_hex(json.dumps(call_id).encode("ascii")), name) for call_id, name in calls]
+        with self.db:
+            self._purge(time.time())
+            if self.turn(turn.token) is None:
+                raise StoreError("native_context_expired")
+            collisions = [
+                identity
+                for identity, _ in identities
+                if self.db.execute(
+                    "SELECT 1 FROM native_calls WHERE conversation=? AND id_sha256=?",
+                    (turn.conversation, identity),
+                ).fetchone()
+            ]
+            if collisions:
+                self.db.executemany(
+                    "UPDATE native_calls SET ambiguous=1 WHERE conversation=? AND id_sha256=?",
+                    ((turn.conversation, identity) for identity in collisions),
+                )
+            elif (
+                self.db.execute("SELECT count(*) FROM native_calls WHERE token IS NOT NULL").fetchone()[0]
+                + len(calls)
+                > self.limits.max_invocations
+            ):
+                raise StoreError("native_binding_quota")
+            else:
+                count = self.db.execute(
+                    "SELECT count(*) FROM native_calls WHERE conversation=? AND token IS NOT NULL",
+                    (turn.conversation,),
+                ).fetchone()[0]
+                if count + len(calls) > self._agent_invocation_limit():
+                    raise StoreError("native_binding_quota")
+                # Charge active origin metadata and the eventual reuse record to the same byte budget.
+                self._check_quota(
+                    turn.conversation,
+                    extra_calls=0,
+                    extra_bytes=(len(calls) * LIVE_CALL_BINDING_BYTES,) * 2,
+                    binding_only=True,
+                )
+                self.db.executemany(
+                    "INSERT INTO native_calls VALUES (?, ?, ?, ?, 0)",
+                    ((turn.conversation, identity, turn.token, name) for identity, name in identities),
+                )
+        if collisions:
+            raise StoreError("native_call_id_reused")
+
+    def native_turn(self, agent: str, call_id: str) -> Turn | None:
+        """Resolve origin, not permission: a host may resolve a model's wrapper into a leaf tool.
+
+        Council authorizes H3's actual name and held arguments. The stored model
+        name is provenance and does not claim that it is the canonical leaf.
+        """
+        row = self.db.execute(
+            "SELECT token, ambiguous FROM native_calls WHERE conversation=? AND id_sha256=?",
+            (agent, sha256_hex(json.dumps(call_id).encode("ascii"))),
+        ).fetchone()
+        if row is None or row["token"] is None:
+            return None
+        if row["ambiguous"]:
+            raise StoreError("native_call_id_reused")
+        return self.turn(row["token"])
 
     def turn(self, token: str) -> Turn | None:
         """The live turn for a token, or None when it is unknown or expired."""
@@ -198,14 +255,6 @@ class EvidenceStore:
             bool(row["tools_kept"]),
             tuple(json.loads(row["user_request_omissions"])),
         )
-
-    def is_superseded(self, turn: Turn) -> bool:
-        """Whether a later model request's messages showed ``turn``'s token: its transcript has moved past it.
-
-        A request that does not show it (another fork of the same transcript, or a concurrent request) leaves it
-        current, so each request's calls may name their own turn."""
-        row = self.db.execute("SELECT superseded FROM turns WHERE token=?", (turn.token,)).fetchone()
-        return row is None or bool(row["superseded"])
 
     def tool_list(self, sha256: str) -> list | None:
         """A tool list a live turn names, by its digest; None when it was not kept."""
@@ -229,7 +278,12 @@ class EvidenceStore:
         stored = self.db.execute("SELECT 1 FROM tool_lists WHERE sha256=?", (sha256,)).fetchone() is not None
         try:
             self._check_quota(
-                conversation, extra_calls=0, extra_bytes=(0 if stored else len(blob), len(blob))
+                conversation,
+                extra_calls=0,
+                extra_bytes=(
+                    (0 if stored else len(blob)) + LIVE_CALL_BINDING_BYTES,
+                    len(blob) + LIVE_CALL_BINDING_BYTES,
+                ),
             )
         except StoreError:
             return False
@@ -257,6 +311,24 @@ class EvidenceStore:
     def new_id() -> str:
         return "ev_" + uuid.uuid4().hex
 
+    @staticmethod
+    def _journal_outcome(row: sqlite3.Row, request_hash: str) -> dict:
+        if row["request_hash"] != request_hash:
+            raise StoreError("tool_call_id_conflict")
+        if row["state"] != "complete":
+            raise StoreError(_UNFINISHED.get(row["state"], "journal_integrity_failure"))
+        if sha256_hex(row["outcome"]) != row["digest"]:
+            raise StoreError("journal_integrity_failure")
+        return json.loads(row["outcome"])
+
+    def recover_outcome(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
+        """Read a retained result or report an unfinished attempt without opening a new call."""
+        row = self.db.execute(
+            "SELECT * FROM calls WHERE conversation=? AND id=? AND (state!='complete' OR created>?)",
+            (conversation, call_id, time.time() - self.limits.retention_seconds),
+        ).fetchone()
+        return self._journal_outcome(row, request_hash) if row else None
+
     def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
         """Reserve capacity before any network request. None means a new call."""
         with self.db:
@@ -264,13 +336,7 @@ class EvidenceStore:
                 "SELECT * FROM calls WHERE conversation=? AND id=?", (conversation, call_id)
             ).fetchone()
             if row:
-                if row["request_hash"] != request_hash:
-                    raise StoreError("tool_call_id_conflict")
-                if row["state"] != "complete":
-                    raise StoreError(_UNFINISHED.get(row["state"], "journal_integrity_failure"))
-                if sha256_hex(row["outcome"]) != row["digest"]:
-                    raise StoreError("journal_integrity_failure")
-                return json.loads(row["outcome"])
+                return self._journal_outcome(row, request_hash)
             blocked = self.db.execute(
                 "SELECT blocked FROM conversations WHERE id=?", (conversation,)
             ).fetchone()
@@ -405,28 +471,42 @@ class EvidenceStore:
         )
         self.db.execute("DELETE FROM records WHERE expires<=?", (now - retention,))
         self.db.execute("DELETE FROM calls WHERE state='complete' AND created<=?", (now - retention,))
+        # The SDK gives H3 a provider ID and Agent, without a proven age for a late callback.
+        # Free the snapshot while keeping its ID reserved for this worker process.
+        self.db.execute(
+            "UPDATE native_calls SET token=NULL, name=NULL WHERE token IN (SELECT token FROM turns WHERE expires<=?)",
+            (now,),
+        )
         self.db.execute("DELETE FROM turns WHERE expires<=?", (now,))
         self._drop_unnamed_tool_lists()
-        # A conversation no live turn names can never be reached again, unless a call is still open in it.
+        # Agent IDs can appear in new turns after the old snapshots expire. Keep an
+        # unresolved outcome blocked for this activation even after its journal expires.
         self.db.execute(
-            "DELETE FROM conversations WHERE id NOT IN (SELECT conversation FROM turns) "
+            "DELETE FROM conversations WHERE blocked=0 AND id NOT IN (SELECT conversation FROM turns) "
             "AND id NOT IN (SELECT conversation FROM calls WHERE state!='complete')"
         )
 
     def _check_quota(
-        self, conversation: str | None, *, extra_calls: int, extra_bytes: tuple[int, int] = (0, 0)
+        self,
+        conversation: str | None,
+        *,
+        extra_calls: int,
+        extra_bytes: tuple[int, int] = (0, 0),
+        binding_only: bool = False,
     ) -> None:
         """Store-wide caps, plus a per-conversation share so one conversation cannot fill the store.
 
         Kept tool lists count too: all of them store-wide, and each list a conversation's turns keep in its share.
         ``extra_bytes`` is (store-wide, conversation) bytes about to be added.
+        ``binding_only`` checks bytes, including existing in-flight result reservations,
+        without applying guarded-admission count limits or reserving a future guarded result.
         """
-        share = self.limits.conversation_share_percent / 100
         scopes = (
-            ("1", (), 1.0, extra_bytes[0]),
-            ("conversation IS ?", (conversation,), share, extra_bytes[1]),
+            ("1", (), 100, extra_bytes[0]),
+            ("conversation IS ?", (conversation,), self.limits.conversation_share_percent, extra_bytes[1]),
         )
-        for where, params, fraction, extra in scopes:
+        for where, params, share, extra in scopes:
+            invocation_limit = self.limits.max_invocations if where == "1" else self._agent_invocation_limit()
             calls, in_flight, journal = self.db.execute(
                 f"SELECT count(*), coalesce(sum(state!='complete'), 0), coalesce(sum(length(outcome)), 0) "
                 f"FROM calls WHERE {where}",
@@ -446,15 +526,19 @@ class EvidenceStore:
                 ),
                 params,
             ).fetchone()[0]
-            size += lists + extra
+            native_bytes = self.db.execute(
+                f"SELECT coalesce(sum(CASE WHEN token IS NULL THEN 256 ELSE {LIVE_CALL_BINDING_BYTES} END), 0) "
+                f"FROM native_calls WHERE {where}",
+                params,
+            ).fetchone()[0]
+            size += lists + extra + native_bytes
             journal += calls * 1024  # bounded IDs, hashes and index overhead
             # Every call in flight may still store one full result; hold that space back for each of them.
-            reserve = self.limits.reserve_bytes * max(1, in_flight + extra_calls)
+            reserve = self.limits.reserve_bytes * max(0 if binding_only else 1, in_flight + extra_calls)
             if (
-                calls + extra_calls > self.limits.max_invocations * fraction
-                or count >= self.limits.max_records * fraction
-                or size + journal + reserve > self.limits.max_storage_bytes * fraction
-            ):
+                not binding_only
+                and (calls + extra_calls > invocation_limit or count * 100 >= self.limits.max_records * share)
+            ) or (size + journal + reserve) * 100 > self.limits.max_storage_bytes * share:
                 raise StoreError("storage_quota_exceeded")
 
     # Native broker state uses this SAME connection, never a per-hook database.

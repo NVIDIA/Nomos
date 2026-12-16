@@ -160,3 +160,22 @@ def test_recorded_unknown_releases_first_observation_budget_without_releasing_ca
             store.native_commit([first], [("call", "first", None)], now=1001)
     finally:
         store.close()
+
+
+def test_expired_bindings_release_active_budget_but_retain_accounted_reuse_history(store, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("nemo_relay_nomos.repository.time.time", lambda: clock[0])
+    store.limits = replace(
+        store.limits, max_invocations=1, max_storage_bytes=1280, conversation_share_percent=100
+    )
+    origin = store.open_native_turn("agent", "request")
+    store.bind_native_calls(origin, [("first", "read_file")])
+    clock[0] += store.limits.retention_seconds + 1
+    origin = store.open_native_turn("agent", "second request")
+    store.bind_native_calls(origin, [("second", "read_file")])
+    clock[0] += store.limits.retention_seconds + 1
+    origin = store.open_native_turn("agent", "third request")
+    with pytest.raises(StoreError, match="storage_quota_exceeded"):
+        store.bind_native_calls(origin, [("third", "read_file")])
+    with pytest.raises(StoreError, match="native_call_id_reused"):
+        store.bind_native_calls(origin, [("first", "read_file")])

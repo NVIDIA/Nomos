@@ -52,6 +52,21 @@ def test_native_absent_or_disabled_preserves_direct_settings():
     assert Settings.from_config(base_config(native={"enabled": False})).native.enabled is False
 
 
+def test_direct_correlation_and_framework_configuration_can_be_combined():
+    settings = Settings.from_config(
+        base_config(
+            stream_format="openai_chat",
+            correlation={"allow_single_agent_root": True},
+            council_context={"include_user_request": False},
+            tool_result_format="langchain",
+        )
+    )
+    assert settings.stream_format == "openai_chat"
+    assert settings.allow_single_agent_root is True
+    assert settings.include_user_request is False
+    assert settings.tool_result_format == "langchain"
+
+
 def test_shipped_native_config_matches_schema_and_preserves_direct_mode():
     package = files("nemo_relay_nomos")
     template = package.joinpath("native-config.example.toml").read_text(encoding="utf-8")

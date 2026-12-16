@@ -10,10 +10,12 @@ execution paths for which the behavior was observed.
 
 | Area | Finding | Date |
 |---|---|---|
+| Relay | [A finished chat choice cannot send another delta](#a-finished-chat-choice-cannot-send-another-delta) | — |
+| Relay | [An expired provider call ID stays reserved](#an-expired-provider-call-id-stays-reserved) | — |
+| Relay | [R13 (historical): Relay's codecs could not patch back more than one edited tool per request](#r13-historical-relays-codecs-could-not-patch-back-more-than-one-edited-tool-per-request) | — |
 | Nomos MCP | [The account bearer is required on the first MCP request](#the-account-bearer-is-required-on-the-first-mcp-request-2026-12-15) | 2026-12-15 |
 | Wrapped Claude Code | [Receipt verification and the live Council deadline](#receipt-verification-and-the-live-council-deadline-2026-12-08) | 2026-12-08 |
 | Wrapped CLIs | [Receipt discovery in the pinned clients](#wrapped-clis-can-carry-citable-observation-ids-across-tool-calls-2026-12-03) | 2026-12-03 |
-| Relay | [R13 (new): Relay's codecs cannot patch back more than one edited tool per request](#r13-new-relays-codecs-cannot-patch-back-more-than-one-edited-tool-per-request) | — |
 | Nomos | [The Council can verify plugin observations signed by a registered executor](#the-council-can-verify-plugin-observations-signed-by-a-registered-executor) | 2026-10-30 |
 | Nomos | [Certified evidence needs the Executor's key in the durable trust store](#certified-evidence-needs-the-executors-key-in-the-durable-trust-store) | — |
 | Nomos | [The Executor has its own tool whitelist: approved does not mean executed](#the-executor-has-its-own-tool-whitelist-approved-does-not-mean-executed) | — |
@@ -24,13 +26,43 @@ execution paths for which the behavior was observed.
 | Relay | [`nemo-relay plugins add` pip-installs the bundle and ignores `uv.lock`](#nemo-relay-plugins-add-pip-installs-the-bundle-and-ignores-uvlock-2026-10-12) | 2026-10-12 |
 | Nomos | [The live Council denied the former rendered non-command tool at its OPA stage](#the-live-council-denied-the-former-rendered-non-command-tool-at-its-opa-stage-2026-10-12) | 2026-10-12 |
 | Nomos | [The live Council reasons over certified evidence](#the-live-council-reasons-over-certified-evidence-2026-10-12) | 2026-10-12 |
-| Relay | [A worker lives as long as its activation and is never respawned](#a-worker-lives-as-long-as-its-activation-and-is-never-respawned-2026-10-12) | 2026-10-12 |
+| Relay | [Relay 1.0 replaces dead workers with empty local state](#relay-10-replaces-dead-workers-with-empty-local-state) | 2026-10-12 |
 | Nomos | [Nomos rejects a literal `rm -rf /` at intent validation, as an error](#nomos-rejects-a-literal-rm--rf--at-intent-validation-as-an-error-2026-10-12) | 2026-10-12 |
 | Relay | [Relay gives a worker no caller identity, so one worker's conversations look alike](#relay-gives-a-worker-no-caller-identity-so-one-workers-conversations-look-alike-2026-10-13) | 2026-10-13 |
 | Nomos | [The live Executor runs a writ at most once, and says so with a signed refusal](#the-live-executor-runs-a-writ-at-most-once-and-says-so-with-a-signed-refusal-2026-10-13) | 2026-10-13 |
 | Nomos | [The live Council rejects certified evidence it cannot validate, as an error](#the-live-council-rejects-certified-evidence-it-cannot-validate-as-an-error-2026-10-13) | 2026-10-13 |
 | Nomos | [This deployment accepts uncertified evidence](#this-deployment-accepts-uncertified-evidence-2026-10-13) | 2026-10-13 |
 | identity | [Structured tool authorization needs a trusted subject boundary](#structured-tool-authorization-needs-a-trusted-subject-boundary-2026-10-13) | 2026-10-13 |
+
+## Response binding must not gate ordinary model replies (2026-11-09)
+
+A completed response with no tool calls requires no origin binding. Applying snapshot-expiry or guarded-tool
+evidence quotas at that point can discard an otherwise successful model reply. Nonempty bindings need their
+own count limits and shared byte accounting, while preserving space reserved for existing in-flight results.
+Guarded-tool admission remains responsible for the journal and evidence count quotas.
+
+Pinned by `test_text_only_response_survives_request_snapshot_expiry`,
+`test_full_evidence_quota_does_not_block_text_or_proposal_publication`, and `test_native_binding_quotas.py`.
+
+## Native scopes and streaming callback codecs (2026-11-09)
+
+Relay 0.11.1 exposes authenticated scope-stack snapshots to the worker SDK. The nearest application Agent UUID
+is useful for isolation, but it does not distinguish multiple model calls inside one Agent. An H2 LLM execution
+callback can retain its own request snapshot while awaiting the provider and then bind the returned call IDs.
+Two responses finishing in reverse order still resolve to their own snapshots; no latest-request guess is needed.
+
+Unary execution has a host response codec. In the tested managed streaming callback, `response_codec` is absent
+and chunks are raw wire values. Python's built-in OpenAI codec has an identifiable `openai_chat` identity; the
+Node callback codec API does not convey that identity, even when the callbacks delegate to `OpenAIChatCodec`.
+The worker's default format check rejects this before provider dispatch. An explicit operator declaration,
+`stream_format="openai_chat"`, enables the same bounded chunk parser without treating every callback codec as OpenAI.
+Other streaming formats remain unsupported. Completion, cancellation, identity and cleanup validation remain required.
+
+Pinned by `test_native_installed_worker_correlates_overlapping_requests_and_complete_stream`,
+`test_node_callback_codec_requires_explicit_stream_format` (Node 0.11.1 opt-in), and the parser/correlation suites.
+The installed tests use the real managed worker, synthetic provider responses and local signed fixture services.
+They do not demonstrate live application replay or model quality. The old no-caller-identity finding below is
+historical to Relay 0.10; native scope identity still is not authenticated user identity.
 
 ## The account bearer is required on the first MCP request (2026-12-15)
 
@@ -52,7 +84,11 @@ only when one worker activation serves that one subject, such as a per-user sand
 an authenticated host-to-worker identity channel; silently using a service-wide or model-supplied subject would bind
 the writ to the wrong security principal.
 
-## R13 (new): Relay's codecs cannot patch back more than one edited tool per request
+## R13 (historical): Relay's codecs could not patch back more than one edited tool per request
+
+**Resolved in the tested Relay 0.11.1 binding:** `test_relay_codec_patches_multiple_guarded_tools_in_one_request`
+verifies that both guarded schemas reach the provider with the four-field intent. The older failure and patch
+below are retained as historical findings, not a current installation prerequisite.
 
 **What.** With a request codec active, H1 edits `annotated.tools`. If more than one tool changed in the same
 request, `llm.execute` fails at encode with:
@@ -80,7 +116,7 @@ is accepted alongside one edited tool.
 *Fixed in Relay 0.11.0 (2026-10-30):* the codec path patches back several edited tools in one request; the plugin now
 requires 0.11, so the workarounds above are no longer needed.
 
-**Pinned by:** `tests/test_installed_worker.py::test_relay_codec_carries_two_edited_tools_in_one_request` (the installed
+**Pinned by:** `tests/test_installed_worker.py::test_relay_codec_patches_multiple_guarded_tools_in_one_request` (the installed
 worker on the real host; on 0.10 the same request failed at encode).
 
 ## The Council can verify plugin observations signed by a registered executor
@@ -200,19 +236,14 @@ three live runs and approved in one. The certified item itself was accepted each
 **Pinned by (2026-10-13):** the integration test bed's `test_live_the_council_reads_certified_content`
 (best of three attempts; the claim was denied on the first attempt in 4 of 4 runs).
 
-## A worker lives as long as its activation and is never respawned (2026-10-12)
+## Relay 1.0 replaces dead workers with empty local state
 
-`crates/core/src/plugin/dynamic/worker.rs` starts the worker process once, when the host calls
-`plugin.initialize`, and kills it when the activation is torn down (`shutdown_checked`). There is no restart logic.
-If the worker dies, the next guarded `tools.execute` raises
-`RuntimeError: internal error: worker invoke failed: … Connection refused`. The intercept is not skipped, so the
-tool does not run, and Relay does not start a new worker. Guarded calls keep failing closed until the host
-initializes again.
+Relay 1.0 can replace a dead worker within one activation. Its request
+bindings and evidence lived in the old process. The replacement refuses an old
+proposal with no live binding and can review fresh requests. The host must
+discard pending callbacks or renew the Agent UUID across replacement.
 
-This is what the plugin's in-memory evidence store (0.4.0) relies on. Evidence lives as long as one long-lived
-worker. A dead worker loses its evidence, but it cannot be bypassed.
-
-**Pinned by:** `tests/test_installed_worker.py::test_a_dead_worker_is_not_respawned_and_guarded_calls_fail_closed`.
+**Pinned by:** [`test_restarted_worker_refuses_proposals_from_the_dead_worker`](../tests/test_installed_worker.py).
 
 ## Nomos rejects a literal `rm -rf /` at intent validation, as an error (2026-10-12)
 
@@ -343,3 +374,27 @@ recorded the denial. An uncited read also crossed the deadline in a separate tri
 measurements do not isolate evidence verification as the cause of the latency.
 [Real Council trial results](native-testing.md#hosted-claude-with-a-real-council) ·
 [Broker deadlines](../nemo_relay_nomos/native_contracts.py) · [RPC ceiling](../nemo_relay_nomos/native_rpc.py)
+
+## An expired provider call ID stays reserved
+
+A late callback carries its Agent UUID and provider ID, without an original request identity.
+A later proposal cannot rebind that pair after its first snapshot expires. The worker charges
+retired ID hashes to its existing storage budgets. The host must invalidate pending callbacks
+or renew the Agent identity after worker replacement.
+
+**Pinned by:** [`test_expired_call_id_cannot_bind_a_later_request`](../tests/test_native_correlation.py).
+
+The request snapshot and execution journal expire separately. An exact call to the same Agent can read an
+unexpired completed result even if its origin expired or became ambiguous. This read makes no Council or tool
+call. A recorded uncertain outcome keeps the Agent blocked for the worker's lifetime even after both rows expire.
+
+**Pinned by:** `test_completed_recovery_without_live_origin` and `test_unknown_outcome_blocks_same_agent_past_retention`
+in [the native correlation suite](../tests/test_native_correlation.py).
+
+## A finished chat choice cannot send another delta
+
+OpenAI Chat chunks can report usage after a choice finishes, and another choice
+can still be streaming. Further content or tool-call fragments for the finished
+choice invalidate the response before H2 publishes any call IDs.
+
+**Pinned by:** [the stream interceptor regression](../tests/test_native_correlation.py).

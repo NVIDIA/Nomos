@@ -19,12 +19,14 @@ were never published.
   Claude accepts post-hook events up to 1 MiB, signs a bounded excerpt of eligible results and can
   include the digest of a Bash result file under an operator-configured directory.
   [Capture limits](docs/native-governance-integrator.md#claude-bash-persisted-output) · [Live Claude trial results](docs/native-testing.md#hosted-claude-with-a-real-council)
-  Enforced profiles refuse activation. Native OpenAI Responses streaming requires a
-  [patched Relay binary](docs/native-relay-compatibility.md). The [operator guide](docs/native-governance-integrator.md)
+  Enforced profiles refuse activation. Native OpenAI Responses streaming uses the
+  [Relay 1.0 gateway](docs/native-relay-compatibility.md). The [operator guide](docs/native-governance-integrator.md)
   lists the gateway, native hook and live Council checks required before launch.
-- **Requires NeMo Relay 0.11.2.** The worker SDK, test bindings and test CLI are pinned to 0.11.2.
-  The manifest declares `>=0.11.2,<0.12`. Relay 0.11 fixes the codec limitation with several edited tools
-  ([findings](docs/findings.md)), so the one-guarded-tool workaround is no longer needed.
+- **Requires NeMo Relay 1.0.** The worker SDK, test bindings and CLI are pinned to published 1.0.0 packages.
+  The worker accepts `>=1.0.0,<1.1` and uses `nvidia.nemo.relay.worker.v1`.
+- **Direct mode correlates tools to native request origins.** Governed proposals are bound to the Agent UUID
+  and provider tool-call ID. The worker keeps a bounded hash of retired IDs so a later proposal cannot
+  take over an expired origin. [Correlation and recovery](docs/native-correlation.md).
 - **Authorization runs before Relay's caches.** H3 runs at priority 90 (was 10000), below the tool and LLM caches
   (150) and NeMo Guardrails (100): before, a tool-cache hit returned before the Council was asked.
 - **Exported traces carry only the annotation's status fields.** `sanitize_exported_annotation` removes the
@@ -40,6 +42,22 @@ were never published.
   `truncated` beyond that), and its rendered message at most 4096 characters. The space each call in flight holds
   back (`Limits.reserve_bytes`) now includes that response and, with a `signing_key`, the two stored copies of a
   local call's arguments: allow for it in `limits.max_storage_bytes`.
+
+- **Breaking: remove model-carried `nomos.turn`.** H2 LLM execution interceptors now bind completed provider tool-call
+  IDs to immutable request snapshots under Relay's native Agent UUID. The intent schema requires only the four
+  business fields (plus optional evidence); token-copy instructions, transcript attribution, supersession and
+  legacy mode are removed. Hosts must preserve native Agent identity and call IDs through execution and human
+  approval replay. New authorization requires a live origin. Exact repeats can still recover a retained result
+  or learn that a prior attempt was interrupted. Requires Relay 1.0 and pins SDK, test bindings, and CLI to
+  1.0.0. Streaming supports OpenAI chat chunks.
+  Callback codecs require the explicit `stream_format` declaration.
+  `council_context.include_user_request=false` omits user text from snapshots and Council context.
+  [Migration, before/after examples and integration limits](docs/native-correlation.md).
+
+- **Opt-in reconstructed Agent root compatibility.** `correlation.allow_single_agent_root` defaults to false.
+  Verified hosts may enable it for exactly one Agent-labelled root while retaining request/call-ID association,
+  Council and writ checks. This is an operator assertion, not independently verified ancestry; see the
+  [migration guide](docs/native-correlation.md#temporary-compatibility-for-a-reconstructed-agent-root).
 
 - **Every citation is certified evidence; nothing is sent as asserted `evidence`.** With a `signing_key`, the
   plugin certifies each guarded local tool's result and each Council answer that authorized nothing (a denial, or a
@@ -75,9 +93,8 @@ were never published.
   cut at 4000 characters, with a `nomos.config.tool_definitions_unsigned` warning. With `signing_key` and this on, the model may cite 18 evidence ids instead of 20 (one slot each for the user request and the tool definitions). Tool lists count toward the storage quota,
   once store-wide and in the share of each conversation that keeps them; a list over `limits.max_citation_bytes`
   or the quota is not kept for that turn and is reported unavailable (the call goes ahead). The default (`"off"`)
-  is unchanged. With it on, a call must name the turn of the request it answers (the definitions certified are that
-  turn's): a turn a later request's messages showed is refused `unknown_turn`. Forks and concurrent requests of one
-  transcript each keep their own turn.
+  is unchanged. With it on, Nomos uses the definitions from the request bound to that tool-call ID under the host's
+  Agent UUID. Forks and concurrent requests keep their own snapshots.
 
 ## Development history (standalone repository, unpublished)
 

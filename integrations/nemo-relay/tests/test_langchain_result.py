@@ -60,16 +60,14 @@ async def test_replay_of_framework_state_obeys_portability_and_quota(setup, shap
     assert len(next_.calls) == 1
 
 
-@pytest.mark.parametrize("status", ["denied", "unknown_turn", "missing_intent", "missing_tool_call_id"])
+@pytest.mark.parametrize("status", ["denied", "native_context_unavailable", "missing_intent"])
 async def test_early_and_council_refusals_return_correlated_tool_error(setup, status):
     plugin, council, *_ = setup(status="denied", guard=GUARDED)
     ctx, next_ = local_call(plugin), Next()
-    if status == "unknown_turn":
-        ctx.args["nomos"]["turn"] = "nt_" + "0" * 32
+    if status == "native_context_unavailable":
+        ctx.tool_call_id = "unbound-id"
     elif status == "missing_intent":
         ctx.args.pop("nomos")
-    elif status == "missing_tool_call_id":
-        ctx.tool_call_id = None
     observed = await plugin.h3(ctx, next_)
     assert observed.result["status"] == status
     visible = json.loads(observed.result["content"])

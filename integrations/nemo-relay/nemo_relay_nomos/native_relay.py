@@ -248,7 +248,7 @@ class NativeRelayAdapter:
                 raise
             raise refuse("native_request_failed") from exc
         try:
-            text = render_message(handle.turn_token, [])
+            text = render_message([], turn=handle.turn_token)
             if self.policy.evidence_enabled:
                 messages = body.get("input" if request.api == "openai_responses" else "messages", [])
                 visible = recent_evidence_ids(messages if isinstance(messages, list) else [messages])
@@ -269,7 +269,7 @@ class NativeRelayAdapter:
                     ):
                         raise refuse("broker_protocol_error")
                     offered.remove(entry["evidence_id"])
-                text = render_message(handle.turn_token, [{**e, "certified": True} for e in entries])
+                text = render_message([{**e, "certified": True} for e in entries], turn=handle.turn_token)
             self._check_route(handle)
             body["tools"] = cast(Any, tools)
             _instruct(body, request.api, text)
@@ -669,7 +669,7 @@ def register_native_relay(
             raise refuse("native_binding_unavailable")
         try:
             response_codec = execution_context.response_codec
-            # Stream contexts may omit the response codec in SDK 0.11.2.
+            # Stream contexts may omit the response codec.
             # Stream frames are validated by our API-specific ResponseCodec below.
             if response_codec is None:
                 if phase != "stream":
@@ -802,4 +802,4 @@ def register_native_relay(
     context.register_llm_execution_intercept(names[1], h2, priority=-10000)
     context.register_llm_stream_execution_intercept(names[2], stream_h2, priority=-10000)
     adapter._registered = True
-    return RegistrationManifest(names, surfaces, "0.11.2", True)
+    return RegistrationManifest(names, surfaces, "1.0.0", True)
