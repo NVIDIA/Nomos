@@ -71,6 +71,7 @@ SENSITIVE_PATHS = frozenset(
 
 _SHELL_WORD_EDGE_CHARS = " \t\r\n\"'`;,|&()<>"
 _GLOB_MATCH_CHARS = "*?["
+_LITERAL_GLOB_MARKERS = ("[*]", "[?]", "[[]", "[-", "[!-")
 _SHELL_CONTROL_CHARS = "();<>|&"
 _LEADING_SLASHES = re.compile(r"^/{2,}")
 _MAX_BRACE_ALTERNATIVES = 64
@@ -383,27 +384,41 @@ def _has_glob_chars(value: str) -> bool:
 
 
 def _glob_pattern(word: str, syntax: str) -> str:
-    """Use single-member classes for literal wildcard characters in a mixed word."""
-    if word == syntax:
+    """Encode literal wildcard characters for both fnmatch and OPA."""
+    if word == syntax and not any(mark in word for mark in ("[-", "[!-")):
         return word
     parts = []
     last_close = syntax.rfind("]")
-    class_start = -1
-    for i, (char, active) in enumerate(zip(word, syntax, strict=True)):
-        if class_start >= 0:
-            if active == "]" and i > class_start:
-                class_start = -1
-            parts.append(char)
-        elif active == "[" and i < last_close:
+    i = 0
+    while i < len(word):
+        if syntax[i] == "[" and i < last_close:
             # An initial closing bracket is a member, including after negation.
-            class_start = i + 1 + (syntax[i + 1] in "!^")
-            parts.append(char)
-        elif active == "\0":
-            parts.append(glob.escape(char))
-        else:
-            parts.append(char)
+            start = i + 1 + (syntax[i + 1 : i + 2] in ("!", "^"))
+            end = syntax.find("]", start + 1)
+            if end == -1:
+                parts.append("[")
+                i += 1
+                continue
+            members = word[start:end]
+            active = syntax[start:end]
+            literal_hyphen = members.count("-") != active.count("-")
+            if (literal_hyphen and ("-" in active or "]" in members)) or (
+                members.startswith("-") and "-" in active[1:]
+            ):
+                # OPA cannot combine a range and a list in one class. Moving a
+                # leading ] would also change its meaning. Keep a one-character bound.
+                parts.append("?")
+            elif literal_hyphen:
+                # A hyphen is literal as the first member, after any negation.
+                parts.append(word[i:start] + "-" + members.replace("-", "") + "]")
+            else:
+                parts.append(word[i : end + 1])
+            i = end + 1
+            continue
+        parts.append(glob.escape(word[i]) if syntax[i] == "\0" else word[i])
+        i += 1
     pattern = "".join(parts)
-    if not any(escape in pattern for escape in ("[*]", "[?]", "[[]")):
+    if not any(escape in pattern for escape in _LITERAL_GLOB_MARKERS):
         return pattern
     # Locale classes and dialect-specific syntax cannot be matched identically
     # by Python and OPA. Widen only the affected component, keeping the known
@@ -446,7 +461,7 @@ def _literal_matches(path: str, sensitive: str) -> bool:
 
 
 def _glob_matches(path: str, sensitive: str) -> bool:
-    if any(escape in path for escape in ("[*]", "[?]", "[[]")):
+    if any(escape in path for escape in _LITERAL_GLOB_MARKERS):
         # A text prefix can stop at an encoded literal wildcard, or before one.
         # Match complete components, including a protected ancestor or descendant.
         parts = path.split("/")

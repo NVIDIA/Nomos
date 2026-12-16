@@ -239,20 +239,20 @@ sensitive_path_match(ref, path) if {
 # The normalizer uses /* for unenumerable brace expansion. Treat uncertainty
 # as a match for every configured path/name, even dotfile-only protected sets.
 # An explicit /* is conservatively subject to the same rule.
-# Single-member classes preserve a quoted wildcard in a mixed shell word.
+# Single-member classes and leading hyphens preserve literal glob characters.
 # Comparing text up to the first wildcard would discard that constraint.
-has_literal_wildcard(ref) if {
-	some escape in {"[*]", "[?]", "[[]"}
+has_literal_glob_character(ref) if {
+	some escape in {"[*]", "[?]", "[[]", "[-", "[!-"}
 	contains(ref, escape)
 }
 
 sensitive_glob_match(ref, path) if {
-	not has_literal_wildcard(ref)
+	not has_literal_glob_character(ref)
 	conservative_glob_match(ref, path)
 }
 
 sensitive_glob_match(ref, path) if {
-	has_literal_wildcard(ref)
+	has_literal_glob_character(ref)
 	startswith(ref, "/")
 	startswith(path, "/")
 	pattern := split(normalized_ref(ref), "/")
@@ -262,7 +262,7 @@ sensitive_glob_match(ref, path) if {
 }
 
 sensitive_glob_match(ref, path) if {
-	has_literal_wildcard(ref)
+	has_literal_glob_character(ref)
 	not startswith(path, "/")
 	some part in split(ref, "/")
 	dotfile_visible(part, path)

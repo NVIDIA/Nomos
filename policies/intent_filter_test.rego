@@ -477,3 +477,12 @@ test_glob_in_ancestor_component_can_reference_protected_descendant if {
 	intent.sensitive_glob_match("/rep*/quarterly/summary.txt", "/reports/quarterly")
 	not intent.sensitive_glob_match("/pub*/quarterly/summary.txt", "/reports/quarterly")
 }
+
+test_literal_hyphen_in_bracket_expression if {
+	intent.sensitive_glob_match("/reports/report[-az]", "/reports/report-")
+	intent.sensitive_glob_match("/reports/report[-az]", "reportz")
+	not intent.sensitive_glob_match("/reports/report[-az]", "/reports/reportb")
+	not intent.sensitive_glob_match("/reports/report[-az]", "reportb")
+	intent.sensitive_glob_match("/reports/report[!-az]", "reportb")
+	not intent.sensitive_glob_match("/reports/report[!-az]", "report-")
+}

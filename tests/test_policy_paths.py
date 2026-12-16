@@ -127,6 +127,9 @@ def test_comment_arguments_follow_the_executor_mode():
 @pytest.mark.parametrize(
     ("word", "selected", "unrelated", "projected"),
     [
+        ("report[a'-'z]", "report-", "reportb", "report[-az]"),
+        (r"report[a\-z]", "reportz", "reportb", "report[-az]"),
+        ('report[!a"-"z]', "reportb", "report-", "report[!-az]"),
         ("report'*'?", "report*1", "reportA1", "report[*]?"),
         (r"report\?*", "report?1", "reportA1", "report[?]*"),
         ("report?'*'", "report1*", "report1A", "report?[*]"),
@@ -154,6 +157,12 @@ def test_literal_wildcards_in_active_globs_match_only_intended_files(
                 )
                 is expected
             )
+
+
+@pytest.mark.parametrize("word", ["report[a-z'-']", "report[-a-z]"])
+def test_hyphen_with_range_keeps_possible_matches(word):
+    for name in ("report-", "reportb"):
+        assert references_sensitive_path(word, sensitive_paths={name})
 
 
 def test_line_continuation_does_not_split_a_pattern() -> None:
