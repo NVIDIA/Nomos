@@ -18,10 +18,10 @@ class NativeContextError(RuntimeError):
 
 def scope_entries(snapshot: Any) -> list[Any]:
     """Validate a bounded native snapshot, returning its ordered entries."""
-    entries = getattr(snapshot, "scopes", None)
-    if not isinstance(entries, list) or not 1 <= len(entries) <= 128:
-        raise NativeContextError("Native request ancestry is unavailable; nothing ran.")
     try:
+        entries = snapshot.scopes
+        if not isinstance(entries, list) or not 1 <= len(entries) <= 128:
+            raise NativeContextError("Native request ancestry is unavailable; nothing ran.")
         ids = [entry.scope_id for entry in entries]
         if any(not isinstance(value, str) or str(UUID(value)) != value for value in ids):
             raise ValueError
@@ -40,11 +40,10 @@ def agent_identity(snapshot: Any, *, allow_single_agent_root: bool = False) -> s
     host contract; the snapshot alone cannot establish its original provenance.
     """
     entries = scope_entries(snapshot)
-    agents = [
-        i
-        for i, entry in enumerate(entries)
-        if getattr(entry.scope_type, "value", entry.scope_type) == "agent"
-    ]
+    try:
+        agents = [i for i, entry in enumerate(entries) if entry.scope_type == "agent"]
+    except AttributeError as exc:
+        raise NativeContextError("Native request ancestry is invalid; nothing ran.") from exc
     # Never infer ownership from a root with descendants. The compatibility
     # exception is limited to the singleton shape verified by the host pilot.
     if allow_single_agent_root and len(entries) == 1 and agents == [0]:

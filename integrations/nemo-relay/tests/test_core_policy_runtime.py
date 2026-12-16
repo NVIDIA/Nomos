@@ -156,6 +156,9 @@ async def test_real_core_policy_routes_ordinary_proposal_without_effect(
         config=base_config(
             guard={"include": [TOOL]},
             tools={TOOL: {"executor": "local"}},
+            # This fixture has no executor trust registry. Exercise real policy
+            # without submitting a signed request observation.
+            council_context={"include_user_request": False},
         ),
     )
     origin = turn(worker)
@@ -165,7 +168,7 @@ async def test_real_core_policy_routes_ordinary_proposal_without_effect(
             pytest.fail("non-allowing policy must not call the continuation")
 
     result = await worker.h3(call(name=TOOL, turn=origin, command=command), NoEffect())
-    assert result.result["status"] == expected
+    assert result.result["status"] == expected, result.result.get("message")
     assert result.result["execution_status"] == "not_executed"
     assert len(council.calls) == 1 and not council.calls[0].get("policy_only")
 
@@ -173,8 +176,8 @@ async def test_real_core_policy_routes_ordinary_proposal_without_effect(
 @pytest.mark.parametrize(
     "command,expected",
     [
-        ("/bin/echo hello", "executed"),
-        ("rm note.txt", "executed"),
+        ("/bin/echo hello", "continuation_returned"),
+        ("rm note.txt", "continuation_returned"),
         ("rm -rf *", "denied"),
     ],
 )
@@ -197,6 +200,7 @@ async def test_real_relay_context_and_core_policy_recheck_on_approved_replay(
         host_approval={"source": "example.application", "tools": [TOOL]},
     )
     config["trust"]["council_public_key_hex"] = core_policy._key_manager.key_pair.public_key.hex()
+    config["connection"]["mcp_url"] = "https://council.example/mcp"
     worker, _, _, _ = setup(council=council, config=config)
     activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
     effects = []
@@ -236,11 +240,11 @@ async def test_real_relay_context_and_core_policy_recheck_on_approved_replay(
             },
         )
         assert result.result["status"] == expected
-        assert effects == ([arguments] if expected == "executed" else [])
+        assert effects == ([arguments] if expected == "continuation_returned" else [])
         assert len(council.calls) == 1 and "host_approval" in council.calls[0]
         assert "policy_only" not in council.calls[0]
-        assert bool(result.result.get("writ_id")) == (expected == "executed")
-        assert len(core_policy._durable_store.writs) == int(expected == "executed")
+        assert bool(result.result.get("writ_id")) == (expected == "continuation_returned")
+        assert len(core_policy._durable_store.writs) == int(expected == "continuation_returned")
     finally:
         intercepts.deregister_tool_execution("core-policy-runtime")
         await activation.close()

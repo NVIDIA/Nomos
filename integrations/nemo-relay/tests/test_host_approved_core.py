@@ -101,7 +101,7 @@ async def test_actual_signed_grant_is_required_for_continuation(
         assert len(service._durable_store.writs) == int(allowed)
         if allowed:
             assert nxt.calls == [ARGS]
-            assert result.result["execution_status"] == "executed"
+            assert result.result["execution_status"] == "unverified"
             assert result.result["writ_id"]
             # A fresh worker has no local approval journal, but Council still
             # rejects the same approval ID through the shared durable claim.

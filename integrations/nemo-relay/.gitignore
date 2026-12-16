@@ -19,6 +19,10 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
+# Local planning material is excluded from the distributed integration.
+/architect/
+/design/
+
 # Editors and OS
 .idea/
 .vscode/

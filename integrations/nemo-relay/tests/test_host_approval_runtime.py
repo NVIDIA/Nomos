@@ -83,7 +83,8 @@ async def test_real_tool_cache_cannot_skip_host_approval_validation(setup, tmp_p
     intercepts.register_tool_execution("host-approval-regression", EXECUTION_PRIORITY, govern)
     try:
         first = await tools.execute(TOOL, ARGS, business, execution_context=proof())
-        assert first.result["status"] == "executed"
+        assert first.result["status"] == "continuation_returned"
+        assert first.result["execution_status"] == "unverified"
         # Schema-valid but untrusted context must reach Nomos before the cache.
         # A cached business result must not skip the component's trust checks.
         second = await tools.execute(

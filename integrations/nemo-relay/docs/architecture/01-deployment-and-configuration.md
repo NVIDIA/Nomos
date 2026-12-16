@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 
 [← Architecture index](README.md)
 
-The operator deploys three things; the application deploys nothing.
+Direct mode uses the three components below. The experimental Claude Code and Codex profiles also require a separately supervised broker and native hooks. [Native deployment](../native-governance-integrator.md)
 
 | What | Where |
 |---|---|
@@ -16,13 +16,10 @@ The operator deploys three things; the application deploys nothing.
 | a `nomos.council` entry in **`plugins.toml`**: Council and Executor, agent identity, guarded tools, trusted keys, optional signing key | read at every start (C3) |
 | **secret files**, owner-only; `plugins.toml` only points at them | read at worker start only (validate, then register), never per call (C7) |
 
-The optional [host-verified human-approval prototype](../host-human-approval.md)
-adds explicit operator trust and remains off by default. This draft uses the
-matching Relay 1.0 source runtime and SDK for ordinary calls and approved replay;
-Relay 0.11 is incompatible with the migrated worker manifest. See
-[source-build testing](../relay-1-source-testing.md) for installation and the
-published-package release gate. No approval UI or host-specific approval storage
-is added to the plugin.
+[Host-verified human approval](../host-human-approval.md) remains off by default.
+It uses the published Relay 1.0 runtime and worker SDK and requires a verified
+HTTPS connection to the Council. See [Relay 1.0 testing](../relay-1-source-testing.md)
+for installation and test commands.
 
 ## Startup, event by event
 
@@ -36,15 +33,15 @@ sequenceDiagram
 
   rect rgb(245,245,245)
   Note over Op,CLI: Install (once per bundle version)
-  Op->>CLI: plugins add bundle/relay-plugin.toml
-  Note right of CLI: E1 · integrity check: sha256 of<br/>nemo_relay_nomos/worker.py<br/>then pip install into a private venv
+  Op->>CLI: plugins install file:bundle.tar.gz
+  Note right of CLI: E1 · verify the bundle archive<br/>then install into a managed Python environment
   Op->>CLI: plugins enable nomos.council
   end
 
   rect rgb(240,246,255)
   Note over App,W: Every application start
   App->>App: plugin.initialize(PluginConfig(), plugins.toml)
-  Note right of App: E2 · policy: attestation=integrity_only,<br/>startup=required (fail closed)
+  Note right of App: E2 · policy: startup=required<br/>stop startup if the worker is unavailable
   App->>W: spawn (minimal environment: PATH, TMPDIR, SSL_CERT_*)
   App->>W: Validate(config)
   Note right of W: E3 · diagnostics: schema → references → semantics
@@ -59,7 +56,7 @@ sequenceDiagram
 
 ### E1 · Install · C8
 
-Relay checks one file's digest, the manifest's `source.artifact`:
+Relay verifies the archive before installing the worker and checks the manifest's artifact digest:
 
 ```toml
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -89,7 +86,7 @@ manifest_root = "."
 artifact = "nemo_relay_nomos/worker.py"
 
 [integrity]
-sha256 = "sha256:55a3196f49690b3ba17d8e975043b47d7b0c39a0111c2e06211dd97675618e5d"
+sha256 = "sha256:9a9bbed5732b15dac649bac8a9d1a13d4394674fd05ad9b0197cf433bfa87a44"
 
 [load]
 runtime = "python"
@@ -103,13 +100,11 @@ default_bytes = 67108864
 
 ```
 
-`plugins add` then pip-installs the bundle into a private venv, resolving dependencies afresh (it ignores
-`uv.lock`); the tests install offline from a pinned wheelhouse, [`scripts/wheelhouse.sh`](../../scripts/wheelhouse.sh).
+`plugins install` installs the verified bundle into a managed Python environment. The tests install offline from a pinned wheelhouse, [`scripts/wheelhouse.sh`](../../scripts/wheelhouse.sh).
 
 ### E2 · Policy
 
-`attestation = "integrity_only"` (bundles are digest-checked, not signed) and `startup = "required"`: if the worker
-cannot start, the application does not start. Tools never run ungoverned.
+`startup = "required"` stops application startup when the verified worker cannot start.
 
 ### E3 · Configuration · C3, C7
 
@@ -185,7 +180,7 @@ flowchart LR
   enc --> todo([⛔ &quot;not supported yet&quot; · TODO])
 ```
 
-[`nemo_relay_nomos/values.py` · `_from_file` · lines 76–100](../../nemo_relay_nomos/values.py#L76-L100)
+[`nemo_relay_nomos/values.py` · `_from_file` · lines 77–101](../../nemo_relay_nomos/values.py#L77-L101)
 
 ```python
 def _from_file(path: Any, field: str) -> str:
@@ -262,7 +257,7 @@ Fresh proposals can be reviewed after it registers. See [storage and recovery](0
 | `correlate-stream` (H2) | LLM stream execution intercept | 10 | captures the request and binds tool-call IDs after successful stream completion |
 | `authorize-execution` | tool execution intercept | 90 | before Relay caches and guardrails: a cache hit must not skip Council review |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 201–233](../../nemo_relay_nomos/plugin.py#L201-L233)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 222–266](../../nemo_relay_nomos/plugin.py#L222-L266)
 
 ```python
 def register(self, context: Any, plugin_config: dict) -> None:
@@ -275,9 +270,21 @@ def register(self, context: Any, plugin_config: dict) -> None:
         ToolExecutionContext, "execution_context"
     ):
         feature = "host_approval" if s.host_approval.source is not None else "runtime_context"
-        raise ValueError(
-            f"{feature} requires a source-matched Relay SDK with tool execution context support"
+        raise ValueError(f"{feature} requires the Relay 1.0 SDK with tool execution context support")
+    if s.native.enabled:
+        if self._native_adapter_factory is None:
+            raise ValueError("native adapter factory is required for dedicated native worker")
+        if self.store is not None or self._council is not None or self._executor is not None:
+            raise ValueError("native worker cannot share direct execution state")
+        self._native_adapter = self._native_adapter_factory(s)
+        registration = register_native_relay(context, self._native_adapter)
+        context.register_tool_execution_intercept(
+            "authorize-execution", self.h3, priority=EXECUTION_PRIORITY
         )
+        context.register_scope_sanitize_end_guardrail("export-annotation", sanitize_exported_annotation)
+        if self._native_registration_callback is not None:
+            self._native_registration_callback(s, registration)
+        return
     owner = (s.connection.agent_id, s.connection.council_id, s.session.id)
     if self.store is None:
         self.store = EvidenceStore(owner, s.limits)
@@ -301,3 +308,17 @@ def register(self, context: Any, plugin_config: dict) -> None:
 ```
 
 Next: [model execution (H2)](02-request-path-h1.md).
+
+## Connect to a Council Gateway that requires an agent bearer token
+
+Set `auth_token` in the worker's connection settings to reference its agent
+account token. The worker uses it in the HTTP bearer header on each MCP
+request, including session initialization.
+
+```toml
+[plugins.dynamic.config.connection]
+mcp_url = "https://nomos.example.com/mcp"
+agent_id = "example-agent"
+council_id = "council-prod"
+auth_token = { file = "/run/secrets/nomos-agent-token" }
+```

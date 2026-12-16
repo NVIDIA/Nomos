@@ -21,6 +21,10 @@ the isolated installation and signed-grant tests.
 
 ## What the operator trusts
 
+Connect the worker to the Council over HTTPS with certificate verification.
+Host approval depends on the integrity of the Council's current policy result,
+so `connection.allow_insecure_http` cannot enable an HTTP Council URL for this flow.
+
 Enable only exact guarded tools with `executor = "local"`:
 
 ```toml
@@ -117,14 +121,14 @@ the matching basis stops execution. Older services cannot silently downgrade
 this path.
 
 After verification the ordinary Writ handler calls the remaining chain with the
-held business payload. Results preserve the tool annotation and
-`authorization_source = "host_human_approval"`, and now include the verified
-`writ_id`. When plugin result signing is configured, the existing local-result
-evidence path can certify this result under the verified Writ; it does not
-certify that the worker observed a human click. The model does not receive the
-raw host assertion or a new host-issued JWT.
+held business payload. Its response includes `authorization_source = "host_human_approval"`
+and the verified `writ_id`. A normal downstream reply produces
+`status: continuation_returned` and `execution_status: unverified`. An interceptor
+can return a result without invoking the business callback, so the Writ proves
+authorization and the host's effect record establishes execution. The worker
+preserves the downstream result and does not certify it as an executed effect.
 
-See the [core request, signed basis, durable consumption and no-JWT rationale](https://github.com/NVIDIA/Nomos/blob/feat/host-approved-writ/docs/guides/host-approved-writ.md).
+See the [core request, signed basis, durable consumption and no-JWT rationale](../../../docs/guides/host-approved-writ.md).
 The host must still revalidate the saved approval and exact final operation
 immediately before executing the business callback.
 
@@ -139,10 +143,10 @@ Council consumption prevents duplicate Writ issuance across replicas and worker
 restarts. Claims do not expire with the assertion; retain the shared durable
 records. A separate local journal is scoped to the configured source and subject and keyed by
 approval ID. A repeated identical approval returns `host_approval_replayed` with
-`execution_status = "not_executed"`; it does not invoke the tool again or pretend
-that this invocation executed a cached result. Reusing an ID with a changed held
-payload is a conflict. A cancellation or uncertain callback outcome prevents
-automatic retry and requires reconciliation.
+`execution_status = "not_executed"` and the journal's `prior_execution_status`.
+The replay never invokes the continuation again. A changed payload under the
+same ID conflicts. A cancellation or exception can leave the callback outcome
+unknown and require reconciliation.
 
 An authorization failure also closes that journal attempt without dispatch. Retrying
 requires a fresh host approval ID; the worker does not retry automatically or
@@ -192,16 +196,9 @@ then update the worker and consuming application before enabling this draft
 feature; a mixed-version deployment may refuse operations rather than silently
 selecting a different review route.
 
-With result signing enabled, successful host-approved calls also retain certified
-result evidence in the same bounded store as ordinary governed calls. Retained
-results count toward `limits.max_records`, `limits.max_storage_bytes` and
-`limits.conversation_share_percent` until `limits.retention_seconds` expires.
-A backlog can therefore refuse later approvals in the same host source/subject
-scope or other governed calls on that worker with `storage_quota_exceeded`.
-Capacity is reserved before requesting authorization, so accepted calls retain
-room for their outcome. Without result signing, no certified result records are created; journal and
-native-binding accounting still applies. This feature does not bypass those
-limits or silently discard evidence to admit another call.
+The worker reserves space for the approval journal before requesting authorization.
+The per-worker and per-conversation limits still apply. A crowded journal can
+refuse later proposals with `storage_quota_exceeded`.
 
 The journal is bounded by the retention and quota settings and lives in the worker process.
 A Relay 1.0 replacement loses the journal even within the same activation. Council Service's

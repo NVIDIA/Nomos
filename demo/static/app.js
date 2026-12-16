@@ -171,7 +171,7 @@ async function loadHealth() {
   try {
     const h = await fetchJson("/api/health");
     setPill("council-pill", h.council.ok, h.council.ok
-      ? `council · live (pk ${h.council.public_key_prefix}…)`
+      ? `council · reachable`
       : `council · unreachable`);
     setPill("executor-pill", h.executor.ok, h.executor.ok
       ? `executor · live (key ${h.executor.key_fingerprint}…)`

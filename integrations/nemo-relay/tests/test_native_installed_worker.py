@@ -15,7 +15,7 @@ if not os.getenv("NOMOS_TEST_RELAY_BIN"):
 
 from nemo_relay import LLMRequest, ScopeType, ToolExecutionResult, llm, plugin, scope, tools
 from nemo_relay.codecs import OpenAIChatCodec
-from support import INTENT, LOCAL_TOOL, TOOL, base_config, call
+from support import INTENT, LOCAL_TOOL, TOOL, base_config, call, observed_user_request
 from test_installed_worker import Services, install, run
 
 pytestmark = pytest.mark.installed
@@ -115,7 +115,7 @@ async def test_native_installed_worker_correlates_overlapping_requests_and_compl
             for label in ["A", "B"]:
                 result = await run(call(name="read_file", call_id="call_" + label, path="a"), local)
                 assert result.result["status"] == "executed", result.result
-                assert "request " + label in services.council.calls[-1]["context"]
+                assert "request " + label in observed_user_request(services.council.calls[-1])
 
             async def source(request):
                 """Yield fixture chunks while preserving cancellation and cleanup behavior."""
@@ -164,7 +164,7 @@ async def test_native_installed_worker_correlates_overlapping_requests_and_compl
                 pass
             result = await run(call(name="read_file", call_id="call_stream", path="a"), local)
             assert result.result["status"] == "executed", result.result
-            assert "stream request" in services.council.calls[-1]["context"]
+            assert "stream request" in observed_user_request(services.council.calls[-1])
             assert executed == [{"path": "a"}] * 3
             assert len(services.council.calls) == 3
 
@@ -212,6 +212,7 @@ async def test_native_installed_worker_denies_without_invoking_local_continuatio
             assert len(services.council.calls) == 1 and services.results == []
             assert "must not appear" not in services.council.calls[0].get("context", "")
             assert "latest user request" not in services.council.calls[0].get("context", "")
+            assert services.council.calls[0]["certified_evidence"] == []
         finally:
             scope.pop(owner)
             await activation.close()
@@ -260,9 +261,9 @@ async def test_node_callback_codec_requires_explicit_stream_format(tmp_path, mon
             == result["localExecutions"]
             == (2 if stream_format == "openai_chat" else 1)
         )
-        assert "node unary" in services.council.calls[0]["context"]
+        assert "node unary" in observed_user_request(services.council.calls[0])
         if stream_format == "openai_chat":
-            assert "node stream" in services.council.calls[1]["context"]
+            assert "node stream" in observed_user_request(services.council.calls[1])
 
 
 @pytest.mark.parametrize("allow_single_agent_root", [False, True])
@@ -303,6 +304,6 @@ async def test_node_reconstructed_agent_requires_explicit_host_assertion(
         assert process.returncode == 0, (stdout + stderr).decode()[-6000:]
         assert len(services.council.calls) == (4 if allow_single_agent_root else 0)
         if allow_single_agent_root:
-            contexts = [c["context"] for c in services.council.calls]
+            contexts = [observed_user_request(c) for c in services.council.calls]
             assert sum("request A" in c for c in contexts) == 2
             assert sum("request B" in c for c in contexts) == 2

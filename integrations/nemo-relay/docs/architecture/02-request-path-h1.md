@@ -16,7 +16,7 @@ The authenticated native scope snapshot identifies the application Agent. The re
 schemas and messages. `_prepare_request` captures immutable internal state, injects the four business intent fields,
 and optionally appends the evidence catalog. It never sends an internal request identifier to the model.
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._native_agent` · lines 242–252](../../nemo_relay_nomos/plugin.py#L242-L252)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._native_agent` · lines 275–285](../../nemo_relay_nomos/plugin.py#L275-L285)
 
 ```python
 async def _native_agent(self) -> str:
@@ -32,7 +32,7 @@ async def _native_agent(self) -> str:
         raise NativeContextError("Native Agent context is unavailable; nothing ran.") from exc
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._prepare_request` · lines 264–291](../../nemo_relay_nomos/plugin.py#L264-L291)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._prepare_request` · lines 297–327](../../nemo_relay_nomos/plugin.py#L297-L327)
 
 ```python
 def _prepare_request(self, agent: str, request: dict, annotated: dict) -> tuple[dict, Turn]:
@@ -44,12 +44,15 @@ def _prepare_request(self, agent: str, request: dict, annotated: dict) -> tuple[
     annotated = deepcopy(annotated)
     offered = annotated.get("tools") or []
     messages = annotated.get("messages") or []
-    user_text = _latest_user_text(messages) if self.settings.include_user_request else ""
+    user_text, omissions = (
+        _latest_user_observation(messages) if self.settings.include_user_request else ("", ())
+    )
     turn = self.store.open_native_turn(
         agent,
         user_text[:MAX_USER_TEXT],
         offered if self._tool_definitions_on else None,
         user_request_truncated=len(user_text) > MAX_USER_TEXT,
+        user_request_omissions=omissions,
     )
     if offered:
         annotated["tools"], _ = inject_intent(
@@ -71,7 +74,7 @@ Each callback retains its own snapshot while awaiting `next_.call`. A response f
 change the other's origin. The worker binds every returned provider ID under the native Agent UUID, including
 wrapper calls the host later resolves into guarded leaf tools. H3 still authorizes the actual operation.
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_unary` · lines 297–307](../../nemo_relay_nomos/plugin.py#L297-L307)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_unary` · lines 333–343](../../nemo_relay_nomos/plugin.py#L333-L343)
 
 ```python
 async def native_unary(self, model_name: str, request: Any, context: Any, next_: Any) -> Any:
@@ -87,7 +90,7 @@ async def native_unary(self, model_name: str, request: Any, context: Any, next_:
     return result
 ```
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.bind_native_calls` · lines 169–220](../../nemo_relay_nomos/repository.py#L169-L220)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.bind_native_calls` · lines 184–238](../../nemo_relay_nomos/repository.py#L184-L238)
 
 ```python
 def bind_native_calls(self, turn: Turn, calls: list[tuple[str, str]]) -> None:
@@ -98,38 +101,41 @@ def bind_native_calls(self, turn: Turn, calls: list[tuple[str, str]]) -> None:
     """
     if not calls:
         return
+    identities = [(sha256_hex(json.dumps(call_id).encode("ascii")), name) for call_id, name in calls]
     with self.db:
         self._purge(time.time())
         if self.turn(turn.token) is None:
             raise StoreError("native_context_expired")
         collisions = [
-            call_id
-            for call_id, _ in calls
+            identity
+            for identity, _ in identities
             if self.db.execute(
-                "SELECT 1 FROM native_calls WHERE conversation=? AND id=?", (turn.conversation, call_id)
+                "SELECT 1 FROM native_calls WHERE conversation=? AND id_sha256=?",
+                (turn.conversation, identity),
             ).fetchone()
         ]
         if collisions:
             self.db.executemany(
-                "UPDATE native_calls SET ambiguous=1 WHERE conversation=? AND id=?",
-                ((turn.conversation, call_id) for call_id in collisions),
+                "UPDATE native_calls SET ambiguous=1 WHERE conversation=? AND id_sha256=?",
+                ((turn.conversation, identity) for identity in collisions),
             )
         elif (
-            self.db.execute("SELECT count(*) FROM native_calls").fetchone()[0] + len(calls)
+            self.db.execute("SELECT count(*) FROM native_calls WHERE token IS NOT NULL").fetchone()[0]
+            + len(calls)
             > self.limits.max_invocations
         ):
             raise StoreError("native_binding_quota")
         else:
             count = self.db.execute(
-                "SELECT count(*) FROM native_calls WHERE conversation=?", (turn.conversation,)
+                "SELECT count(*) FROM native_calls WHERE conversation=? AND token IS NOT NULL",
+                (turn.conversation,),
             ).fetchone()[0]
             if (
                 count + len(calls)
                 > self.limits.max_invocations * self.limits.conversation_share_percent / 100
             ):
                 raise StoreError("native_binding_quota")
-            # At most 36 + 256 + 35 + 128 identity characters per binding,
-            # plus bounded SQLite/index overhead; charge the existing quota.
+            # Charge active origin metadata and the eventual reuse record to the same byte budget.
             self._check_quota(
                 turn.conversation,
                 extra_calls=0,
@@ -138,7 +144,7 @@ def bind_native_calls(self, turn: Turn, calls: list[tuple[str, str]]) -> None:
             )
             self.db.executemany(
                 "INSERT INTO native_calls VALUES (?, ?, ?, ?, 0)",
-                ((turn.conversation, call_id, turn.token, name) for call_id, name in calls),
+                ((turn.conversation, identity, turn.token, name) for identity, name in identities),
             )
     if collisions:
         raise StoreError("native_call_id_reused")
@@ -155,7 +161,7 @@ codecs need that declaration. Chunks pass through unchanged, while bounded IDs/n
 Bindings publish only after terminal tool-call completion, normal stream exhaustion and successful cleanup.
 Cancellation, malformed or incomplete proposals publish nothing.
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_stream` · lines 309–328](../../nemo_relay_nomos/plugin.py#L309-L328)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_stream` · lines 345–367](../../nemo_relay_nomos/plugin.py#L345-L367)
 
 ```python
 async def native_stream(
@@ -174,8 +180,11 @@ async def native_stream(
             calls.observe(chunk)
             yield chunk
     finally:
-        close = getattr(source, "aclose", None)
-        if close is not None:
+        try:
+            close = source.aclose
+        except AttributeError:
+            pass
+        else:
             await close()
     self._bind_native(turn, calls.complete())
 ```
@@ -186,12 +195,27 @@ Four required intent fields and optional evidence citations; no correlation meta
 instructions containing a request token. Catalog text is present only when there is visible, citable evidence
 owned by the same native Agent. Its entries never include tool output.
 
-[`nemo_relay_nomos/llm_request.py` · `nomos_field` · lines 76–87](../../nemo_relay_nomos/llm_request.py#L76-L87)
+[`nemo_relay_nomos/llm_request.py` · `nomos_field` · lines 84–110](../../nemo_relay_nomos/llm_request.py#L84-L110)
 
 ```python
-def nomos_field(evidence: bool, citations: int = MAX_CITATIONS) -> dict[str, Any]:
+def nomos_field(
+    evidence: bool, citations: int = MAX_CITATIONS, *, require_turn: bool = False
+) -> dict[str, Any]:
     """Return the fixed intent schema, with bounded citations only when evidence is kept."""
     base = NOMOS_FIELD if evidence else NOMOS_FIELD_WITHOUT_EVIDENCE
+    if require_turn:
+        base = {
+            **base,
+            "properties": {
+                "turn": {
+                    "type": "string",
+                    "pattern": TURN_PATTERN,
+                    "description": "The turn value from the latest Nomos message, copied exactly.",
+                },
+                **base["properties"],
+            },
+            "required": ["turn", *INTENT_FIELDS],
+        }
     if not evidence or citations == MAX_CITATIONS:
         return base
     return {
@@ -203,12 +227,12 @@ def nomos_field(evidence: bool, citations: int = MAX_CITATIONS) -> dict[str, Any
     }
 ```
 
-[`nemo_relay_nomos/llm_request.py` · `render_message` · lines 147–158](../../nemo_relay_nomos/llm_request.py#L147-L158)
+[`nemo_relay_nomos/llm_request.py` · `render_message` · lines 188–199](../../nemo_relay_nomos/llm_request.py#L188-L199)
 
 ```python
-def render_message(entries: list[dict]) -> str:
-    """Render only the evidence catalog, returning empty text when there is none."""
-    lines = []
+def render_message(entries: list[dict], *, turn: str | None = None) -> str:
+    """Render owned evidence, with the turn line reserved for the dedicated CLI harness."""
+    lines = [TURN_LINE.format(turn=turn)] if turn is not None else []
     if entries:
         lines.append(CATALOG_HEADER)
     for e in entries:

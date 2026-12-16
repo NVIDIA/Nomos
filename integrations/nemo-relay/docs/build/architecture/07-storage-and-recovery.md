@@ -21,8 +21,10 @@ restart. The host's durable approval and effect records are still needed to reco
 
 ## Where it lives, and who touches what
 
-The worker owns one in-memory store. Request snapshots and their call-ID bindings expire together;
-evidence content and tombstones have separate retention windows. Restarting the worker discards all of them.
+The worker owns one in-memory store. Snapshot content and its live call associations
+expire together. A bounded digest reservation for each provider ID stays in the
+worker until it exits. Evidence content and other tombstones have separate
+retention windows.
 
 Created when the plugin registers; two activations never share records.
 
@@ -53,6 +55,7 @@ erDiagram
     TEXT conversation FK
     TEXT citable "conversations whose evidence it may cite (JSON)"
     TEXT user_request "latest user text, at most 800 chars"
+    TEXT user_request_omissions "JSON capture omissions"
     REAL created
     REAL expires "created + retention"
     TEXT tools_sha256 FK "NULL unless tool_definitions is on"
@@ -60,7 +63,7 @@ erDiagram
   }
   native_calls {
     TEXT conversation PK "native Agent UUID"
-    TEXT id PK "provider tool_call_id"
+    TEXT id_sha256 PK "hash of provider tool_call_id"
     TEXT token FK "originating request snapshot"
     TEXT name "model-facing tool name"
     INTEGER ambiguous "1 when an ID is reused"
@@ -112,6 +115,8 @@ methods describe the current implementation.
 A conversation is keyed by the native Agent UUID. Each `turns` row is an immutable request snapshot with an
 internal `rq_` key. `native_calls` binds `(conversation, provider tool_call_id)` to that snapshot; its `name`
 column records the model-facing tool name, and `ambiguous` invalidates reused IDs within the same Agent.
+On expiry the worker keeps the Agent and ID hash, and clears the snapshot reference and tool name.
+This reuse history is charged to the storage budget for the life of the worker process.
 
 {{code nemo_relay_nomos/repository.py EvidenceStore.open_native_turn}}
 
@@ -174,7 +179,7 @@ tool result showed) can still be cited from a turn that may cite its conversatio
 T1, T2 (two writes: the nonce claim, then `dispatching`) and T3, the network only between them; marking cited
 records and counting denials are separate writes of their own. While the worker lives, any failure leaves a state
 the next call can act on: a lost answer after dispatch blocks the conversation rather than risk running twice. If the
-worker dies, the call fails closed and the next activation starts empty.
+worker dies, Relay can replace it with a process that starts empty.
 
 ![When the call journal is written, time running left to right: T1 (step 13) checks, then writes the row authorizing; the Council is asked (16) and answers (17); a denial or Council error skips T2 from the decision (17), straight to T3; the writ is verified (18), and a refused writ also skips T2; T2 (19) claims the nonce, then moves the row to dispatching; the Executor is called (20) and answers (21), or for a local tool next_ runs through Relay; T3 (23) writes record and row complete at once; then the result is returned (24). Shaded: window 1, after T1 and before T2, and window 2, after T2 and before T3; what a failure in each leaves behind is in the table under the figure](../figures/journal.png)
 
@@ -221,7 +226,7 @@ A worker restart clears the whole store. Trimming a transcript does not clear Ag
 | a record's content | at its expiry (`created + retention_seconds`); the id stays as a tombstone |
 | a record's tombstone | one more retention period later |
 | a completed journal entry | one retention period after the call began |
-| a request snapshot (`turns`) | at its expiry; also the oldest first beyond `max_invocations` snapshots |
+| a request snapshot (`turns`) | at its expiry. New snapshots are refused when they would exceed the Agent's share or the worker cap |
 | a native call-ID binding | when its request snapshot is removed |
 | an Agent conversation | when no live request snapshot names it and it has no unfinished call |
 | a writ claim | never, while the worker lives |
@@ -230,7 +235,7 @@ A worker restart clears the whole store. Trimming a transcript does not clear Ag
 
 ## Limits
 
-Store-wide, and per conversation at most `conversation_share_percent` of records, journal entries and storage:
+Store-wide, and per conversation at most `conversation_share_percent` of request snapshots, records, journal entries and storage:
 
 | Limit | Default | Enforced |
 |---|---:|---|
@@ -239,7 +244,7 @@ Store-wide, and per conversation at most `conversation_share_percent` of records
 | `max_records` | 1,000 | live records |
 | `max_invocations` | 10,000 | journal entries within one retention period; also the most live turns |
 | `retention_seconds` | 1 hour | record content erased at expiry; the id tombstone stays one more period |
-| `conversation_share_percent` | 25 | each conversation's share of records, journal entries and storage |
+| `conversation_share_percent` | 25 | each conversation's share of snapshots, records, journal entries and storage |
 | `max_citation_bytes` | 4 MiB | total size of certified originals in one request |
 | `max_output_chars` | 65,536 | stdout / stderr / local output in the model-visible result (the stored record is whole, except a `local` result whose encoding exceeds `max_result_bytes`: it is stored as a string bounded to this) |
 

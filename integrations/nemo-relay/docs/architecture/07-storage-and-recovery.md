@@ -22,12 +22,14 @@ restart. The host's durable approval and effect records are still needed to reco
 
 ## Where it lives, and who touches what
 
-The worker owns one in-memory store. Request snapshots and their call-ID bindings expire together;
-evidence content and tombstones have separate retention windows. Restarting the worker discards all of them.
+The worker owns one in-memory store. Snapshot content and its live call associations
+expire together. A bounded digest reservation for each provider ID stays in the
+worker until it exits. Evidence content and other tombstones have separate
+retention windows.
 
 Created when the plugin registers; two activations never share records.
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.__init__` · lines 51–81](../../nemo_relay_nomos/repository.py#L51-L81)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.__init__` · lines 54–91](../../nemo_relay_nomos/repository.py#L54-L91)
 
 ```python
 def __init__(self, owner: tuple[str, str, str], limits: Limits):
@@ -44,7 +46,7 @@ def __init__(self, owner: tuple[str, str, str], limits: Limits):
             token TEXT PRIMARY KEY, conversation TEXT NOT NULL, citable TEXT NOT NULL,
             user_request TEXT NOT NULL, user_request_truncated INTEGER NOT NULL,
             created REAL NOT NULL, expires REAL NOT NULL, tools_sha256 TEXT,
-            tools_kept INTEGER NOT NULL DEFAULT 0);
+            tools_kept INTEGER NOT NULL DEFAULT 0, user_request_omissions TEXT NOT NULL);
         CREATE TABLE tool_lists (sha256 TEXT PRIMARY KEY, tools BLOB NOT NULL);
         CREATE TABLE records (
             seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, conversation TEXT,
@@ -56,10 +58,17 @@ def __init__(self, owner: tuple[str, str, str], limits: Limits):
             conversation TEXT NOT NULL, id TEXT NOT NULL, request_hash TEXT NOT NULL, state TEXT NOT NULL,
             outcome BLOB, digest TEXT, created REAL NOT NULL, PRIMARY KEY (conversation, id));
         CREATE TABLE native_calls (
-            conversation TEXT NOT NULL, id TEXT NOT NULL, token TEXT NOT NULL, name TEXT NOT NULL,
-            ambiguous INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (conversation, id));
+            conversation TEXT NOT NULL, id_sha256 TEXT NOT NULL, token TEXT, name TEXT,
+            ambiguous INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (conversation, id_sha256));
+        CREATE INDEX live_native_origins ON native_calls(token) WHERE token IS NOT NULL;
         CREATE TABLE writ_claims (
             nonce TEXT PRIMARY KEY, writ_id TEXT NOT NULL, claimed REAL NOT NULL);
+        CREATE TABLE native_state (
+            kind TEXT NOT NULL, id TEXT NOT NULL, scope TEXT NOT NULL,
+            state TEXT NOT NULL, payload BLOB, digest TEXT NOT NULL,
+            created REAL NOT NULL, expires REAL NOT NULL, critical INTEGER NOT NULL, reserved_rows INTEGER NOT NULL, reserved_records INTEGER NOT NULL,
+            PRIMARY KEY(kind, id));
+        CREATE INDEX native_scope ON native_state(kind, scope);
     """)
 ```
 
@@ -88,6 +97,7 @@ erDiagram
     TEXT conversation FK
     TEXT citable "conversations whose evidence it may cite (JSON)"
     TEXT user_request "latest user text, at most 800 chars"
+    TEXT user_request_omissions "JSON capture omissions"
     REAL created
     REAL expires "created + retention"
     TEXT tools_sha256 FK "NULL unless tool_definitions is on"
@@ -95,7 +105,7 @@ erDiagram
   }
   native_calls {
     TEXT conversation PK "native Agent UUID"
-    TEXT id PK "provider tool_call_id"
+    TEXT id_sha256 PK "hash of provider tool_call_id"
     TEXT token FK "originating request snapshot"
     TEXT name "model-facing tool name"
     INTEGER ambiguous "1 when an ID is reused"
@@ -147,8 +157,10 @@ methods describe the current implementation.
 A conversation is keyed by the native Agent UUID. Each `turns` row is an immutable request snapshot with an
 internal `rq_` key. `native_calls` binds `(conversation, provider tool_call_id)` to that snapshot; its `name`
 column records the model-facing tool name, and `ambiguous` invalidates reused IDs within the same Agent.
+On expiry the worker keeps the Agent and ID hash, and clears the snapshot reference and tool name.
+This reuse history is charged to the storage budget for the life of the worker process.
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.open_native_turn` · lines 95–108](../../nemo_relay_nomos/repository.py#L95-L108)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.open_native_turn` · lines 105–127](../../nemo_relay_nomos/repository.py#L105-L127)
 
 ```python
 def open_native_turn(
@@ -158,16 +170,25 @@ def open_native_turn(
     tools: list | None = None,
     *,
     user_request_truncated: bool = False,
+    user_request_omissions: tuple[str, ...] = (),
 ) -> Turn:
     """Capture one immutable request inside its host-owned Agent conversation."""
     now = time.time()
     with self.db:
         self._purge(now)
+        total, owned = self.db.execute(
+            "SELECT count(*), coalesce(sum(conversation=?), 0) FROM turns", (agent,)
+        ).fetchone()
+        agent_limit = max(1, self.limits.max_invocations * self.limits.conversation_share_percent // 100)
+        if total >= self.limits.max_invocations or owned >= agent_limit:
+            raise StoreError("native_snapshot_quota")
         self.db.execute("INSERT OR IGNORE INTO conversations VALUES (?, ?, 0, 0)", (agent, now))
-        return self._issue_turn(agent, [agent], user_request, tools, now, user_request_truncated)
+        return self._issue_turn(
+            agent, user_request, tools, now, user_request_truncated, user_request_omissions
+        )
 ```
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.native_turn` · lines 222–235](../../nemo_relay_nomos/repository.py#L222-L235)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.native_turn` · lines 240–254](../../nemo_relay_nomos/repository.py#L240-L254)
 
 ```python
 def native_turn(self, agent: str, call_id: str) -> Turn | None:
@@ -177,9 +198,10 @@ def native_turn(self, agent: str, call_id: str) -> Turn | None:
     name is provenance and does not claim that it is the canonical leaf.
     """
     row = self.db.execute(
-        "SELECT * FROM native_calls WHERE conversation=? AND id=?", (agent, call_id)
+        "SELECT token, ambiguous FROM native_calls WHERE conversation=? AND id_sha256=?",
+        (agent, sha256_hex(json.dumps(call_id).encode("ascii"))),
     ).fetchone()
-    if row is None:
+    if row is None or row["token"] is None:
         return None
     if row["ambiguous"]:
         raise StoreError("native_call_id_reused")
@@ -206,7 +228,7 @@ def native_turn(self, agent: str, call_id: str) -> Turn | None:
 
 Refusals are a ring of the latest 200 per conversation, so they can never exhaust the quota.
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.put` · lines 356–370](../../nemo_relay_nomos/repository.py#L356-L370)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.put` · lines 376–390](../../nemo_relay_nomos/repository.py#L376-L390)
 
 ```python
 def put(self, record: dict, conversation: str | None = None) -> None:
@@ -249,7 +271,7 @@ repeat. Four rows for five calls: the missing-intent call was refused before the
 
 Three approvals, three claims; every writ is claimed here before dispatch (and by the Executor for `nomos_http`).
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.claim_writ` · lines 418–423](../../nemo_relay_nomos/repository.py#L418-L423)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.claim_writ` · lines 438–443](../../nemo_relay_nomos/repository.py#L438-L443)
 
 ```python
 def claim_writ(self, writ_id: str, nonce: str) -> bool:
@@ -265,7 +287,7 @@ def claim_writ(self, writ_id: str, nonce: str) -> bool:
 The catalog takes the newest valid records among the ids the messages show and the turn's citable conversations;
 each passes `get` (expiry, row digest) and the receipt check. A citation reads through the same `get`.
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.catalog` · lines 390–409](../../nemo_relay_nomos/repository.py#L390-L409)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.catalog` · lines 410–429](../../nemo_relay_nomos/repository.py#L410-L429)
 
 ```python
 def catalog(self, visible: list[str], citable: frozenset[str], limit: int) -> list[dict]:
@@ -290,7 +312,7 @@ def catalog(self, visible: list[str], citable: frozenset[str], limit: int) -> li
     return out
 ```
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.get` · lines 372–388](../../nemo_relay_nomos/repository.py#L372-L388)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.get` · lines 392–408](../../nemo_relay_nomos/repository.py#L392-L408)
 
 ```python
 def get(self, evidence_id: str, citable: frozenset[str] | None = None) -> dict:
@@ -328,7 +350,7 @@ tool result showed) can still be cited from a turn that may cite its conversatio
 T1, T2 (two writes: the nonce claim, then `dispatching`) and T3, the network only between them; marking cited
 records and counting denials are separate writes of their own. While the worker lives, any failure leaves a state
 the next call can act on: a lost answer after dispatch blocks the conversation rather than risk running twice. If the
-worker dies, the call fails closed and the next activation starts empty.
+worker dies, Relay can replace it with a process that starts empty.
 
 ![When the call journal is written, time running left to right: T1 (step 13) checks, then writes the row authorizing; the Council is asked (16) and answers (17); a denial or Council error skips T2 from the decision (17), straight to T3; the writ is verified (18), and a refused writ also skips T2; T2 (19) claims the nonce, then moves the row to dispatching; the Executor is called (20) and answers (21), or for a local tool next_ runs through Relay; T3 (23) writes record and row complete at once; then the result is returned (24). Shaded: window 1, after T1 and before T2, and window 2, after T2 and before T3; what a failure in each leaves behind is in the table under the figure](../figures/journal.png)
 
@@ -342,7 +364,7 @@ worker dies, the call fails closed and the next activation starts empty.
 **T1** before C4: `begin` ([shown in H3, E3](03-governed-tool-call-h3.md#e3--the-journal-entry--c6-transaction-t1)).
 **T2** before C5: claim, then `dispatching`:
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.dispatch` · lines 335–339](../../nemo_relay_nomos/repository.py#L335-L339)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.dispatch` · lines 355–359](../../nemo_relay_nomos/repository.py#L355-L359)
 
 ```python
 def dispatch(self, conversation: str, call_id: str) -> None:
@@ -354,7 +376,7 @@ def dispatch(self, conversation: str, call_id: str) -> None:
 
 **T3** before the model sees anything: record + outcome together (an unknown outcome also sets `blocked`):
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 341–352](../../nemo_relay_nomos/repository.py#L341-L352)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 361–372](../../nemo_relay_nomos/repository.py#L361-L372)
 
 ```python
 def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | None = None) -> None:
@@ -398,12 +420,12 @@ A worker restart clears the whole store. Trimming a transcript does not clear Ag
 | a record's content | at its expiry (`created + retention_seconds`); the id stays as a tombstone |
 | a record's tombstone | one more retention period later |
 | a completed journal entry | one retention period after the call began |
-| a request snapshot (`turns`) | at its expiry; also the oldest first beyond `max_invocations` snapshots |
+| a request snapshot (`turns`) | at its expiry. New snapshots are refused when they would exceed the Agent's share or the worker cap |
 | a native call-ID binding | when its request snapshot is removed |
 | an Agent conversation | when no live request snapshot names it and it has no unfinished call |
 | a writ claim | never, while the worker lives |
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore._purge` · lines 444–463](../../nemo_relay_nomos/repository.py#L444-L463)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore._purge` · lines 464–488](../../nemo_relay_nomos/repository.py#L464-L488)
 
 ```python
 def _purge(self, now: float) -> None:
@@ -416,9 +438,14 @@ def _purge(self, now: float) -> None:
     )
     self.db.execute("DELETE FROM records WHERE expires<=?", (now - retention,))
     self.db.execute("DELETE FROM calls WHERE state='complete' AND created<=?", (now - retention,))
+    # The SDK gives H3 a provider ID and Agent, without a proven age for a late callback.
+    # Free the snapshot while keeping its ID reserved for this worker process.
+    self.db.execute(
+        "UPDATE native_calls SET token=NULL, name=NULL WHERE token IN (SELECT token FROM turns WHERE expires<=?)",
+        (now,),
+    )
     self.db.execute("DELETE FROM turns WHERE expires<=?", (now,))
     self.db.execute("DELETE FROM host_scopes WHERE expires<=?", (now,))
-    self.db.execute("DELETE FROM native_calls WHERE token NOT IN (SELECT token FROM turns)")
     self._drop_unnamed_tool_lists()
     # A conversation no live turn names can never be reached again, unless a call is still open in it.
     self.db.execute(
@@ -430,7 +457,7 @@ def _purge(self, now: float) -> None:
 
 ## Limits
 
-Store-wide, and per conversation at most `conversation_share_percent` of records, journal entries and storage:
+Store-wide, and per conversation at most `conversation_share_percent` of request snapshots, records, journal entries and storage:
 
 | Limit | Default | Enforced |
 |---|---:|---|
@@ -439,7 +466,7 @@ Store-wide, and per conversation at most `conversation_share_percent` of records
 | `max_records` | 1,000 | live records |
 | `max_invocations` | 10,000 | journal entries within one retention period; also the most live turns |
 | `retention_seconds` | 1 hour | record content erased at expiry; the id tombstone stays one more period |
-| `conversation_share_percent` | 25 | each conversation's share of records, journal entries and storage |
+| `conversation_share_percent` | 25 | each conversation's share of snapshots, records, journal entries and storage |
 | `max_citation_bytes` | 4 MiB | total size of certified originals in one request |
 | `max_output_chars` | 65,536 | stdout / stderr / local output in the model-visible result (the stored record is whole, except a `local` result whose encoding exceeds `max_result_bytes`: it is stored as a string bounded to this) |
 

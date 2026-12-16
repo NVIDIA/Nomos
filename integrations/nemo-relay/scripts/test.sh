@@ -5,7 +5,7 @@
 # Run the tests with branch coverage of nemo_relay_nomos (make test).
 #   scripts/test.sh                  every offline tier; fails under the coverage floor in pyproject.toml
 #   scripts/test.sh -k citation      a subset: extra arguments go to pytest, and the floor is not applied
-# The installed-worker and end-to-end tiers use the locked Relay CLI and install
+# The installed-worker and end-to-end tiers use the Relay CLI from the test environment and install
 # the bundle offline from a wheelhouse made on first use (scripts/wheelhouse.sh). NOMOS_TEST_WHEELHOUSE= (empty)
 # installs from the package index instead. The end-to-end tier uses the enclosing Nomos (or NOMOS_TEST_NOMOS_SOURCE).
 set -euo pipefail
@@ -24,6 +24,10 @@ if [ -z "${NOMOS_TEST_WHEELHOUSE+set}" ]; then
   export NOMOS_TEST_WHEELHOUSE
 fi
 mkdir -p .cache
-cov=(--cov --cov-report=term-missing:skip-covered --cov-report=xml:.cache/coverage.xml)
+cov=(--cov --cov-branch --cov-report=term-missing:skip-covered --cov-report=xml:.cache/coverage.xml --cov-report=json:.cache/coverage.json)
 [ $# -eq 0 ] || cov+=(--cov-fail-under=0)
 uvr pytest "${cov[@]}" "$@"
+# Subset runs keep their existing coverage-floor exception; only the complete suite is a ratchet input.
+if [ $# -eq 0 ]; then
+  uvr python scripts/native_gates.py coverage --current .cache/coverage.json
+fi

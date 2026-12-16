@@ -1,15 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the Redis telemetry sink (nomos/nat/telemetry_sink.py) and the
+"""Tests for the Redis telemetry sink (nomos/service/telemetry.py) and the
 publisher fan-out (council writes stats to the Redis stream post-gateway)."""
 
 import asyncio
 import json
 
+import httpx
 import pytest
 
-from nomos.nat.telemetry_sink import RedisTelemetrySink
+from nomos.service.telemetry import RedisTelemetrySink
 
 
 class FakeRedis:
@@ -84,7 +85,7 @@ async def test_disabled_sink_does_not_publish():
 async def test_publisher_fans_out_to_redis_when_http_disabled():
     """publish_later fires the redis sink even when the HTTP sink is off."""
     from nomos.config.settings import CouncilSettings
-    from nomos.nat.functions import CouncilTelemetryPublisher
+    from nomos.service.telemetry import CouncilTelemetryPublisher
 
     settings = CouncilSettings()  # telemetry.enabled defaults False (no HTTP)
     pub = CouncilTelemetryPublisher(settings)
@@ -99,3 +100,73 @@ async def test_publisher_fans_out_to_redis_when_http_disabled():
 
     assert len(client.calls) == 1
     assert client.calls[0]["stream"].endswith("council:telemetry")
+
+
+@pytest.mark.asyncio
+async def test_publisher_keeps_dashboard_attribution_on_the_redis_lane():
+    from nomos.config.settings import CouncilSettings
+    from nomos.service.telemetry import CouncilTelemetryPublisher
+
+    publisher = CouncilTelemetryPublisher(
+        CouncilSettings(
+            telemetry={"enabled": True, "url": "https://monitor.invalid/records", "token": "test"}
+        )
+    )
+    redis = FakeRedis()
+    publisher.attach_redis(redis)
+    http_payloads = []
+
+    def record_request(request):
+        http_payloads.append(json.loads(request.content))
+        return httpx.Response(200)
+
+    publisher._http_client = httpx.AsyncClient(transport=httpx.MockTransport(record_request))
+    enriched = {
+        **PAYLOAD,
+        "dashboard": {"agent_id": "agent-a", "source": "grpc", "approval_votes": 2},
+    }
+
+    publisher.publish_later(enriched)
+    await publisher.aclose()
+
+    assert http_payloads == [PAYLOAD]
+    assert [json.loads(call["fields"]["data"]) for call in redis.calls] == [enriched]
+    assert enriched["dashboard"]["agent_id"] == "agent-a"
+
+
+@pytest.mark.asyncio
+async def test_publisher_drops_records_when_the_sink_is_behind():
+    import asyncio
+
+    from nomos.config.settings import CouncilSettings
+    from nomos.service.telemetry import CouncilTelemetryPublisher
+
+    publisher = CouncilTelemetryPublisher(
+        CouncilSettings(
+            telemetry={
+                "enabled": True,
+                "url": "http://unused",
+                "token": "test",
+                "redis_enabled": False,
+                "http_capacity": 64,
+            }
+        )
+    )
+    release = asyncio.Event()
+    published: list[dict] = []
+
+    async def stuck(payload):
+        await release.wait()
+        published.append(payload)
+
+    publisher._post = stuck
+    for i in range(89):
+        publisher.publish_later({"i": i})
+    assert len(publisher._tasks) == 64
+    assert publisher.dropped_by_sink == {"http": 25, "redis": 0}
+    release.set()
+    await asyncio.gather(*list(publisher._tasks))
+    assert len(published) == 64
+    publisher.publish_later({"i": "after"})
+    assert publisher.dropped_by_sink["http"] == 25
+    await publisher.aclose()

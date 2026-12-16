@@ -39,12 +39,15 @@ def sdk_with_execution_context(monkeypatch):
 
 
 def config(**overrides):
-    return base_config(
+    result = base_config(
         guard={"include": [TOOL]},
         tools={TOOL: {"executor": "local"}},
         host_approval={"source": SOURCE, "tools": [TOOL]},
         **overrides,
     )
+    if "connection" not in overrides:
+        result["connection"]["mcp_url"] = "https://council.example/mcp"
+    return result
 
 
 def proof(arguments=None, **overrides):
@@ -69,27 +72,6 @@ def context(arguments=None, assertion=None, *, call_id="provider-call"):
         call_id,
         execution_context=proof() if assertion is None else assertion,
     )
-
-
-async def test_host_approval_needs_neither_model_intent_nor_a_native_origin(setup):
-    plugin, council, executor, _ = setup(config=config())
-    nxt = Next(result={"success": True, "data": "project", "metadata": {"durationMs": 0}})
-    result = await plugin.h3(context(), nxt)
-    assert nxt.calls == [ARGS] and not council.calls and not executor.calls
-    assert len(council.host_approval_calls) == 1
-    assert "policy_only" not in council.host_approval_calls[0]
-    assert "host_approval" in council.host_approval_calls[0]
-    assert "runtime_context_sha256" not in council.host_approval_calls[0]["host_approval"]
-    assert council.host_approval_calls[0]["tool_call"]["arguments"] == ARGS
-    assert result.result["status"] == "executed"
-    assert result.result["execution_status"] == "executed"
-    assert result.result["evidence_status"] == "plugin_certified"
-    assert result.result["authorization_source"] == "host_human_approval"
-    assert result.result["output"] == {"success": True, "data": "project", "metadata": {"durationMs": 0}}
-    assert result.annotation["tool"] == {"original": True}
-    assert result.result["writ_id"]
-    assert "council" not in result.annotation["nomos"]
-    assert plugin.store.db.execute("SELECT count(*) FROM turns").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize(
@@ -133,7 +115,7 @@ async def test_verified_host_approval_satisfies_explicit_human_requirement_witho
     council.host_approval_reply = "approved"
     nxt = Next()
     result = await plugin.h3(context(), nxt)
-    assert result.result["status"] == "executed"
+    assert result.result["status"] == "continuation_returned"
     assert nxt.calls == [ARGS] and len(council.host_approval_calls) == 1 and not council.calls
 
 
@@ -316,12 +298,12 @@ async def test_putting_approval_in_model_arguments_does_not_grant_it(setup):
 async def test_approval_id_consumed_once_even_with_a_different_provider_id(setup):
     plugin, _, _, _ = setup(config=config())
     first, second = Next(), Next()
-    assert (await plugin.h3(context(), first)).result["status"] == "executed"
+    assert (await plugin.h3(context(), first)).result["status"] == "continuation_returned"
     replay = await plugin.h3(context(call_id="different-provider-call"), second)
     assert first.calls == [ARGS] and not second.calls
     assert replay.result["status"] == "host_approval_replayed"
     assert replay.result["execution_status"] == "not_executed"
-    assert replay.result["prior_execution_status"] == "executed"
+    assert replay.result["prior_execution_status"] == "unverified"
 
 
 async def test_reusing_an_approval_for_a_different_payload_is_a_conflict(setup):
@@ -373,11 +355,22 @@ def test_host_approval_configuration_requires_guarded_local_tools_and_subject():
             Settings.from_config(raw)
 
 
+@pytest.mark.parametrize("url", ["http://127.0.0.1:9900/mcp", "http://council.example/mcp"])
+def test_host_approval_requires_authenticated_council_transport(url):
+    raw = config()
+    raw["connection"].update(mcp_url=url, allow_insecure_http=True)
+    with pytest.raises(SettingsError, match="host approval requires HTTPS"):
+        Settings.from_config(raw)
+
+    del raw["host_approval"]
+    assert Settings.from_config(raw).connection.mcp_url == url
+
+
 def test_feature_activation_rejects_an_sdk_without_context_support(monkeypatch):
     from support import Context
 
     monkeypatch.setattr("nemo_relay_nomos.plugin.ToolExecutionContext", type("LegacyContext", (), {}))
-    with pytest.raises(ValueError, match="requires a source-matched Relay SDK"):
+    with pytest.raises(ValueError, match="requires the Relay 1.0 SDK"):
         NomosPlugin().register(Context(), config())
 
 
@@ -457,7 +450,7 @@ async def test_additional_context_properties_do_not_replace_exact_approval_check
     assertion["data"]["example.audit"] = {"request_id": "request-1"}
     nxt = Next()
     result = await plugin.h3(context(assertion=assertion), nxt)
-    assert result.result["status"] == "executed"
+    assert result.result["status"] == "continuation_returned"
     assert nxt.calls == [ARGS] and not council.calls
     assert len(council.host_approval_calls) == 1
     # Extension data neither authorizes different arguments nor reaches the tool.
@@ -567,7 +560,7 @@ async def test_host_approval_rejects_oversized_integer_before_journaling_or_auth
     assert not nxt.calls and not council.host_approval_calls
     # Rejection must not consume the approval or poison the host scope.
     accepted = await plugin.h3(context(), nxt)
-    assert accepted.result["status"] == "executed" and nxt.calls == [ARGS]
+    assert accepted.result["status"] == "continuation_returned" and nxt.calls == [ARGS]
 
 
 @pytest.mark.parametrize("fetch_fails", [False, True])
@@ -589,7 +582,7 @@ async def test_first_host_approval_loads_council_key_before_consuming_approval(s
         assert not council.host_approval_calls and not nxt.calls
         council.key_reply = council_key_reply()
         result = await plugin.h3(context(), nxt)
-    assert result.result["status"] == "executed" and nxt.calls == [ARGS]
+    assert result.result["status"] == "continuation_returned" and nxt.calls == [ARGS]
     assert len(council.host_approval_calls) == 1
     # Once initialized, subsequent distinct approvals use the pinned activation key.
     calls = len(council.key_calls)

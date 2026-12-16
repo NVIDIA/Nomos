@@ -24,6 +24,7 @@ NOMOS_TABLES = (
     "account_permissions",
     "account_councils",
     "accounts",
+    "host_approval_claims",
     "writs",
     "writ_outcomes",
     "intents",

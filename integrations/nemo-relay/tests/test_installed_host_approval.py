@@ -17,14 +17,17 @@ if not os.getenv("NOMOS_TEST_RELAY_BIN"):
 
 from nemo_relay import ToolExecutionInterceptOutcome, ToolExecutionResult, intercepts, plugin, tools
 from support import base_config
-from test_installed_worker import Services, install
+from test_installed_worker import Services, install, loopback_certificate
 
 from nemo_relay_nomos.plugin import EXECUTION_PRIORITY
 
 pytestmark = pytest.mark.installed
 
 
-async def test_installed_worker_preserves_approval_context_and_current_policy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("trust_certificate", [True, False], ids=["trusted-tls", "untrusted-tls"])
+async def test_installed_worker_preserves_approval_context_and_current_policy(
+    tmp_path, monkeypatch, trust_certificate
+):
     """Carry exact approval/runtime assertions without a model snapshot or intent."""
     name = "read_file"
     arguments = {"path": "/host/project/note.txt"}
@@ -40,14 +43,23 @@ async def test_installed_worker_preserves_approval_context_and_current_policy(tm
         host_approval={"source": "example.application", "tools": [name]},
         runtime_context={"source": "example.application", "tools": [name]},
     )
-    async with Services() as services:
+    tls = loopback_certificate(tmp_path)
+    if trust_certificate:
+        monkeypatch.setenv("SSL_CERT_FILE", str(tls[0]))
+    else:
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    async with Services(tls=tls) as services:
         config["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)
         registry = install(tmp_path, config, monkeypatch)
         activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
         calls = []
+        downstream_refusal = {"status": "denied", "message": "Blocked by a subsequent interceptor"}
+        block_downstream = False
 
         async def downstream(context, next_call):
             calls.append("downstream")
+            if block_downstream:
+                return ToolExecutionInterceptOutcome(downstream_refusal)
             result = await next_call(context.args)
             return ToolExecutionInterceptOutcome(result.result, annotation=result.annotation)
 
@@ -89,7 +101,14 @@ async def test_installed_worker_preserves_approval_context_and_current_policy(tm
         intercepts.register_tool_execution("after-approval", EXECUTION_PRIORITY + 1, downstream)
         try:
             allowed = await execute("approved-1")
-            assert allowed.result["status"] == "executed", allowed.result
+            if not trust_certificate:
+                assert allowed.result["status"] == "policy_unavailable", allowed.result
+                assert allowed.result["execution_status"] == "not_executed"
+                assert not calls and not services.council.host_approval_calls
+                return
+            assert allowed.result["status"] == "continuation_returned", allowed.result
+            assert allowed.result["execution_status"] == "unverified"
+            assert allowed.result["output"] == {"content": "synthetic file"}
             assert calls == ["downstream", "business"]
             assert services.council.host_approval_calls[0]["tool_call"]["arguments"] == arguments
             assert allowed.result["writ_id"]
@@ -175,6 +194,23 @@ async def test_installed_worker_preserves_approval_context_and_current_policy(tm
                     "runtime": runtime,
                 }
                 assert "runtime_context" not in submitted["arguments"]
+
+            # Relay returns a normal middleware result even when the business callback never runs.
+            services.council.host_approval_reply = "approved"
+            block_downstream = True
+            calls.clear()
+            blocked = await execute("blocked-downstream")
+            assert blocked.result["status"] == "continuation_returned"
+            assert blocked.result["execution_status"] == "unverified"
+            assert blocked.result["output"] == downstream_refusal
+            assert calls == ["downstream"]
+
+            replay = await execute("blocked-downstream")
+            assert replay.result["status"] == "host_approval_replayed"
+            assert replay.result["execution_status"] == "not_executed"
+            assert replay.result["prior_execution_status"] == "unverified"
+            assert calls == ["downstream"]
+            assert len(services.council.host_approval_calls) == 5
         finally:
             intercepts.deregister_tool_execution("after-approval")
             await activation.close()

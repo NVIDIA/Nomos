@@ -4,22 +4,223 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import os
+import re
+import shlex
 import shutil
+import ssl
 import subprocess
 import sys
+import types
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
+import yaml
+from cryptography import x509
+
+from nomos_runtime import TLSConfigurationError
+from scripts.generate_dev_mtls_pki import generate
 
 ROOT = Path(__file__).resolve().parents[1]
-_BASH_NAMEREF_CHECK = subprocess.run(
-    ["bash", "-c", "declare value=ok ref; declare -n ref=value"],
-    check=False,
-    capture_output=True,
+
+
+def test_standalone_kind_preserves_its_monitor_redis_password(tmp_path: Path) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the Kind Secret")
+
+    kind_script = (ROOT / "deploy/kubernetes/scripts/kind-up.sh").read_text()
+    secrets_step = kind_script.split("# ── 3. dev secrets", 1)[1].split("# ── 4. cluster", 1)[0]
+    commands = secrets_step.split("\n", 1)[1]
+    env_file = tmp_path / "deploy.env"
+    env = {**os.environ, "ENV_FILE": str(env_file), "REGENERATE_SECRETS": "0"}
+
+    def render_secrets() -> dict[str, str]:
+        result = subprocess.run(
+            [
+                "bash",
+                "-ec",
+                'source "$1"\n' + commands + '\n"$2" template nomos "$3" -f "$4" -f "$OVERRIDE" '
+                "--show-only templates/secret.yaml",
+                "kind-secrets",
+                str(ROOT / "deploy/scripts/dev-lib.sh"),
+                helm,
+                str(ROOT / "deploy/kubernetes/nomos"),
+                str(ROOT / "deploy/kubernetes/kind-values.yaml"),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        manifest = result.stdout[result.stdout.index("---\n") :]
+        return yaml.safe_load(manifest)["stringData"]
+
+    fresh = render_secrets()
+    persisted = dict(
+        line.split("=", 1) for line in env_file.read_text().splitlines() if "=" in line
+    )
+    assert fresh["MONITOR_REDIS_PASSWORD"] == persisted["MONITOR_REDIS_PASSWORD"]
+    assert len(fresh["MONITOR_REDIS_PASSWORD"]) == 48
+    assert fresh["MONITOR_REDIS_PASSWORD"] != fresh["REDIS_PASSWORD"]
+    assert render_secrets()["MONITOR_REDIS_PASSWORD"] == fresh["MONITOR_REDIS_PASSWORD"]
+
+    # A retained value can contain characters that require quoting in the override.
+    retained = r'fixture\path"quoted' + chr(0x85) + chr(0x1F600)
+    with env_file.open("a") as env_out:
+        env_out.write(f"MONITOR_REDIS_PASSWORD={retained}\n")
+    assert render_secrets()["MONITOR_REDIS_PASSWORD"] == retained
+
+
+def _compose_account_provision_source() -> str:
+    shell = (ROOT / "scripts/deploy_stack.sh").read_text()
+    match = re.search(r"--entrypoint python council - <<'PY'\n(.*?)\nPY", shell, re.DOTALL)
+    assert match is not None
+    return match.group(1)
+
+
+@pytest.mark.parametrize("mode", ["standalone", "sentinel"])
+@pytest.mark.parametrize("minimum", ["TLSv1.2", "TLSv1.3", "tlsv1.3", "TLS1.3"])
+def test_compose_account_provision_uses_tls_for_redis_connections(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, minimum: str
+) -> None:
+    source = _compose_account_provision_source()
+    for name in ("ca.crt", "admin.crt", "admin.key"):
+        (tmp_path / name).write_text("test certificate material\n")
+    settings = {
+        "AGENT_ID": "alice",
+        "AGENT_ROLE": "developer",
+        "AGENT_COUNCILS": "council-prod",
+        "AGENT_DISPLAY_NAME": "Alice",
+        "REDIS_PASSWORD": "test-password",  # pragma: allowlist secret
+        "COUNCIL_REDIS_MODE": mode,
+        "COUNCIL_REDIS_SENTINEL_NODES": "sentinel:26379",
+        "COUNCIL_REDIS_TLS_ENABLED": "true",
+        "COUNCIL_REDIS_TLS_CA_FILE": str(tmp_path / "ca.crt"),
+        "COUNCIL_REDIS_TLS_CERT_FILE": str(tmp_path / "admin.crt"),
+        "COUNCIL_REDIS_TLS_KEY_FILE": str(tmp_path / "admin.key"),
+        "COUNCIL_REDIS_TLS_MINIMUM_VERSION": minimum,
+    }
+    for key, value in settings.items():
+        monkeypatch.setenv(key, value)
+    captured: dict[str, object] = {}
+
+    class FakeRedis:
+        def __init__(self, **kwargs):
+            captured["redis"] = kwargs
+
+        def ping(self):
+            return True
+
+        def hgetall(self, key):
+            return {"role": "developer"}
+
+    class FakeSentinel:
+        def __init__(self, nodes, **kwargs):
+            captured["sentinel"] = kwargs
+
+        def master_for(self, name):
+            captured["master"] = name
+            return FakeRedis()
+
+    redis_module = types.ModuleType("redis")
+    redis_module.Redis = FakeRedis
+    sentinel_module = types.ModuleType("redis.sentinel")
+    sentinel_module.Sentinel = FakeSentinel
+    monkeypatch.setitem(sys.modules, "redis", redis_module)
+    monkeypatch.setitem(sys.modules, "redis.sentinel", sentinel_module)
+
+    with pytest.raises(SystemExit) as exit_info:
+        exec(  # noqa: S102 - exercise the repository's inline provisioner with fake Redis clients.
+            compile(source, "compose-account-provision", "exec"),
+            {"__name__": "__main__"},
+        )
+    assert exit_info.value.code == 0
+    connection = captured["redis"] if mode == "standalone" else captured["sentinel"]
+    if mode == "sentinel":
+        assert connection["sentinel_kwargs"]["ssl"] is True
+        assert connection["sentinel_kwargs"]["ssl_ca_certs"] == str(tmp_path / "ca.crt")
+    assert connection["ssl"] is True
+    assert connection["ssl_ca_certs"] == str(tmp_path / "ca.crt")
+    assert connection["ssl_certfile"] == str(tmp_path / "admin.crt")
+    assert connection["ssl_keyfile"] == str(tmp_path / "admin.key")
+    expected_minimum = ssl.TLSVersion.TLSv1_2 if minimum == "TLSv1.2" else ssl.TLSVersion.TLSv1_3
+    assert connection["ssl_min_version"] == expected_minimum
+    if mode == "sentinel":
+        assert connection["sentinel_kwargs"]["ssl_min_version"] == expected_minimum
+
+
+@pytest.mark.parametrize("mode", ["standalone", "sentinel"])
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("missing-ca", "requires a CA bundle"),
+        ("unreadable-ca", "not a readable file"),
+        ("tls-disabled", "configured while TLS is disabled"),
+        ("alpha-one-way", "mTLS with hostname verification is required"),
+    ],
 )
-BASH_SUPPORTS_NAMEREF = _BASH_NAMEREF_CHECK.returncode == 0
+def test_compose_account_provision_rejects_invalid_tls_before_redis_construction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, case: str, message: str
+) -> None:
+    source = _compose_account_provision_source()
+    for name in ("ca.crt", "admin.crt", "admin.key"):
+        (tmp_path / name).write_text("test certificate material\n")
+    settings = {
+        "AGENT_ID": "alice",
+        "AGENT_ROLE": "developer",
+        "AGENT_COUNCILS": "council-prod",
+        "AGENT_DISPLAY_NAME": "Alice",
+        "REDIS_PASSWORD": "test-password",  # pragma: allowlist secret
+        "COUNCIL_REDIS_MODE": mode,
+        "COUNCIL_REDIS_SENTINEL_NODES": "sentinel:26379",
+        "COUNCIL_REDIS_TLS_ENABLED": "true",
+        "COUNCIL_REDIS_TLS_CA_FILE": str(tmp_path / "ca.crt"),
+        "COUNCIL_REDIS_TLS_CERT_FILE": str(tmp_path / "admin.crt"),
+        "COUNCIL_REDIS_TLS_KEY_FILE": str(tmp_path / "admin.key"),
+        "NOMOS_DEPLOY_PROFILE": "dev",
+    }
+    if case == "missing-ca":
+        settings["COUNCIL_REDIS_TLS_CA_FILE"] = ""
+    elif case == "unreadable-ca":
+        settings["COUNCIL_REDIS_TLS_CA_FILE"] = str(tmp_path / "missing-ca.crt")
+    elif case == "tls-disabled":
+        settings["COUNCIL_REDIS_TLS_ENABLED"] = "false"
+    else:
+        settings["NOMOS_DEPLOY_PROFILE"] = "alpha"
+        settings["COUNCIL_REDIS_TLS_CERT_FILE"] = ""
+        settings["COUNCIL_REDIS_TLS_KEY_FILE"] = ""
+    for key, value in settings.items():
+        monkeypatch.setenv(key, value)
+
+    constructed: list[str] = []
+
+    class FakeRedis:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            constructed.append("redis")
+
+    class FakeSentinel:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            constructed.append("sentinel")
+
+    redis_module = types.ModuleType("redis")
+    redis_module.Redis = FakeRedis
+    sentinel_module = types.ModuleType("redis.sentinel")
+    sentinel_module.Sentinel = FakeSentinel
+    monkeypatch.setitem(sys.modules, "redis", redis_module)
+    monkeypatch.setitem(sys.modules, "redis.sentinel", sentinel_module)
+
+    with pytest.raises(TLSConfigurationError, match=message):
+        exec(  # noqa: S102 - exercise the repository's inline provisioner with fake Redis clients.
+            compile(source, "compose-account-provision", "exec"),
+            {"__name__": "__main__"},
+        )
+    assert constructed == []
+
+
 _KIND_SECRET_ENV_KEYS = (
     "ANTHROPIC_API_KEY",
     "COUNCIL_MANAGEMENT_TOKEN",
@@ -29,7 +230,7 @@ _KIND_SECRET_ENV_KEYS = (
     "MONITOR_DASHBOARD_PASSWORD",
     "MONITOR_DASHBOARD_USER",
     "MONITOR_INTERNAL_TOKEN",
-    "MONITOR_MCP_PROXY_TOKEN",
+    "MONITOR_REDIS_PASSWORD",
     "NOMOS_AGENT_ID",
     "NOMOS_AUTH_TOKEN",
     "NOMOS_AUTH_TOKEN_K8S_ADMIN",
@@ -185,6 +386,78 @@ done
     assert result.returncode == 66
 
 
+@pytest.mark.parametrize(
+    ("skip_build", "expected_build"),
+    [("1", False), ("0", True)],
+)
+def test_compose_up_with_optional_build_selects_build_flag(
+    tmp_path: Path, skip_build: str, expected_build: bool
+) -> None:
+    env_file = tmp_path / "deployment.env"
+    env_file.write_text("")
+    docker_log = tmp_path / "docker.log"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    docker = bindir / "docker"
+    docker.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$DOCKER_LOG"\n')
+    docker.chmod(0o755)
+    command = f"""
+      set -euo pipefail
+      source "{ROOT / "scripts/deploy_stack.sh"}"
+      SKIP_BUILD={skip_build}
+      COMPOSE_REDIS_TOPOLOGY=standalone
+      compose_up_with_optional_build council monitor
+    """
+
+    subprocess.run(
+        ["bash", "-c", command],
+        cwd=ROOT,
+        env={
+            "PATH": f"{bindir}:{os.environ['PATH']}",
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "ENV_FILE": str(env_file),
+            "DOCKER_LOG": str(docker_log),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    arguments = docker_log.read_text().split()
+    assert ("--build" in arguments) is expected_build
+
+
+def test_compose_up_with_optional_build_propagates_compose_failure(tmp_path: Path) -> None:
+    env_file = tmp_path / "deployment.env"
+    env_file.write_text("")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    docker = bindir / "docker"
+    docker.write_text("#!/bin/sh\nexit 42\n")
+    docker.chmod(0o755)
+    command = f"""
+      set -euo pipefail
+      source "{ROOT / "scripts/deploy_stack.sh"}"
+      COMPOSE_REDIS_TOPOLOGY=standalone
+      compose_up_with_optional_build council
+    """
+
+    result = subprocess.run(
+        ["bash", "-c", command],
+        cwd=ROOT,
+        env={
+            "PATH": f"{bindir}:{os.environ['PATH']}",
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "ENV_FILE": str(env_file),
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 42
+
+
 def test_deploy_stack_help_prints_usage() -> None:
     result = subprocess.run(
         ["./scripts/deploy_stack.sh", "--help"],
@@ -197,6 +470,22 @@ def test_deploy_stack_help_prints_usage() -> None:
     assert "Usage:" in result.stdout
     assert "DEPLOY_TARGET=compose COMPOSE_REDIS_TOPOLOGY=standalone" in result.stdout
     assert "DEPLOY_TARGET=kind|compose" in result.stdout
+    assert result.stderr == ""
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Apple Bash is only available on macOS")
+def test_deploy_stack_parses_and_runs_with_apple_bash() -> None:
+    script = ROOT / "scripts/deploy_stack.sh"
+    subprocess.run(["/bin/bash", "-n", str(script)], cwd=ROOT, check=True)
+    result = subprocess.run(
+        ["/bin/bash", str(script), "--help"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert "Usage:" in result.stdout
     assert result.stderr == ""
 
 
@@ -429,15 +718,14 @@ def test_sync_postgres_role_password_propagates_dc_failure(tmp_path: Path) -> No
     assert "Postgres role password synchronized" not in result.stdout
 
 
-@pytest.mark.skipif(not BASH_SUPPORTS_NAMEREF, reason="requires Bash nameref support")
 def test_deploy_stack_compose_defaults_to_sentinel(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
     command = f"""
       set -euo pipefail
       source {ROOT / "scripts/deploy_stack.sh"}
       resolve_compose_redis_topology
-      compose_file_args args
-      printf '%s\n' "$COMPOSE_REDIS_TOPOLOGY" "${{args[@]}}"
+      compose_file_args
+      printf '%s\n' "$COMPOSE_REDIS_TOPOLOGY" "${{COMPOSE_FILE_ARGS[@]}}"
     """
     env = {
         **os.environ,
@@ -459,7 +747,6 @@ def test_deploy_stack_compose_defaults_to_sentinel(tmp_path: Path) -> None:
     assert str(ROOT / "deploy/docker-compose.redis-sentinel.yml") in lines
 
 
-@pytest.mark.skipif(not BASH_SUPPORTS_NAMEREF, reason="requires Bash nameref support")
 def test_deploy_stack_compose_topology_reads_env_file(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text("COMPOSE_REDIS_TOPOLOGY=standalone\n")
@@ -467,8 +754,8 @@ def test_deploy_stack_compose_topology_reads_env_file(tmp_path: Path) -> None:
       set -euo pipefail
       source {ROOT / "scripts/deploy_stack.sh"}
       resolve_compose_redis_topology
-      compose_file_args args
-      printf '%s\n' "$COMPOSE_REDIS_TOPOLOGY" "${{args[@]}}"
+      compose_file_args
+      printf '%s\n' "$COMPOSE_REDIS_TOPOLOGY" "${{COMPOSE_FILE_ARGS[@]}}"
     """
     env = {
         **os.environ,
@@ -594,6 +881,7 @@ def test_kind_port_forward_specs_use_default_services_and_env_ports(tmp_path: Pa
     env_file.write_text(
         "\n".join(
             [
+                "COUNCIL_GATEWAY_PORT=19900",
                 "MONITOR_PORT=19901",
                 "COUNCIL_GRPC_PORT=19904",
                 "AGENT_SIGNUP_PORT=19905",
@@ -607,11 +895,14 @@ def test_kind_port_forward_specs_use_default_services_and_env_ports(tmp_path: Pa
     command = f"""
       set -euo pipefail
       source {ROOT / "scripts/deploy_stack.sh"}
+      kubectl_kind() {{ printf 'service/nomos-council-gateway'; }}
+      load_kind_council_forward
       kind_port_forward_specs
     """
     env = {
         **os.environ,
         "ENV_FILE": str(env_file),
+        "COUNCIL_GATEWAY_PORT": "",
         "MONITOR_PORT": "",
         "COUNCIL_GRPC_PORT": "",
         "AGENT_SIGNUP_PORT": "",
@@ -634,6 +925,14 @@ def test_kind_port_forward_specs_use_default_services_and_env_ports(tmp_path: Pa
 
     lines = [line.split("\t") for line in result.stdout.strip().splitlines()]
     assert lines == [
+        [
+            "council-gateway",
+            "nomos-council-gateway",
+            "19900",
+            "http",
+            "http://127.0.0.1:19900/mcp",
+            "http://127.0.0.1:19900/healthz",
+        ],
         [
             "monitor",
             "nomos-monitor",
@@ -677,17 +976,173 @@ def test_kind_port_forward_specs_use_default_services_and_env_ports(tmp_path: Pa
     ]
 
 
+@pytest.mark.parametrize(
+    ("forward_monitor", "forward_executor", "forward_signup"),
+    [("1", "1", "0"), ("0", "1", "0"), ("0", "0", "1")],
+)
+def test_kind_mtls_port_forward_verification_uses_cluster_certificates(
+    tmp_path: Path, forward_monitor: str, forward_executor: str, forward_signup: str
+) -> None:
+    curl_log = tmp_path / "curl.log"
+    command = f"""
+      source {shlex.quote(str(ROOT / "scripts/deploy_stack.sh"))}
+      python3() {{ return 127; }}
+      kubectl_kind() {{
+        case "$*" in
+          *"get service nomos-council-gateway"*) printf 'service/nomos-council-gateway' ;;
+          *"get deployment nomos-monitor"*) printf 'ca-secret monitor-secret' ;;
+          *"get deployment nomos-executor-openshell"*) printf 'ca-secret executor-secret' ;;
+          *"get deployment nomos-agent-signup"*) printf 'ca-secret signup-secret' ;;
+          *"get secret ca-secret"*base64decode*) printf 'trusted-ca' ;;
+          *"get secret monitor-secret"*tls.crt*base64decode*) printf 'client-cert' ;;
+          *"get secret monitor-secret"*tls.key*base64decode*) printf 'client-key' ;;
+          *"get secret executor-secret"*tls.crt*base64decode*) printf 'client-cert' ;;
+          *"get secret executor-secret"*tls.key*base64decode*) printf 'client-key' ;;
+          *"get secret signup-secret"*tls.crt*base64decode*) printf 'client-cert' ;;
+          *"get secret signup-secret"*tls.key*base64decode*) printf 'client-key' ;;
+          *) return 1 ;;
+        esac
+      }}
+      curl() {{ printf 'CALL\\n' >> "$CURL_LOG"; printf '%s\\n' "$@" >> "$CURL_LOG"; }}
+      load_kind_mtls_settings
+      kind_port_forward_specs
+      verify_kind_port_forwards
+      print_kind_urls
+    """
+    result = subprocess.run(
+        ["bash", "-c", command],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "CURL_LOG": str(curl_log),
+            "KIND_PORT_FORWARD_MONITOR": forward_monitor,
+            "KIND_PORT_FORWARD_EXECUTOR": forward_executor,
+            "KIND_PORT_FORWARD_GRPC": "0",
+            "KIND_PORT_FORWARD_AGENT_SIGNUP": forward_signup,
+            "KIND_PORT_FORWARD_DEMO": "0",
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    if forward_executor == "1":
+        assert "https://nomos-executor-openshell:9907/v1/health" in result.stdout
+        assert "--resolve nomos-executor-openshell:9907:127.0.0.1" in result.stdout
+    else:
+        assert "nomos-executor-openshell:9907" not in result.stdout
+    if forward_monitor == "1":
+        assert "https://nomos-monitor:9901/healthz" in result.stdout
+        assert "--resolve nomos-monitor:9901:127.0.0.1" in result.stdout
+    else:
+        assert "nomos-monitor:9901" not in result.stdout
+    if forward_signup == "1":
+        assert "https://nomos-agent-signup:9905/healthz" in result.stdout
+        assert "--resolve nomos-agent-signup:9905:127.0.0.1" in result.stdout
+        assert "https://127.0.0.1:9905" not in result.stdout
+    assert "https://127.0.0.1:9901" not in result.stdout
+    calls = curl_log.read_text().split("CALL\n")
+    services = [("nomos-monitor", "9901", "/healthz")] if forward_monitor == "1" else []
+    if forward_signup == "1":
+        services.append(("nomos-agent-signup", "9905", "/healthz"))
+    if forward_executor == "1":
+        services.append(("nomos-executor-openshell", "9907", "/v1/health"))
+    assert "Council MCP:     http://127.0.0.1:9900/mcp" in result.stdout
+    assert len(calls) == len(services) + 2
+    assert "http://127.0.0.1:9900/healthz" in calls[1]
+    assert "--cacert" not in calls[1]
+    for (service, port, path), call in zip(services, calls[2:], strict=True):
+        assert f"--resolve\n{service}:{port}:127.0.0.1\n" in call
+        assert f"https://{service}:{port}{path}" in call
+        assert "--cacert\n" in call
+        assert "--cert\n" in call
+        assert "--key\n" in call
+        assert "-kfsS" not in call
+
+
+@pytest.mark.parametrize(
+    ("target", "monitor", "scheme"),
+    [("mcp", "0", "http"), ("mtls", "0", "https"), ("mtls", "1", "https")],
+)
+def test_kind_forwards_direct_council_when_gateway_is_disabled(target, monitor, scheme):
+    command = f"""
+      set -euo pipefail
+      source {shlex.quote(str(ROOT / "scripts/deploy_stack.sh"))}
+      kubectl_kind() {{
+        case "$*" in
+          *"get service nomos-council-gateway"*--ignore-not-found*) return 0 ;;
+          *"get service nomos-council"*targetPort*) printf '%s' "$TEST_TARGET" ;;
+          *"get deployment nomos-monitor"*) printf 'ca-secret monitor-secret' ;;
+          *"get secret ca-secret"*base64decode*) printf 'trusted-ca' ;;
+          *"get secret monitor-secret"*base64decode*) printf 'fixture-client-material' ;;
+          *) return 1 ;;
+        esac
+      }}
+      start_kind_port_forward() {{ printf 'forward %s\\n' "$*"; }}
+      stop_kind_port_forward() {{ printf 'stop %s\\n' "$*"; }}
+      kind_port_is_open() {{ printf 'tcp %s\\n' "$*"; }}
+      curl() {{ printf 'curl %s\\n' "$*"; }}
+      load_kind_mtls_settings
+      start_kind_port_forwards
+      print_kind_urls
+    """
+    output = subprocess.run(
+        ["bash", "-c", command],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "TEST_TARGET": target,
+            "COUNCIL_GATEWAY_PORT": "19900",
+            "KIND_PORT_FORWARD": "1",
+            "KIND_PORT_FORWARD_GATEWAY": "1",
+            "KIND_PORT_FORWARD_MONITOR": monitor,
+            "KIND_PORT_FORWARD_GRPC": "0",
+            "KIND_PORT_FORWARD_AGENT_SIGNUP": "0",
+            "KIND_PORT_FORWARD_EXECUTOR": "0",
+            "KIND_PORT_FORWARD_DEMO": "0",
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    host = "nomos-council" if scheme == "https" else "127.0.0.1"
+    endpoint = f"{scheme}://{host}:19900/mcp"
+    assert f"forward council nomos-council 19900 mcp {endpoint}" in output
+    assert f"Council MCP:     {endpoint}" in output
+    assert "stop council-gateway" in output
+    assert "forward council-gateway" not in output
+    if target == "mtls":
+        assert "Direct Council MCP requires the deployment CA and a client certificate." in output
+        assert "-kfsS" not in output
+        if monitor == "0":
+            assert "tcp 19900" in output
+        else:
+            check = next(
+                line
+                for line in output.splitlines()
+                if line.startswith("curl -fsS")
+                and "https://nomos-council:19900/debug/tools/list" in line
+            )
+            for flag in ("--resolve nomos-council:19900:127.0.0.1", "--cacert", "--cert", "--key"):
+                assert flag in check
+    else:
+        assert "http://127.0.0.1:19900/debug/tools/list" in output
+
+
 def _run_compose_summary(
     tmp_path: Path,
     *,
     with_agent_signup: bool,
     with_demo: bool,
+    extra_files: str = "",
+    public_host: str = "nomos.example.com",
+    executor_profile: str = "",
+    gateway_tls_bind: str = "",
 ) -> str:
     env_file = tmp_path / ".env"
     env_file.write_text(
         "\n".join(
             [
-                "NOMOS_PUBLIC_HOST=nomos.example.com",
+                f"NOMOS_PUBLIC_HOST={public_host}",
                 "MONITOR_DASHBOARD_USER=monitor-user",  # pragma: allowlist secret
                 "NOMOS_SIGNUP_ADMIN_USER=signup-user",
                 "AGENT_SIGNUP_PORT=19905",
@@ -708,17 +1163,20 @@ def _run_compose_summary(
       compose() {{ :; }}
       wait_for_health() {{ :; }}
       create_account() {{ :; }}
+      detect_public_host() {{ printf '192.0.2.10'; }}
       main_compose
     """
     env = {
         **os.environ,
         "ENV_FILE": str(env_file),
         "COMPOSE_REDIS_TOPOLOGY": "standalone",
+        "COMPOSE_EXTRA_FILES": extra_files,
         "WITH_OPA": "0",
         "WITH_AGENT_SIGNUP": "1" if with_agent_signup else "0",
         "WITH_DEMO": "1" if with_demo else "0",
-        "EXECUTOR_PROFILE": "",
+        "EXECUTOR_PROFILE": executor_profile,
         "NOMOS_PUBLIC_HOST": "",
+        "COUNCIL_GATEWAY_TLS_BIND_ADDR": gateway_tls_bind,
         "AGENT_SIGNUP_PORT": "",
         "DEMO_PORT": "",
     }
@@ -734,6 +1192,33 @@ def _run_compose_summary(
     return result.stdout
 
 
+def test_runtime_permissions_cover_gateway_templates_and_preserve_env_privacy(
+    tmp_path: Path,
+) -> None:
+    template = tmp_path / "deploy/nginx/council-gateway.conf.template"
+    template.parent.mkdir(parents=True)
+    template.write_text("# gateway fixture")
+    template.chmod(0o640)
+    env_file = tmp_path / "deploy/.env"
+    env_file.touch()
+
+    subprocess.run(
+        [
+            "bash",
+            "-ec",
+            'source "$1"; ROOT_DIR="$2"; ENV_FILE="$3"; '
+            'DYNAMIC_CONFIG_DIR="$2/absent"; ensure_runtime_read_permissions',
+            "nomos-test",
+            str(ROOT / "scripts/deploy_stack.sh"),
+            str(tmp_path),
+            str(env_file),
+        ],
+        check=True,
+    )
+    assert template.stat().st_mode & 0o777 == 0o644
+    assert env_file.stat().st_mode & 0o777 == 0o600
+
+
 def test_compose_summary_uses_https_for_browser_services(tmp_path: Path) -> None:
     output = _run_compose_summary(
         tmp_path,
@@ -744,6 +1229,83 @@ def test_compose_summary_uses_https_for_browser_services(tmp_path: Path) -> None
     assert "Agent signup:    https://nomos.example.com:19905/" in output
     assert "Agent admin:     https://nomos.example.com:19905/admin" in output
     assert "Demo UI:         https://nomos.example.com:18000" in output
+    assert "Council MCP:     http://127.0.0.1:9900/mcp" in output
+    assert "Council gRPC:    127.0.0.1:9904" in output
+    assert "Use the Compose mTLS overlay for authenticated demo actions." in output
+
+
+def test_compose_summary_distinguishes_the_tls_bind_from_the_client_hostname(
+    tmp_path: Path,
+) -> None:
+    output = _run_compose_summary(
+        tmp_path,
+        with_agent_signup=True,
+        with_demo=False,
+        extra_files="deploy/docker-compose.mtls.yml",
+        gateway_tls_bind="192.0.2.10",
+    )
+
+    assert "Council Gateway: TLS on 192.0.2.10:9900." in output
+    assert "Use the certificate hostname in NOMOS_SIGNUP_COUNCIL_ENDPOINT." in output
+    assert "https://192.0.2.10:9900/mcp" not in output
+
+
+def test_compose_mtls_summary_uses_generated_certificate_loopback_san(tmp_path: Path) -> None:
+    pki_dir = tmp_path / "pki"
+    generate(pki_dir)
+    monitor_cert = x509.load_pem_x509_certificate((pki_dir / "monitor.crt").read_bytes())
+    sans = monitor_cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    ips = sans.get_values_for_type(x509.IPAddress)
+    assert ipaddress.ip_address("127.0.0.1") in ips
+    assert ipaddress.ip_address("192.0.2.10") not in ips
+
+    output = _run_compose_summary(
+        tmp_path,
+        with_agent_signup=True,
+        with_demo=True,
+        extra_files="deploy/docker-compose.mtls.yml",
+        public_host="",
+        executor_profile="executor-openshell",
+    )
+    assert "Council MCP:     https://127.0.0.1:9900/mcp" in output
+    assert "Monitor UI:      https://127.0.0.1:9901/" in output
+    assert "Executor:        https://127.0.0.1:9907" in output
+    assert "Agent signup:    https://127.0.0.1:19905/" in output
+    assert "Demo UI:         https://127.0.0.1:18000" in output
+    assert "https://192.0.2.10" not in output
+
+    docker = shutil.which("docker")
+    if docker is None:
+        pytest.skip("docker compose is not installed")
+    rendered = subprocess.run(
+        [
+            docker,
+            "compose",
+            "-f",
+            "deploy/docker-compose.yml",
+            "-f",
+            "deploy/docker-compose.mtls.yml",
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "NOMOS_PUBLIC_HOST": "192.0.2.10",
+            "NOMOS_SIGNUP_COUNCIL_ENDPOINT": "",
+            "MONITOR_REDIS_PASSWORD": "fixture-reader-password",  # pragma: allowlist secret
+            "MONITOR_DASHBOARD_PASSWORD": "fixture-dashboard-value",  # pragma: allowlist secret
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    signup_endpoint = json.loads(rendered.stdout)["services"]["agent-signup"]["environment"][
+        "NOMOS_SIGNUP_COUNCIL_ENDPOINT"
+    ]
+    assert signup_endpoint == "https://127.0.0.1:9900/mcp"
+    assert ipaddress.ip_address(urlsplit(signup_endpoint).hostname) in ips
 
 
 def test_compose_summary_omits_disabled_browser_services(tmp_path: Path) -> None:
@@ -1114,45 +1676,31 @@ def test_ensure_env_rejects_multiline_bootstrap_secrets_without_rewriting_env_fi
         assert not env_file.exists()
 
 
-def test_kind_deploy_passes_alpha_values_to_helm(tmp_path: Path) -> None:
-    """Capture the helm argv the alpha profile actually produces."""
+@pytest.mark.parametrize("target", ["kind", "compose"])
+@pytest.mark.parametrize("profile", ["alpha", "prod", "production"])
+@pytest.mark.parametrize("from_file", [False, True])
+def test_deploy_rejects_strict_profiles_before_side_effects(tmp_path, target, profile, from_file):
+    env_file = tmp_path / ".env"
+    if from_file:
+        env_file.write_text(f"NOMOS_DEPLOY_PROFILE={profile}\n")
     command = f"""
       set -euo pipefail
       source {ROOT / "scripts/deploy_stack.sh"}
-      NOMOS_DEPLOY_PROFILE=alpha
-      KIND_NAMESPACE=nomos
-      HELM_RELEASE=nomos
-      ensure_kind_prereqs() {{ :; }}
-      ensure_env() {{ :; }}
-      ensure_kind_cluster() {{ :; }}
-      build_kind_images() {{ :; }}
-      sync_kind_existing_secret_from_env() {{ printf 'SYNC_SECRET\\n'; }}
-      kind_secret_values_file() {{ printf '' ; }}
-      helm_kind() {{ printf 'HELM:%s\\n' "$*"; }}
-      kubectl_kind() {{ :; }}
-      wait_kind_rollouts() {{ :; }}
-      create_kind_account() {{ :; }}
-      start_kind_port_forwards() {{ :; }}
-      print_kind_urls() {{ :; }}
-      main_kind 2>/dev/null || true
+      ENV_FILE={shlex.quote(str(env_file))}
+      ensure_kind_prereqs() {{ echo SIDE_EFFECT; exit 42; }}
+      ensure_prereqs() {{ echo SIDE_EFFECT; exit 42; }}
+      ensure_env() {{ echo SIDE_EFFECT; exit 42; }}
+      main_{target}
     """
+    env = {**os.environ, "NOMOS_DEPLOY_PROFILE": "" if from_file else profile}
     result = subprocess.run(
-        ["bash", "-c", command],
-        cwd=ROOT,
-        env={**os.environ, "NOMOS_DEPLOY_PROFILE": "alpha"},
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        stdin=subprocess.DEVNULL,
+        ["bash", "-c", command], cwd=ROOT, env=env, capture_output=True, text=True, check=False
     )
-
-    helm = "\n".join(line for line in result.stdout.splitlines() if line.startswith("HELM:"))
-    assert helm, f"expected a helm invocation; got: {result.stdout[:400]}"
-    assert "deploymentProfile=alpha" in helm
-    assert "council.allowUncertifiedEvidence=true" in helm
-    assert "council.allowPublicBind=true" in helm
-    assert "networkPolicy.enabled=true" in helm
+    assert result.returncode == 1
+    assert "SIDE_EFFECT" not in result.stdout
+    assert "mTLS" in result.stderr
+    assert "PostgreSQL" in result.stderr
+    assert "docs/mtls.md" in result.stderr
 
 
 def _run_kind_deploy(
@@ -1163,6 +1711,7 @@ def _run_kind_deploy(
     host_ports_present: bool = False,
     docker_rc: int = 0,
     host_port_prefix: str = "",
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run main_kind with confirmed absence distinct from discovery errors."""
     command = f"""
@@ -1202,6 +1751,7 @@ def _run_kind_deploy(
       }}
       wait_kind_rollouts() {{ :; }}
       create_kind_account() {{ :; }}
+      load_kind_mtls_settings() {{ KIND_MTLS_ENABLED=0; }}
       start_kind_port_forwards() {{ :; }}
       print_kind_urls() {{ :; }}
       main_kind
@@ -1209,7 +1759,12 @@ def _run_kind_deploy(
     return subprocess.run(
         ["bash", "-c", command],
         cwd=ROOT,
-        env={**os.environ, "SKIP_BUILD": "1", "KIND_USE_EXISTING_SECRET_ONLY": "0"},
+        env={
+            **os.environ,
+            "SKIP_BUILD": "1",
+            "KIND_USE_EXISTING_SECRET_ONLY": "0",
+            **(extra_env or {}),
+        },
         check=False,
         capture_output=True,
         text=True,
@@ -1261,6 +1816,38 @@ def test_kind_deploy_disables_ingress_when_the_node_is_labelled_but_ports_are_un
         ingress_ready_node="node/nomos-control-plane",
     )
     assert "ingress.enabled=false" in helm
+
+
+def test_kind_deploy_forwards_the_external_system_one_endpoint_and_model() -> None:
+    """The external provider has no built-in endpoint or model, so Helm must get both."""
+    helm = _kind_helm_argv(
+        extra_env={
+            "COUNCIL_SYSTEM_ONE_PROVIDER": "external",
+            "COUNCIL_SYSTEM_ONE_BASE_URL": "https://system-one.internal.example",
+            "COUNCIL_SYSTEM_ONE_MODEL": "example-model-1.2.0",
+        }
+    )
+    assert "--set council.systemOne.provider=external" in helm
+    assert "--set-string council.systemOne.baseUrl=https://system-one.internal.example" in helm
+    assert "--set-string council.systemOne.model=example-model-1.2.0" in helm
+
+
+def test_kind_deploy_leaves_an_unset_system_one_endpoint_and_model_to_the_chart(
+    tmp_path: Path,
+) -> None:
+    # An empty value falls back to the env file, so the test supplies its own:
+    # a developer's deploy/.env may name a provider.
+    env_file = tmp_path / ".env"
+    env_file.write_text("")
+    helm = _kind_helm_argv(
+        extra_env={
+            "ENV_FILE": str(env_file),
+            "COUNCIL_SYSTEM_ONE_PROVIDER": "",
+            "COUNCIL_SYSTEM_ONE_BASE_URL": "",
+            "COUNCIL_SYSTEM_ONE_MODEL": "",
+        }
+    )
+    assert "council.systemOne" not in helm
 
 
 def test_kind_deploy_fails_when_kubectl_ingress_discovery_errors() -> None:
@@ -1366,7 +1953,6 @@ esac
             **os.environ,
             "PATH": f"{bindir}:{os.environ['PATH']}",
             "AGENT_TOKEN": "test-agent-token",  # pragma: allowlist secret
-            "MONITOR_MCP_PROXY_TOKEN": "test-proxy-token",  # pragma: allowlist secret
             "CURL_LOG": str(curl_log),
             "ENV_FILE": str(env_file),
             "INGRESSCLASS_RESULT": ingressclass_result,
@@ -1479,6 +2065,8 @@ def test_helm_redis_default_renders_sentinel_topology() -> None:
             "template",
             "nomos",
             "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
             "--namespace",
             "nomos",
             "-f",
@@ -1517,6 +2105,8 @@ def test_helm_redis_standalone_override_renders_one_redis_pod() -> None:
             "template",
             "nomos",
             "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
             "--namespace",
             "nomos",
             "-f",
@@ -1550,6 +2140,8 @@ def test_helm_rejects_invalid_redis_topology_mode() -> None:
             "template",
             "nomos",
             "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
             "--namespace",
             "nomos",
             "-f",
@@ -1579,6 +2171,8 @@ def test_helm_consumers_receive_sentinel_redis_env() -> None:
             "template",
             "nomos",
             "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
             "--namespace",
             "nomos",
             "-f",
@@ -1606,6 +2200,152 @@ def test_helm_consumers_receive_sentinel_redis_env() -> None:
     assert rendered.count('value: "nomos-redis-sentinel:26379"') >= 3
 
 
+@pytest.mark.parametrize(("value", "rendered"), [(None, '""'), ("64", '"64"'), ("0", '"0"')])
+def test_helm_council_receives_workflow_concurrency(value: str | None, rendered: str) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("helm is not installed")
+
+    overrides = [] if value is None else ["--set", f"council.workflowMaxConcurrency={value}"]
+    result = subprocess.run(
+        [
+            helm,
+            "template",
+            "nomos",
+            "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
+            "--namespace",
+            "nomos",
+            "-f",
+            "deploy/kubernetes/kind-values.yaml",
+            *overrides,
+            "--show-only",
+            "templates/council.yaml",
+        ],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+
+    assert (
+        f"- name: COUNCIL_WORKFLOW_MAX_CONCURRENCY\n              value: {rendered}\n"
+        in result.stdout
+    )
+
+
+def _helm_council_pod_template(chart: Path, *args: str) -> dict:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("helm is not installed")
+
+    result = subprocess.run(
+        [
+            helm,
+            "template",
+            "nomos",
+            str(chart),
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
+            "--namespace",
+            "nomos",
+            *args,
+            "--show-only",
+            "templates/council.yaml",
+        ],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    deployment = next(
+        doc for doc in yaml.safe_load_all(result.stdout) if doc and doc["kind"] == "Deployment"
+    )
+    return deployment["spec"]["template"]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[], ["-f", "deploy/kubernetes/kind-values.yaml"]],
+    ids=["pvc", "service"],
+)
+def test_helm_council_container_mounts_the_attestation_catalog(values: list[str]) -> None:
+    """The packaged council.yaml reads the question catalog from /bootstrap-config.
+
+    In PVC mode only the init container mounted that ConfigMap, so the council
+    could not load the catalog and started with the system one stage disabled.
+    """
+    packaged = (ROOT / "deploy/kubernetes/nomos/files/council/council.yaml").read_text()
+    assert "/bootstrap-config/attestation_questions.yaml" in packaged
+
+    template = _helm_council_pod_template(ROOT / "deploy/kubernetes/nomos", *values)
+    council = next(c for c in template["spec"]["containers"] if c["name"] == "council")
+    mounts = [m for m in council["volumeMounts"] if m["mountPath"] == "/bootstrap-config"]
+
+    assert mounts == [
+        {"name": "council-config-bootstrap", "mountPath": "/bootstrap-config", "readOnly": True}
+    ]
+
+
+def test_helm_council_pod_rolls_when_the_attestation_catalog_changes(tmp_path: Path) -> None:
+    """The council loads the catalog once at startup, so a new catalog needs new pods."""
+    chart = tmp_path / "nomos"
+    shutil.copytree(ROOT / "deploy/kubernetes/nomos", chart)
+    before = _helm_council_pod_template(chart)["metadata"]["annotations"]
+
+    with (chart / "files/council/attestation_questions.yaml").open("a") as catalog:
+        catalog.write("# changed\n")
+    after = _helm_council_pod_template(chart)["metadata"]["annotations"]
+
+    assert before != after
+
+
+@pytest.mark.parametrize(
+    ("overrides", "rendered"),
+    [
+        ([], "true"),
+        (["--set", "council.systemOne.mutationEscalate=true"], "true"),
+        (["--set", "council.systemOne.mutationEscalate=false"], "false"),
+        (["--set-string", "council.systemOne.mutationEscalate=false"], "false"),
+    ],
+    ids=["default", "bool-true", "bool-false", "string-false"],
+)
+def test_helm_council_mutation_escalate_honours_false(overrides: list[str], rendered: str) -> None:
+    """--set parses false as a boolean, which `default "true"` replaced with "true"."""
+    template = _helm_council_pod_template(ROOT / "deploy/kubernetes/nomos", *overrides)
+    council = next(c for c in template["spec"]["containers"] if c["name"] == "council")
+    env = {item["name"]: item.get("value") for item in council["env"]}
+
+    assert env["COUNCIL_SYSTEM_ONE_MUTATION_ESCALATE"] == rendered
+
+
+def test_helm_council_passes_the_selected_system_one_backend() -> None:
+    """The external provider has no built-in endpoint or model, so the chart must carry both."""
+    template = _helm_council_pod_template(
+        ROOT / "deploy/kubernetes/nomos",
+        "--set",
+        "council.systemOne.provider=external",
+        "--set",
+        "council.systemOne.baseUrl=https://system-one.internal.example",
+        "--set",
+        "council.systemOne.model=example-model-1.2.0",
+    )
+    council = next(c for c in template["spec"]["containers"] if c["name"] == "council")
+    env = {item["name"]: item.get("value") for item in council["env"]}
+
+    assert env["COUNCIL_SYSTEM_ONE_PROVIDER"] == "external"
+    assert env["COUNCIL_SYSTEM_ONE_BASE_URL"] == "https://system-one.internal.example"
+    assert env["COUNCIL_SYSTEM_ONE_MODEL"] == "example-model-1.2.0"
+
+    defaults = _helm_council_pod_template(ROOT / "deploy/kubernetes/nomos")
+    council = next(c for c in defaults["spec"]["containers"] if c["name"] == "council")
+    env = {item["name"]: item.get("value") for item in council["env"]}
+    # Blank leaves the provider's own endpoint and model in force.
+    assert env["COUNCIL_SYSTEM_ONE_PROVIDER"] == "nemotron"
+    assert (env["COUNCIL_SYSTEM_ONE_BASE_URL"], env["COUNCIL_SYSTEM_ONE_MODEL"]) == ("", "")
+
+
 def test_helm_network_policy_restricts_redis_ingress() -> None:
     helm = shutil.which("helm")
     if helm is None:
@@ -1617,6 +2357,8 @@ def test_helm_network_policy_restricts_redis_ingress() -> None:
             "template",
             "nomos",
             "deploy/kubernetes/nomos",
+            "-f",
+            str(ROOT / "tests/fixtures/helm-render-values.yaml"),
             "--namespace",
             "nomos",
             "-f",
@@ -1642,40 +2384,51 @@ def test_helm_network_policy_restricts_redis_ingress() -> None:
 
 
 def test_kind_deploy_creates_account_before_port_forwards(tmp_path: Path) -> None:
-    """Observe call order rather than the source layout.
+    """Credentials must exist before port forwards expose the deployment."""
+    build_marker = tmp_path / "build-invoked"
+    build_script = tmp_path / "fail-build.sh"
+    build_script.write_text('#!/bin/sh\n: > "$BUILD_MARKER"\nexit 99\n')
+    build_script.chmod(0o700)
 
-    The previous version indexed a literal `--timeout="${WAIT_TIMEOUT_SECONDS}s"`
-    string and broke when the rollout-wait was rewritten — a refactor, not a
-    defect. Ordering is the property that matters: credentials must exist before
-    anything is exposed.
-    """
     command = f"""
       set -euo pipefail
-      source {ROOT / "scripts/deploy_stack.sh"}
+      source {shlex.quote(str(ROOT / "scripts/deploy_stack.sh"))}
       ensure_kind_prereqs() {{ :; }}
       ensure_env() {{ :; }}
       ensure_kind_cluster() {{ :; }}
-      build_kind_images() {{ :; }}
+      write_kind_secret_values() {{ : > "$1"; }}
+      kind_cluster_has_usable_ingress() {{ return 1; }}
+      kind_secret_exists() {{ return 1; }}
       helm_kind() {{ :; }}
       kubectl_kind() {{ :; }}
-      kind_secret_values_file() {{ printf '' ; }}
       wait_kind_rollouts() {{ printf 'ROLLOUTS\\n'; }}
       create_kind_account() {{ printf 'ACCOUNT\\n'; }}
+      load_kind_mtls_settings() {{ KIND_MTLS_ENABLED=0; }}
       start_kind_port_forwards() {{ printf 'FORWARDS\\n'; }}
       print_kind_urls() {{ :; }}
-      main_kind 2>/dev/null || true
+      main_kind
     """
     result = subprocess.run(
         ["bash", "-c", command],
         cwd=ROOT,
-        env={**os.environ},
+        env={
+            "PATH": os.environ.get("PATH", os.defpath),
+            "TMPDIR": str(tmp_path),
+            "ENV_FILE": str(tmp_path / "fixture.env"),
+            "NOMOS_DEPLOY_PROFILE": "dev",
+            "KIND_BUILD_SCRIPT": str(build_script),
+            "BUILD_MARKER": str(build_marker),
+            "SKIP_BUILD": "1",
+        },
         check=False,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=30,
         stdin=subprocess.DEVNULL,
     )
 
+    assert not build_marker.exists(), "The account-order fixture must skip building Kind images"
+    assert result.returncode == 0, result.stderr
     order = [
         line for line in result.stdout.splitlines() if line in {"ROLLOUTS", "ACCOUNT", "FORWARDS"}
     ]
@@ -2260,6 +3013,7 @@ def test_main_kind_existing_secret_only_uses_secret_without_env_file(tmp_path: P
       kubectl_kind() {{ printf 'kubectl:%s\\n' "$*"; }}
       wait_kind_rollouts() {{ printf 'wait_rollouts\\n'; }}
       create_kind_account() {{ printf 'create_account\\n'; }}
+      load_kind_mtls_settings() {{ return 99; }}
       start_kind_port_forwards() {{ printf 'port_forwards\\n'; }}
       print_kind_urls() {{ :; }}
       main_kind
@@ -2272,6 +3026,8 @@ def test_main_kind_existing_secret_only_uses_secret_without_env_file(tmp_path: P
         "SKIP_BUILD": "1",
         "KIND_ROLLOUT_RESTART": "0",
         "KIND_PORT_FORWARD": "0",
+        "KIND_PORT_FORWARD_MONITOR": "0",
+        "KIND_MTLS_ENABLED": "1",
     }
 
     result = subprocess.run(
@@ -2349,6 +3105,7 @@ def test_main_kind_existing_secret_only_reuses_helm_owned_secret_data(tmp_path: 
       helm_kind() {{ printf 'helm:%s\\n' "$*"; }}
       kubectl_kind() {{ :; }}
       create_kind_account() {{ :; }}
+      load_kind_mtls_settings() {{ KIND_MTLS_ENABLED=0; }}
       start_kind_port_forwards() {{ :; }}
       print_kind_urls() {{ :; }}
       main_kind
@@ -2410,6 +3167,32 @@ def test_kind_secret_values_from_existing_secret_skips_missing_optional_keys(
     assert 'monitorDashboardUser: "admin"' in values
     assert 'demoAuthPassword: "demo-ui-test"' in values  # pragma: allowlist secret
     assert "openaiApiKey" not in values
+
+
+def test_kind_secret_values_from_existing_secret_keep_the_system_one_secret(tmp_path: Path) -> None:
+    """Helm rewrites the Secret from this file, so a key left out of it is emptied."""
+    values_file = tmp_path / "kind-secret-values.yaml"
+    encoded = base64.b64encode(b"system-one-test").decode()
+    command = f"""
+      set -euo pipefail
+      source {ROOT / "scripts/deploy_stack.sh"}
+      kubectl_kind() {{
+        case "$*" in
+          *SYSTEM_ONE_API_KEY*) printf '{encoded}' ;;
+          *) : ;;
+        esac
+      }}
+      write_kind_secret_values_from_existing_secret {values_file}
+    """
+    env = {
+        **os.environ,
+        "KIND_USE_EXISTING_SECRET_ONLY": "1",
+    }
+
+    subprocess.run(["bash", "-c", command], cwd=ROOT, env=env, check=True)
+
+    rendered = values_file.read_text()
+    assert 'systemOneApiKey: "system-one-test"' in rendered  # pragma: allowlist secret
 
 
 def test_existing_kind_secret_only_generates_demo_auth_password() -> None:
@@ -2855,59 +3638,33 @@ def test_in_pod_script_attempts_rotation_before_show() -> None:
     assert "rotate_failed" in body, "a failed forced rotation must not report success"
 
 
-def test_kind_secret_values_include_the_mcp_proxy_token() -> None:
-    """The proxy token must be generated, not inherited from the chart default.
-
-    values.yaml ships `monitorMcpProxyToken: kind-monitor-mcp-proxy-change-me`.
-    When deploy_stack.sh did not write this key, that committed placeholder became
-    the live credential for the monitor's /mcp proxy -- a token every reader of the
-    repository already knows, while the proxy still returned 401 for anything else,
-    so it looked authenticated.
-    """
-    script = (ROOT / "scripts/deploy_stack.sh").read_text(encoding="utf-8")
-
-    # Every path that can populate the cluster secret must carry the key, or a
-    # deploy that takes a different branch silently reinstates the placeholder.
-    for writer in (
-        "write_kind_secret_value monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN",
-        "write_kind_secret_patch_value MONITOR_MCP_PROXY_TOKEN MONITOR_MCP_PROXY_TOKEN",
-        "write_kind_secret_value_from_secret monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN",
-    ):
-        assert writer in script, f"missing secret writer: {writer}"
-
-    assert "Generated MONITOR_MCP_PROXY_TOKEN in deploy/.env" in script
+def test_kind_does_not_configure_a_shared_mcp_token() -> None:
+    script = (ROOT / "scripts/deploy_stack.sh").read_text()
+    values = (ROOT / "deploy/kubernetes/nomos/values.yaml").read_text()
+    assert "MONITOR_MCP_PROXY_TOKEN" not in script
+    assert "monitorMcpProxyToken" not in values
 
 
-def test_kind_secret_writers_render_the_mcp_proxy_token() -> None:
-    """Execute each writer and assert its OUTPUT carries the key.
-
-    The test above searches the script's source text, which proves the call site
-    is spelled correctly and nothing about what the function renders. A broken
-    helper -- one that returns early, or emits the wrong yaml key -- passes a
-    source-text search and ships the chart placeholder as the live credential,
-    which is the exact defect this PR exists to fix.
-
-    `write_kind_secret_value_from_secret` reads through kubectl, so it is driven
-    by stubbing kubectl_kind with the base64 a real cluster would return.
-    """
-    token = "generated-proxy-token-abc123456789"  # pragma: allowlist secret
+def test_kind_secret_writers_render_the_monitor_internal_token() -> None:
+    """Verify each Kind secret writer renders the Monitor internal token."""
+    token = "generated-monitor-token-abc123456789"  # pragma: allowlist secret
     encoded = base64.b64encode(token.encode()).decode()
 
     cases = (
         (
-            "write_kind_secret_value monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN",
-            f'MONITOR_MCP_PROXY_TOKEN="{token}"',
-            "monitorMcpProxyToken",
+            "write_kind_secret_value monitorInternalToken MONITOR_INTERNAL_TOKEN",
+            f'MONITOR_INTERNAL_TOKEN="{token}"',
+            "monitorInternalToken",
         ),
         (
-            "write_kind_secret_patch_value MONITOR_MCP_PROXY_TOKEN MONITOR_MCP_PROXY_TOKEN",
-            f'MONITOR_MCP_PROXY_TOKEN="{token}"',
-            "MONITOR_MCP_PROXY_TOKEN",
+            "write_kind_secret_patch_value MONITOR_INTERNAL_TOKEN MONITOR_INTERNAL_TOKEN",
+            f'MONITOR_INTERNAL_TOKEN="{token}"',
+            "MONITOR_INTERNAL_TOKEN",
         ),
         (
-            "write_kind_secret_value_from_secret monitorMcpProxyToken MONITOR_MCP_PROXY_TOKEN",
+            "write_kind_secret_value_from_secret monitorInternalToken MONITOR_INTERNAL_TOKEN",
             f'kubectl_kind() {{ printf "%s" "{encoded}"; }}',
-            "monitorMcpProxyToken",
+            "monitorInternalToken",
         ),
     )
 
@@ -2923,7 +3680,7 @@ def test_kind_secret_writers_render_the_mcp_proxy_token() -> None:
         result = subprocess.run(
             ["bash", "-c", command],
             cwd=ROOT,
-            env={**os.environ, "MONITOR_MCP_PROXY_TOKEN": ""},
+            env={**os.environ, "MONITOR_INTERNAL_TOKEN": ""},
             text=True,
             capture_output=True,
             timeout=60,
@@ -2938,37 +3695,31 @@ def test_kind_secret_writers_render_the_mcp_proxy_token() -> None:
         )
 
 
-def test_mcp_proxy_token_is_generated_into_the_env_file(tmp_path: Path) -> None:
-    """A fresh deploy must leave a real token in deploy/.env, not the placeholder.
+@pytest.mark.parametrize("value", ["system-one-test", ""], ids=["exported", "unset"])
+def test_ensure_env_writes_the_system_one_secret_to_the_env_file(
+    tmp_path: Path, value: str
+) -> None:
+    """A key exported for one run must still be there for the next run without it.
 
-    README's end-to-end example tells the reader their credentials are in
-    deploy/.env. Before this, MONITOR_MCP_PROXY_TOKEN was the one credential the
-    example needed that never landed there, so the documented snippet 401'd.
+    The Kind Secret is rebuilt from deploy/.env on every deploy, so a key that
+    was never written there is emptied by the next run. A fresh file also lists
+    the key, like the other provider keys.
     """
     env_file = tmp_path / ".env"
     command = f"""
       set -euo pipefail
-      ENV_FILE={env_file}
-      # ensure_env refuses to run without a configured backend key. This test is
-      # about secret generation, not the key gate, so satisfy it with a dummy.
-      NVIDIA_API_KEY=dummy-key-for-test
       source "{ROOT / "scripts/deploy_stack.sh"}"
       log() {{ :; }}
       ensure_env
-      grep -E '^MONITOR_MCP_PROXY_TOKEN=' "{env_file}"
     """
-    result = subprocess.run(
+    subprocess.run(
         ["bash", "-c", command],
         cwd=ROOT,
         env={
             **os.environ,
-            # Cleared explicitly. The subprocess inherits os.environ, and
-            # ensure_env PERSISTS an already-set value rather than generating
-            # one -- so with this exported in the parent shell the test passed
-            # while testing nothing.
-            "MONITOR_MCP_PROXY_TOKEN": "",
             "ENV_FILE": str(env_file),
             "NVIDIA_API_KEY": "dummy-key-for-test",  # pragma: allowlist secret
+            "SYSTEM_ONE_API_KEY": value,
         },
         check=True,
         text=True,
@@ -2977,13 +3728,10 @@ def test_mcp_proxy_token_is_generated_into_the_env_file(tmp_path: Path) -> None:
         stdin=subprocess.DEVNULL,
     )
 
-    line = result.stdout.strip()
-    value = line.split("=", 1)[1]
-    assert value, "MONITOR_MCP_PROXY_TOKEN was written empty"
-    assert value != "kind-monitor-mcp-proxy-change-me", (
-        "the chart's committed placeholder was written as the live token"
-    )
-    assert len(value) >= 24, f"token looks too short to be generated: {len(value)} chars"
+    lines = [
+        line for line in env_file.read_text().splitlines() if line.startswith("SYSTEM_ONE_API_KEY=")
+    ]
+    assert lines == [f"SYSTEM_ONE_API_KEY={value}"]
 
 
 @pytest.mark.parametrize(
@@ -3417,6 +4165,8 @@ def test_compose_up_creates_a_missing_account_then_recreates_the_demo(tmp_path: 
     env_text = paths["env"].read_text()
     assert "NOMOS_AGENT_ID=dev-agent\n" in env_text
     assert "NOMOS_AUTH_TOKEN=deadbeef\n" in env_text
+    assert "MONITOR_MCP_PROXY_TOKEN=" not in env_text
+    assert "COUNCIL_MCP_AUTH_MODE=" not in env_text
     assert paths["verify"].read_text() == "deadbeef\n"
 
     assert _cli_calls(paths["args"], "create") == [
