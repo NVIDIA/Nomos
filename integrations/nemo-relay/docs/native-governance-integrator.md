@@ -170,7 +170,7 @@ writing readiness, the operator must:
   its activation, epoch and config digest. A separate operator check must reject a swapped route.
 - Exercise complete, streaming and adverse responses through the managed gateway and worker. Verify
   real broker capture receipts before release, response privacy, cleanup and recovery. Native OpenAI
-  Responses streaming requires the [patched Relay 0.11.2 binary](native-relay-compatibility.md).
+  Responses streaming uses the [Relay 1.0.0 gateway](native-relay-compatibility.md).
   Closing an iterator alone does not demonstrate cancellation of the upstream transport.
 - Obtain independent security acceptance, verify that the Council accepts the observer key and
   certificates, and verify path confinement for the selected native CLI. Codex launches in its

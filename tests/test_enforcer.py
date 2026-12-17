@@ -244,6 +244,20 @@ class TestNonceCheck:
         assert result.verification_stage == "nonce"
         assert "replay" in result.error.lower()
 
+    @pytest.mark.asyncio
+    async def test_nonce_store_failure_is_a_nonce_stage_refusal(self, kp, config):
+        store = MagicMock(spec=NonceStore)
+        store.claim_nonce = AsyncMock(side_effect=ConnectionError("redis unavailable"))
+
+        enforcer = WritEnforcer(public_key=kp.public_key, nonce_store=store, config=config)
+        writ = _make_signed_writ(kp)
+        result = await enforcer.execute_writ(_serialize(writ))
+
+        assert result.success is False
+        assert result.verification_stage == "nonce"
+        assert result.writ_id == writ.writ_id
+        assert "redis unavailable" in result.error
+
 
 class TestDirectoryCheck:
     @pytest.mark.asyncio
@@ -1017,3 +1031,33 @@ class TestPathResolution:
                 err = enforcer._check_denied_paths("cat /etc/shadow")
                 assert err is not None
                 assert "shadow" in err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delimiter", ["\n", "\r", "\x00", "`"])
+async def test_a_signed_command_with_unsupported_line_syntax_stops_before_attachments(
+    delimiter, kp, mock_nonce_store, tmp_path, monkeypatch
+):
+    enforcer = WritEnforcer(
+        public_key=kp.public_key,
+        nonce_store=mock_nonce_store,
+        config=ExecutorConfig(allowed_working_directories=[str(tmp_path)]),
+    )
+    writ = _make_signed_writ(
+        kp, command=f"/bin/echo left{delimiter}right", working_directory=str(tmp_path)
+    )
+
+    def unpack(_writ):
+        pytest.fail("The executor must refuse this command before unpacking attachments")
+
+    monkeypatch.setattr(enforcer, "_unpack_packaged_files", unpack)
+    result = await enforcer.execute_writ(_serialize(writ))
+
+    assert not result.success
+    assert result.verification_stage == "blocked_pattern"
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r", "\r\n"])
+def test_legacy_tool_names_respect_quotes_and_continuations(enforcer, ending):
+    command = f"/bin/echo 'one{ending}two' \\{ending}tail{ending}/bin/printf three"
+    assert enforcer._extract_tool_names(command) == ["echo", "printf"]

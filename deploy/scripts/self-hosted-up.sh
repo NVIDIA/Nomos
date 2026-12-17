@@ -147,10 +147,12 @@ if catalog.get("default_council_id") != "council-prod" or not isinstance(entry, 
         "back it up and restore default_council_id: council-prod and "
         "councils.council-prod.config_file: council.yaml"
     )
-if set(entry) != {"config_file"}:
+if entry.get("enabled", True) is not True:
+    sys.exit(f"Compose catalog {catalog_path} must enable council-prod before launching")
+if set(entry) - {"config_file", "enabled"}:
     sys.exit(
         f"Compose catalog {catalog_path} overrides council-prod; back it up and "
-        "remove council-prod entry fields other than config_file before launching"
+        "remove council-prod entry fields other than config_file and enabled before launching"
     )
 runtime_profile = catalog_path.resolve().parent / entry["config_file"]
 generated_profile = Path(sys.argv[2]).parent.resolve() / Path(sys.argv[2]).name

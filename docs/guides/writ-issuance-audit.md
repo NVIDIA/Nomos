@@ -49,8 +49,12 @@ payload:
 | Both writes `not_attempted`, `outcome: completed` | The service minted a signed Writ with no Writ store configured. |
 | A start has no completion or failure entry | The outcome is unknown. The process may have stopped or lost an audit acknowledgment. |
 
-`completed` describes minting inside the service. Ordinary authorizations
-can return a Writ even if optional storage or issuance audit is unavailable.
+`completed` describes minting inside the service. When a Writ store is configured,
+Council withholds the Writ if the store does not acknowledge its write. The audit
+records a failed mint with uncertain storage because the write may have committed.
+Once storage is confirmed, an unavailable secondary intent index or optional
+issuance audit does not by itself prevent ordinary issuance. Delegated host
+approvals also require a confirmed intent link and issuance audit.
 After auditing, the service still checks the authorization's validity before
 returning the Writ. Use [delivery tracing](../delivery-tracing.md) for
 response-delivery diagnostics and the executor's records for execution.
