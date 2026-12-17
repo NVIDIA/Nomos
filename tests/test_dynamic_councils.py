@@ -3,6 +3,7 @@
 
 import json
 import multiprocessing
+import stat
 from pathlib import Path
 from threading import BrokenBarrierError
 from unittest.mock import AsyncMock, patch
@@ -115,6 +116,44 @@ def test_catalog_store_updates_council_from_profile_mapping(tmp_path, monkeypatc
     assert settings.metadata["source"] == "mcp"
     catalog = load_council_catalog(str(store.catalog_path))
     assert catalog.get("customer-git").enabled is False
+
+
+@pytest.mark.parametrize("mode", [0o660, 0o640, 0o600])
+def test_toggle_preserves_catalog_group_access(tmp_path, monkeypatch, mode):
+    store = _write_store(tmp_path, monkeypatch)
+    store.catalog_path.chmod(mode)
+    group = store.catalog_path.stat().st_gid
+    replace = Path.replace
+
+    def check_permissions(source, target):
+        assert source.stat().st_gid == group
+        assert stat.S_IMODE(source.stat().st_mode) == mode
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", check_permissions)
+    for enabled in (False, True):
+        store.set_enabled("council-a", enabled)
+        assert stat.S_IMODE(store.catalog_path.stat().st_mode) == mode
+
+
+def test_toggle_keeps_shared_index_if_permissions_cannot_be_set(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    store.catalog_path.chmod(0o660)
+    original = store.catalog_path.read_bytes()
+
+    def deny_fchmod(fd, mode):
+        raise PermissionError("operation not permitted")
+
+    monkeypatch.setattr(catalog_store.os, "fchmod", deny_fchmod)
+    with pytest.raises(PermissionError):
+        store.set_enabled("council-a", False)
+    assert store.catalog_path.read_bytes() == original
+    assert stat.S_IMODE(store.catalog_path.stat().st_mode) == 0o660
+    assert {p.name for p in tmp_path.iterdir()} == {
+        "catalog.yaml",
+        "template.yaml",
+        ".catalog.yaml.lock",
+    }
 
 
 def test_toggle_leaves_an_aliased_sibling_enabled(tmp_path, monkeypatch):
@@ -915,8 +954,13 @@ def test_catalog_store_mutation_lock_failure_paths(tmp_path, monkeypatch):
     store = _write_store(tmp_path, monkeypatch)
 
     # 1. PermissionError from os.fchmod on an existing lockfile owned by another UID is tolerated.
+    real_fchmod = os.fchmod
+    lock_path = store.catalog_dir / f".{store.catalog_path.name}.lock"
+
     def deny_fchmod(fd: int, mode: int) -> None:
-        raise PermissionError("operation not permitted")
+        if os.path.samestat(os.fstat(fd), lock_path.stat()):
+            raise PermissionError("operation not permitted")
+        real_fchmod(fd, mode)
 
     with monkeypatch.context() as mp:
         mp.setattr(catalog_store.os, "fchmod", deny_fchmod)

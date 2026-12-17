@@ -193,15 +193,21 @@ class CouncilCatalogStore:
     def _atomic_write_yaml(self, path: Path, data: dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         encoded = yaml.safe_dump(data, sort_keys=False)
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            dir=str(path.parent),
-            delete=False,
-        ) as tmp:
-            tmp.write(encoded)
-            tmp_path = Path(tmp.name)
-        tmp_path.replace(path)
+        tmp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+        tmp_path = Path(tmp.name)
+        try:
+            with tmp:
+                tmp.write(encoded)
+                if path == self.catalog_path:
+                    # Preserve shared index access without copying world or special bits.
+                    index = path.stat()
+                    if os.fstat(tmp.fileno()).st_gid != index.st_gid:
+                        os.fchown(tmp.fileno(), -1, index.st_gid)
+                    os.fchmod(tmp.fileno(), index.st_mode & 0o660)
+            tmp_path.replace(path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     def _publish_profile(
         self, council_id: str, profile: dict[str, Any], raw_catalog: dict[str, Any]
