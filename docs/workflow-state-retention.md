@@ -92,6 +92,34 @@ shared-store status methods. List reads are bounded by configured admission
 capacity (up to 10000 remote rows), with `has_more=true` when that read is truncated. Service reload safety additionally relies on the service leases and
 close lifecycle of the council registry.
 
+### Retiring a legacy workflow in a synchronous integration
+
+After an upgrade, a synchronous `SecurityCouncil` can load a stored shell
+workflow whose command uses unsupported line syntax. If its state is
+`TOKEN_MINTED`, an execution refusal preserves the record. Ordinary expiry
+skips this state, so the workflow still occupies a pending slot.
+
+Once the owning application has confirmed that execution will not proceed,
+it can close the workflow using its existing Python API. On the owning
+council instance, call `get_workflow(intent_id)` to load and inspect the
+record, then `abort_intent_review(intent_id, reason)` to mark it `FAILED` in
+that instance and release its local pending slot. The reason appears in the
+workflow's `error` field. Any previously issued capability retains its own
+expiry and revocation rules.
+
+If the application uses a shared workflow store, verify retirement by reading
+the snapshot directly from the store and checking its state and reason. The
+synchronous writer is best-effort. A successful abort and a cached status
+read can both report local success during a write outage. Repeating the abort
+on that instance skips the write because the workflow is already terminal.
+
+If the store is unavailable, keep durable retirement pending. After recovery,
+read the authoritative snapshot again. If it still shows `TOKEN_MINTED`,
+the integration must first establish a single owner for recovery and quiesce
+the old instance. A fresh synchronous council using the same store can then
+load the stale record, verify that it still needs retirement, and repeat the
+explicit abort. Confirm `FAILED` in the store before marking recovery complete.
+
 ## Configuration and validation
 
 These are CouncilSettings YAML keys. For a single council, put them beside

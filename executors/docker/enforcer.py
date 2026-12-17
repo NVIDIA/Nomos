@@ -28,13 +28,15 @@ import shlex
 import subprocess
 import time
 
+from nomos_runtime.shell_line import control_tokens, shell_line_problem
+
 from .config import ExecutorConfig
 from .models import ExecutionContext, ExecutionResult, WritOfExecution
 from .nonce_store import NonceStore
 
 # Shell metacharacters that require shell=True to interpret correctly.
 _SHELL_META = re.compile(r"[|&;<>()$`\\\"\']|\*|\?|\[|\]|\{|\}|~|\n")
-_COMMAND_SEPARATORS = {";", "&&", "||", "|", "&", "\n"}
+_COMMAND_SEPARATORS = {";", "&&", "||", "|", "&"}
 _COMMAND_GROUP_TOKENS = {"(", ")"}
 _REDIRECT_TOKENS = {">", ">>", "<", "<<", "2>", "2>>", "&>", ">&"}
 
@@ -208,6 +210,12 @@ class WritEnforcer:
             )
 
         # 6. Blocked pattern check
+        problem = shell_line_problem(writ.command)
+        if problem:
+            return ExecutionResult(
+                writ_id=writ.writ_id, error=problem, verification_stage="blocked_pattern"
+            )
+
         blocked = self._check_blocked_patterns(writ.command)
         if blocked:
             return ExecutionResult(
@@ -309,14 +317,9 @@ class WritEnforcer:
         return bool(sep and name and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name))
 
     @staticmethod
-    def _shell_tokens(command: str) -> list[str]:
+    def _shell_tokens(command: str) -> list[str | None]:
         """Tokenize a shell command while preserving command separators."""
-        try:
-            lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;()<>")
-            lexer.whitespace_split = True
-            return list(lexer)
-        except ValueError:
-            return command.strip().split()
+        return control_tokens(command, "|&;()<>")
 
     def _extract_tool_names(self, command: str) -> list[str]:
         """
@@ -331,12 +334,12 @@ class WritEnforcer:
         skip_redirect_target = False
 
         for word in tokens:
-            if not word:
-                continue
-
-            if word in _COMMAND_SEPARATORS:
+            if word is None or word in _COMMAND_SEPARATORS:
                 expect_command = True
                 skip_redirect_target = False
+                continue
+
+            if not word:
                 continue
 
             if word in _COMMAND_GROUP_TOKENS:
