@@ -246,9 +246,12 @@ pinned. Details: [`README.md`](../../README.md#operator-configuration).
 
 ### E4 · Registration · C6, C3
 
-`register()` validates again, opens an empty SQLite `:memory:` store, loads `signing_key` if configured (never
-generates one: no key, no evidence), and registers the hooks. Relay 1.0 can replace a dead worker in the same activation. The replacement starts empty.
-The host must discard callbacks from the old worker or renew the Agent identity.
+`register()` validates the configuration again, opens an empty SQLite `:memory:` store, loads `signing_key` if
+configured, and registers the hooks. Relay 1.0 can replace a dead worker in the same activation. The
+replacement opens a new store and rejects proposals whose bindings were held by the previous process.
+The host must discard pending callbacks from the previous process or renew the Agent UUID before
+submitting proposals to a replacement. Fresh proposals can be reviewed after it registers.
+See [storage and recovery](07-storage-and-recovery.md).
 
 | Hook | Relay API | Priority | Why |
 |---|---|---|---|
@@ -256,7 +259,7 @@ The host must discard callbacks from the old worker or renew the Agent identity.
 | `correlate-stream` (H2) | LLM stream execution intercept | 10 | captures the request and binds tool-call IDs after successful stream completion |
 | `authorize-execution` | tool execution intercept | 90 | before Relay caches and guardrails: a cache hit must not skip Council review |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 223–267](../../nemo_relay_nomos/plugin.py#L223-L267)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 222–266](../../nemo_relay_nomos/plugin.py#L222-L266)
 
 ```python
 def register(self, context: Any, plugin_config: dict) -> None:

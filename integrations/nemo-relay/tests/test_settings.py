@@ -358,6 +358,26 @@ def test_native_worker_rejects_direct_application_context_settings(tmp_path, set
         Settings.from_config(cfg)
 
 
+@pytest.mark.parametrize(
+    "source",
+    ["9app", "private.application\n", "a" * 129, {"env": "HOST_APPROVAL_SOURCE"}],
+)
+def test_invalid_configured_host_approval_source_is_rejected_at_startup(source):
+    cfg = base_config(
+        connection={**base_config()["connection"], "mcp_url": "https://council.example/mcp"},
+        guard={"include": ["read_file"]},
+        tools={"read_file": {"executor": "local"}},
+        host_approval={"source": source, "tools": ["read_file"]},
+    )
+    environ = {"HOST_APPROVAL_SOURCE": "9private.application"}
+    problems = diagnostics(cfg, environ=environ)
+    assert [problem.field for problem in problems] == ["host_approval.source"]
+    submitted_source = environ["HOST_APPROVAL_SOURCE"] if isinstance(source, dict) else source
+    assert submitted_source not in problems[0].message
+    with pytest.raises(SettingsError, match=r"host_approval\.source"):
+        Settings.from_config(cfg, environ=environ)
+
+
 @pytest.mark.parametrize("source", ["example.application\n", {"env": "RUNTIME_SOURCE"}])
 def test_runtime_source_requires_a_complete_identifier(source):
     cfg = base_config(

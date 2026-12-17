@@ -216,6 +216,7 @@ class Services:
             api_version: str = "v1",
             tool_call: dict | None = None,
             policy_only: bool = False,
+            host_approval: dict | None = None,
         ) -> dict:
             fields = {k: v for k, v in locals().items() if k != "self"}
             await asyncio.sleep(self.council_delay_s)
@@ -860,7 +861,7 @@ def live_worker_pids() -> list[int]:
 
 @pytest.mark.skipif(not Path("/proc").is_dir(), reason="needs /proc")
 async def test_restarted_worker_refuses_proposals_from_the_dead_worker(tmp_path, monkeypatch):
-    """Relay restarts the worker. Its activation-local proposal bindings must disappear."""
+    """Relay replaces the worker. Its process-local proposal bindings must disappear."""
     cfg = base_config()
     async with Services() as services:
         cfg["connection"].update(mcp_url=services.url + "/mcp", executor_url=services.url)

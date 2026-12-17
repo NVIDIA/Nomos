@@ -37,7 +37,7 @@ from nomos.config.settings import CouncilSettings, OPAConfig  # noqa: E402
 from nomos.service.council_service import CouncilService  # noqa: E402
 from nomos.service.schemas import AuthorizeInput  # noqa: E402
 from scripts.generate_dev_mtls_pki import generate  # noqa: E402
-from support import base_config, call, turn  # noqa: E402
+from support import DurableClaims, base_config, call, turn  # noqa: E402
 
 from nemo_relay_nomos.plugin import EXECUTION_PRIORITY  # noqa: E402
 
@@ -103,8 +103,11 @@ async def core_policy(tmp_path, monkeypatch):
             )
         )
 
-        identity = AgentIdentity("agent", "Fixture worker", {"tool:write"}, {"council"})
+        identity = AgentIdentity(
+            "agent", "Fixture worker", {"tool:write", "host_approval:attest"}, {"council"}
+        )
         monkeypatch.setattr(service, "_resolve_pre_intent_agent", AsyncMock(return_value=(identity, None)))
+        service._durable_store = DurableClaims()
 
         async def unexpected(*args, **kwargs):
             pytest.fail("Policy-only and non-allowing policy decisions must not run model review")
@@ -196,6 +199,7 @@ async def test_real_relay_context_and_core_policy_recheck_on_approved_replay(
         tools={TOOL: {"executor": "local"}},
         host_approval={"source": "example.application", "tools": [TOOL]},
     )
+    config["trust"]["council_public_key_hex"] = core_policy._key_manager.key_pair.public_key.hex()
     config["connection"]["mcp_url"] = "https://council.example/mcp"
     worker, _, _, _ = setup(council=council, config=config)
     activation = await plugin.initialize(plugin.PluginConfig(), str(registry))
@@ -236,12 +240,11 @@ async def test_real_relay_context_and_core_policy_recheck_on_approved_replay(
             },
         )
         assert result.result["status"] == expected
-        assert result.result["execution_status"] == (
-            "unverified" if expected == "continuation_returned" else "not_executed"
-        )
         assert effects == ([arguments] if expected == "continuation_returned" else [])
-        assert len(council.calls) == 1 and council.calls[0]["policy_only"] is True
-        assert "writ" not in result.result
+        assert len(council.calls) == 1 and "host_approval" in council.calls[0]
+        assert "policy_only" not in council.calls[0]
+        assert bool(result.result.get("writ_id")) == (expected == "continuation_returned")
+        assert len(core_policy._durable_store.writs) == int(expected == "continuation_returned")
     finally:
         intercepts.deregister_tool_execution("core-policy-runtime")
         await activation.close()

@@ -219,24 +219,25 @@ requests finishing out of order keep their own context; request association stay
 
 ### Optional host-verified human approval (prototype)
 
-An application that already verified human approval can pass an exact-operation
-assertion through Relay's separate execution context. With explicit operator
-trust, H3 validates and journals it, rechecks central OPA policy, then calls the
-remaining chain without Council-member review or a Council writ. A hard policy
-denial cannot be overridden by human approval. Invalid supplied claims are refused; calls
-without a claim retain ordinary Council review. The host still owns principal,
-expiry, mandatory-policy and final-argument checks.
+An application that already verified human approval can pass its exact-operation
+assertion through Relay's separate execution context. The worker validates that
+host assertion and asks Council for a **signed host-approved Writ**. Council must
+authenticate the worker account and find the additional `host_approval:attest`
+permission, recheck current policy and consume the approval ID durably. A hard
+denial or unavailable check cannot be overridden by human approval.
 
-The response status distinguishes `denied` operations from those requiring
-human approval. Only `requires_human_approval` requests the application's
-existing approval flow. Errors fail closed and never request human approval.
-Approved replay requires the core policy-only API and
-enabled, healthy OPA; older services cannot silently bypass that check.
+The worker reuses normal Writ signature, exact-operation, runtime, expiry and
+replay checks before calling the remaining chain. A policy inspection alone no
+longer permits execution. The host still owns person authentication, saved
+record validity and final-argument checks immediately before the effect. No
+extra host JWT is required under this explicit delegated-account trust model.
 
-This path is **disabled by default** and uses the published Relay 1.0 execution
-context. It requires verified HTTPS to the Council. A downstream reply is recorded
-as `continuation_returned` with `execution_status: unverified`. See the
-[host-approval contract and example](docs/host-human-approval.md).
+The feature is **disabled by default**. It requires the matching core
+host-approved authorization support and the execution-context transport from
+[NeMo Relay #1826](https://github.com/NVIDIA/NeMo-Relay/pull/1826). This branch's
+Relay 1.0 SDK/runtime pins remain unchanged; clean released-package installation
+is a separate gate. See the [host-approval contract](docs/host-human-approval.md)
+and [trust and signing rationale](https://github.com/NVIDIA/Nomos/blob/feat/host-approved-writ/docs/guides/host-approved-writ.md).
 
 ### Optional host-reported runtime facts
 
@@ -462,8 +463,8 @@ See the [operator guide](docs/native-governance-integrator.md) and
 
 ## Requirements and limits
 
-- NeMo Relay `>=1.0.0,<1.1` (Python runtime, CLI and worker SDK pinned to 1.0.0); Python 3.11+; Linux or macOS.
-- Direct-mode evidence lives in the worker process. Relay can replace a dead worker and the replacement starts empty.
+- NeMo Relay `>=1.0.0,<1.1`, with matching published runtime, CLI and worker SDK; Python 3.11+; Linux or macOS. See [Relay 1.0 testing](docs/relay-1-source-testing.md) and its release gate.
+- No disk or extra service: evidence lives in the worker's memory and is lost if the worker dies.
 - Guarded calls are sequential within a native Agent; different Agents may run at once. The host must preserve
   native Agent ownership and provider call IDs between model and tool execution; missing origins refuse.
 - Streaming supports OpenAI chat chunks only. Callback-based codecs require an explicit
@@ -508,7 +509,7 @@ make docs        # redraw docs/figures, re-render docs/architecture
 make build       # sdist and wheel into dist/
 ```
 
-`make test` installs the bundle through the real Relay CLI (`nemo-relay-cli-bin==1.0.0` from the test group), offline
+`make test` installs the bundle through the matching Relay CLI (`NOMOS_TEST_RELAY_BIN`), offline
 from a wheelhouse it builds on first use ([`scripts/wheelhouse.sh`](scripts/wheelhouse.sh)). The end-to-end tier uses the enclosing Nomos
 (`NOMOS_TEST_NOMOS_SOURCE` points it elsewhere). `scripts/test.sh -k <expr>` runs a subset without the coverage floor.
 

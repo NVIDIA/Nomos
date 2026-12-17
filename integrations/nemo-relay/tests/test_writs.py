@@ -6,6 +6,8 @@ import json
 
 import pytest
 from support import Next, base_config
+from test_host_approval import config as host_approval_config
+from test_host_approval import context as host_approval_context
 from test_langchain_result import continuation
 from test_local_results import GUARDED, local_call
 from test_verify import ARGS, RUNTIME, runtime_call, runtime_config
@@ -40,3 +42,21 @@ async def test_valid_runtime_bound_call_uses_only_business_arguments(setup):
     assert nxt.calls == [ARGS]
     outer = json.loads(base64.b64decode(council.last_writ["payload_base64"]))
     assert outer["runtime_context"] == RUNTIME
+
+
+async def test_host_approved_writ_preserves_framework_result_without_certifying_execution(setup):
+    plugin, _, *_ = setup(config=host_approval_config())
+    proposal = host_approval_context(call_id="c1")
+    original = continuation()
+    next_ = Next(result=original)
+
+    result = await plugin.h3(proposal, next_)
+
+    assert result.result["result"] == original["result"]
+    receipt = json.loads(result.result["content"])
+    assert receipt["writ_id"]
+    assert receipt["status"] == "continuation_returned"
+    assert receipt["execution_status"] == "unverified"
+    assert receipt["evidence_status"] == "unavailable"
+    assert next_.calls == [proposal.args]
+    assert plugin.store.db.execute("SELECT count(*) FROM records").fetchone()[0] == 0
