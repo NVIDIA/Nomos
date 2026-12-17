@@ -1,0 +1,47 @@
+{
+  "SPDX-FileCopyrightText": "Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
+  "SPDX-License-Identifier": "Apache-2.0",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NomosHostApproval",
+  "description": "Nomos-owned assertion contract at execution_context.data.host_approval. Valid shape is not proof of human approval; configured source, exact operation, trust, replay and a matching signed Council authorization remain required.",
+  "type": "object",
+  "required": [
+    "version",
+    "source",
+    "approval_id",
+    "tool_name",
+    "approved_arguments"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Nomos assertion-format version. JSON numeric forms equal to integer 1 are accepted; booleans are not."
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,127}(?![\\s\\S])",
+      "description": "Trusted host identifier starting with an ASCII letter, followed by ASCII letters, digits, underscores, periods, colons, or hyphens. It must exactly match the configured source."
+    },
+    "approval_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "not": {"pattern": "[\\u0000-\\u0020\\u007f]"},
+      "description": "Opaque human-approval identifier with no ASCII spaces or control characters. It is bound to the activation-scoped journal and Council durable consumption."
+    },
+    "tool_name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Exact guarded local tool name covered by the approval and enabled in operator configuration."
+    },
+    "approved_arguments": {
+      "type": "object",
+      "description": "Exact business arguments approved by the host, compared structurally with the held call after removing only the top-level nomos review field."
+    },
+    "decision": false
+  },
+  "additionalProperties": true
+}

@@ -8,6 +8,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from pydantic import ValidationError
 
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent, PackagedFile
@@ -109,16 +110,22 @@ def test_build_intent_filter_input_keeps_partially_quoted_glob_active():
         assert input_doc["intent"]["normalized_glob_refs"] == ["/etc/shado?"], command
 
 
-def test_build_intent_filter_input_joins_line_continuations():
-    intent = Intent.create(
-        agent_id="agent-opa",
-        description="Read a file by pattern",
-        target_resource="/tmp",
-        command="/bin/grep -r . /app/k\\\ne*",
-        working_directory="/tmp",
-        justification="Testing glob references",
-        blast_radius="Read-only",
-    )
+def test_shell_intent_rejects_line_continuations_before_opa():
+    def make_intent(command: str) -> Intent:
+        return Intent.create(
+            agent_id="agent-opa",
+            description="Read a file by pattern",
+            target_resource="/workspace",
+            command=command,
+            working_directory="/workspace",
+            justification="Testing glob references",
+            blast_radius="Read-only",
+        )
+
+    with pytest.raises(ValidationError, match="Shell command must be a single line"):
+        make_intent("/bin/grep -r . /app/k\\\ne*")
+
+    intent = make_intent("/bin/grep -r . /app/ke*")
     input_doc = build_intent_filter_input(intent, request_type="authorize", authenticated=True)
     assert input_doc["intent"]["normalized_glob_refs"] == ["/app/ke*"]
 

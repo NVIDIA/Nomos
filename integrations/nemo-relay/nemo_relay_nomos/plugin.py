@@ -1,18 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The Relay worker: Nomos oversight for every conversation in one host process.
+"""Nomos oversight using host-owned Agent identity and provider tool-call IDs.
 
-H1 (LLM request intercept, priority 10) requires an intent on every guarded
-tool, issues the request a turn token, and appends the Nomos message (the token
-and the evidence catalog). H3 (tool execution intercept, priority 90, before
-Relay's caches and guardrails) resolves the call's turn token to its conversation, turns the call
-into a Council intent, and either returns the Council's refusal or hands the
-writ to the writ handler. Every response H3 produces for a guarded call is
-stored as signed evidence.
-
-Relay gives the worker no caller identity, so conversations are told apart by
-the turn tokens in their own transcripts; state is never shared between them.
+LLM execution intercepts capture each request before dispatch and bind its
+completed response IDs before returning control to the host. H3 resolves that
+binding, reviews the actual held tool arguments, and either returns Council's
+refusal or executes a verified writ. Correlation metadata never enters prompts.
 """
 
 from __future__ import annotations
@@ -23,35 +17,38 @@ import json
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from copy import deepcopy
 from typing import Any
 
 from nemo_relay_plugin import (
     ConfigDiagnostic,
     DiagnosticLevel,
-    LlmRequestInterceptOutcome,
+    ToolExecutionContext,
     ToolExecutionInterceptOutcome,
     WorkerPlugin,
 )
 
+from .host_approval import HostApprovalError, approval_id, host_approval_requested, journal_arguments
 from .langchain_result import project
 from .llm_request import (
     MAX_CITATIONS,
-    TEACH_TURN,
     append_message,
     inject_intent,
     intent_problems,
     nomos_field,
     render_message,
     teach_nomos,
-    transcript_ids,
+    visible_evidence_ids,
 )
+from .native_context import ChatStreamCalls, NativeContextError, agent_identity, tool_calls
 from .native_contracts import RegistrationManifest
 from .native_relay import NativeRelayAdapter, register_native_relay
 from .nomos_client import Council, Executor, HttpExecutor, McpCouncil
+from .policy import policy_result
 from .records import catalog_entry, citation, integrity_ok, plugin_record, response
 from .repository import EvidenceStore, StoreError, Turn
+from .runtime_context import RuntimeContextError, runtime_context
 from .settings import MAX_COUNCIL_RESPONSE_BYTES, Settings, diagnostics, warnings
 from .signing import PluginSigner
 from .tool_call import StructuredToolCall
@@ -91,6 +88,7 @@ _ANNOTATED_KEYS = (
     "writ_id",
     "execution_status",
     "evidence_status",
+    "authorization_source",
 )
 
 
@@ -222,10 +220,16 @@ class NomosPlugin(WorkerPlugin):
         )
 
     def register(self, context: Any, plugin_config: dict) -> None:
+        """Validate configuration and install the native correlation and authorization callbacks."""
         problems = diagnostics(plugin_config, environ=self.environ)
         if problems:
             raise ValueError(f"{problems[0].field}: {problems[0].message}")
         s = self.settings = Settings.from_config(plugin_config, environ=self.environ)
+        if (s.host_approval.source is not None or s.runtime_context.source is not None) and not hasattr(
+            ToolExecutionContext, "execution_context"
+        ):
+            feature = "host_approval" if s.host_approval.source is not None else "runtime_context"
+            raise ValueError(f"{feature} requires the Relay 1.0 SDK with tool execution context support")
         if s.native.enabled:
             if self._native_adapter_factory is None:
                 raise ValueError("native adapter factory is required for dedicated native worker")
@@ -251,7 +255,13 @@ class NomosPlugin(WorkerPlugin):
         self._council = council
         self._executor = self._executor or HttpExecutor(s.connection, s.limits.max_result_bytes)
         self.handler = load_writ_handler(s, store=self.store, executor=self._executor, signer=self.signer)
-        context.register_llm_request_intercept("inject-intent", self.h1, priority=REQUEST_PRIORITY)
+        self._runtime = context.runtime
+        context.register_llm_execution_intercept(
+            "correlate-request", self.native_unary, priority=REQUEST_PRIORITY
+        )
+        context.register_llm_stream_execution_intercept(
+            "correlate-stream", self.native_stream, priority=REQUEST_PRIORITY
+        )
         context.register_tool_execution_intercept("authorize-execution", self.h3, priority=EXECUTION_PRIORITY)
         context.register_scope_sanitize_end_guardrail("export-annotation", sanitize_exported_annotation)
 
@@ -260,38 +270,101 @@ class NomosPlugin(WorkerPlugin):
             self.store.close()
             self.store = None
 
-    # ── H1: the model request ────────────────────────────────────────────
+    # ── LLM execution: capture request and bind completed provider IDs ────────────────────────────────────────────
 
-    def h1(self, model_name: str, request: Any, annotated: Any) -> LlmRequestInterceptOutcome:
-        guarded = self.settings.guard.matches
-        field = nomos_field(self.evidence, self._citations_allowed)
-        if annotated is not None:
-            annotated = deepcopy(annotated)
-            offered = annotated.get("tools") or []
-            if offered:
-                annotated["tools"], _ = inject_intent(offered, guarded, field)
-            messages = annotated.get("messages") or []
-        else:
-            content = request.get("content") or {}
-            offered = content.get("tools") or []
-            tools, changed = inject_intent(offered, guarded, field)
-            if changed:
-                request = {**request, "content": {**content, "tools": tools}}
-            messages = content.get("messages") or []
-        tokens, visible = transcript_ids(messages)
-        user_text, omissions = _latest_user_observation(messages)
-        # The tools as the application offered them, before the nomos field was added.
-        recorded = offered if self._tool_definitions_on else None
-        turn = self.store.open_turn(
-            tokens,
+    async def _native_agent(self) -> str:
+        """Read native identity from the authenticated callback's host binding."""
+        try:
+            return agent_identity(
+                await self._runtime.current_scope_stack_snapshot(),
+                allow_single_agent_root=self.settings.allow_single_agent_root,
+            )
+        except NativeContextError:
+            raise
+        except Exception as exc:
+            raise NativeContextError("Native Agent context is unavailable; nothing ran.") from exc
+
+    async def _native_prepare(self, request: Any, context: Any) -> tuple[Any, Turn]:
+        """Capture this invocation's request and inject intent without a tracking field."""
+        agent = await self._native_agent()
+        codec = context.request_codec.resolve_codec()
+        if codec is None:
+            raise NativeContextError("Native correlation requires a host request codec.")
+        annotated = deepcopy(await codec.decode(request))
+        prepared, turn = self._prepare_request(agent, request, annotated)
+        return await codec.encode(prepared, request), turn
+
+    def _prepare_request(self, agent: str, request: dict, annotated: dict) -> tuple[dict, Turn]:
+        """Capture a decoded request and prepare its schema/catalog without exposing an ID.
+
+        The caller obtains ``agent`` from Relay's authenticated callback context.
+        The original offered definitions are captured before intent injection.
+        """
+        annotated = deepcopy(annotated)
+        offered = annotated.get("tools") or []
+        messages = annotated.get("messages") or []
+        user_text, omissions = (
+            _latest_user_observation(messages) if self.settings.include_user_request else ("", ())
+        )
+        turn = self.store.open_native_turn(
+            agent,
             user_text[:MAX_USER_TEXT],
-            recorded,
+            offered if self._tool_definitions_on else None,
             user_request_truncated=len(user_text) > MAX_USER_TEXT,
             user_request_omissions=omissions,
         )
+        if offered:
+            annotated["tools"], _ = inject_intent(
+                offered,
+                self.settings.guard.matches,
+                nomos_field(self.evidence, self._citations_allowed),
+            )
+        visible = visible_evidence_ids(messages)
         entries = self._catalog(visible, turn) if self.evidence and self.settings.catalog.enabled else []
-        request, annotated = append_message(request, annotated, render_message(turn.token, entries))
-        return LlmRequestInterceptOutcome(request, annotated)
+        text = render_message(entries)
+        if text:
+            _, annotated = append_message(request, annotated, text)
+        return annotated, turn
+
+    def _bind_native(self, turn: Turn, calls: list[tuple[str, str]]) -> None:
+        """Bind all response IDs: hosts may resolve a wrapper into a guarded leaf tool."""
+        self.store.bind_native_calls(turn, calls)
+
+    async def native_unary(self, model_name: str, request: Any, context: Any, next_: Any) -> Any:
+        """Observe request and response in one invocation, independent of completion order."""
+        response_codec = context.response_codec.resolve_codec() if context.response_codec else None
+        if response_codec is None:
+            raise NativeContextError("Native unary correlation requires a host response codec.")
+        prepared, turn = await self._native_prepare(request, context)
+        result = await next_.call(prepared)
+        self._bind_native(
+            turn, tool_calls(await response_codec.decode(result), self.settings.limits.max_invocations)
+        )
+        return result
+
+    async def native_stream(
+        self, model_name: str, request: Any, context: Any, next_: Any
+    ) -> AsyncIterator[Any]:
+        """Bind complete OpenAI-chat stream proposals; cancellation publishes no identities."""
+        if context.request_codec.codec.id != "openai_chat" and self.settings.stream_format != "openai_chat":
+            raise NativeContextError(
+                "Streaming requires an OpenAI-chat codec identity or an explicit stream_format=openai_chat setting."
+            )
+        prepared, turn = await self._native_prepare(request, context)
+        calls = ChatStreamCalls(self.settings.limits.max_invocations)
+        source = next_.call(prepared)
+        try:
+            async for chunk in source:
+                calls.observe(chunk)
+                yield chunk
+        finally:
+            try:
+                close = source.aclose
+            except AttributeError:
+                pass
+            else:
+                await close()
+        self._bind_native(turn, calls.complete())
 
     def _catalog(self, visible: list[str], turn: Turn) -> list[dict]:
         cfg = self.settings.catalog
@@ -314,7 +387,11 @@ class NomosPlugin(WorkerPlugin):
     @property
     def _citations_allowed(self) -> int:
         """Reserve slots for the automatic user request and optional observed tool definitions, when certified."""
-        return MAX_CITATIONS - int(self.evidence) - int(self.evidence and self._tool_definitions_on)
+        return (
+            MAX_CITATIONS
+            - int(self.evidence and self.settings.include_user_request)
+            - int(self.evidence and self._tool_definitions_on)
+        )
 
     # ── H3: the tool call ────────────────────────────────────────────────
 
@@ -355,6 +432,7 @@ class NomosPlugin(WorkerPlugin):
         return self._out(ctx, out, trace=trace, extra=extra)
 
     async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
+        """Hold guarded arguments, then select host approval or native-origin Council review."""
         s, store = self.settings, self.store
         args = ctx.args
         try:
@@ -367,37 +445,258 @@ class NomosPlugin(WorkerPlugin):
         # Canonical round-tripping creates an immutable-by-convention snapshot
         # that cannot share nested containers with Relay's mutable call object.
         arguments = json.loads(canonical({k: v for k, v in args.items() if k != "nomos"}))
+        try:
+            context = ctx.execution_context
+        except AttributeError:
+            context = None
+        try:
+            runtime = runtime_context(ctx, arguments, s)
+        except RuntimeContextError as exc:
+            return response(
+                str(exc),
+                message="The host runtime context is untrusted, malformed, or does not match this call.",
+            ), None
+        try:
+            if host_approval_requested(context):
+                return await self._host_approved(ctx, next_, trace, arguments, context, runtime)
+        except HostApprovalError as exc:
+            return response(str(exc), message="The host approval context is malformed or unsupported."), None
         problems = intent_problems(
-            args.get("nomos"), evidence=self.evidence, citations=self._citations_allowed
+            args.get("nomos"),
+            evidence=self.evidence,
+            citations=self._citations_allowed,
         )
         if problems:
             message = teach_nomos(ctx.tool_name, evidence=self.evidence) + " Problems: " + "; ".join(problems)
             return self._refuse(ctx, arguments, "missing_intent", message), None
-        turn = store.turn(args["nomos"]["turn"])
-        if turn is None:  # unknown, expired, or issued by another worker
-            return self._refuse(ctx, arguments, "unknown_turn", TEACH_TURN.format(tool=ctx.tool_name)), None
-        trace["conversation"] = turn.conversation
-        if turn.conversation in self._busy:
-            return response("session_busy", message="Serialize tool calls; this call was not run."), None
-        self._busy.add(turn.conversation)
         try:
-            return await self._in_conversation(ctx, next_, trace, turn, arguments)
-        finally:
-            self._busy.discard(turn.conversation)
-
-    async def _in_conversation(
-        self, ctx: Any, next_: Any, trace: dict, turn: Turn, arguments: dict
-    ) -> tuple[dict, Any]:
-        s, store, args, conversation = self.settings, self.store, ctx.args, turn.conversation
+            agent = await self._native_agent()
+        except NativeContextError as exc:
+            return self._refuse(ctx, arguments, "native_context_unavailable", str(exc)), None
         call_id = ctx.tool_call_id
         if not isinstance(call_id, str) or not 1 <= len(call_id) <= 256:
             return self._refuse(
+                ctx, arguments, "missing_tool_call_id", "The harness must supply a tool call id.", agent
+            ), None
+        if agent in self._busy:
+            return response("session_busy", message="Serialize tool calls; this call was not run."), None
+        request_hash = sha256_hex(
+            canonical(
+                {
+                    "tool": ctx.tool_name,
+                    "args": args,
+                    **({"runtime_context": runtime} if runtime is not None else {}),
+                }
+            )
+        )
+        previous = store.recover_outcome(agent, call_id, request_hash)
+        if previous is not None:
+            trace["conversation"] = agent
+            try:
+                check_trust(s.trust.as_dict())
+            except EvidenceError as exc:
+                return self._refuse(ctx, arguments, str(exc), TRUST_MESSAGES[str(exc)], agent), None
+            return previous, None
+        try:
+            turn = store.native_turn(agent, call_id)
+        except StoreError as exc:
+            return self._refuse(ctx, arguments, "native_context_unavailable", str(exc)), None
+        if turn is None:
+            return self._refuse(
                 ctx,
                 arguments,
-                "missing_tool_call_id",
-                "The harness must supply a tool call id.",
-                conversation,
+                "native_context_unavailable",
+                "The originating model request is unavailable; nothing ran. Request a fresh proposal.",
             ), None
+        trace["conversation"] = agent
+        self._busy.add(agent)
+        try:
+            return await self._in_conversation(ctx, next_, trace, turn, arguments, request_hash, runtime)
+        finally:
+            self._busy.discard(agent)
+
+    async def _host_approved(
+        self, ctx: Any, next_: Any, trace: dict, arguments: dict, context: dict, runtime: dict | None = None
+    ) -> tuple[dict, Any]:
+        """Attest locally validated host approval; execute only a matching signed Writ.
+
+        The host authenticates the person and checks its saved record. Council
+        separately authorizes this worker account to attest that contract. A
+        policy-inspection response can no longer dispatch a tool by itself.
+        Normal Writ verification, runtime checks and nonce claims are reused.
+        """
+        s, store = self.settings, self.store
+        try:
+            identity = approval_id(context, ctx.tool_name, arguments, s)
+            check_trust(s.trust.as_dict())
+            structured = StructuredToolCall.build(ctx.tool_name, arguments, s.tool_call.subject)
+            # Acquire verification material before consuming any local or Council approval claim.
+            await self._council_key()
+        except HostApprovalError as exc:
+            return response(
+                str(exc),
+                message=exc.message or "The host approval is unavailable or does not match this operation.",
+            ), None
+        except EvidenceError as exc:
+            return response(str(exc), message=TRUST_MESSAGES[str(exc)]), None
+        except ValueError as exc:
+            status = str(exc) if str(exc) in STRUCTURED_REFUSALS else "invalid_arguments"
+            return response(status, message=STRUCTURED_REFUSALS[status]), None
+        s = self.settings  # Key discovery replaces the immutable settings and Writ handler.
+        conversation = store.host_approval_scope(s.host_approval.source, s.tool_call.subject)
+        if conversation in self._busy:
+            return response("session_busy", message="Serialize tool calls; this call was not run."), None
+        self._busy.add(conversation)
+        trace["authorization_source"] = "host_human_approval"
+        try:
+            previous = store.begin(
+                conversation,
+                identity,
+                sha256_hex(
+                    canonical(
+                        {
+                            "tool": ctx.tool_name,
+                            "args": journal_arguments(structured.arguments),
+                            "runtime": runtime,
+                        }
+                    )
+                ),
+            )
+            if previous is not None:
+                if previous["status"] == "host_approval_replayed":
+                    # A fresh worker may have learned of the prior claim from Council.
+                    # Keep that result, including the unresolved original outcome.
+                    return previous, None
+                out = response(
+                    "host_approval_replayed",
+                    authorization_source="host_human_approval",
+                    prior_execution_status=previous["execution_status"],
+                    message="This worker closed the previous attempt for this approval. No new call was dispatched.",
+                )
+                if previous["status"] == "policy_unavailable" and (reference := previous.get("decision_id")):
+                    out["prior_decision_id"] = reference
+                return out, None
+            requested_at = time.time()
+            assertion = {
+                "version": 1,
+                "source": s.host_approval.source,
+                "approval_id": identity,
+                "operation": structured.operation,
+                "attested_at": requested_at,
+                "expires_at": min(requested_at + 60, s.trust.valid_until),
+            }
+            failure_reference = None
+            try:
+                decision = await self._council.authorize(
+                    api_version="v2",
+                    agent_id=s.connection.agent_id,
+                    auth_token=s.connection.auth_token,
+                    council_id=s.connection.council_id,
+                    tool_call=structured.authorization(runtime),
+                    host_approval=assertion,
+                    description="Authorize the exact host-approved tool operation",
+                    justification="The trusted host verified saved human approval for this operation",
+                    target_resource=ctx.tool_name,
+                )
+                if not isinstance(decision, dict):
+                    raise ValueError("authorization response is not an object")
+                if decision.get("status") == "denied":
+                    out = response(
+                        "denied", council=_kept_council_response(decision), message=_render_denial(decision)
+                    )
+                    store.finish(conversation, identity, out)
+                    return out, None
+                if (
+                    decision.get("status") == "error"
+                    and decision.get("error_code") == "host_approval_already_consumed"
+                ):
+                    out = response(
+                        "host_approval_replayed",
+                        authorization_source="host_human_approval",
+                        prior_execution_status="unknown",
+                        message=(
+                            "This attempt did not dispatch. Council already consumed this approval. "
+                            "Reconcile the original attempt before retrying the operation."
+                        ),
+                    )
+                    if (reference := _approval_decision_reference(decision)) is not None:
+                        out["prior_decision_id"] = reference
+                    store.finish(conversation, identity, out)
+                    return out, None
+                if decision.get("status") != "approved":
+                    if decision.get("status") == "error" and decision.get("error_code") in (
+                        "host_approval_authorization_failed",
+                        "host_approval_durability_unavailable",
+                    ):
+                        failure_reference = _approval_decision_reference(decision)
+                    raise ValueError("authorization did not return a signed grant")
+                writ = decode_tool_call_writ(decision.get("writ"))
+            except asyncio.CancelledError:
+                store.finish(
+                    conversation,
+                    identity,
+                    response(
+                        "authorization_interrupted",
+                        authorization_source="host_human_approval",
+                        message="Council authorization was cancelled before dispatch.",
+                    ),
+                )
+                raise
+            except Exception:
+                out = response(
+                    "policy_unavailable",
+                    message="A signed host-approved authorization could not be obtained. Nothing ran.",
+                )
+                if failure_reference is not None:
+                    out["decision_id"] = failure_reference
+                store.finish(conversation, identity, out)
+                return out, None
+            call = WritCall(
+                tool_name=ctx.tool_name,
+                tool_call_id=ctx.tool_call_id or identity,
+                arguments=structured.arguments,
+                command=None,
+                policy=s.policy(ctx.tool_name),
+                decision_writ_id=decision.get("writ_id"),
+                conversation=conversation,
+                next_=_continuation(next_),
+                requested_at=requested_at,
+                structured=structured,
+                runtime_context=runtime,
+                host_approval=assertion,
+                journal_id=identity,
+            )
+            result = await self.handler.handle(call, decision["writ"], writ)
+            out = {**result.response, "authorization_source": "host_human_approval"}
+            if result.authorization_basis is not None:
+                basis = result.authorization_basis
+                out["policy"] = {
+                    "status": "policy_allowed"
+                    if basis["policy_decision"] == "allow"
+                    else "requires_human_approval",
+                    "decision_id": basis["policy_check_id"],
+                }
+                trace["policy"] = out["policy"]
+            store.finish(conversation, identity, out, result.record)
+            if result.framework_result is not None:
+                out = {**out, "_langchain_result": result.framework_result}
+            return out, result.annotation
+        finally:
+            self._busy.discard(conversation)
+
+    async def _in_conversation(
+        self,
+        ctx: Any,
+        next_: Any,
+        trace: dict,
+        turn: Turn,
+        arguments: dict,
+        request_hash: str,
+        runtime: dict | None = None,
+    ) -> tuple[dict, Any]:
+        """Apply replay, evidence and Council checks within the resolved Agent conversation."""
+        s, store, args, conversation = self.settings, self.store, ctx.args, turn.conversation
+        call_id = ctx.tool_call_id
         policy = s.policy(ctx.tool_name)
         structured = None
         if policy.executor == "local":
@@ -433,9 +732,20 @@ class NomosPlugin(WorkerPlugin):
             return self._refuse(ctx, arguments, str(exc), TRUST_MESSAGES[str(exc)], conversation), None
         s = self.settings  # now holds the Council's key, if it was just fetched
 
-        previous = store.begin(
-            conversation, call_id, sha256_hex(canonical({"tool": ctx.tool_name, "args": args}))
-        )
+        # Key retrieval may yield to another H2 response or outlast snapshot retention.
+        try:
+            live_origin = store.native_turn(conversation, call_id)
+        except StoreError as exc:
+            return self._refuse(ctx, arguments, "native_context_unavailable", str(exc), conversation), None
+        if live_origin is None:
+            return self._refuse(
+                ctx,
+                arguments,
+                "native_context_unavailable",
+                "The originating model request is unavailable; nothing ran. Request a fresh proposal.",
+                conversation,
+            ), None
+        previous = store.begin(conversation, call_id, request_hash)
         if previous is not None:
             return previous, None  # a repeated call id with identical arguments replays its stored outcome
 
@@ -449,11 +759,8 @@ class NomosPlugin(WorkerPlugin):
         # Each observation travels by one channel: certified evidence with a signing key, labeled unsigned context
         # without one. A v2 operation names its tool; a v1 command does not, so context keeps the wrapper's name.
         context = [f"tool={ctx.tool_name}"] if structured is None else []
-        if self.evidence:
-            # A superseded turn cannot certify an earlier request as the current host observation.
-            if store.is_superseded(turn):
-                message = TEACH_TURN.format(tool=ctx.tool_name)
-                return self._finish_refusal(ctx, arguments, "unknown_turn", message, conversation), None
+        if self.evidence and s.include_user_request:
+            # The binding identifies this exact request even when later requests have already completed.
             certified = [*certified, self._user_request(ctx, turn)]
         if self._tool_definitions_on:
             if self.evidence:
@@ -466,14 +773,16 @@ class NomosPlugin(WorkerPlugin):
                         + f" [cut to {MAX_UNSIGNED_TOOL_DEFINITIONS_CHARS} characters; tools_sha256 covers the list]"
                     )
                 context.append(f"unsigned host observation, tool definitions: {observed}")
-        if not self.evidence:
+        if not self.evidence and s.include_user_request:
             # Last: the user's text may itself contain "; ".
             context.append(
                 f"unsigned host observation, latest user request: {turn.user_request}"
                 + (" [user request truncated to 800 characters]" if turn.user_request_truncated else "")
             )
         if store.denials(conversation) >= s.max_denials:
-            message = "Too many consecutive council denials in this conversation; nothing was submitted."
+            message = (
+                "Too many consecutive authorization denials from the Council service; nothing was submitted."
+            )
             return self._finish_refusal(ctx, arguments, "denial_cap", message, conversation), None
 
         intent = args["nomos"]
@@ -499,7 +808,7 @@ class NomosPlugin(WorkerPlugin):
             fields = {
                 **common_fields,
                 "api_version": "v2",
-                "tool_call": structured.authorization(),
+                "tool_call": structured.authorization(runtime),
             }
         store.mark_citations(ids, "submitted_unknown")  # a failure cannot tell us what the council consumed
         requested_at = time.time()
@@ -545,6 +854,7 @@ class NomosPlugin(WorkerPlugin):
             _continuation(next_),
             requested_at,
             structured,
+            runtime_context=runtime,
         )
         t0 = time.monotonic()
         result = await self.handler.handle(call, decision["writ"], writ)
@@ -834,8 +1144,24 @@ class NomosPlugin(WorkerPlugin):
         return out
 
     def _council_refusal(self, ctx: Any, arguments: dict, decision: dict, conversation: str) -> dict:
+        policy = policy_result(decision)
+        if policy is not None:
+            # A review requirement is not an authorization denial or a Council
+            # vote. Only the top-level status selects this non-executing path.
+            out, record = self._outcome(
+                ctx,
+                arguments,
+                "plugin_refusal",
+                "requires_human_approval",
+                policy=policy,
+                message=policy["reason"],
+            )
+            self.store.finish(conversation, ctx.tool_call_id, out, record)
+            return out
         denied = decision.get("status") == "denied"
         if denied:
+            # Unified denials from the Council service include policy blocks;
+            # do not infer their origin from prose, vote counts or old fields.
             self.store.set_denials(conversation, self.store.denials(conversation) + 1)
         out, record = self._outcome(
             ctx,
@@ -976,13 +1302,26 @@ def _bounded_json(value: Any, *, max_chars: int = 8192, max_items: int = 50, dep
     return value if isinstance(value, (int, float, bool)) or value is None else repr(value)
 
 
+def _approval_decision_reference(decision: dict) -> str | None:
+    """Keep a scoped Council audit reference only if it can be used verbatim."""
+    reference = decision.get("decision_id")
+    if (
+        isinstance(reference, str)
+        and 1 <= len(reference) <= 256
+        and reference.isprintable()
+        and reference == reference.strip()
+    ):
+        return reference
+    return None
+
+
 def _kept_council_response(decision: dict) -> Any:
     """The Council's response as a denial's outcome keeps it: bounded per value, then as a whole.
 
     The whole is at most MAX_COUNCIL_RESPONSE_BYTES, the space ``Limits.reserve_bytes`` holds back for it, so a
     verbose or hostile response cannot overrun the reservation and lock the conversation out of its quota.
     """
-    body = {k: v for k, v in decision.items() if k != "writ"}
+    body = {k: v for k, v in decision.items() if k not in ("writ", "policy_decision")}
     for max_chars, max_items in ((8192, 50), (1024, 10), (256, 5)):
         kept = _bounded_json(body, max_chars=max_chars, max_items=max_items)
         try:

@@ -4353,8 +4353,14 @@ def test_failed_dynamic_config_preparation_does_not_persist_group(
 
 @pytest.mark.parametrize("council_owns_files", [False, True])
 @pytest.mark.parametrize("owner_access", [False, True])
+@pytest.mark.parametrize(("initial_mode", "expected_mode"), [(0o600, 0o600), (0o644, 0o640)])
 def test_runtime_catalog_mutations_preserve_redeploy_access(
-    tmp_path: Path, monkeypatch, council_owns_files: bool, owner_access: bool
+    tmp_path: Path,
+    monkeypatch,
+    council_owns_files: bool,
+    owner_access: bool,
+    initial_mode: int,
+    expected_mode: int,
 ) -> None:
     """Exercise real runtime writes, simulating a deployer with a different UID."""
     from nomos.config.council_catalog_store import CouncilCatalogStore
@@ -4365,11 +4371,13 @@ def test_runtime_catalog_mutations_preserve_redeploy_access(
     profiles.mkdir(parents=True)
     catalog = dynamic / "local_council_catalog.yaml"
     catalog.write_text("default_council_id: runtime-test\ncouncils: {}\n")
+    # Runtime writes preserve group access and drop world access regardless of umask.
+    catalog.chmod(initial_mode)
     store = CouncilCatalogStore(catalog, profiles)
     store.create_council("runtime-test")
     store.set_enabled("runtime-test", True)
     profile = store.profile_path("runtime-test")
-    assert catalog.stat().st_mode & 0o777 == 0o600
+    assert catalog.stat().st_mode & 0o777 == expected_mode
     assert profile.stat().st_mode & 0o777 == 0o600
     contents = {path: path.read_bytes() for path in (catalog, profile)}
     # For the negative owner case, group rw must not mask absent owner access.

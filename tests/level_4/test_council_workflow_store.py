@@ -21,7 +21,10 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+
 from nomos.level_0.types import AgentRole, CouncilMember, Intent
+from nomos.level_0.types.intent import CommandType
 from nomos.level_3.executor import NoOpHandler
 from nomos.level_4.council import CouncilConfig, SecurityCouncil, WorkflowState
 from nomos.level_4.council.workflow import IntentWorkflow
@@ -76,11 +79,12 @@ class FakeWorkflowStore:
         return len(removed)
 
 
-def _council(store=None) -> SecurityCouncil:
+def _council(store=None, **config_overrides) -> SecurityCouncil:
     config = CouncilConfig(
         council_id="test-council",
         require_justification=True,
         default_token_ttl_seconds=300,
+        **config_overrides,
     )
     council = SecurityCouncil(config=config, workflow_store=store)
     council.register_action_handler(NoOpHandler())
@@ -215,3 +219,99 @@ def test_reap_only_removes_expired_terminal_rows():
     removed = store.reap_terminal_before(now)
     assert removed == 1
     assert set(store.rows) == {"fresh", "pending"}
+
+
+@pytest.mark.parametrize("operation", ["vote", "revise", "finalize", "preflight", "submit"])
+def test_a_durable_command_remains_readable_but_cannot_enter_a_review(operation):
+    store = FakeWorkflowStore()
+    owner = _council(store)
+    intent = _noop_intent()
+    result = owner.submit_intent(intent)
+    assert result.success and result.requires_approval
+    stored = result.workflow.to_durable_dict()
+    stored["intent"]["command"] = "/bin/echo line one\n/bin/echo line two"
+    store.upsert_workflow(
+        intent.intent_id,
+        stored,
+        state=WorkflowState.AWAITING_APPROVAL.value,
+        is_terminal=False,
+        expires_at=None,
+    )
+    prior_writes = store.upserts
+    council = _council(store)
+    restored = council.get_workflow(intent.intent_id)
+    assert restored is not None and restored.intent.command == stored["intent"]["command"]
+
+    if operation == "vote":
+        refusal = council.approve_intent(intent.intent_id, "alice")
+    elif operation == "revise":
+        refusal = council.revise_vote(intent.intent_id, "alice", "approve")
+    elif operation == "finalize":
+        refusal = council.finalize_intent_review(intent.intent_id)
+    elif operation == "preflight":
+        refusal = council.preflight_intent(restored.intent)
+    else:
+        refusal = _council().submit_intent(restored.intent)
+
+    assert not refusal.success
+    assert "single line" in refusal.error
+    assert store.upserts == prior_writes
+    assert restored.state == WorkflowState.AWAITING_APPROVAL
+    assert council.mint_token(intent.intent_id) is None
+
+
+def test_non_shell_intent_passes_council_review_and_execution():
+    council = _council()
+    intent = Intent.create(
+        agent_id="agent-1",
+        action_type="system.noop",
+        description="Review a multiline Python command",
+        target_resource="/workspace",
+        justification="workflow store test",
+        command="def value():\n    return 1",
+        command_type=CommandType.PYTHON,
+    )
+
+    assert council.preflight_intent(intent).success
+    assert _drive_to_completed(council, intent).state == WorkflowState.COMPLETED
+
+
+@pytest.mark.parametrize("write_outage", [False, True])
+def test_synchronous_owner_can_retire_a_legacy_tokenized_workflow(write_outage):
+    store = FakeWorkflowStore()
+    intent = _noop_intent()
+    original = _council(store)
+    assert original.submit_intent(intent).success
+    for member in ("alice", "bob"):
+        original.approve_intent(intent.intent_id, member)
+    assert original.mint_token(intent.intent_id) is not None
+    # Model a snapshot written by a version that accepted a trailing newline.
+    store.rows[intent.intent_id]["workflow_json"]["intent"]["command"] = "/bin/echo hello\n"
+
+    owner = _council(store, max_pending_intents=1)
+    restored = owner.get_workflow(intent.intent_id)
+    assert restored.state == WorkflowState.TOKEN_MINTED
+    writes = store.upserts
+    assert not owner.execute_intent(intent.intent_id).success
+    assert restored.state == WorkflowState.TOKEN_MINTED
+    assert store.upserts == writes
+    next_intent = _noop_intent("next")
+    assert owner.preflight_intent(next_intent).error == "Maximum pending intents exceeded"
+
+    reason = "Retired unsupported legacy command"
+    store.fail = write_outage
+    assert owner.abort_intent_review(intent.intent_id, reason)
+    assert restored.state == WorkflowState.FAILED
+    assert owner.preflight_intent(next_intent).success
+    store.fail = False
+    assert not owner.abort_intent_review(intent.intent_id, reason)
+
+    if write_outage:
+        assert store.get_workflow(intent.intent_id)["state"] == WorkflowState.TOKEN_MINTED.value
+        recovery_owner = _council(store)
+        assert recovery_owner.get_workflow(intent.intent_id).state == WorkflowState.TOKEN_MINTED
+        assert recovery_owner.abort_intent_review(intent.intent_id, reason)
+
+    saved = store.get_workflow(intent.intent_id)
+    assert saved["state"] == WorkflowState.FAILED.value
+    assert saved["error"] == reason
