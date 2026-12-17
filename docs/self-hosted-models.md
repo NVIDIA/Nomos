@@ -79,9 +79,9 @@ replacing it. Back up and remove that file if you want the generated routing
 profile. If the existing `local_council_catalog.yaml` points `council-prod`
 at a managed profile (for example, `councils/council-prod.yaml` after
 `update-from-file`), restore its default council and `council-prod` reference
-to `council.yaml` after backing it up. Remove any other fields on that catalog
-entry, because they can override the generated profile. The launcher checks this before starting
-NIM so it cannot report routing that the council does not load. Re-running the
+to `council.yaml` after backing it up. The launcher accepts `enabled: true`
+after you re-enable `council-prod`. It stops before starting NIM if the entry
+is disabled or has other fields that could override the generated profile. Re-running the
 launcher updates a profile it previously generated and
 recreates the council so new role assignments take effect. Use `--skip-build`
 after the first Nomos image build when the images have not changed.

@@ -749,7 +749,29 @@ def test_launcher_prepares_profile_access_before_recreating_council(
     assert active.llm_backends["nim-local"].model == "local/model-id"
 
 
-def test_launcher_keeps_nim_after_council_recreation_if_bootstrap_fails(tmp_path):
+@pytest.mark.parametrize("reenabled_mode", [None, "pure", "mixed"])
+def test_launcher_keeps_nim_after_council_recreation_if_bootstrap_fails(
+    tmp_path, monkeypatch, reenabled_mode
+):
+    if reenabled_mode:
+        from nomos.config.council_catalog_store import CouncilCatalogStore
+
+        monkeypatch.setenv("NVIDIA_API_KEY", "test-hosted-key")  # pragma: allowlist secret
+        monkeypatch.setenv("COUNCIL_REDIS_HOST", "redis")
+        monkeypatch.setenv("COUNCIL_REDIS_PASSWORD", "test-redis-password")
+        monkeypatch.setenv("COUNCIL_REDIS_ACCOUNT_INTEGRITY_KEY", "test-integrity-key")
+        monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+        dynamic = tmp_path / "deploy/dynamic-config"
+        dynamic.mkdir(parents=True)
+        catalog = dynamic / "local_council_catalog.yaml"
+        shutil.copy(ROOT / "configs/local_council_catalog.yaml", catalog)
+        profile_path = dynamic / "council.yaml"
+        profile_path.write_text(SOURCE)
+        store = CouncilCatalogStore(catalog, dynamic / "councils")
+        store.set_enabled("council-prod", False)
+        store.set_enabled("council-prod", True)
+        profile_path.rename(dynamic / "council.yaml.bak")
+
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     shutil.copy(ROOT / "deploy/scripts/self-hosted-up.sh", scripts / "self-hosted-up.sh")
@@ -775,7 +797,13 @@ def test_launcher_keeps_nim_after_council_recreation_if_bootstrap_fails(tmp_path
 
     docker_log = tmp_path / "docker.log"
     result = subprocess.run(
-        [str(scripts / "self-hosted-up.sh"), "--target", "compose", "--mode", "pure"],
+        [
+            str(scripts / "self-hosted-up.sh"),
+            "--target",
+            "compose",
+            "--mode",
+            reenabled_mode or "pure",
+        ],
         env={
             **os.environ,
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
