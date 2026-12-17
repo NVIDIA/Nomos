@@ -12,10 +12,15 @@ when `host_approval` is omitted.
 
 ## Compatibility and release status
 
-This opt-in path uses the host-approved Writ support in Council Service
-[#196](https://github.com/NVIDIA/Nomos/pull/196). It requires the tool
-execution context from [Relay #1826](https://github.com/NVIDIA/NeMo-Relay/pull/1826),
-included in [Relay 1.0.0](https://github.com/NVIDIA/NeMo-Relay/releases/tag/1.0.0).
+Before enabling host approval in this worker, deploy a Council Service build
+that includes [#219](https://github.com/NVIDIA/Nomos/pull/219). The worker sends
+version 2 assertions for both `host_policy` and `nomos_review`. Council builds
+with the earlier signed-Writ support from
+[#196](https://github.com/NVIDIA/Nomos/pull/196) alone accept only version 1.
+
+The worker also requires the tool execution context from
+[Relay #1826](https://github.com/NVIDIA/NeMo-Relay/pull/1826), included in
+[Relay 1.0.0](https://github.com/NVIDIA/NeMo-Relay/releases/tag/1.0.0).
 See [Verify the published worker packages](relay-1-source-testing.md) for
 the isolated installation and signed-grant tests.
 
@@ -147,11 +152,11 @@ avoids imposing a second, incompatible cross-language hashing format.
 
 ### Upgrade with outstanding approval cards
 
-1. Upgrade every Council Service replica before enabling durable approval
-   claims. Upgrade the Relay worker before the application sends approval proofs.
-   The updated worker sends a separate version 2 assertion to the Council
-   Service. An older worker rejects a version 2 proof before requesting
-   authorization.
+1. Deploy a Council Service build containing #219 to every replica that can
+   receive worker requests. Verify the build includes version 2 support before
+   enabling durable approval claims and the updated worker's host approval flow.
+   Upgrade the worker before the application sends version 2 approval proofs.
+   An older worker rejects those proofs before requesting authorization.
 2. For an open Nomos approval card from before the upgrade, submit a fresh review
    of the original operation. If Nomos still returns `requires_human_approval`,
    present a new card and save the new `policy.decision_id`. An old decision ID
@@ -166,6 +171,14 @@ before the upgrade. If a fresh review asks again with
 `policy.decision_id: intent-new`, present a new card. After the person approves,
 send `origin: nomos_review` and `approval_request_id: intent-new`. Keep the
 original approval origin when migrating application data.
+
+If a version 1 Council rejected a version 2 assertion, the worker can record
+`policy_unavailable` and close the local attempt before dispatch. Upgrading
+the Council does not reopen that attempt, and the same approval ID can return
+`host_approval_replayed` on that worker. After correcting the deployment,
+confirm the original operation's outcome and request fresh approval with a new
+application approval ID. For Nomos-requested approval, start with a fresh Nomos
+review and save the decision ID it returns if it asks for approval.
 
 ## Execution and replay behavior
 

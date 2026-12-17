@@ -216,11 +216,10 @@ longer permits execution. The host still owns person authentication, saved
 record validity and final-argument checks immediately before the effect. No
 extra host JWT is required under this explicit delegated-account trust model.
 
-The feature is **disabled by default**. It requires the matching core
-host-approved authorization support and the execution-context transport from
-[NeMo Relay #1826](https://github.com/NVIDIA/NeMo-Relay/pull/1826). This branch's
-Relay 1.0 SDK/runtime pins remain unchanged; clean released-package installation
-is a separate gate. See the [host-approval contract](docs/host-human-approval.md)
+The feature is **disabled by default**. Enable it with a Council Service build
+that includes version 2 host approval from [Nomos #219](https://github.com/NVIDIA/Nomos/pull/219)
+and the execution-context transport in Relay 1.0.0. See the
+[compatibility and upgrade guide](docs/host-human-approval.md#compatibility-and-release-status)
 and [trust and signing rationale](https://github.com/NVIDIA/Nomos/blob/feat/host-approved-writ/docs/guides/host-approved-writ.md).
 
 ### Optional host-reported runtime facts
