@@ -3977,12 +3977,19 @@ class CouncilService:
 
         return MemberReviewRound(new_votes, len(new_votes) == len(evaluations))
 
-    async def check_intent_status_async(self, input_data: IntentStatusInput) -> IntentStatusOutput:
+    async def check_intent_status_async(
+        self, input_data: IntentStatusInput, *, agent_id: str | None = None
+    ) -> IntentStatusOutput:
+        """Read owned status, or unscoped status from the local operator CLI."""
         read_error = ""
         workflow = self._council.get_workflow(input_data.intent_id)
-        if workflow is None and self._workflow_store is not None:
+        owned = workflow is not None and (agent_id is None or workflow.intent.agent_id == agent_id)
+        if not owned and self._workflow_store is not None:
             try:
-                data = await self._workflow_runtime.read("get_workflow", input_data.intent_id)
+                scope = {} if agent_id is None else {"agent_id": agent_id}
+                data = await self._workflow_runtime.read(
+                    "get_workflow", input_data.intent_id, **scope
+                )
             except Exception:
                 data = None
                 read_error = "Workflow status temporarily unavailable"
@@ -3998,7 +4005,7 @@ class CouncilService:
                     and self._council._clock.now() >= expiry
                 ):
                     workflow.transition_to(WorkflowState.EXPIRED)
-        if workflow is None:
+        if workflow is None or (agent_id is not None and workflow.intent.agent_id != agent_id):
             return IntentStatusOutput(
                 found=False, intent_id=input_data.intent_id, error=read_error or "Intent not found"
             )
@@ -4013,43 +4020,48 @@ class CouncilService:
             ),
         )
 
-    async def _council_read_error(self, operation: str) -> str:
+    async def _resolve_council_reader(self, operation: str) -> tuple[str, str]:
         """Require an authenticated MCP account with access to this Council."""
         try:
             identity = await self.authenticate_agent(request_agent_token.get())
         except DEPENDENCY_TRANSPORT_ERRORS:
-            return f"{operation} authentication service unavailable"
-        if identity is None:
-            return f"{operation} authentication required"
+            return "", f"{operation} authentication service unavailable"
+        if identity is None or not identity.agent_id:
+            return "", f"{operation} authentication required"
         if not AgentAuthenticator.can_petition_council(identity, self.council_id):
-            return f"{operation} require access to this Council"
-        return ""
+            return "", f"{operation} require access to this Council"
+        return identity.agent_id, ""
 
     async def read_intent_status(self, input_data: IntentStatusInput) -> IntentStatusOutput:
         """Authorize an MCP status read before looking up the intent."""
-        error = await self._council_read_error("Intent status reads")
-        if error:
+        agent_id, error = await self._resolve_council_reader("Intent status reads")
+        if not agent_id:
             return IntentStatusOutput(found=False, intent_id=input_data.intent_id, error=error)
-        return await self.check_intent_status_async(input_data)
+        return await self.check_intent_status_async(input_data, agent_id=agent_id)
 
     async def read_pending_approvals(self) -> PendingApprovalsOutput:
         """Require the MCP account to belong to this Council before reading its queue."""
-        error = await self._council_read_error("Pending approvals")
-        if error:
+        agent_id, error = await self._resolve_council_reader("Pending approvals")
+        if not agent_id:
             return PendingApprovalsOutput(council_id=self.council_id, error=error)
-        return await self.get_pending_approvals_async()
+        return await self.get_pending_approvals_async(agent_id=agent_id)
 
-    async def get_pending_approvals_async(self) -> PendingApprovalsOutput:
+    async def get_pending_approvals_async(
+        self, *, agent_id: str | None = None
+    ) -> PendingApprovalsOutput:
+        """List owned pending approvals, or all approvals for the local operator CLI."""
         loaded: list[dict[str, Any]] = []
         read_error = ""
         limit = min(self._settings.max_pending_intents, 10000)
         if self._workflow_store is not None:
             try:
+                scope = {} if agent_id is None else {"agent_id": agent_id}
                 loaded = (
                     await self._workflow_runtime.read(
                         "list_workflows_by_state",
                         [WorkflowState.AWAITING_APPROVAL.value],
                         limit=limit + 1,
+                        **scope,
                     )
                     or []
                 )
@@ -4067,6 +4079,8 @@ class CouncilService:
         now = self._council._clock.now()
         intents = []
         for wf in by_id.values():
+            if agent_id is not None and wf.intent.agent_id != agent_id:
+                continue
             expiry = self._council._workflow_expiry(wf)
             if wf.state != WorkflowState.AWAITING_APPROVAL or (expiry and now >= expiry):
                 continue

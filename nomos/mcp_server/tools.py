@@ -289,13 +289,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="council_check_status",
-        description="Check the current status of a previously submitted intent.",
+        description="Check an intent owned by the authenticated Council member.",
         input_model=IntentStatusInput,
         handler=_handle_check_status,
     ),
     ToolSpec(
         name="council_pending_approvals",
-        description="List intents awaiting approval in a Council the caller can access.",
+        description="List pending intents owned by the authenticated Council member.",
         input_model=PendingApprovalsInput,
         handler=_handle_pending_approvals,
     ),
