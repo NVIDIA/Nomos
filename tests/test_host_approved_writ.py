@@ -26,6 +26,7 @@ from nomos.llm.council_agent import ChairmanPreAuthDecision, IntentEvaluation, R
 from nomos.opa import OPAEvaluationError, OPAPolicyDecision
 from nomos.opa.client import parse_opa_decision
 from nomos.opa.shell_parser import ShellParser, ShellParserResult
+from nomos.service.council_service import request_agent_token
 from nomos.service.errors import DependencyUnavailableError
 from nomos.service.schemas import AuthorizeInput, IntentStatusInput
 from tests.opa_test_support import RecordingOPAClient, make_opa_service
@@ -405,6 +406,35 @@ async def test_failed_conditional_audit_retries_original_ballot(
         return original_append(payload, intent_id)
 
     monkeypatch.setattr(svc, "_append_review_entry", append)
+    readers = {
+        "owner": AgentIdentity(
+            agent_id="authenticated-worker",
+            display_name="Owner",
+            permissions=set(),
+            councils={svc.council_id},
+        ),
+        "other": AgentIdentity(
+            agent_id="another-worker",
+            display_name="Other Council member",
+            permissions=set(),
+            councils={svc.council_id},
+        ),
+    }
+    monkeypatch.setattr(svc, "authenticate_agent", AsyncMock(side_effect=readers.get))
+
+    async def read_status(reader, intent_id):
+        token = request_agent_token.set(reader)
+        try:
+            return await svc.read_intent_status(IntentStatusInput(intent_id=intent_id))
+        finally:
+            request_agent_token.reset(token)
+
+    async def assert_status_is_hidden(intent_id):
+        hidden = await read_status("other", intent_id)
+        absent = await read_status("other", "unknown-intent")
+        assert not hidden.found
+        assert hidden.model_dump(exclude={"intent_id"}) == absent.model_dump(exclude={"intent_id"})
+
     try:
         with pytest.raises(RuntimeError, match="test audit append failed"):
             await svc.authorize(request().model_copy(update={"host_approval": None}))
@@ -420,9 +450,11 @@ async def test_failed_conditional_audit_retries_original_ballot(
         for status in (
             svc.check_intent_status(status_input),
             await svc.check_intent_status_async(status_input),
+            await read_status("owner", intent_id),
         ):
             assert status.found and not status.state
             assert status.error == "Review audit is pending"
+        await assert_status_is_hidden(intent_id)
 
         await svc._record_expired_reviews()
         await svc._record_expired_reviews()
@@ -436,6 +468,10 @@ async def test_failed_conditional_audit_retries_original_ballot(
         assert snapshots[intent_id]["state"] == workflow.state.value
         assert snapshots[intent_id]["metadata"]["audit_committed"]
         assert (await svc.check_intent_status_async(status_input)).state == workflow.state.value
+        owner_status = await read_status("owner", intent_id)
+        assert owner_status.found and not owner_status.error
+        assert owner_status.state == workflow.state.value
+        await assert_status_is_hidden(intent_id)
         record = svc.council.ledger.get_review_by_intent(intent_id).payload
         assert record == original_payload
         assert record["final"]["decision"] == (

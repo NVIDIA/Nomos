@@ -164,3 +164,30 @@ def test_nv_inference_omits_timeout_kwargs_when_unset(fake_openai):
     assert client is not None
     assert "timeout" not in client.kwargs
     assert "max_retries" not in client.kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort", [None, "low"])
+async def test_council_reasoning_effort_is_opt_in(fake_openai, effort):
+    from nomos.config.settings import LLMBackendConfig
+    from nomos.llm.council_agent import create_backend
+
+    config = LLMBackendConfig(
+        provider="nv_inference", model="gcp/google/gemini-4-neon", reasoning_effort=effort
+    )
+    backend = create_backend(config)
+    await backend.complete([LLMMessage(role=LLMRole.USER, content="review")], max_tokens=2048)
+    (call,) = fake_openai.last_client.chat.completions.calls
+    assert call["max_tokens"] == 2048
+    if effort is None:
+        assert "reasoning_effort" not in call
+    else:
+        assert call["reasoning_effort"] == effort
+
+
+@pytest.mark.parametrize("provider,effort", [("nim", "low"), ("nv_inference", "invalid")])
+def test_reject_unsupported_reasoning_effort(provider, effort):
+    from nomos.config.settings import LLMBackendConfig
+
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        LLMBackendConfig(provider=provider, model="test", reasoning_effort=effort)

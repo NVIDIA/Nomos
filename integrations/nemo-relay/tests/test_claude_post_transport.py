@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import test_native_core as shared
@@ -16,14 +17,15 @@ from nemo_relay_nomos import native_contracts as c
 from nemo_relay_nomos.claude_artifact import ArtifactPolicy
 from nemo_relay_nomos.native_claude import _strict_json, claude_failure, claude_post, claude_pre
 from nemo_relay_nomos.native_rpc import BrokerClient, _marshal
+from nemo_relay_nomos.tool_call import StructuredToolCall
 from nemo_relay_nomos.verify import verify_plugin_certified
 
 
 @pytest.fixture
-def fixture(monkeypatch):
+def fixture(monkeypatch, request):
     # The common Council fixture signs the exact tool name and arguments.
     monkeypatch.setattr(shared, "TOOL_NAME", "Bash")
-    monkeypatch.setattr(shared, "ARGUMENTS", {"command": "cat queue.txt"})
+    monkeypatch.setattr(shared, "ARGUMENTS", {"command": getattr(request, "param", "cat queue.txt")})
     schema = {
         "name": "Bash",
         "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}},
@@ -69,6 +71,126 @@ async def claimed_hook(broker):
         "native.resolve", {"binding": _marshal(hook.session), "native_call_id": event["tool_use_id"]}
     )
     return case, hook, native, event, resolved["binding"]
+
+
+async def test_opa_still_analyzes_native_bash_command_after_cwd_binding(claimed_hook, monkeypatch):
+    case, hook, _, event, _ = claimed_hook
+    # Use the enclosing Nomos checkout or the integration's optional vendor checkout.
+    nomos = next(
+        (
+            root
+            for parent in Path(__file__).resolve().parents
+            for root in (parent, parent / "vendor" / "nomos")
+            if (root / "nomos/opa/client.py").is_file()
+        ),
+        None,
+    )
+    if nomos is None:
+        pytest.skip("requires Nomos source for the actual OPA input projection")
+    monkeypatch.syspath_prepend(str(nomos))
+    from nomos.config.settings import OPAConfig
+    from nomos.level_0.types import Intent, ToolCallRequest
+    from nomos.opa import build_intent_filter_input
+
+    tool = ToolCallRequest.model_validate(case["council"].calls[0]["tool_call"])
+    intent = Intent.create(
+        agent_id=case["settings"].agent_id,
+        description="Read queue",
+        target_resource="queue.txt",
+        command_type="api",
+        operation=tool.to_operation(),
+    )
+    intent._tool_review_material = tool
+    config = OPAConfig(
+        url="https://opa.example",
+        forward_tool_arguments=True,
+        policy_id="local-bash",
+        shell_command_arguments={"Bash": "command"},
+    )
+    inputs = build_intent_filter_input(
+        intent, request_type="authorize", authenticated=True, opa_config=config
+    )["intent"]
+    assert inputs["tool_arguments"] == {"command": "cat queue.txt", "nomos": {"cwd": event["cwd"]}}
+    assert [(cmd["name"], cmd["argv"]) for cmd in inputs["shell_analysis"]["commands"]] == [
+        ("cat", ["queue.txt"])
+    ]
+    assert tool.subject == hook.session.subject
+
+
+@pytest.mark.parametrize("fixture", ["cd /"], indirect=True)
+async def test_directory_change_then_relative_command_in_one_session(claimed_hook, monkeypatch):
+    case, hook, native, first_event, _ = claimed_hook
+    core = case["core"]
+    initial = case["capture"]
+    second_input = {"command": "cat queue.txt"}
+
+    async def complete(event, starting_cwd, ending_cwd, stdout):
+        reply = await claude_post(
+            {
+                **event,
+                "cwd": ending_cwd,
+                "hook_event_name": "PostToolUse",
+                "tool_response": {"stdout": stdout},
+            },
+            hook,
+            native,
+        )
+        assert reply.decision == "observed"
+        resolved = core.resolve_native(hook.session, event["tool_use_id"])
+        row = core._get("call", core._key(resolved.call))
+        assert row["state"] == "CERTIFIED"
+        value = row["value"]
+        metadata = signed_receipt(case, value, reply)
+        assert metadata["claim_id"] == resolved.claim_id
+        assert metadata["tool_binding"]["context"]["cwd"] == starting_cwd
+        assert metadata["authorization_scope"] == value["authorization_scope"] == c.CLAUDE_CWD_SCOPE
+        expected = StructuredToolCall.build(
+            "Bash", {**event["tool_input"], "nomos": {"cwd": starting_cwd}}, hook.session.subject
+        )
+        assert case["council"].calls[-1]["tool_call"] == expected.authorization()
+        assert metadata["operation"] == value["operation"] == expected.operation
+        return value["receipt"]["evidence_id"]
+
+    first_id = await complete(first_event, first_event["cwd"], "/", "")
+    next_request = core.open_request(
+        replace(initial.request.binding, request_id="request-relative", attempt_id="attempt-relative"),
+        (
+            c.ToolSchema(
+                "Bash",
+                {
+                    "name": "Bash",
+                    "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}},
+                },
+                True,
+            ),
+        ),
+        "Read queue.txt from the current directory.",
+        evidence_enabled=True,
+    )
+    second_key = c.CallKey(next_request.binding, "response-relative", "call-relative")
+    second = replace(
+        initial,
+        key=second_key,
+        request=next_request,
+        business_arguments=second_input,
+        intent={**shared.INTENT, "turn": next_request.turn_token, "evidence": [first_id]},
+        native_call_alias=second_key.provider_call_id,
+    )
+    core.capture(second)
+    monkeypatch.setattr(shared, "ARGUMENTS", second_input)
+    case["council"].reply = shared.Council(cwd="/").reply
+    second_event = {
+        **first_event,
+        "tool_input": second_input,
+        "cwd": "/",
+        "tool_use_id": second.native_call_alias,
+    }
+    assert (
+        await claude_pre({**second_event, "hook_event_name": "PreToolUse"}, hook, native)
+    ).decision == "allow"
+    assert len(case["council"].calls[-1]["certified_evidence"]) == 1
+    second_id = await complete(second_event, "/", "/", "here")
+    assert first_id != second_id
 
 
 @pytest.mark.parametrize(

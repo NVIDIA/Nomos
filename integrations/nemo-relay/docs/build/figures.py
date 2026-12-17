@@ -1720,7 +1720,7 @@ def store() -> Path:
         ("Worker starts", "an empty store", None),
         ("Serving", "every conversation", None),
         ("Worker exits", "the whole store is gone", None),
-        ("New activation", "old ids: evidence_not_found", None),
+        ("Replacement starts", "old evidence unavailable", None),
     ]
     for i, (name, sub, color) in enumerate(stages):
         x = 1.5 + 25 * i
@@ -1730,7 +1730,7 @@ def store() -> Path:
     c.text(
         98.5,
         y - 9.6,
-        "only if an operator restarts it: Relay never respawns a worker",
+        "Relay 1.0 can replace a worker within the same activation",
         ha="right",
         color=MUTED,
         style="italic",
@@ -1751,15 +1751,15 @@ def store() -> Path:
             ],
             "row gone",
         ),
-        ("turn (token)", [(x0, xR, "live", PLUGIN, "white")], "gone: unknown_turn"),
+        ("request snapshot", [(x0, xR, "live", PLUGIN, "white")], "origin unavailable"),
         (
             "completed call",
             [(x0, xR, "replays in its conversation", PLUGIN, "white")],
             "then the same id is a new call",
         ),
         (
-            "writ claim",
-            [(x0, xend, "kept for the worker's whole life: a nonce is never reusable", PLUGIN, "white")],
+            "local writ nonce",
+            [(x0, xend, "kept until the worker exits", PLUGIN, "white")],
             "",
         ),
     ]
@@ -1776,8 +1776,9 @@ def store() -> Path:
     def once(x, yy):
         c.arrow((x, yy), (x + 2.6, yy), once=True, color=MUTED, lw=0.9)
 
+    c.text(1.5, y - 24, "The Council Service's approval claims survive worker restarts.", color=MUTED)
     end = c.legend(
-        y - 25,
+        y - 29,
         parties=("plugin",),
         extra=(
             (_swatch(c, None), "shaded: a stage, not a party"),

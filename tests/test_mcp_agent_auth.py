@@ -128,16 +128,16 @@ async def test_agent_header_enforces_native_mcp_permissions(monkeypatch, tmp_pat
 
     pending_reads = []
 
-    async def pending(self):
-        pending_reads.append(self.council_id)
+    async def pending(self, *, agent_id):
+        pending_reads.append((self.council_id, agent_id))
         return PendingApprovalsOutput(
             council_id=self.council_id, count=1, intents=[{"intent_id": "fixture-intent"}]
         )
 
     status_reads = []
 
-    async def intent_status(self, request):
-        status_reads.append(self.council_id)
+    async def intent_status(self, request, *, agent_id):
+        status_reads.append((self.council_id, agent_id))
         return IntentStatusOutput(found=True, intent_id=request.intent_id, state="approved")
 
     monkeypatch.setattr(CouncilService, "init_redis", init_redis)
@@ -209,12 +209,12 @@ async def test_agent_header_enforces_native_mcp_permissions(monkeypatch, tmp_pat
     for rejected in (other_council, conflicting_token):
         assert rejected["error"] == "Pending approvals require access to this Council"
         assert rejected["intents"] == []
-    assert pending_reads == ["council-a", "council-b"]
+    assert pending_reads == [("council-a", "ordinary-agent"), ("council-b", "other-council-agent")]
     assert member["intents"] == explicit_member["intents"] == [{"intent_id": "fixture-intent"}]
     assert denied_status["found"] is False
     assert denied_status["error"] == "Intent status reads require access to this Council"
     assert allowed_status["found"] is True
-    assert status_reads == ["council-b"]
+    assert status_reads == [("council-b", "other-council-agent")]
 
 
 @pytest.mark.asyncio

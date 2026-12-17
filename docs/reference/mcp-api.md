@@ -44,10 +44,10 @@ async with streamablehttp_client(
 | `council_propose_intent` | Submit intent for evaluation (without minting writ) | `agent_id`, `command`, `description`, `target_resource`, `justification` |
 | `council_v1_authorize` / `council_v1_propose_intent` | Explicit v1 aliases | Same as `council_authorize` / `council_propose_intent` |
 | `council_v2_authorize` / `council_v2_propose_intent` | Explicit multi-council tools | Same as above, with required `council_id` |
-| `council_check_status` | Check intent status in a Council the account can access | `intent_id`, optional `council_id` (omit to use the default Council) |
+| `council_check_status` | Check the status of the account's own intent | `intent_id`, optional `council_id` (omit to use the default Council) |
 | `council_get_public_key` | Get council's Ed25519 public key | optional `council_id` |
 | `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, optional `council_id` |
-| `council_pending_approvals` | List intents awaiting approval in a Council the account can access | optional `council_id` (omit to use the default Council) |
+| `council_pending_approvals` | List the account's own intents awaiting approval | optional `council_id` (omit to use the default Council) |
 | `council_ledger_page` | Page through signed ledger entries, newest first | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
 | `council_ledger_get` | Get one signed ledger entry by sequence | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, `sequence` |
 | `council_list_councils` | List configured dynamic council profiles | optional `management_token` |
@@ -181,11 +181,18 @@ bearer. The selected Council still checks the tool's permissions. An MCP
 HTTP request always needs a valid bearer, including in a development
 deployment that permits unauthenticated calls to in-process service methods.
 
-The Council Service checks the account's membership in the selected Council
-before returning its pending approvals. If `council_id` is omitted, the check
-applies to the default Council. This read requires membership even in
-development configurations that make authentication or membership optional
-for intent submission.
+Intent status and pending approvals require membership in the selected
+Council (the default Council if omitted). An account sees only its own
+intents. Looking up another account's intent returns the same result as
+looking up an unknown intent.
+
+A Council with `require_council_membership: false` allows nonmembers to submit
+petitions. An operator can grant the submitting account membership while an
+intent is pending so the account can poll it with its existing bearer token.
+
+```sh
+python scripts/agent_accounts.py grant-council "$AGENT_ID" "$COUNCIL_ID"
+```
 
 ### Audit ledger access
 

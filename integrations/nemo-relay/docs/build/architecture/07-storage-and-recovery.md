@@ -8,13 +8,23 @@ SPDX-License-Identifier: Apache-2.0
 [← Architecture index](README.md) · previous: [Writ handling and executors](06-writ-handling-and-executors.md)
 
 The plugin's memory and audit trail: **one SQLite `:memory:` database in the worker**
-([`repository.py`](../../nemo_relay_nomos/repository.py) `EvidenceStore`). No file, no service;
-it lives as long as the worker (Relay never respawns one; a new activation starts empty). Everything but the nonce
-ledger and the (opt-in) tool lists belongs to one conversation. Every access is **C6**.
+([`repository.py`](../../nemo_relay_nomos/repository.py) `EvidenceStore`). The store lives in the worker
+process. Relay 1.0 can replace that process within the same activation. A replacement starts with an
+empty store and rejects proposals bound by the previous process. Fresh proposals can go through review
+when the replacement is ready. The nonce ledger and optional tool lists can be shared across
+conversations in one worker process. Every local store access is **C6**.
+
+[Host-approved execution](../host-human-approval.md) also uses a process-local journal scoped
+to the configured source and subject. Council Service persists a separate approval claim in shared
+storage before issuing a Writ. The claim prevents another Writ for the same host approval after a
+restart. The host's durable approval and effect records are still needed to reconcile an uncertain outcome.
 
 ## Where it lives, and who touches what
 
-![How long the evidence lasts: the store is SQLite :memory: inside the worker, with no file and no service; the worker starts with an empty store, serves every conversation, and when it exits the whole store is gone; a new activation (only if an operator restarts it, since Relay never respawns a worker) reads old ids as evidence_not_found. Inside it, with R = limits.retention_seconds: a record's content is citable for R, then a tombstone (evidence_expired) until 2R, then the row is gone; a turn lives R, then unknown_turn; a completed call replays its outcome in its own conversation for R, then the same id is a new call; a writ claim is kept for the worker's whole life](../figures/store.png)
+The worker owns one in-memory store. Snapshot content and its live call associations
+expire together. A bounded digest reservation for each provider ID stays in the
+worker until it exits. Evidence content and other tombstones have separate
+retention windows.
 
 Created when the plugin registers; two activations never share records.
 
@@ -22,25 +32,26 @@ Created when the plugin registers; two activations never share records.
 
 | Table | Written by | Read by |
 |---|---|---|
-| `conversations` | H1: `open_turn` (a new conversation); H3: `set_denials`; `finish`: `blocked` | H3: `begin` (blocked), `denials` (denial cap) |
-| `turns` | H1: `open_turn`, one per model request | H1: `open_turn` (which conversation the messages show); H3: `turn` (the call's conversation and user request) |
-| `tool_lists` | H1: `open_turn`, only with `tool_definitions` on; one row per distinct tool list | H3: `tool_list` (the [observed tool definitions](../../DESIGN.md#observed-tool-definitions) of the call's turn) |
-| `records` | H3: refusals and denials (`put`, `finish`); writ handler: results (`finish`); citations update `citation` (`mark_citations`) | H1: the catalog (`catalog`); H3: cited records (`get`) |
+| `conversations` | H2: `open_native_turn` (a new conversation); H3: `set_denials`; `finish`: `blocked` | H3: `begin` (blocked), `denials` (denial cap) |
+| `native_calls` | H2: `bind_native_calls` after response completion | H3: `native_turn` resolves the originating snapshot |
+| `turns` | H2: `open_native_turn`, one per model request | H2: `open_native_turn` (the authenticated native Agent owner); H3: `turn` (the call's conversation and user request) |
+| `tool_lists` | H2: `open_native_turn`, only with `tool_definitions` on; one row per distinct tool list | H3: `tool_list` (the [observed tool definitions](../../DESIGN.md#observed-tool-definitions) of the call's turn) |
+| `records` | H3: refusals and denials (`put`, `finish`); writ handler: results (`finish`); citations update `citation` (`mark_citations`) | H2: the catalog (`catalog`); H3: cited records (`get`) |
 | `calls` | H3: `begin` (T1, `authorizing`); writ handler: `dispatch` (T2, `dispatching`); `finish` (T3, `complete` + outcome) | H3: `begin` (replay, conflict, blocked checks) |
 | `writ_claims` | writ handler: `claim_writ` (T2), before any dispatch | `claim_writ` (a nonce already present = `writ_replayed`) |
 
-## The tables, with the rows from a real run
+## The tables and their ownership
 
 ```mermaid
 erDiagram
   conversations {
-    TEXT id PK "cv_ + 32 hex (never shown to the model)"
+    TEXT id PK "native Agent UUID (host only)"
     REAL created
     INTEGER denials "consecutive Council denials"
     INTEGER blocked "1 after an unknown outcome"
   }
   turns {
-    TEXT token PK "nt_ + 32 hex (the model copies it into nomos.turn)"
+    TEXT token PK "rq_ + 32 hex (internal only)"
     TEXT conversation FK
     TEXT citable "conversations whose evidence it may cite (JSON)"
     TEXT user_request "latest user text, at most 800 chars"
@@ -49,7 +60,13 @@ erDiagram
     REAL expires "created + retention"
     TEXT tools_sha256 FK "NULL unless tool_definitions is on"
     INTEGER tools_kept "1 when the list is admitted for this conversation"
-    INTEGER superseded "1 once a later request's messages showed it"
+  }
+  native_calls {
+    TEXT conversation PK "native Agent UUID"
+    TEXT id_sha256 PK "hash of provider tool_call_id"
+    TEXT token FK "originating request snapshot"
+    TEXT name "model-facing tool name"
+    INTEGER ambiguous "1 when an ID is reused"
   }
   tool_lists {
     TEXT sha256 PK "of the canonical tools array"
@@ -58,7 +75,7 @@ erDiagram
   records {
     INTEGER seq PK "catalog order"
     TEXT id UK "ev_ + 32 hex"
-    TEXT conversation FK "NULL for a refusal that named no live turn"
+    TEXT conversation FK "NULL for a refusal with no resolved origin"
     TEXT kind "executor_result · local_result · council_denial · …"
     TEXT status "locally_verified · plugin_signed · plugin_certified · invalid"
     REAL created
@@ -81,25 +98,29 @@ erDiagram
     TEXT writ_id
     REAL claimed
   }
-  conversations ||--o{ turns : "named by (none once its turns expire, while a call is unfinished)"
+  conversations ||--o{ turns : "owns request snapshots"
+  conversations ||--o{ native_calls : "owns bindings"
+  turns ||--o{ native_calls : "originates"
   tool_lists |o--o{ turns : "offered in"
   conversations ||--o{ calls : "journal"
   conversations ||--o{ records : "evidence"
   calls ||--o| records : "outcome names evidence_id"
 ```
 
-The rows after the five 🧪 demonstration calls (times in UTC), dumped after every call by a capture-only worker
-entry in the integration test bed, since the worker's memory is unreachable from outside.
+Evidence and journal examples below are captured response data (times in UTC). The schema and request-association
+methods describe the current implementation.
 
-### `conversations` and `turns`: who is calling
+### `conversations`, `turns` and `native_calls`: request ownership
 
-{{table store_snapshot.json conversations cols=id,created,denials,blocked trim=24}}
+A conversation is keyed by the native Agent UUID. Each `turns` row is an immutable request snapshot with an
+internal `rq_` key. `native_calls` binds `(conversation, provider tool_call_id)` to that snapshot; its `name`
+column records the model-facing tool name, and `ambiguous` invalidates reused IDs within the same Agent.
+On expiry the worker keeps the Agent and ID hash, and clears the snapshot reference and tool name.
+This reuse history is charged to the storage budget for the life of the worker process.
 
-{{table store_snapshot.json turns cols=token,conversation,citable,user_request,created,expires trim=22}}
+{{code nemo_relay_nomos/repository.py EvidenceStore.open_native_turn}}
 
-One conversation, five turns: from the second request on, H1 found the earlier tokens in the messages and continued it
-([how](02-request-path-h1.md#e2--the-turn-token-and-the-conversation--c3-c6)). `user_request` is the Council's context
-for calls in reply to that request; `denials` and `blocked` never cross conversations.
+{{code nemo_relay_nomos/repository.py EvidenceStore.native_turn}}
 
 ### `records`: one row per response
 
@@ -148,7 +169,7 @@ each passes `get` (expiry, row digest) and the receipt check. A citation reads t
 
 1–3 inside the producing call, before the model sees anything; 4–7 on later turns
 ([with data](05-evidence-and-citation.md)); 8 after retention. A refusal before T1 (`invalid_arguments`,
-`missing_intent`, `unknown_turn`, tool-policy and trust refusals) is stored by `put` with no journal row. Only
+`missing_intent`, `native_context_unavailable`, tool-policy and trust refusals) is stored by `put` with no journal row. Only
 `executor_result`, `local_result`, `council_denial` and `council_error` records that are not quarantined are ever
 offered in a catalog. A `plugin_refusal` or `execution_unknown` record is never offered, but its id (which the
 tool result showed) can still be cited from a turn that may cite its conversation; a quarantined record cannot.
@@ -158,7 +179,7 @@ tool result showed) can still be cited from a turn that may cite its conversatio
 T1, T2 (two writes: the nonce claim, then `dispatching`) and T3, the network only between them; marking cited
 records and counting denials are separate writes of their own. While the worker lives, any failure leaves a state
 the next call can act on: a lost answer after dispatch blocks the conversation rather than risk running twice. If the
-worker dies, the call fails closed and the next activation starts empty.
+worker dies, Relay can replace it with a process that starts empty.
 
 ![When the call journal is written, time running left to right: T1 (step 13) checks, then writes the row authorizing; the Council is asked (16) and answers (17); a denial or Council error skips T2 from the decision (17), straight to T3; the writ is verified (18), and a refused writ also skips T2; T2 (19) claims the nonce, then moves the row to dispatching; the Executor is called (20) and answers (21), or for a local tool next_ runs through Relay; T3 (23) writes record and row complete at once; then the result is returned (24). Shaded: window 1, after T1 and before T2, and window 2, after T2 and before T3; what a failure in each leaves behind is in the table under the figure](../figures/journal.png)
 
@@ -167,7 +188,7 @@ worker dies, the call fails closed and the next activation starts empty.
 | window 1 (after T1, before T2): the Council errs, times out or is unreachable | ✕ `council_error`, journaled at T3 (with a key, a 🔏 record); nothing ran; the denial count is unchanged |
 | window 1: the call is cut off before T3 | ⊘ the row stays `authorizing`; the same id again reads `authorization_interrupted`; other calls proceed |
 | window 2 (after T2, before T3): no, oversized or unreadable Executor answer | ? `execution_unknown`, journaled at T3; the conversation is blocked; the action may have run, so nothing retries it |
-| window 2: the call is cut off before T3 | ? the row stays `dispatching`; the conversation is blocked until an operator restarts the worker, or until its transcript shows no live turn token |
+| window 2: the call is cut off before T3 | ? the row stays `dispatching`; the conversation stays blocked while that unfinished journal entry exists; operator reconciliation is required |
 
 **T1** before C4: `begin` ([shown in H3, E3](03-governed-tool-call-h3.md#e3--the-journal-entry--c6-transaction-t1)).
 **T2** before C5: claim, then `dispatching`:
@@ -186,31 +207,43 @@ worker dies, the call fails closed and the next activation starts empty.
 | Same id, journal `dispatching` (the answer was lost after dispatch) | `execution_unknown` for that id |
 | Any new call id that reaches T1 in a conversation with a `dispatching` entry, or after an `unknown` outcome or a quarantine in it | `session_requires_reconciliation` (checks before T1 still answer first; other conversations proceed) |
 | SQLite failure (for example, out of memory) | `storage_unavailable`, `execution_status: unknown`; no detail is exposed |
-| The worker dies | the store is gone; the call fails closed; the next activation starts empty, so old evidence ids read `evidence_not_found` |
+| The worker dies | Relay can replace it in the same activation. The replacement rejects old proposals and evidence IDs. Fresh proposals can be reviewed after recovery. |
 
-| Why | |
-|---|---|
-| strict | the pinned Nomos cannot report a writ's fate after a lost response, and a new writ could run the action twice; reconciling is an operator action (today: restart the worker); a transcript trimmed of all its live turns escapes the block |
-| a dead worker | its evidence is lost and re-created through the Council; a call retried after dying mid-dispatch gets a new writ (the Executor's nonce stops only the same one). Accepted ([limits](10-limits-and-open-items.md)) |
+A worker restart clears the local reconciliation block. If dispatch was interrupted, determine
+the original operation's outcome before requesting fresh authorization. A new Writ for an ordinary
+proposal can execute the operation again. For host-approved calls, Council Service's durable
+claim still prevents issuing another Writ for the same approval. See [limits](10-limits-and-open-items.md).
+Before resuming dispatch after replacement, discard pending callbacks from the previous worker or
+give the Agent a new UUID.
 
 ## Retention
 
-A worker may live for weeks; nothing grows without bound:
+Snapshot and journal retention use separate clocks. With one-hour retention, a snapshot opened at 12:00
+expires at 13:00. A call admitted at 12:30 can still return an exact completed outcome until 13:30.
+During that window the same Agent can recover the result without a live snapshot, including when the
+binding became ambiguous. An exact retry can also read an unfinished entry after its snapshot has expired.
+An entry in `dispatching` reports `execution_unknown` until the worker is replaced or stopped. Reading the
+journal makes no Council request and dispatches no tool.
+
+Retention cleanup removes an unblocked Agent conversation once it has no live request snapshot and no
+unfinished journal entry. A blocked Agent stays blocked for the worker's lifetime. Restarting the worker
+clears the whole store. Trimming a transcript leaves Agent state in place.
 
 | Row | Removed |
 |---|---|
 | a record's content | at its expiry (`created + retention_seconds`); the id stays as a tombstone |
 | a record's tombstone | one more retention period later |
 | a completed journal entry | one retention period after the call began |
-| a turn | at its expiry; also the oldest first beyond `max_invocations` turns |
-| a conversation | when no live turn names it and it has no unfinished call |
+| a request snapshot (`turns`) | at its expiry. New snapshots are refused when they would exceed the Agent's share or the worker cap |
+| a native call-ID binding | the origin is removed with its request snapshot. The retired ID remains reserved for the worker's lifetime. |
+| an Agent conversation | when unblocked, with no live request snapshot and no unfinished call |
 | a writ claim | never, while the worker lives |
 
 {{code nemo_relay_nomos/repository.py EvidenceStore._purge}}
 
 ## Limits
 
-Store-wide, and per conversation at most `conversation_share_percent` of records, journal entries and storage:
+Store-wide, and per conversation at most `conversation_share_percent` of request snapshots, records, journal entries and storage:
 
 | Limit | Default | Enforced |
 |---|---:|---|
@@ -219,7 +252,7 @@ Store-wide, and per conversation at most `conversation_share_percent` of records
 | `max_records` | 1,000 | live records |
 | `max_invocations` | 10,000 | journal entries within one retention period; also the most live turns |
 | `retention_seconds` | 1 hour | record content erased at expiry; the id tombstone stays one more period |
-| `conversation_share_percent` | 25 | each conversation's share of records, journal entries and storage |
+| `conversation_share_percent` | 25 | each conversation's share of snapshots, live bindings, records, journal entries and storage. The per-Agent invocation limit allows at least one snapshot, binding, and journal entry, subject to the global and storage caps. |
 | `max_citation_bytes` | 4 MiB | total size of certified originals in one request |
 | `max_output_chars` | 65,536 | stdout / stderr / local output in the model-visible result (the stored record is whole, except a `local` result whose encoding exceeds `max_result_bytes`: it is stored as a string bounded to this) |
 

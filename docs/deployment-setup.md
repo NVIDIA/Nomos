@@ -398,7 +398,14 @@ selected gRPC, signup, executor, and demo workloads.
 | `NOMOS_AGENT_ID` | After account creation | Demo, Kind Secret | Created account ID. |
 | `NOMOS_AUTH_TOKEN` | After account creation | Demo, clients | Created account token. |
 
-Optional values commonly added to `deploy/.env`:
+Compose selects Redis for Monitor and passes through `MONITOR_STATS_STREAM`
+and `MONITOR_LEDGER_PATHS` from `deploy/.env`. The service overlay selects
+the API ledger and passes through the URL, agent token and Council list.
+For other settings, such as `MONITOR_LATENCY_TARGETS_MS`, add the variable
+to the Monitor service's `environment` in a Compose override listed in
+`COMPOSE_EXTRA_FILES`.
+
+Optional settings and their defaults:
 
 | Variable | Default | Used By | Effect |
 |---|---:|---|---|
@@ -430,7 +437,14 @@ Optional values commonly added to `deploy/.env`:
 | `COUNCIL_GATEWAY_TLS_BIND_ADDR` | `127.0.0.1` | Compose mTLS overlay | Host address for the Gateway TLS listener. |
 | `COUNCIL_GATEWAY_AUTH_REQUESTS_PER_SECOND` | `200` | Compose Gateway | Aggregate rate of MCP requests admitted to authentication, per Gateway. |
 | `COUNCIL_GATEWAY_AUTH_BURST` | `400` | Compose Gateway | Extra requests admitted in a burst before the Gateway returns HTTP 429. |
-| `MONITOR_LEDGER_PATHS` | `/app/ledger/*.jsonl` | Monitor | Ledger files used by dashboard. |
+| `MONITOR_LEDGER_PATHS` | `/app/ledger/*.jsonl` | Monitor | Ledger files used by the dashboard. In file mode a Council selection includes files whose genesis records name that Council as creator and declare its native chain ID (`ledger-<council_id>`). All Councils also includes older files without that identity. Filenames do not determine Council membership. |
+| `MONITOR_LEDGER_SOURCE` | `files` | Monitor | `files` reads `MONITOR_LEDGER_PATHS`; `api` reads the ledger through the council's `council_ledger_page` tool, so the monitor needs no ledger volume. The Helm chart sets `api` in service deployments. |
+| `MONITOR_LEDGER_COUNCILS` | empty | Monitor | Comma-separated additional Council IDs that every dashboard user may read in API mode. By default the selector filters the upstream default Council. In Helm, set `monitor.ledgerCouncils`. |
+| `MONITOR_LEDGER_API_URL` | Council host of `MONITOR_UPSTREAM` | Monitor | Base URL of the council's tool endpoint, used when the ledger source is `api`. |
+| `MONITOR_LEDGER_API_TOKEN` | Empty | Monitor | Bearer credential for a read-only bridge. For a direct Council connection use `MONITOR_LEDGER_AGENT_TOKEN` with a scoped ledger reader account over verified HTTPS. |
+| `MONITOR_STATS_SOURCE` | `inline` | Monitor | `inline` receives HTTP timing and outcomes. Use `redis` for caller and decision details. |
+| `MONITOR_STATS_STREAM` | `nomos:council:telemetry` | Monitor | Redis stream read when the stats source is `redis`. Must match the council's `telemetry.redis_stream` with its key prefix. |
+| `MONITOR_LATENCY_TARGETS_MS` | Empty | Monitor | Expected p95 per council stage, for example `total=15000,auth=50,request=20000`. Keys are stage names, `request` for the request latency cards, and `llm_call` for the actor table. A figure turns amber above its target and red above twice it. With none set the dashboard colours no latency. |
 | `REDIS_BIND_ADDR` | `0.0.0.0` | Compose Redis | Host bind address. |
 | `REDIS_PORT` | `6379` | Compose Redis, output | Host Redis port. |
 | `OPA_BIND_ADDR` | `0.0.0.0` | Compose OPA | Host bind address. |
@@ -561,7 +575,8 @@ Gateway. NGINX returns HTTP 413 for a request above its configured limit.
 
 The Council Service writes decision telemetry to Redis. Monitor connects as
 `nomos-monitor` and reads the configured stream. The bundled Redis nodes grant
-that account `XREVRANGE` on the literal telemetry key. In Sentinel deployments,
+that account `XREVRANGE` on the literal telemetry key and its `:preauth`
+companion. In Sentinel deployments,
 the accompanying Sentinel account can discover the primary with
 `SENTINEL MASTERS`. Monitor receives the reader password only.
 
@@ -596,6 +611,11 @@ slashes, and hyphens in the telemetry stream key. Helm rejects an unsupported
 disabled. Set the same supported key on the Council writer and the Monitor reader
 before enabling that feed.
 
+Monitor also tries to read up to 100 recent authentication refusals from
+`<telemetry stream>:preauth`. Without read access to the second key, for example
+during an ACL upgrade, Monitor shows that refusals
+are unavailable and continues to display decisions from the main stream.
+
 The dashboard shows completed reviews from the configured stream, including
 reviews submitted directly to the Council Service. Dashboard credentials grant
 access to the whole stream displayed there. Give them only to people who may
@@ -612,8 +632,10 @@ dashboard shows **telemetry unavailable**.
 The metrics, recent requests, and CSV endpoints return HTTP 503 with
 `{"error": "stats_unavailable"}`. The dashboard shell and audit views remain
 available. A readable stream with no activity still returns zero. The `inline`
-stats source accepts HTTP timing records. Use the Redis source for
-completed-review counts now that MCP requests go through the Gateway.
+stats source counts HTTP receipts that include a Council outcome. Older
+timing-only samples contribute only to timing tables. Neither source observes
+client transport failures. Requests refused before an intent exists count
+toward requests and errors but do not contribute to latency percentiles.
 
 An MCP request that fails between the Gateway and the Council Service has no
 Council review record. A quiet Monitor dashboard can therefore coincide with
@@ -1119,6 +1141,16 @@ councils:
   council-prod:
     config_file: council.yaml
 ```
+
+The referenced file is a single-council file, not another catalog. Keys next
+to `config_file` override it: mappings merge and lists are replaced. To change
+some inherited members without restating the `members` list, use
+`member_overrides`. Each entry names an inherited member by `id` and is merged
+into it, so its own lists (such as `priorities`) are still replaced. Member
+order is kept. An unknown `id`, an `id` repeated in the overrides, or an `id`
+that appears twice in the inherited file is an error. The catalog store applies
+the same rules before it saves a profile. See
+[`configs/use-cases/chat-agent/council.yaml`](../configs/use-cases/chat-agent/council.yaml).
 
 `configs/council.yaml` contains runtime placeholders such as:
 
