@@ -5,6 +5,7 @@
 
 import base64
 import json
+import time
 from copy import deepcopy
 
 import pytest
@@ -215,3 +216,26 @@ async def test_incompatible_signed_context_never_claims_or_calls_continuation(se
     }
     assert not nxt.calls
     assert "/private/changed" not in json.dumps(result.result)
+
+
+def test_host_approved_writ_is_unusable_for_an_ordinary_tool_call():
+    now = time.time()
+    call = StructuredToolCall.build(TOOL, ARGS, "opaque-test-user")
+    outer = make_tool_call_writ(
+        {
+            "agent_id": "agent",
+            "council_id": "council",
+            "tool_call": call.authorization(),
+            "host_approval": {
+                "version": 1,
+                "source": "example.application",
+                "approval_id": "approval-1",
+                "operation": call.operation,
+                "attested_at": now,
+                "expires_at": now + 30,
+            },
+        }
+    )
+    payload = json.loads(base64.b64decode(outer["payload_base64"]))
+    with pytest.raises(EvidenceError, match="writ_host_approval_mismatch"):
+        verify(outer, payload, call, None)

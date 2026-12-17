@@ -1243,3 +1243,41 @@ def test_native_registration_notification_only_after_all_sdk_registrations(monke
             native_registration_callback=lambda *args: notifications.append(args),
         ).register(Failed(), base_config())
     assert len(notifications) == 1
+
+
+async def test_host_approval_schema_error_reaches_the_caller_without_the_invalid_id(setup):
+    from test_host_approval import config, context, proof
+
+    plugin, council, _, _ = setup(config=config())
+    nxt = Next()
+    result = await plugin.h3(context(assertion=proof(approval_id="ticket 42")), nxt)
+
+    assert result.result["status"] == "host_approval_invalid"
+    assert result.result["execution_status"] == "not_executed"
+    assert "host_approval.approval_id" in result.result["message"]
+    assert "ticket 42" not in result.result["message"]
+    assert not nxt.calls and not council.calls and not council.host_approval_calls
+    assert plugin.store.db.execute("SELECT count(*) FROM calls").fetchone()[0] == 0
+
+
+async def test_host_approval_needs_neither_model_intent_nor_a_native_origin(setup):
+    from test_host_approval import ARGS, config, context
+
+    plugin, council, executor, _ = setup(config=config())
+    nxt = Next(result={"success": True, "data": "project", "metadata": {"durationMs": 0}})
+    result = await plugin.h3(context(), nxt)
+    assert nxt.calls == [ARGS] and not council.calls and not executor.calls
+    assert len(council.host_approval_calls) == 1
+    assert "policy_only" not in council.host_approval_calls[0]
+    assert "host_approval" in council.host_approval_calls[0]
+    assert "runtime_context_sha256" not in council.host_approval_calls[0]["host_approval"]
+    assert council.host_approval_calls[0]["tool_call"]["arguments"] == ARGS
+    assert result.result["status"] == "continuation_returned"
+    assert result.result["execution_status"] == "unverified"
+    assert result.result["evidence_status"] == "unavailable"
+    assert result.result["authorization_source"] == "host_human_approval"
+    assert result.result["output"] == {"success": True, "data": "project", "metadata": {"durationMs": 0}}
+    assert result.annotation["tool"] == {"original": True}
+    assert result.result["writ_id"]
+    assert "council" not in result.annotation["nomos"]
+    assert plugin.store.db.execute("SELECT count(*) FROM turns").fetchone()[0] == 0

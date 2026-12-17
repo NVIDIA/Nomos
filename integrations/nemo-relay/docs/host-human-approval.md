@@ -12,12 +12,12 @@ when `host_approval` is omitted.
 
 ## Compatibility and release status
 
-[NeMo Relay 1.0.0](https://github.com/NVIDIA/NeMo-Relay/releases/tag/1.0.0) provides
-the required execution-context transport through
-[Relay #1826](https://github.com/NVIDIA/NeMo-Relay/pull/1826). The worker manifest
-uses `nvidia.nemo.relay.worker.v1` and accepts Relay `>=1.0.0,<1.1`. The lock pins
-the published Python runtime, CLI and worker SDK to `1.0.0`.
-See [Relay 1.0 testing](relay-1-source-testing.md) for fresh worker installation.
+This opt-in path uses the host-approved Writ support in Council Service
+[#196](https://github.com/NVIDIA/Nomos/pull/196). It requires the tool
+execution context from [Relay #1826](https://github.com/NVIDIA/NeMo-Relay/pull/1826),
+included in [Relay 1.0.0](https://github.com/NVIDIA/NeMo-Relay/releases/tag/1.0.0).
+See [Verify the published worker packages](relay-1-source-testing.md) for
+the isolated installation and signed-grant tests.
 
 ## What the operator trusts
 
@@ -77,10 +77,24 @@ The schema describes the five required fields and permits additional assertion
 properties. Other application data may coexist alongside `data.host_approval`.
 Extensions never override the trusted source, exact tool or approved arguments.
 
+The worker checks the same identifier format as the Council Service:
+
+| Field | Format | Example |
+| --- | --- | --- |
+| `source` | 1–128 characters. Start with an ASCII letter and use only ASCII letters, digits, underscores, periods, colons, or hyphens. | `example.application` |
+| `approval_id` | 1–256 characters, with no ASCII spaces or control characters. | `ticket-42` |
+
+The worker rejects an invalid configured source during startup. A malformed
+proof returns `host_approval_invalid` before journaling or contacting the
+Council Service. The `message` field can name the invalid field and its
+format without including the submitted value. If an existing approval ID is
+incompatible, request a fresh approval and save it with a valid ID. Rewriting
+the existing ID would change its replay identity.
+
 A valid claim always asserts completed affirmative human approval. The obsolete
 `decision` property is reserved and rejected regardless of value, so a denial
 cannot become an ignored extension on an approval. Use namespaced extension keys
-to reduce collisions. Approval IDs must be nonblank and at most 256 characters.
+to reduce collisions.
 The complete execution context must fit Relay's 16 KiB and 64-container-level
 bounds; the host must refuse an oversized assertion rather than truncate it or
 silently omit it. Schema validation establishes shape, not trust: the operational
@@ -97,49 +111,44 @@ avoids imposing a second, incompatible cross-language hashing format.
 ## Execution and replay behavior
 
 For a valid trusted assertion, the plugin skips model-intent and native
-request-origin correlation, then asks the authenticated Council service to
-inspect **current OPA policy** for the exact structured tool and arguments using
-`policy_only = true`. This inspection does not call Council members or mint a
-writ. It requires the new core policy-outcome API and enabled, healthy OPA;
-an older service, disabled policy, malformed response or unavailable service
-blocks execution. Ordinary authorization's fail-open setting cannot authorize
-this replay.
+request-origin correlation. The worker constructs a short-lived, exact-operation attestation and calls
+`council_authorize(host_approval=...)`. It does **not** set `policy_only`:
+inspection remains separate and never grants execution authority. Council must
+find `host_approval:attest` on the authenticated account in addition to its
+ordinary operation permissions and Council membership. There is no additional
+core tool allowlist or trusted-worker registry.
 
-OPA receives `request.type: policy_only` during replay inspection and
-`request.type: authorize` during an ordinary tool review. The shipped Bash
-policy applies its hard denials in both cases. Before enabling host approval
-with a custom policy, verify that its hard denials apply to both request types.
+Council reuses current-policy inspection, admits any runtime context, checks
+applicable deterministic restrictions and consumes the approval ID in shared
+durable storage. Configured decision-model hard-denial screening applies when
+installed. Human approval cannot waive prohibitions, multi-party requirements,
+escalation or additional policy conditions. No Council member votes are invented.
 
-An explicit `policy_allowed` or `requires_human_approval` response status can proceed,
-because the worker has already verified the host's exact human-approval claim.
-A `denied` status still blocks the call: human approval cannot
-override central policy. Operator trust is checked again after inspection in
-case it expired while waiting. The host must still revalidate its own saved
-approval immediately before execution.
+Only an `approved` response with a valid signed structured Writ can proceed. The
+worker compares its signed `authorization_basis` with the exact assertion it
+sent, including account, approval ID and operation. The full normalized runtime
+context is signed as a separate Writ payload field and must match the context
+held for execution before the worker claims its nonce or dispatches. The normal
+recipient/Council, expiry, signature and nonce checks also apply. A bare
+`policy_allowed`, `requires_human_approval`, missing Writ or ordinary Writ without
+the matching basis stops execution. Older services cannot silently downgrade
+this path.
 
-After these checks, the plugin passes the exact held arguments to the remaining
-Relay middleware. A later interceptor can return a refusal or a cached result
-before the host callback runs. The worker records the outcome it can observe:
+After verification the ordinary Writ handler calls the remaining chain with the
+held business payload. Its response includes `authorization_source = "host_human_approval"`
+and the verified `writ_id`. A normal downstream reply produces
+`status: continuation_returned` and `execution_status: unverified`. An interceptor
+can return a result without invoking the business callback, so the Writ proves
+authorization and the host's effect record establishes execution. The worker
+preserves the downstream result and does not certify it as an executed effect.
 
-```json
-{
-  "contract_version": "nomos-plugin/v1",
-  "status": "continuation_returned",
-  "execution_status": "unverified",
-  "evidence_status": "unavailable",
-  "authorization_source": "host_human_approval",
-  "policy": {"status": "policy_allowed"},
-  "output": {"status": "denied", "message": "Blocked by a subsequent interceptor"}
-}
-```
+For typed LangChain results, the receipt and journal carry only model-visible
+message content. Relay returns the graph state and artifacts to the host codec.
+A graph command without a tool message passes through without adding a message.
 
-The worker preserves the downstream output and annotation. The host can use
-its execution callback and effect record to determine whether the action ran.
-For this path the worker provides no Council Writ or certified result.
-With a typed LangChain result, only the model-visible message content goes into
-the receipt and journal. Relay returns the original graph state and artifacts to
-the host codec. A graph command that does not carry a tool message passes through
-without a synthetic message.
+See the [core request, signed basis, durable consumption and no-JWT rationale](../../../docs/guides/host-approved-writ.md).
+The host must still revalidate the saved approval and exact final operation
+immediately before executing the business callback.
 
 An absent context, absent `data`, or valid `data` without `host_approval` leaves
 the ordinary Council path unchanged. A present null or malformed claim, malformed
@@ -148,7 +157,9 @@ envelope, or legacy flat `execution_context.host_approval` fails closed with
 assertions also fail closed.
 Putting an assertion in model tool arguments grants nothing.
 
-A separate journal is scoped to the configured source and subject and keyed by
+Council consumption prevents duplicate Writ issuance across replicas and worker
+restarts. Claims do not expire with the assertion; retain the shared durable
+records. A separate local journal is scoped to the configured source and subject and keyed by
 approval ID. A repeated identical approval returns `host_approval_replayed` with
 `execution_status = "not_executed"` and the journal's `prior_execution_status`.
 The replay never invokes the continuation again. A changed payload under the
@@ -158,9 +169,22 @@ approvals for the same configured source and subject, including approvals for a
 different guarded tool. The application must use its own durable approval and
 effect records to reconcile the outcome, including after a worker restart.
 
-A policy failure or cancellation during inspection closes the journal attempt
-without dispatch. A fresh attempt requires a new host approval ID. An outage
-never turns into a request for human approval.
+After worker replacement, Council can recognize a consumed approval even
+though the local journal is empty. The worker returns `host_approval_replayed`
+with `execution_status: not_executed` for this attempt and
+`prior_execution_status: unknown` for the original attempt. If Council can
+recover its audit reference, the result also includes `prior_decision_id`.
+The host can use it to reconcile the original effect before retrying the
+operation. Further repeats return the same result without dispatch.
+
+An authorization failure or cancellation while waiting for Council closes the
+local journal attempt without dispatch. When Council returns a valid audit
+reference with a host-approval authorization or durability error, Relay keeps
+it as `decision_id` on `policy_unavailable` and as `prior_decision_id` on an
+identical local retry. The reference identifies the Council attempt for
+reconciliation. Among these error responses, only
+`host_approval_already_consumed` confirms consumption. A fresh attempt
+requires a new host approval ID.
 
 ## Decisions before human approval
 
@@ -206,10 +230,14 @@ then update the worker and consuming application before enabling this draft
 feature; a mixed-version deployment may refuse operations rather than silently
 selecting a different review route.
 
-The journal is bounded by retention and quota settings and lives in the worker
-process. A replacement worker loses the journal even within the same Relay
-activation. The host's durable approval consumption and effect ledger remain
-necessary across worker restarts, replicas and retention expiry.
+The worker reserves space for the approval journal before requesting authorization.
+The per-worker and per-conversation limits still apply. A crowded journal can
+refuse later proposals with `storage_quota_exceeded`.
+
+The journal is bounded by the retention and quota settings and lives in the worker process.
+A Relay 1.0 replacement loses the journal even within the same activation. Council Service's
+durable claim still prevents another Writ for the same host approval. The application
+keeps its approval and effect records to reconcile interrupted or uncertain executions.
 
 Authorization runs at priority 90, before Relay's default cache priority 150.
 Operators must not place caches before it or allow downstream middleware to
@@ -218,29 +246,27 @@ from a result cache. The host's final callback must still verify the exact paylo
 
 ## Validation
 
-Focused tests cover disabled trust, SDK compatibility, malformed assertions,
-exact arguments, Council refusal, replay, cancellation and annotations. The
-[installed-worker test](../tests/test_installed_host_approval.py) uses an HTTPS
-Council fixture and checks that a downstream refusal leaves the business
-callback count at zero and records `unverified`. The [Relay 1.0 testing guide](relay-1-source-testing.md)
-also shows how to run the opt-in cache-ordering regression.
+Run the [published Relay 1.0 tests](relay-1-source-testing.md) for the worker,
+including the opt-in Response Cache check. The installed-worker test verifies
+approval transport, exact arguments, replay protection, downstream execution,
+and refusal when the Council denies the operation or returns no signed grant.
 
-For the combined policy contract, use a current core checkout and an OPA binary:
+For the combined policy contract, use a current Nomos core checkout and an OPA
+binary. From `integrations/nemo-relay`:
 
-```sh
-export NOMOS_TEST_CORE_POLICY=1
-export NOMOS_TEST_NOMOS_SOURCE=/path/to/nomos-policy-checkout
+```bash
+export NOMOS_TEST_NOMOS_SOURCE=/path/to/current-nomos
 export NOMOS_TEST_OPA_BIN=/path/to/opa
-uv run --frozen --with "$NOMOS_TEST_NOMOS_SOURCE" pytest -q tests/test_core_policy_runtime.py
+NOMOS_TEST_CORE_POLICY=1 NOMOS_TEST_HOST_APPROVED_CORE=1 \
+  uv run --locked --with "$NOMOS_TEST_NOMOS_SOURCE" \
+  pytest -q tests/test_core_policy_runtime.py tests/test_host_approved_core.py
 ```
 
-This tier runs the real core service and loopback OPA, and passes execution
-context through the real Relay runtime. Callback effects are synthetic: no
-shell command, model inference or live connector call runs. It covers ordinary
-human-required/forbidden decisions, policy-allowed approved replay, a satisfied
-human-review requirement, and a hard denial that still blocks approved replay.
-Middleware runs in process; this does not assert remote worker-protocol coverage.
-
+These checks use the real Council and a verified HTTPS connection to loopback
+OPA. They cover an ordinary OPA approval requirement, a signed grant after
+human approval, a policy denial after human approval, and duplicate approval
+claims. The in-process middleware and synthetic callback keep model inference,
+shell commands, and live connectors out of the test.
 
 ### Explain why human review is required
 

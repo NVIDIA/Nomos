@@ -25,7 +25,23 @@ _VALIDATOR = Draft202012Validator(
 
 
 class HostApprovalError(ValueError):
-    """A bounded refusal reason that never contains approval data."""
+    """A stable refusal status with optional, value-free guidance."""
+
+    def __init__(self, status: str, *, message: str | None = None) -> None:
+        super().__init__(status)
+        self.message = message
+
+
+_SCHEMA_FIELD_MESSAGES = {
+    "approval_id": (
+        "host_approval.approval_id must be a string of 1–256 characters with no ASCII spaces "
+        "or control characters. Request a fresh approval."
+    ),
+    "source": (
+        "host_approval.source must be an identifier of 1–128 characters starting with an ASCII "
+        "letter and using only ASCII letters, digits, underscores, periods, colons, or hyphens."
+    ),
+}
 
 
 def same_json(left: object, right: object) -> bool:
@@ -117,8 +133,16 @@ def approval_id(context: object, tool_name: str, arguments: dict, settings: Sett
     # The packaged Nomos schema owns assertion shape, including the reserved
     # obsolete decision key. Relay deliberately does not interpret this payload.
     # Extra application fields never replace the operational checks below.
-    if not _VALIDATOR.is_valid(proof):
-        raise HostApprovalError("host_approval_invalid")
+    error = next(_VALIDATOR.iter_errors(proof), None)
+    if error is not None:
+        # Schema diagnostics may quote the submitted value. Use only known field names.
+        field = error.path[0] if error.path else None
+        raise HostApprovalError(
+            "host_approval_invalid",
+            message=_SCHEMA_FIELD_MESSAGES.get(
+                field, "The host approval does not match the expected schema."
+            ),
+        )
     if proof["source"] != trust.source:
         raise HostApprovalError("host_approval_untrusted")
     if proof["tool_name"] != tool_name or settings.policy(tool_name).executor != "local":
