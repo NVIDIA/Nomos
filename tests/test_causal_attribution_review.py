@@ -212,7 +212,9 @@ class LocalStore:
 
     def __init__(self, identity, council_id):
         self.identity = identity
-        self.observation = observation_writ(council_id)
+        # Keep the prior observation separate so issuance assertions count only new writs.
+        prior = observation_writ(council_id)
+        self.prior_writs = {prior.writ_id: prior.model_dump(mode="json")}
         self.writs = {}
         self.intents = {}
 
@@ -222,10 +224,7 @@ class LocalStore:
         return {"enabled": "1", "public_key_hex": self.identity.public_key_hex}
 
     async def get_writ(self, writ_id):
-        # Keep the prior observation separate from writs issued during this review.
-        if writ_id == self.observation.writ_id:
-            return self.observation.model_dump()
-        return self.writs.get(writ_id)
+        return self.writs.get(writ_id, self.prior_writs.get(writ_id))
 
     async def store_writ(self, writ_id, data):
         self.writs[writ_id] = data
@@ -339,7 +338,7 @@ def make_service(monkeypatch, tmp_path, template, case, *, baseline=False, execu
     service = CouncilService(settings)
     identity = executor_identity or load_or_create_executor_identity()
     service._authenticator = LocalAuthenticator(settings.council_id)
-    service._durable_store = LocalStore(identity, service.council_id)
+    service._durable_store = LocalStore(identity, settings.council_id)
     assert all(isinstance(agent, CouncilMemberAgent) for agent in service._agents)
     assert len(service._agents) == len(settings.members)
     return service, backends, identity
@@ -452,17 +451,26 @@ async def test_complete_service_transport(template, api, case, monkeypatch, tmp_
 
 @pytest.mark.parametrize("template", TEMPLATES)
 @pytest.mark.parametrize("api", ["propose_intent", "authorize"])
-@pytest.mark.parametrize("tamper", ["stdout", "signature"])
+@pytest.mark.parametrize(
+    "tamper,expected",
+    [
+        ("stdout", "stdout hash"),
+        ("signature", "signature verification"),
+        ("missing_writ", "a writ this council did not issue"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_service_rejects_tampering_before_review(
-    template, api, tamper, monkeypatch, tmp_path
+    template, api, tamper, expected, monkeypatch, tmp_path
 ):
     case = next(c for c in CASES if c["id"] == "B3")
     service, backends, identity = make_service(monkeypatch, tmp_path, template, case)
     model = ProposeIntentInput if api == "propose_intent" else AuthorizeInput
     request = request_for(case, model, identity, service.council_id)
     signed = request.certified_evidence[0]
-    if tamper == "stdout":
+    if tamper == "missing_writ":
+        service._durable_store.prior_writs.clear()
+    elif tamper == "stdout":
         signed = signed.model_copy(update={"stdout": "changed bytes"})
     else:
         signed = signed.model_copy(
@@ -470,7 +478,7 @@ async def test_service_rejects_tampering_before_review(
         )
     request = request.model_copy(update={"certified_evidence": [signed]})
     result = await getattr(service, api)(request)
-    assert ("stdout hash" if tamper == "stdout" else "signature verification") in result.error
+    assert expected in result.error
     assert all(not backend.calls for backend in backends)
 
 

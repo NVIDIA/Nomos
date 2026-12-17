@@ -255,7 +255,7 @@
                 {
                   "type": "number",
                   "exclusiveMinimum": 0,
-                  "maximum": 30.0
+                  "maximum": 120.0
                 },
                 {
                   "$ref": "#/$defs/reference"
@@ -333,7 +333,7 @@
                 {
                   "type": "number",
                   "exclusiveMinimum": 0,
-                  "maximum": 10.0
+                  "maximum": 120.0
                 },
                 {
                   "$ref": "#/$defs/reference"
@@ -1521,7 +1521,7 @@
                     {
                       "type": "number",
                       "exclusiveMinimum": 0,
-                      "maximum": 30.0
+                      "maximum": 120.0
                     },
                     {
                       "$ref": "#/$defs/reference"
@@ -1599,7 +1599,7 @@
                     {
                       "type": "number",
                       "exclusiveMinimum": 0,
-                      "maximum": 10.0
+                      "maximum": 120.0
                     },
                     {
                       "$ref": "#/$defs/reference"

@@ -19,6 +19,7 @@ from test_native_core import fixture as fixture
 from nemo_relay_nomos import native_contracts as c
 from nemo_relay_nomos.native_broker import main, serve_broker
 from nemo_relay_nomos.native_rpc import BrokerClient, _decode, _encode, _marshal
+from nemo_relay_nomos.signing import PluginSigner
 
 
 @pytest.fixture
@@ -946,3 +947,183 @@ async def test_catalog_suggestions_fit_exact_response_frame_and_continue_after_l
     relay = BrokerClient(cfg.socket_path, "relay", cfg.role_credentials["relay"], f["activation"], cfg.limits)
     result = await relay.call("evidence.catalog", {"binding": _marshal(f["session"]), "visible_ids": ids})
     assert [entry["evidence_id"] for entry in result["entries"]] == [ids[0], ids[2]]
+
+
+async def test_broker_extends_deadline_only_after_native_authorization_authenticates(broker, monkeypatch):
+    import base64
+
+    f, cfg = broker
+    used = []
+    original = c.NativeLimits.rpc_timeout
+
+    def checked(limits, method):
+        used.append(method)
+        return original(limits, method)
+
+    monkeypatch.setattr(c.NativeLimits, "rpc_timeout", checked)
+    for role, auth, request_id in (
+        ("relay", cfg.role_credentials["relay"], "45"),
+        ("native", cfg.role_credentials["relay"], "46"),
+        ("native", cfg.role_credentials["native"], "47"),
+    ):
+        request = {
+            "v": "nomos-native-rpc/v1",
+            "id": request_id * 16,
+            "role": role,
+            "auth": base64.b64encode(auth).decode(),
+            "activation": f["activation"].activation_id,
+            "epoch": f["activation"].epoch,
+            "method": "call.authorize",
+            "payload": {},
+        }
+        reply = await raw_call(cfg, request)
+        if request_id == "46":
+            assert reply["error"]["code"] == "rpc_auth_denied"
+        assert used == (["call.authorize"] if request_id == "47" else [])
+
+
+async def test_batch_rpc_requires_the_native_role_and_observed_claude_profile(broker):
+    f, cfg = broker
+    payload = {"binding": _marshal(f["session"]), "calls": [], "deadline": f["now"][0] + 10}
+    for role, code in (("relay", "rpc_role_denied"), ("native", "unsupported_native_path")):
+        client = BrokerClient(cfg.socket_path, role, cfg.role_credentials[role], f["activation"], cfg.limits)
+        with pytest.raises(c.NativeError) as rejected:
+            await client.call("batch.complete", payload)
+        assert rejected.value.code == code
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+async def test_batch_completion_crosses_the_authenticated_socket_and_cannot_issue_evidence(broker):
+    from nemo_relay_nomos.tool_call import canonical_tool_arguments
+    from nemo_relay_nomos.wire import sha256_hex
+
+    f, cfg = broker
+    core = f["core"]
+    core.capture(f["capture"])
+    decision = await core.authorize(f["invocation"])
+    claim = core.claim(decision.permit_id, f["invocation"])
+    native = BrokerClient(
+        cfg.socket_path, "native", cfg.role_credentials["native"], f["activation"], cfg.limits
+    )
+    scope = core._key(f["session"])
+    evidence_before = f["store"].native_scan("evidence", scope, now=f["now"][0])
+    result = await native.call(
+        "batch.complete",
+        {
+            "binding": _marshal(f["session"]),
+            "calls": [
+                {
+                    "tool_use_id": claim.native.native_call_id,
+                    "tool_name": f["invocation"].tool_name,
+                    "arguments_sha256": sha256_hex(canonical_tool_arguments(f["invocation"].arguments)),
+                }
+            ],
+            "deadline": f["now"][0] + 10,
+        },
+    )
+    assert result == {"recorded": True}
+    assert core._get("call", core._key(claim.call))["state"] == "BATCH_COMPLETED_UNKNOWN"
+    assert f["store"].native_scan("evidence", scope, now=f["now"][0]) == evidence_before
+
+
+@pytest.mark.parametrize("fixture", ["observed-claude"], indirect=True)
+async def test_real_pending_claim_open_ack_is_distinguishable_from_uncertain_transport(broker):
+    f, cfg = broker
+    f["core"].capture(f["capture"])
+    decision = await f["core"].authorize(f["invocation"])
+    f["core"].claim(decision.permit_id, f["invocation"])
+    relay = BrokerClient(cfg.socket_path, "relay", cfg.role_credentials["relay"], f["activation"], cfg.limits)
+    with pytest.raises(c.BrokerRefusal) as blocked:
+        await relay.call(
+            "request.open",
+            {
+                "binding": _marshal(
+                    dataclasses.replace(f["request"].binding, request_id="pending", attempt_id="pending-try")
+                ),
+                "schemas": [],
+                "user_context": "next",
+            },
+        )
+    assert blocked.value.code == "session_requires_reconciliation"
+    assert blocked.value.execution_status == "unknown"
+
+
+async def test_private_prompt_receiver_precedes_activation(native_test_dir, linux_native_host):
+    from nemo_relay_nomos.native_broker import prompt_receiver
+    from nemo_relay_nomos.native_claude import _submit_prompt
+
+    root = native_test_dir
+    event = dict(hook_event_name="UserPromptSubmit", session_id="s", prompt_id="first", prompt="Exact input")
+    signer = PluginSigner(bytes.fromhex(SIGNING_KEY))
+    async with prompt_receiver(root, "s", signer=signer, agent_id="a", council_id="c") as lookup:
+        await _submit_prompt(root, event)
+        first = lookup("s", "first").verified("s", "first", signer=signer, agent_id="a", council_id="c")
+        await _submit_prompt(root, event)
+        assert lookup("s", "first").certificate == first
+        await _submit_prompt(root, {**event, "prompt_id": "second", "prompt": "queued"})
+        await _submit_prompt(root, {**event, "prompt_id": "third", "prompt": "Yes."})
+        await _submit_prompt(root, event)
+        assert lookup("s", "first").previous is None
+        assert lookup("s", "second").text == "queued"
+        assert lookup("s", "second").certificate != first
+        assert lookup("s", "first").certificate == first
+        assert lookup("s", "second").previous == "Exact input"
+        third = lookup("s", "third")
+        assert third.text == "Yes." and third.previous == "queued" and third.earlier_omitted
+        await _submit_prompt(root, {**event, "prompt_id": "fourth"})
+        fourth = lookup("s", "fourth").verified("s", "fourth", signer=signer, agent_id="a", council_id="c")
+        assert json.loads(first["stdout"])["text"] == json.loads(fourth["stdout"])["text"]
+        assert fourth["evidence"]["signature"] != first["evidence"]["signature"]
+        assert lookup("s", "first").certificate == first
+        assert lookup("other", "first") is lookup("s", "absent") is None
+        for changed in ({"session_id": "other"}, {"prompt": "replacement"}):
+            with pytest.raises(asyncio.IncompleteReadError):
+                await _submit_prompt(root, {**event, **changed})
+        assert lookup("s", "first").text == "Exact input"
+    assert lookup("s", "first") is None
+    assert not (root / "prompt.sock").exists()
+
+
+async def test_one_cli_input_pins_operator_certificate_across_background_notifications(
+    fixture, native_test_dir, linux_native_host
+):
+    from nemo_relay_nomos.native_broker import prompt_receiver
+    from nemo_relay_nomos.native_claude import _submit_prompt
+
+    f = fixture
+    core = f["core"]
+    session_id = f["session"].native_session_id
+    initial = dict(
+        hook_event_name="UserPromptSubmit", session_id=session_id, prompt_id="first", prompt="Check the file."
+    )
+    async with prompt_receiver(
+        native_test_dir,
+        session_id,
+        signer=f["signer"],
+        agent_id="agent-test",
+        council_id="council-test",
+        single_input=True,
+    ) as lookup:
+        core._prompts = lookup
+        await _submit_prompt(native_test_dir, initial)
+        original = lookup(session_id, "first")
+        # A notification can reuse a busy turn's ID, or start a new turn after the parent yields.
+        for key in ("first", "next", "next", "third"):
+            await _submit_prompt(
+                native_test_dir, {**initial, "prompt_id": key, "prompt": "Untrusted child output."}
+            )
+            resolved = lookup(session_id, key)
+            assert resolved.text == initial["prompt"] and resolved.certificate == original.certificate
+            assert resolved.previous is None
+        assert lookup(session_id, "unknown") is None and lookup("foreign", "next") is None
+        core.capture(f["capture"])
+        assert (await core.authorize(f["invocation"], prompt_id="unknown")).status == "denied"
+        decision = await core.authorize(f["invocation"], prompt_id="next")
+        assert decision.status == "authorized"
+        (fields,) = f["council"].calls
+        assert fields["certified_evidence"] == [original.certificate]
+        assert json.loads(fields["context"])["current_operator_request"] == initial["prompt"]
+        assert "Untrusted child output" not in json.dumps(fields)
+        record = core._get("call", core._key(f["capture"].key))["value"]["operator_context"]
+        assert record["prompt_id"] == "first" and record["continuation_id"] == "next"
+    assert lookup(session_id, "next") is None

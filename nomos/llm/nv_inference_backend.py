@@ -52,6 +52,7 @@ class NVInferenceBackend(LLMBackend):
         top_p: float | None = None,
         timeout: float | None = None,
         max_retries: int | None = None,
+        reasoning_effort: str | None = None,
     ):
         try:
             from openai import AsyncOpenAI
@@ -72,6 +73,7 @@ class NVInferenceBackend(LLMBackend):
         self._client = AsyncOpenAI(**kwargs)
         self._model = model
         self._top_p = top_p
+        self._reasoning_effort = reasoning_effort
         self._send_temperature = model not in NO_TEMPERATURE_MODELS
         self._send_response_format = model not in NO_RESPONSE_FORMAT_MODELS
         self._max_tokens_parameter = (
@@ -90,6 +92,8 @@ class NVInferenceBackend(LLMBackend):
             "messages": [{"role": m.role.value, "content": m.content} for m in messages],
             self._max_tokens_parameter: max_tokens,
         }
+        if self._reasoning_effort is not None:
+            kwargs["reasoning_effort"] = self._reasoning_effort
         if self._send_temperature:
             kwargs["temperature"] = temperature
         if self._top_p is not None:

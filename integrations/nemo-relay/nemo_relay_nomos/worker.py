@@ -22,9 +22,11 @@ from uuid import UUID, uuid4
 from nemo_relay_plugin import serve_plugin
 
 from .llm_request import nomos_field
+from .native_codec import project_claude_tool
 from .native_contracts import (
     Activation,
     BrokerPort,
+    BrokerRefusal,
     ExcludedToolOffer,
     ExecutionContext,
     NativeError,
@@ -35,6 +37,8 @@ from .native_contracts import (
     RequestBinding,
     RequestHandle,
     SessionBinding,
+    claude_child_session,
+    valid_guarded_tool_names,
 )
 from .native_relay import NativeRelayAdapter
 from .native_rpc import BrokerClient
@@ -182,7 +186,15 @@ class _NativeCancellationBroker:
             handle = _join_handle(_join_object(result, ("request",))["request"])
             if handle.binding != _join_binding(payload["binding"]):
                 _join_fail()
-        except BaseException:
+        except BaseException as exc:
+            if (
+                isinstance(exc, BrokerRefusal)
+                and exc.code == "session_requires_reconciliation"
+                and exc.execution_status == "unknown"
+            ):
+                # The broker authenticated this refusal before allocating a new handle.
+                # The adapter decides whether its route supports reconciliation.
+                raise
             self._uncertain = True
             _join_fail("native_binding_uncertain", "unknown")
         return result
@@ -293,7 +305,7 @@ class _NativeBindingResolver:
             _join_fail()
         for text in (*asdict(session).values(), route_id):
             _join_text(text)
-        defaults = NativeLimits()
+        defaults = NativeLimits.for_profile(activation.profile)
         for field in fields(defaults):
             value, maximum = getattr(limits, field.name), getattr(defaults, field.name)
             if (
@@ -316,7 +328,24 @@ class _NativeBindingResolver:
             ):
                 _join_fail()
         if (
-            not policy.guarded_tools
+            (not policy.guarded_tools and policy.guarded_tool_names is None)
+            or not valid_guarded_tool_names(policy.guarded_tool_names)
+            or (policy.guarded_tool_names is not None and not policy.observed_tool_inventory)
+            or type(policy.observed_tool_inventory) is not bool
+            or (
+                policy.observed_tool_inventory
+                and (
+                    activation.profile != "native-claude-2.1.318-cooperative-v1"
+                    or policy.allowed_apis != ("anthropic_messages",)
+                    or (policy.guarded_tool_names is None and policy.control_tools)
+                    or (
+                        policy.guarded_tool_names is not None
+                        and set(policy.guarded_tools)
+                        != set(policy.supported_tools).intersection(policy.guarded_tool_names)
+                    )
+                    or policy.excluded_offers
+                )
+            )
             or set(policy.guarded_tools) & set(policy.control_tools)
             or set(policy.guarded_tools) | set(policy.control_tools) != set(policy.supported_tools)
             or type(policy.evidence_enabled) is not bool
@@ -351,7 +380,7 @@ class _NativeBindingResolver:
         return value
 
     def _schemas(self, value: Any, *, augmented: bool) -> tuple[list[dict], bytes]:
-        if type(value) is not list or not value:
+        if type(value) is not list or (not value and not self._policy.observed_tool_inventory):
             _join_fail()
         encoded = _join_json(value)
         if len(encoded) > self._limits.schema_bytes:
@@ -362,7 +391,13 @@ class _NativeBindingResolver:
             name = _join_text(row["tool_name"])
             if name in seen or type(row["guarded"]) is not bool or type(row["definition"]) is not dict:
                 _join_fail()
-            if name not in self._policy.supported_tools or row["guarded"] != (
+            if self._policy.observed_tool_inventory:
+                expected_guard = (
+                    self._policy.guarded_tool_names is None or name in self._policy.guarded_tool_names
+                )
+                if row["guarded"] != expected_guard or "input_schema" not in row["definition"]:
+                    _join_fail()
+            elif name not in self._policy.supported_tools or row["guarded"] != (
                 name in self._policy.guarded_tools
             ):
                 _join_fail()
@@ -377,7 +412,7 @@ class _NativeBindingResolver:
                 _join_fail()
             guarded |= row["guarded"]
             seen.add(name)
-        if not guarded:
+        if not guarded and not self._policy.observed_tool_inventory:
             _join_fail()
         return deepcopy(value), encoded
 
@@ -410,7 +445,23 @@ class _NativeBindingResolver:
         }
         if phase not in extra:
             _join_fail()
-        _join_object(scope, ("phase", "scope_stack_id", "parent_scope_id", "scopes", *extra[phase]))
+        tool_free = (
+            self._policy.observed_tool_inventory
+            and phase in ("complete", "stream")
+            and isinstance(scope.get("augmented_schemas"), list)
+            and all(
+                isinstance(row, dict) and row.get("guarded") is False for row in scope["augmented_schemas"]
+            )
+        )
+        session = self._session
+        if phase == "request" and self._policy.observed_tool_inventory and "claude_child" in scope:
+            extra[phase] = (*extra[phase], "claude_child")
+            child = _join_object(scope["claude_child"], ("session_id", "agent_id"))
+            if child["session_id"] != session.native_session_id:
+                _join_fail("native_binding_unavailable")
+            session = claude_child_session(session, child["agent_id"])
+        keys = ("phase", "scope_stack_id", "parent_scope_id", "scopes", *extra[phase])
+        _join_object(scope, (*keys, "tool_free_turn") if tool_free else keys)
         for key in ("scope_stack_id", "parent_scope_id"):
             if scope[key] is not None:
                 _join_text(scope[key])
@@ -421,7 +472,12 @@ class _NativeBindingResolver:
             _join_text(record["scope_id"])
             _join_text(record["scope_type"])
         _join_json(scope)
-        data: dict[str, Any] = {}
+        data: dict[str, Any] = {"session": session}
+        if tool_free:
+            token = _join_text(scope["tool_free_turn"])
+            if not re.fullmatch(r"nt_[0-9a-f]{32}", token):
+                _join_fail()
+            data["tool_free_turn"] = token
         if "original_schemas" in scope:
             data["original"], data["original_bytes"] = self._schemas(
                 scope["original_schemas"], augmented=False
@@ -432,7 +488,10 @@ class _NativeBindingResolver:
             )
         if "request" in scope:
             handle = _join_handle(scope["request"])
-            if handle.binding.session != self._session or handle.binding.route_id != self._route:
+            actual = handle.binding.session
+            if self._policy.observed_tool_inventory and actual != session:
+                session = claude_child_session(session, actual.native_agent_id)
+            if actual != session or handle.binding.route_id != self._route:
                 _join_fail("native_binding_unavailable")
             data["handle"], data["key"] = handle, _join_json(asdict(handle.binding))
         return phase, data
@@ -476,9 +535,25 @@ class _NativeBindingResolver:
                 now = self._now()
         return now
 
+    async def abort_unbound(self, binding: RequestBinding) -> bool:
+        """Release just the provisional slot on a confirmed refusal. IDs stay spent."""
+        async with self._lock:
+            entry = self._entries.get(_join_json(asdict(binding)))
+            if entry is not None and entry.stage == "request" and entry.handle is None:
+                self._retire(entry, "cancelled")
+                return True
+            return False
+
     def _expected_augmented(self, original: list[dict], token: str) -> bytes:
         expected = deepcopy(original)
         for row in expected:
+            if self._policy.guarded_tool_names is not None and not row["guarded"]:
+                continue
+            if self._policy.observed_tool_inventory and row["guarded"]:
+                row["definition"] = project_claude_tool(
+                    row["definition"], token, self._policy.evidence_enabled
+                )
+                continue
             _, _, schema = _join_parameters(row["definition"])
             schema["properties"] = dict(schema.get("properties", {}))
             schema["required"] = list(schema.get("required", []))
@@ -539,7 +614,7 @@ class _NativeBindingResolver:
                     _join_fail()
                 if request_id == attempt_id or request_id in self._ids or attempt_id in self._ids:
                     _join_fail("native_binding_replayed")
-                binding = RequestBinding(self._session, request_id, attempt_id, self._route)
+                binding = RequestBinding(data["session"], request_id, attempt_id, self._route)
                 key = _join_json(asdict(binding))
                 self._entries[key] = _JoinEntry(binding, data["original_bytes"], now)
                 self._ids.update((request_id, attempt_id))
@@ -577,7 +652,7 @@ class _NativeBindingResolver:
                 self._bytes += len(entry.augmented)
                 return entry.binding
             if phase in ("complete", "stream"):
-                tokens = set()
+                tokens = {data["tool_free_turn"]} if "tool_free_turn" in data else set()
                 for row in data["augmented"]:
                     if row["guarded"]:
                         _, _, schema = _join_parameters(row["definition"])
@@ -841,14 +916,66 @@ class _NativeWorkerFactory:
                 "binding_evidence_file",
             ),
             "native-relay-activation",
-            optional=("excluded_offers_sha256",),
+            optional=(
+                "excluded_offers_sha256",
+                "observed_tool_inventory",
+                "guarded_tool_names",
+                "claude_strict_recovery",
+                "claude_strict_recovery_model",
+            ),
         )
         if record["binding_mode"] != "h1-token-v1":
             _join_fail("native_binding_unavailable")
         activation, session = _worker_activation(record["activation"]), _join_session(record["session"])
         route = _join_text(record["route_id"])
         _worker_digest(record["config_sha256"])
-        policy = _worker_policy(record["relay_policy"])
+        observed = record.get("observed_tool_inventory", False)
+        strict_recovery = record.get("claude_strict_recovery", False)
+        strict_model = record.get("claude_strict_recovery_model")
+        if (
+            type(strict_recovery) is not bool
+            or (strict_recovery and observed is not True)
+            or ("claude_strict_recovery_model" in record) != strict_recovery
+        ):
+            _join_fail("invalid_native_configuration")
+        if strict_recovery:
+            strict_model = _join_text(strict_model)
+        scope_names = record.get("guarded_tool_names")
+        if scope_names is not None and (type(scope_names) is not list or not observed):
+            _join_fail("invalid_native_configuration")
+        selected = tuple(scope_names) if scope_names is not None else None
+        if not valid_guarded_tool_names(selected):
+            _join_fail("invalid_native_configuration")
+        policy_record = record["relay_policy"]
+        if isinstance(policy_record, dict):
+            policy_record = dict(policy_record)
+            if policy_record.pop("observed_tool_inventory", observed) is not observed:
+                _join_fail("invalid_native_configuration")
+            if policy_record.pop("guarded_tool_names", scope_names) != scope_names:
+                _join_fail("invalid_native_configuration")
+        policy = _worker_policy(policy_record)
+        if type(observed) is not bool or (
+            observed
+            and (
+                activation.profile != "native-claude-2.1.318-cooperative-v1"
+                or policy.allowed_apis != ("anthropic_messages",)
+                or (selected is None and policy.control_tools)
+                or (
+                    selected is not None
+                    and (
+                        settings.guard.exclude
+                        or set(settings.guard.include) != set(selected)
+                        or not all(settings.guard.matches(name) for name in selected)
+                    )
+                )
+                or policy.excluded_offers
+            )
+        ):
+            _join_fail("invalid_native_configuration")
+        if observed:
+            from dataclasses import replace
+
+            policy = replace(policy, observed_tool_inventory=True, guarded_tool_names=selected)
         if type(record["tool_bindings"]) is not list or not record["tool_bindings"]:
             _join_fail("invalid_native_configuration")
         bindings = tuple(_worker_tool_binding(row) for row in record["tool_bindings"])
@@ -958,7 +1085,7 @@ class _NativeWorkerFactory:
             or str(readiness) in protected
         ):
             _join_fail("invalid_native_configuration")
-        limits = NativeLimits(**options.limits)
+        limits = NativeLimits(**(asdict(NativeLimits.for_profile(activation.profile)) | options.limits))
         broker = _NativeCancellationBroker(
             BrokerClient(str(socket_path), "relay", credential.encode("utf-8"), activation, limits)
         )
@@ -972,7 +1099,15 @@ class _NativeWorkerFactory:
             clock=time.monotonic,
             random_id=lambda: str(uuid4()),
         )
-        adapter = NativeRelayAdapter(broker, resolver, limits, policy, time.monotonic)
+        adapter = NativeRelayAdapter(
+            broker,
+            resolver,
+            limits,
+            policy,
+            time.monotonic,
+            profile=activation.profile,
+            claude_strict_recovery_model=strict_model,
+        )
         # Deny-only durable restart fence: never reconstruct authority from a prior worker.
         fence = registration.parent / (
             ".native-worker-"
