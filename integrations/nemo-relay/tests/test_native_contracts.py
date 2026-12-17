@@ -16,6 +16,26 @@ from nemo_relay_nomos import native_contracts as c
 from nemo_relay_nomos.settings import Limits
 
 
+@pytest.mark.parametrize("path", ["/", "/tmp", "/usr/local/share", "/project/My Data"])
+def test_shell_cwd_may_be_any_canonical_absolute_directory(path):
+    assert c.valid_working_directory(path)
+
+
+@pytest.mark.parametrize("path", [None, False, "relative", "/a/../b", "/a/./b", "/a//b", "/a\x00b"])
+def test_shell_cwd_rejects_malformed_event_paths(path):
+    assert not c.valid_working_directory(path)
+
+
+@pytest.mark.parametrize("names", [None, ("Bash",), ("Edit", "Write", "mcp__example__read")])
+def test_exact_guard_names(names):
+    assert c.valid_guarded_tool_names(names)
+
+
+@pytest.mark.parametrize("names", [(), [], "Bash", ("Bash", "Bash"), ("Bash*",), ("^Read$",), ([],)])
+def test_malformed_guard_names(names):
+    assert not c.valid_guarded_tool_names(names)
+
+
 def keys():
     session = c.SessionBinding("activation-a", "epoch-a", "subject-a", "session-a", "root")
     request = c.RequestBinding(session, "request-a", "attempt-a", "route-a")
@@ -327,3 +347,36 @@ def test_inconsistent_citable_receipt_never_reaches_hook_context(receipt, change
             terminal=terminal,
             feedback_bytes=8192,
         )
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [("response_size_exceeded", "response_size_exceeded"), ("private-data", "native_capture_failed")],
+)
+def test_response_diagnostic_uses_only_public_categories(code, expected):
+    error = c.NativeError(code, "not_executed", "Safe.")
+    assert error.code == code and error.diagnostic == expected
+
+
+@pytest.mark.parametrize(
+    "terminal, size, visible", [(False, 8192, False), (True, 8, False), (True, 8192, True)]
+)
+def test_unavailable_hint_never_returns_an_evidence_id(receipt, terminal, size, visible):
+    hidden = dataclasses.replace(receipt, citable=False, evidence_status="unavailable")
+    reply = c.HookReply.from_observation(
+        hidden, b"x", event="PostToolUse", terminal=terminal, feedback_bytes=size, report_unavailable=True
+    )
+    assert ("no citable receipt" in reply.stdout) is visible
+    assert receipt.evidence_id not in reply.stdout
+    assert reply.exit_code == 0
+
+
+@pytest.mark.parametrize("agent", ["root", "", "a b", "a/b", "x" * 129, "a\n", False, None])
+def test_claude_child_requires_distinct_bounded_identity(agent):
+    root = keys()[1].session
+    with pytest.raises(c.NativeError):
+        c.claude_child_session(root, agent)
+    child = c.claude_child_session(root, "a123")
+    assert dataclasses.replace(child, native_agent_id="root") == root
+    with pytest.raises(c.NativeError):
+        c.claude_child_session(child, "a456")

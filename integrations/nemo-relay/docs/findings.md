@@ -10,6 +10,7 @@ execution paths for which the behavior was observed.
 
 | Area | Finding | Date |
 |---|---|---|
+| Wrapped Claude Code | [Evidence order and prompt caching](#evidence-order-and-prompt-caching-2026-12-15) | 2026-12-15 |
 | Host approval | [Cancelled authorization and typed continuation results](#cancelled-authorization-and-typed-continuation-results) | — |
 | Relay | [A finished chat choice cannot send another delta](#a-finished-chat-choice-cannot-send-another-delta) | — |
 | Relay | [An expired provider call ID stays reserved](#an-expired-provider-call-id-stays-reserved) | — |
@@ -436,6 +437,24 @@ recorded the denial. An uncited read also crossed the deadline in a separate tri
 measurements do not isolate evidence verification as the cause of the latency.
 [Real Council trial results](native-testing.md#hosted-claude-with-a-real-council) ·
 [Broker deadlines](../nemo_relay_nomos/native_contracts.py) · [RPC ceiling](../nemo_relay_nomos/native_rpc.py)
+
+## Evidence order and prompt caching (2026-12-15)
+
+Claude Code 2.1.318 sends several model requests during a single operator turn. Placing a
+refreshed catalog in the system prompt made recent receipts appear before the actions that
+produced them. The wrapper now places the snapshot after user text and tool results, before
+any trailing native system messages. Appending another user message after such a system suffix
+caused a provider HTTP 400 on a real Claude request even when startup checks succeeded.
+Relay 0.11.2 still uses the request token to bind its intercepts internally. The provider
+receives a stable tool schema. Observed Claude requests now keep the token private.
+
+In an earlier two-request synthetic cache test with a visible token, the provider reported 11,589 tokens written on the
+first request and all 11,589 read on the second. The second request used a different turn
+token and added one receipt. Claude cited the receipt with the new token. Actual cache
+reuse depends on the provider and the unchanged prefix.
+
+[Cache and catalog regression tests](../tests/test_native_relay.py) ·
+[Receipt selection through authorization](../tests/test_wrapped_receipt_workflow.py)
 
 ## An expired provider call ID stays reserved
 

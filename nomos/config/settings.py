@@ -123,6 +123,10 @@ class LLMBackendConfig(BaseModel):
     base_url: str = Field(default="", description="Custom API base URL")
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=1024, ge=1)
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = Field(
+        default=None,
+        description="Optional NVIDIA Inference Hub reasoning effort. Omit for provider defaults.",
+    )
     max_concurrent: int = Field(
         default=4,
         ge=1,
@@ -155,6 +159,12 @@ class LLMBackendConfig(BaseModel):
             "itself. 0 disables shedding"
         ),
     )
+
+    @model_validator(mode="after")
+    def validate_reasoning_provider(self) -> "LLMBackendConfig":
+        if self.reasoning_effort is not None and self.provider != LLMProvider.NV_INFERENCE:
+            raise ValueError("reasoning_effort requires the nv_inference provider")
+        return self
 
     @field_validator("api_key", mode="before")
     @classmethod
