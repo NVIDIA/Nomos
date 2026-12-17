@@ -7,7 +7,7 @@ import json
 from copy import deepcopy
 
 import pytest
-from support import Next, call, observed_user_request, turn
+from support import Next, call, observed_user_request, prepare, turn
 
 
 def observation(council):
@@ -64,12 +64,10 @@ def test_observation_helper_skips_cited_output_that_is_not_a_json_object():
 )
 async def test_request_completeness_is_explicit_and_serialized_whole(setup, content, reason, status):
     plugin, council, _, _ = setup()
-    outcome = plugin.h1(
-        "model", {"content": {"tools": [], "messages": [{"role": "user", "content": content}]}}, None
+    outcome = prepare(
+        plugin, "model", {"content": {"tools": [], "messages": [{"role": "user", "content": content}]}}, None
     )
-    import re
-
-    token = re.search(r"nt_[0-9a-f]{32}", outcome.request["content"]["messages"][-1]["content"]).group()
+    token = outcome.origin
     await plugin.h3(call(turn=token), Next())
     item, observed = observation(council)
     assert observed["status"] == status
@@ -79,13 +77,19 @@ async def test_request_completeness_is_explicit_and_serialized_whole(setup, cont
     assert len(observed["text"]) <= 800
 
 
-async def test_superseded_request_cannot_be_certified_with_tool_definitions_off(setup):
+async def test_later_request_does_not_replace_the_original_certified_observation(setup):
     plugin, council, _, _ = setup()
     first = turn(plugin, user="old")
-    turn(plugin, {"role": "assistant", "content": first}, {"role": "user", "content": "new"})
+    later = prepare(
+        plugin,
+        "model",
+        {"content": {"tools": [], "messages": [{"role": "user", "content": "new"}]}},
+        agent=first.snapshot.conversation,
+    )
+    assert later.origin.snapshot.conversation == first.snapshot.conversation
     result = await plugin.h3(call(turn=first), Next())
-    assert result.result["status"] == "unknown_turn"
-    assert council.calls == []
+    assert result.result["status"] == "executed"
+    assert observed_user_request(council.calls[-1]) == "old"
 
 
 async def test_user_request_tampering_fails_existing_signed_evidence_verifier(setup):
@@ -104,7 +108,9 @@ async def test_user_request_tampering_fails_existing_signed_evidence_verifier(se
 
 def test_turn_omissions_round_trip(setup):
     plugin, _, _, _ = setup()
-    opened = plugin.store.open_turn([], "snapshot", user_request_omissions=("non_text_content",))
+    opened = plugin.store.open_native_turn(
+        "observation-agent", "snapshot", user_request_omissions=("non_text_content",)
+    )
     assert opened.user_request_omissions == ("non_text_content",)
     assert plugin.store.turn(opened.token) == opened
 

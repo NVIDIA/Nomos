@@ -199,7 +199,7 @@ def tool_schema(
     required = array(schema.get("required", []))
     if any(type(s) is not str for s in required) or len(set(required)) != len(required):
         raise refuse("unsupported_tool_schema")
-    expected = deepcopy(nomos_field(policy.evidence_enabled))
+    expected = deepcopy(nomos_field(policy.evidence_enabled, require_turn=True))
     if augmented and "nomos" in props:
         token = obj(obj(obj(props["nomos"]).get("properties")).get("turn")).get("const")
         if (
@@ -241,7 +241,7 @@ def prepare_tools(
         guarded = name in policy.guarded_tools
         clean.append(ToolSchema(name, pinned if pinned is not None else deepcopy(tool), guarded))
         if guarded:
-            schema["properties"]["nomos"] = deepcopy(nomos_field(policy.evidence_enabled))
+            schema["properties"]["nomos"] = deepcopy(nomos_field(policy.evidence_enabled, require_turn=True))
             schema["required"].append("nomos")
     if len(json_bytes(tools)) > limits.schema_bytes:
         raise refuse("schema_size_exceeded")
@@ -620,7 +620,7 @@ class ResponseCodec:
             args = representations[0]
             if call.name in self.policy.guarded_tools:
                 private = args.pop("nomos", None)
-                if intent_problems(private, evidence=self.policy.evidence_enabled):
+                if intent_problems(private, evidence=self.policy.evidence_enabled, require_turn=True):
                     raise refuse("invalid_native_intent")
                 private = cast(JsonObject, private)
                 if private["turn"] != self.request.turn_token:

@@ -346,7 +346,7 @@ def test_redis_cold_start_uses_authoritative_persisted_sentinel_quorum(
             continue
         assert result.returncode == 0, result.stderr
         text = captured.read_text()
-        assert "%R~test:telemetry +xrevrange +ping" in text
+        assert "%R~test:telemetry %R~test:telemetry:preauth +xrevrange +ping" in text
         if node == expected_master:
             assert "replicaof " not in text
         else:

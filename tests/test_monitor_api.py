@@ -9,6 +9,7 @@ into the metrics registry correctly.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import csv
 import hashlib
@@ -437,6 +438,53 @@ async def test_internal_council_latency_updates_metrics(monitor_app):
 
 
 @pytest.mark.asyncio
+async def test_http_receipt_counts_council_error_without_inferring_transport(monitor_app):
+    transport = httpx.ASGITransport(app=monitor_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
+        response = await client.post(
+            "/internal/council-latency",
+            headers={"X-Council-Internal-Token": "test-monitor-token"},
+            json={
+                "tool": "council_authorize",
+                "council_id": "council-a",
+                "intent_id": "intent-1",
+                "outcome": "error",
+                "stages": {"total": 1200},
+            },
+        )
+        assert response.json() == {"ok": True}
+        data = (await client.get("/api/metrics?council_id=council-a")).json()
+        rows = (await client.get("/api/recent")).json()["rows"]
+    assert data["completed_total"] == data["error_total"] == 1
+    assert data["error_count"] == data["council_error_count"] == 1
+    assert data["transport_error_count"] is None
+    assert data["council_stage_latency"]["total"]["count"] == 1
+    assert len(rows) == 1
+    assert rows[0]["decision"]["outcome"] == "error"
+    assert rows[0]["status_code"] is None
+
+
+@pytest.mark.asyncio
+async def test_export_csv_matches_selected_council(monitor_app):
+    import time
+
+    for council in ("a", "a", "b"):
+        await monitor_app.state.metrics.ingest_council_record(
+            {"tool": "council_authorize", "council_id": council, "outcome": "approved"},
+            entry_ts=time.time(),
+        )
+    transport = httpx.ASGITransport(app=monitor_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
+        for council, count in (("a", 2), ("b", 1), ("missing", 0), ("", 3)):
+            params = {"council_id": council}
+            metrics = (await client.get("/api/metrics", params=params)).json()
+            response = await client.get("/api/export.csv", params=params)
+            rows = csv.DictReader(io.StringIO(response.text))
+            total = next(row["value"] for row in rows if row["metric"] == "completed_total")
+            assert int(total) == metrics["completed_total"] == count
+
+
+@pytest.mark.asyncio
 async def test_export_csv_includes_long_term_totals_and_latency(monitor_app):
     transport = httpx.ASGITransport(app=monitor_app)
     telemetry = {
@@ -533,6 +581,294 @@ async def test_ledger_api_lists_chains_and_entries(upstream_app, monkeypatch, tm
     assert payload["entries"][0]["sequence"] == 1
     assert detail.status_code == 200
     assert detail.json()["payload"]["auth_token"] == "[redacted]"
+
+
+@pytest.fixture
+def api_ledger_client(monkeypatch):
+    from monitor.server.main import build_app
+
+    monkeypatch.setenv("MONITOR_LEDGER_SOURCE", "api")
+    monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
+
+    def build(handler):
+        app = build_app(
+            upstream_url="http://upstream/mcp",
+            upstream_transport=httpx.MockTransport(handler),
+        )
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://monitor")
+
+    return build
+
+
+def _api_ledger_response(entries, args):
+    head = len(entries) - 1
+    cursor = args["cursor"] if args["cursor"] is not None else head
+    start = min(cursor, head)
+    page = entries[max(0, start - args["limit"] + 1) : start + 1][::-1]
+    return httpx.Response(
+        200,
+        json={
+            "chain_id": "ledger-test",
+            "head_sequence": head,
+            "entries": page,
+            "next_cursor": start - len(page) if start >= len(page) else None,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_api_ledger_verification_refuses_overlap_without_blocking_reads(api_ledger_client):
+    genesis = _ledger_entry(0, {"chain_id": "ledger-test"}, None)
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    calls = []
+
+    async def upstream(request):
+        args = json.loads(request.content)
+        calls.append(args)
+        if len(calls) == 1:
+            started.set()
+            await resume.wait()
+        return _api_ledger_response([genesis], args)
+
+    async with api_ledger_client(upstream) as client:
+        first = asyncio.create_task(client.get("/api/ledger", params={"validate": "true"}))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            busy = await client.get("/api/ledger", params={"validate": "true"})
+            assert busy.status_code == 503
+            assert busy.headers["Retry-After"] == "1"
+            assert "already in progress" in busy.json()["detail"]
+            assert len(calls) == 1
+            listing = await client.get("/api/ledger")
+            assert listing.status_code == 200
+            assert listing.json()["validation_mode"] == "fast"
+            detail = await client.get("/api/ledger/ledger-test/0")
+            assert detail.status_code == 200
+        finally:
+            resume.set()
+            finished = await first
+        assert finished.json()["validation_mode"] == "full"
+        next_verification = await client.get("/api/ledger", params={"validate": "true"})
+        assert next_verification.json()["validation_mode"] == "full"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["deadline", "entry-cap"])
+async def test_api_ledger_verification_retains_partial_results(
+    api_ledger_client, monkeypatch, stop
+):
+    from monitor.server import ledger_api
+
+    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_LIMIT", 2)
+    if stop == "deadline":
+        monkeypatch.setattr(ledger_api, "MAX_VALIDATION_SECONDS", 0.2)
+    else:
+        monkeypatch.setattr(ledger_api, "MAX_VALIDATED_ENTRIES", 3)
+    entries = []
+    for sequence in range(5):
+        previous = entries[-1]["content_hash"] if entries else None
+        entries.append(_ledger_entry(sequence, {"chain_id": "ledger-test"}, previous))
+    calls = []
+
+    async def upstream(request):
+        args = json.loads(request.content)
+        calls.append(args)
+        if stop == "deadline" and args["cursor"] == 2:
+            await asyncio.Event().wait()
+        return _api_ledger_response(entries, args)
+
+    async with api_ledger_client(upstream) as client:
+        response = await asyncio.wait_for(
+            client.get("/api/ledger", params={"validate": "true", "limit": 1}), timeout=2
+        )
+
+    assert response.status_code == 200
+    assert calls[-1] == {"cursor": 2, "limit": 2 if stop == "deadline" else 1}
+    data = response.json()
+    assert data["validation_mode"] == "partial"
+    assert data["chains"][0]["fully_validated"] is False
+    assert data["summary"]["validated_entry_count"] == (2 if stop == "deadline" else 3)
+    assert data["summary"]["signed_entry_count"] is None
+    assert data["summary"]["signatures_verified"] is False
+    assert data["entries"][0]["sequence"] == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out_call", [2, 3])
+async def test_api_ledger_verification_keeps_broken_head_on_timeout(
+    api_ledger_client, timed_out_call
+):
+    head = _ledger_entry(0, {"chain_id": "ledger-test"}, None)
+    head["payload"]["changed"] = True
+    calls = 0
+
+    async def upstream(request):
+        nonlocal calls
+        calls += 1
+        if calls == timed_out_call:
+            raise httpx.ReadTimeout("ledger read timed out", request=request)
+        return _api_ledger_response([head], json.loads(request.content))
+
+    async with api_ledger_client(upstream) as client:
+        response = await client.get("/api/ledger", params={"validate": "true"})
+
+    data = response.json()
+    assert data["validation_mode"] == "partial"
+    assert data["summary"]["invalid_chain_count"] == 1
+    assert data["summary"]["validated_entry_count"] == 1
+    assert data["chains"][0]["broken_at"] == 0
+    assert data["chains"][0]["fully_validated"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "validated"),
+    [
+        ("head-hash", 1),
+        ("display-chain", 1),
+        ("later-chain", 2),
+        ("later-council", 2),
+        ("later-unknown-council", 2),
+        ("append", 5),
+    ],
+)
+async def test_api_ledger_verification_stays_on_the_initial_snapshot(
+    api_ledger_client, monkeypatch, change, validated
+):
+    from monitor.server import ledger_api
+
+    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_LIMIT", 2)
+    entries = []
+    for sequence in range(5):
+        previous = entries[-1]["content_hash"] if entries else None
+        entries.append(
+            _ledger_entry(
+                sequence, {"chain_id": "ledger-test", "intent_id": f"i-{sequence}"}, previous
+            )
+        )
+    appended = _ledger_entry(5, {"intent_id": "new"}, entries[-1]["content_hash"])
+    calls = []
+
+    async def upstream(request):
+        args = json.loads(request.content)
+        calls.append(args)
+        call = len(calls)
+        history = [*entries, appended] if change == "append" and call > 1 else entries
+        if change == "head-hash" and call == 3:
+            replacement = _ledger_entry(4, {"intent_id": "other"}, entries[3]["content_hash"])
+            history = [*entries[:4], replacement]
+        body = _api_ledger_response(history, args).json()
+        body["council_id"] = "council-initial"
+        if (change == "display-chain" and call == 2) or (change == "later-chain" and call == 4):
+            body["chain_id"] = "ledger-other"
+        if (change == "later-council") and call == 4:
+            body["council_id"] = "council-other"
+        if (change == "later-unknown-council") and call == 4:
+            del body["council_id"]
+        return httpx.Response(200, json=body)
+
+    async with api_ledger_client(upstream) as client:
+        response = await client.get("/api/ledger", params={"validate": "true", "limit": 1})
+
+    data = response.json()
+    complete = change == "append"
+    assert data["validation_mode"] == ("full" if complete else "partial")
+    assert data["summary"]["validated_entry_count"] == validated
+    assert data["summary"]["invalid_chain_count"] == 0
+    assert data["chains"][0]["head_hash"] == entries[-1]["content_hash"]
+    assert data["chains"][0]["fully_validated"] is complete
+    assert data["chains"][0]["broken_at"] is None
+    assert calls[0].get("council_id") is None
+    assert all(call.get("council_id") == "council-initial" for call in calls[1:])
+    if change == "display-chain":
+        assert data["entries"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", [False, True])
+async def test_only_operator_approved_ledger_scopes_are_forwarded(
+    api_ledger_client, monkeypatch, allowed
+):
+    monkeypatch.setenv("MONITOR_LEDGER_COUNCILS", "other" if allowed else "")
+    genesis = _ledger_entry(0, {"chain_id": "ledger-test"}, None)
+    requests = []
+
+    async def upstream(request):
+        args = json.loads(request.content)
+        requests.append(args)
+        response = _api_ledger_response([genesis], args).json()
+        response["council_id"] = args.get("council_id", "default")
+        return httpx.Response(200, json=response)
+
+    async with api_ledger_client(upstream) as client:
+        for validate in ("false", "true"):
+            listing = await client.get(
+                "/api/ledger", params={"council_id": "other", "validate": validate}
+            )
+            assert bool(listing.json()["entries"]) is allowed
+        detail = await client.get("/api/ledger/ledger-test/0", params={"council_id": "other"})
+        assert detail.status_code == (200 if allowed else 404)
+    assert all((request.get("council_id") == "other") is allowed for request in requests)
+
+
+@pytest.mark.asyncio
+async def test_scoped_ledger_checks_signatures_and_pins_detail(api_ledger_client, monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    entries = _signed_ledger_entries(key, chain_id="ledger-test")
+    monkeypatch.setenv("MONITOR_LEDGER_COUNCILS", "other")
+    monkeypatch.setenv(
+        "MONITOR_LEDGER_PUBLIC_KEYS", "hex:" + key.public_key().public_bytes_raw().hex()
+    )
+
+    def upstream(request):
+        args = json.loads(request.content)
+        assert args["council_id"] == "other"
+        return httpx.Response(
+            200, json={**_api_ledger_response(entries, args).json(), "council_id": "other"}
+        )
+
+    async with api_ledger_client(upstream) as client:
+        params = {"council_id": "other", "validate": "true"}
+        full = (await client.get("/api/ledger", params=params)).json()
+        assert full["summary"]["signatures_verified"]
+        entries[0]["signatures"] = []
+        broken = (await client.get("/api/ledger", params=params)).json()
+        assert broken["summary"]["invalid_chain_count"] == 1
+        assert not broken["summary"]["signatures_verified"]
+        detail = await client.get(
+            "/api/ledger/ledger-test/0",
+            params={"council_id": "other", "content_hash": entries[0]["content_hash"]},
+        )
+        assert detail.json()["signature_valid"] is False
+        stale = await client.get(
+            "/api/ledger/ledger-test/0",
+            params={"council_id": "other", "content_hash": entries[1]["content_hash"]},
+        )
+        assert stale.status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selection", [{"council_id": "named-council"}, {"chain_id": "ledger-other"}]
+)
+async def test_api_ledger_verification_requires_confirmed_scope(api_ledger_client, selection):
+    genesis = _ledger_entry(0, {"chain_id": "ledger-test"}, None)
+
+    async def upstream(request):
+        return _api_ledger_response([genesis], json.loads(request.content))
+
+    async with api_ledger_client(upstream) as client:
+        response = await client.get("/api/ledger", params={"validate": "true", **selection})
+
+    data = response.json()
+    assert data["validation_mode"] == "partial"
+    assert data["summary"]["validated_entry_count"] == 0
+    assert data["summary"]["invalid_chain_count"] == 0
+    assert data["chains"] == []
+    assert data["entries"] == []
 
 
 @pytest.mark.asyncio
@@ -733,7 +1069,7 @@ async def test_ledger_api_full_validation_walks_past_the_first_page(monkeypatch)
     import monitor.server.ledger_api as ledger_api
     from monitor.server.main import build_app
 
-    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_CAP", 1)
+    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_LIMIT", 1)
     private = Ed25519PrivateKey.generate()
     entries = _signed_ledger_entries(private, count=3)
     entries[0]["signatures"] = []  # oldest entry, two pages below the head
@@ -796,7 +1132,7 @@ async def test_ledger_api_full_validation_checks_links_across_pages(monkeypatch)
     import monitor.server.ledger_api as ledger_api
     from monitor.server.main import build_app
 
-    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_CAP", 2)  # pages: [3,2] [1,0]
+    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_LIMIT", 2)  # pages: [3,2] [1,0]
     private = Ed25519PrivateKey.generate()
     entries = _signed_ledger_entries(private, count=4)
     _relink(entries[2], "sha256:" + "0" * 64, private)  # 2 -> 1 edge is wrong
@@ -836,7 +1172,7 @@ async def test_ledger_api_full_validation_catches_a_spliced_genesis(monkeypatch)
     import monitor.server.ledger_api as ledger_api
     from monitor.server.main import build_app
 
-    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_CAP", 1)
+    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_LIMIT", 1)
     private = Ed25519PrivateKey.generate()
     entries = _signed_ledger_entries(private, count=3)
     entries[0]["payload"] = {"intent_id": "other-genesis"}
@@ -873,7 +1209,7 @@ async def test_ledger_api_full_validation_requires_genesis_identity(monkeypatch)
 
     import monitor.server.ledger_api as ledger_api
 
-    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_CAP", 1)
+    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_LIMIT", 1)
     key = Ed25519PrivateKey.generate()
     keys = [key.public_key().public_bytes_raw()]
     for chain_id in ("ledger-council-test", "another-ledger"):
@@ -898,7 +1234,7 @@ async def test_ledger_api_full_validation_marks_a_clean_chain_verified(monkeypat
     import monitor.server.ledger_api as ledger_api
     from monitor.server.main import build_app
 
-    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_CAP", 1)
+    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_LIMIT", 1)
     private = Ed25519PrivateKey.generate()
     council = _council_with_ledger(_signed_ledger_entries(private, count=3))
     monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
@@ -921,6 +1257,7 @@ async def test_ledger_api_full_validation_marks_a_clean_chain_verified(monkeypat
     assert chain["is_valid"] is True
     assert chain["fully_validated"] is True
     assert chain["signatures_verified"] is True
+    assert full.json()["summary"]["signatures_verified"] is True
 
 
 @pytest.mark.asyncio
@@ -977,13 +1314,13 @@ def test_dashboard_script_treats_failed_signature_as_broken():
     script = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
     assert "content_hash: contentHash" in script
     assert "JSON.stringify([entry.chain_id, entry.sequence, entry.content_hash])" in script
-    assert '"entry checks passed"' in script
+    assert '"hash + link ok"' in script
     assert "Metadata (outside the signed content hash)" in script
-    assert "entry.signature_valid !== false" in script
+    assert 'detail: "signature verification failed"' in script
     assert 'entry.signature_valid === false) return { cls: "broken"' in script
     for renderer in ("function renderLedgerRow(entry) {", "function renderLedgerDetail(entry) {"):
         body = script.split(renderer, 1)[1].split("\n}\n", 1)[0]
-        assert "ledgerIntegrity(entry)" in body, renderer
+        assert "ledgerEntryIntegrity(entry)" in body, renderer
         assert "ledgerSignatureLabel(entry)" in body, renderer
 
 
@@ -1010,7 +1347,16 @@ async def _load_scripted_ledger(entries, pages, public_keys, *, display_rows=Non
             assert len(calls) <= len(entries) + 3, "validation exceeded sequence call budget"
             index = min(len(calls) - 3, len(pages) - 1)
             page = pages[index]
-        return httpx.Response(200, json={"result": {"chain_id": "ledger-council-test", **page}})
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "chain_id": "ledger-council-test",
+                    "head_sequence": len(entries) - 1,
+                    **page,
+                }
+            },
+        )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         result = await load_ledger_page_from_api(
@@ -1134,7 +1480,7 @@ async def test_ledger_api_full_walk_rejects_oversized_page(monkeypatch):
 
     import monitor.server.ledger_api as ledger_api
 
-    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_CAP", 2)
+    monkeypatch.setattr(ledger_api, "COUNCIL_PAGE_LIMIT", 2)
     private = Ed25519PrivateKey.generate()
     entries = _signed_ledger_entries(private, count=4)
     result, _calls = await _load_scripted_ledger(
@@ -1297,14 +1643,25 @@ async def test_ledger_api_full_validation_reports_busy_and_deadline(monkeypatch)
     assert busy["error"] == "ledger validation already in progress"
     assert len(calls) == 2
 
-    async def slow_validation(*args, **kwargs):
-        await asyncio.Event().wait()
+    # Stall the actual history request, after both head and display reads.
+    async def scripted(request):
+        calls.append(json.loads(request.content))
+        if len(calls) > 2:
+            await asyncio.Event().wait()
+        return _api_ledger_response(entries, calls[-1])
 
-    monkeypatch.setattr(ledger_api, "_validate_whole_chain", slow_validation)
-    monkeypatch.setattr(ledger_api, "VALIDATION_TIMEOUT_SECONDS", 0)
-    timed_out, calls = await _load_scripted_ledger(entries, [], keys, validation_lock=lock)
-    assert timed_out["error"] == "ledger validation exceeded time budget"
-    assert len(calls) == 2
+    calls.clear()
+    monkeypatch.setattr(ledger_api, "MAX_VALIDATION_SECONDS", 0.1)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(scripted)) as client:
+        timed_out = await asyncio.wait_for(
+            ledger_api.load_ledger_page_from_api(
+                client, "http://council", validate=True, public_keys=keys, validation_lock=lock
+            ),
+            timeout=2,
+        )
+    assert timed_out["validation_mode"] == "partial"
+    assert not timed_out["summary"]["signatures_verified"]
+    assert len(calls) == 3
     assert not lock.locked()
 
 
@@ -1315,3 +1672,101 @@ async def test_ledger_api_validation_propagates_unavailable_history():
     entries = [_ledger_entry(0, {"chain_id": "ledger-council-test"}, None)]
     with pytest.raises(LedgerUnavailableError, match=r"^council ledger API unavailable$"):
         await _load_scripted_ledger(entries, [{"error": "private upstream detail"}], None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validate", [False, True])
+async def test_file_ledger_council_selection_applies_to_entries_verification_and_detail(
+    upstream_app, monkeypatch, tmp_path, validate
+):
+    from monitor.server.main import build_app
+
+    for name, chain, creator in (
+        ("arbitrary-name", "ledger-council-a", "council-a"),
+        ("other", "ledger-council-b", "council-b"),
+        ("ledger-council-c", "archive", ""),
+    ):
+        payload = {"chain_id": chain}
+        if creator:
+            payload["creator_id"] = creator
+        genesis = _ledger_entry(0, payload, None)
+        (tmp_path / f"{name}.jsonl").write_text(json.dumps(genesis) + "\n")
+
+    monkeypatch.setenv("MONITOR_LEDGER_SOURCE", "files")
+    monkeypatch.setenv("MONITOR_LEDGER_PATHS", str(tmp_path / "*.jsonl"))
+    monkeypatch.delenv("MONITOR_DASHBOARD_PASSWORD", raising=False)
+    app = build_app(upstream_transport=httpx.ASGITransport(app=upstream_app))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://monitor"
+    ) as client:
+        selected = {"council_id": "council-a", "validate": validate}
+        page = (await client.get("/api/ledger", params=selected)).json()
+        assert [chain["chain_id"] for chain in page["chains"]] == ["ledger-council-a"]
+        assert [entry["chain_id"] for entry in page["entries"]] == ["ledger-council-a"]
+        assert page["summary"]["validated_entry_count"] == 1
+        assert page["validation_mode"] == ("full" if validate else "fast")
+        assert (
+            await client.get("/api/ledger/ledger-council-a/0", params=selected)
+        ).status_code == 200
+        assert (
+            await client.get("/api/ledger/ledger-council-b/0", params=selected)
+        ).status_code == 404
+
+        missing = (
+            await client.get("/api/ledger", params={"council_id": "council-c", "validate": True})
+        ).json()
+        assert missing["entries"] == missing["chains"] == []
+        assert missing["summary"]["validated_entry_count"] == 0
+        assert missing["validation_mode"] == "partial"
+        assert "unavailable" in missing["error"]
+        assert (
+            await client.get("/api/ledger/archive/0", params={"council_id": "council-c"})
+        ).status_code == 404
+        all_chains = (await client.get("/api/ledger")).json()["chains"]
+        assert {chain["chain_id"] for chain in all_chains} == {
+            "ledger-council-a",
+            "ledger-council-b",
+            "archive",
+        }
+        assert (await client.get("/api/ledger/archive/0")).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused_call", [2, 3])
+async def test_api_ledger_verification_surfaces_denied_pages(api_ledger_client, refused_call):
+    head = _ledger_entry(0, {"chain_id": "ledger-test"}, None)
+    calls = 0
+
+    async def upstream(request):
+        nonlocal calls
+        calls += 1
+        if calls == refused_call:
+            return httpx.Response(200, json={"error": "private upstream detail"})
+        return _api_ledger_response([head], json.loads(request.content))
+
+    async with api_ledger_client(upstream) as client:
+        response = await client.get("/api/ledger", params={"validate": "true"})
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "ledger_unavailable"}
+    assert calls == refused_call
+
+
+@pytest.mark.asyncio
+async def test_scoped_ledger_reader_observes_verification_deadline(monkeypatch):
+    from monitor.server import ledger_api
+
+    async def stalled(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setenv("MONITOR_LEDGER_AGENT_TOKEN", "scoped-monitor")
+    monkeypatch.setattr(ledger_api, "_call_mcp_tool", stalled)
+    async with httpx.AsyncClient() as client, asyncio.timeout(2):
+        with pytest.raises(TimeoutError):
+            await ledger_api._call_tool(
+                client,
+                "https://council",
+                "council_ledger_page",
+                {"limit": 1},
+                deadline=asyncio.get_running_loop().time(),
+            )

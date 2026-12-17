@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import multiprocessing
+import stat
 from pathlib import Path
-from unittest.mock import AsyncMock
+from threading import BrokenBarrierError
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import yaml
@@ -113,6 +116,185 @@ def test_catalog_store_updates_council_from_profile_mapping(tmp_path, monkeypatc
     assert settings.metadata["source"] == "mcp"
     catalog = load_council_catalog(str(store.catalog_path))
     assert catalog.get("customer-git").enabled is False
+
+
+@pytest.mark.parametrize("mode", [0o660, 0o640, 0o600])
+def test_toggle_preserves_catalog_group_access(tmp_path, monkeypatch, mode):
+    store = _write_store(tmp_path, monkeypatch)
+    store.catalog_path.chmod(mode)
+    group = store.catalog_path.stat().st_gid
+    replace = Path.replace
+
+    def check_permissions(source, target):
+        assert source.stat().st_gid == group
+        assert stat.S_IMODE(source.stat().st_mode) == mode
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", check_permissions)
+    for enabled in (False, True):
+        store.set_enabled("council-a", enabled)
+        assert stat.S_IMODE(store.catalog_path.stat().st_mode) == mode
+
+
+def test_toggle_keeps_shared_index_if_permissions_cannot_be_set(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    store.catalog_path.chmod(0o660)
+    original = store.catalog_path.read_bytes()
+
+    def deny_fchmod(fd, mode):
+        raise PermissionError("operation not permitted")
+
+    monkeypatch.setattr(catalog_store.os, "fchmod", deny_fchmod)
+    with pytest.raises(PermissionError):
+        store.set_enabled("council-a", False)
+    assert store.catalog_path.read_bytes() == original
+    assert stat.S_IMODE(store.catalog_path.stat().st_mode) == 0o660
+    assert {p.name for p in tmp_path.iterdir()} == {
+        "catalog.yaml",
+        "template.yaml",
+        ".catalog.yaml.lock",
+    }
+
+
+def test_toggle_leaves_an_aliased_sibling_enabled(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    profile = _minimal_profile()
+    del profile["council_id"]
+    (tmp_path / "template.yaml").write_text(yaml.safe_dump(profile))
+    store.catalog_path.write_text(
+        "default_council_id: council-a\n"
+        "councils:\n"
+        "  council-a: &shared {config_file: template.yaml, enabled: true}\n"
+        "  council-b: *shared\n"
+    )
+
+    assert not store.set_enabled("council-b", False).enabled
+    saved = store.load_catalog()
+    assert saved.get("council-a").enabled
+    assert not saved.get("council-b").enabled
+
+
+def _disable_in_process(store, council_id, start, snapshots):
+    read_catalog = store.load_raw_catalog
+
+    def read_snapshot(_store):
+        snapshot = read_catalog()
+        # An unlocked second writer can now read the same snapshot. With a
+        # transaction lock it must wait until the first writer has committed.
+        try:
+            snapshots.wait(timeout=1)
+        except BrokenBarrierError:
+            pass
+        return snapshot
+
+    with patch.object(CouncilCatalogStore, "load_raw_catalog", read_snapshot):
+        start.wait(timeout=20)
+        assert not store.set_enabled(council_id, False).enabled
+
+
+def test_concurrent_process_toggles_both_persist(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    store.create_council("council-b", template="test-template", enabled=True)
+    ctx = multiprocessing.get_context("spawn")
+    start, snapshots = ctx.Barrier(2), ctx.Barrier(2)
+    writers = [
+        ctx.Process(target=_disable_in_process, args=(store, council_id, start, snapshots))
+        for council_id in ("council-a", "council-b")
+    ]
+    for writer in writers:
+        writer.start()
+    try:
+        for writer in writers:
+            writer.join(timeout=30)
+            assert writer.exitcode == 0
+    finally:
+        for writer in writers:
+            if writer.is_alive():
+                writer.kill()
+                writer.join()
+
+    saved = store.load_catalog()
+    assert not saved.get("council-a").enabled
+    assert not saved.get("council-b").enabled
+
+
+def test_invalid_catalog_is_not_committed_by_a_toggle(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    raw = store.load_raw_catalog()
+    raw["default_council_id"] = "missing"
+    store.catalog_path.write_text(yaml.safe_dump(raw))
+    before = store.catalog_path.read_bytes()
+    with pytest.raises(CouncilCatalogStoreError, match="default_council_id"):
+        store.set_enabled("council-a", False)
+    assert store.catalog_path.read_bytes() == before
+
+
+def test_toggle_reports_invalid_referenced_tool_yaml_before_publishing(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    profile = tmp_path / "template.yaml"
+    profile.write_text("tools: []\ntools: []\n")
+    index_before = store.catalog_path.read_bytes()
+    profile_before = profile.read_bytes()
+
+    with pytest.raises(
+        CouncilCatalogStoreError, match=r"template\.yaml: duplicate YAML mapping key"
+    ):
+        store.set_enabled("council-a", True)
+
+    assert store.catalog_path.read_bytes() == index_before
+    assert profile.read_bytes() == profile_before
+
+
+def test_stale_catalog_snapshot_cannot_overwrite_a_completed_toggle(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    stale = store.load_raw_catalog()
+    store.set_enabled("council-a", False)
+    with pytest.raises(CouncilCatalogStoreError, match="reload and retry"):
+        store.update_council_profile("new-council", _minimal_profile(), raw_catalog=stale)
+
+    assert not store.load_catalog().get("council-a").enabled
+    assert not store.profile_path("new-council").exists()
+
+
+def test_catalog_store_toggles_only_the_selected_inherited_council(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    shared = tmp_path / "template.yaml"
+    profile = _minimal_profile("council-a")
+    profile["members"] = [{"id": "reviewer", "backend": "test"}]
+    profile["llm_backends"] = {"test": {"provider": "openai", "model": "test", "api_key": ""}}
+    shared.write_text(yaml.safe_dump(profile))
+    before = shared.read_bytes()
+    raw = store.load_raw_catalog()
+    raw["councils"]["council-b"] = {
+        "council_id": "council-b",
+        "config_file": "template.yaml",
+        "member_overrides": [{"id": "reviewer", "priorities": ["derived"]}],
+    }
+    store.catalog_path.write_text(yaml.safe_dump(raw))
+
+    settings = store.set_enabled("council-b", False)
+
+    assert settings.council_id == "council-b"
+    assert settings.enabled is False
+    assert settings.members[0].priorities == ["derived"]
+    assert not store.load_catalog().get("council-b").enabled
+    assert store.load_catalog().get("council-a").enabled
+    assert shared.read_bytes() == before
+    assert store.set_enabled("council-b", True).enabled
+    assert store.load_catalog().get("council-b").enabled
+
+
+@pytest.mark.parametrize("key", ["member_overrides", "councils"])
+def test_catalog_store_rejects_a_profile_the_catalog_cannot_load(tmp_path, monkeypatch, key):
+    store = _write_store(tmp_path, monkeypatch)
+    profile = {**_minimal_profile("customer-git"), key: {"x": 1} if key == "councils" else []}
+    before = store.catalog_path.read_bytes()
+    with pytest.raises(CouncilCatalogStoreError, match="config_file"):
+        store.update_council_profile("customer-git", profile)
+    # Nothing was written, so the shared catalog still loads.
+    assert store.catalog_path.read_bytes() == before
+    assert not store.profile_path("customer-git").exists()
+    assert set(load_council_catalog(str(store.catalog_path)).councils) == {"council-a"}
 
 
 @pytest.mark.parametrize("force_create", [False, True], ids=["replace", "force-create"])
@@ -376,16 +558,10 @@ async def test_missing_screening_prerequisite_only_blocks_affected_council(
 
 
 @pytest.mark.parametrize(
-    ("reference", "expect_rejection"),
-    [
-        ("shared", True),
-        ("explicitly_disabled", False),
-        ("independent_symlink", False),
-        ("dependent_symlink", True),
-    ],
+    "reference", ["shared", "explicitly_disabled", "independent_symlink", "dependent_symlink"]
 )
-def test_enabling_shared_profile_checks_all_affected_screening_catalogs(
-    tmp_path, monkeypatch, reference, expect_rejection
+def test_enabling_shared_profile_checks_only_the_selected_screening_catalog(
+    tmp_path, monkeypatch, reference
 ):
     monkeypatch.setenv("NVIDIA_API_KEY", "fixture-model-key")  # pragma: allowlist secret
     store = _write_store(tmp_path, monkeypatch)
@@ -420,18 +596,19 @@ def test_enabling_shared_profile_checks_all_affected_screening_catalogs(
     store.catalog_path.write_text(yaml.safe_dump(raw_catalog))
     before = profile_path.read_bytes()
 
-    if expect_rejection:
-        with pytest.raises(CouncilCatalogStoreError, match=r"Council 'council-b'.*Could not load"):
-            store.set_enabled("council-a", True)
-        assert profile_path.read_bytes() == before
-        if reference == "dependent_symlink":
-            assert selected_link.is_symlink()
-    else:
-        assert store.set_enabled("council-a", True).enabled
-        assert not store.load_catalog().get("council-b").enabled
-        if reference == "independent_symlink":
-            assert not selected_link.is_symlink()
-            assert profile_path.read_bytes() == before
+    assert store.set_enabled("council-a", True).enabled
+    saved = store.load_catalog()
+    assert saved.get("council-a").enabled
+    assert not saved.get("council-b").enabled
+    assert profile_path.read_bytes() == before
+    if reference in {"independent_symlink", "dependent_symlink"}:
+        assert selected_link.is_symlink()
+
+    index_before = store.catalog_path.read_bytes()
+    with pytest.raises(CouncilCatalogStoreError, match=r"Council 'council-b'.*Could not load"):
+        store.set_enabled("council-b", True)
+    assert store.catalog_path.read_bytes() == index_before
+    assert profile_path.read_bytes() == before
 
 
 @pytest.mark.asyncio
@@ -576,10 +753,10 @@ def test_catalog_store_preflight_resolves_catalog_server_override_in_alpha(tmp_p
     assert enabled.server.host == "127.0.0.1"
 
 
-def test_catalog_store_disable_without_alpha_secrets_and_rejects_override_conflict(
+def test_catalog_store_disable_without_alpha_secrets_and_update_entry_override(
     tmp_path, monkeypatch
 ):
-    """Disable skips live secret preflight in Alpha but rejects catalog enabled overrides."""
+    """Disable works without live secrets; enabling still runs the deployment preflight."""
     catalog_path = tmp_path / "catalog.yaml"
     template_path = tmp_path / "template.yaml"
     profile = _minimal_profile("council-a")
@@ -607,7 +784,7 @@ def test_catalog_store_disable_without_alpha_secrets_and_rejects_override_confli
     with pytest.raises(CouncilCatalogStoreError, match=r"redis\.password is required"):
         store.set_enabled("council-a", True)
 
-    # Conflicting catalog-level `enabled: true` must fail before modifying the profile file.
+    # A later toggle changes an explicit catalog override and leaves the source profile intact.
     monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
     catalog_path.write_text(
         yaml.safe_dump(
@@ -619,8 +796,8 @@ def test_catalog_store_disable_without_alpha_secrets_and_rejects_override_confli
         encoding="utf-8",
     )
     before_profile = template_path.read_text(encoding="utf-8")
-    with pytest.raises(CouncilCatalogStoreError, match="overrides enabled=True"):
-        store.set_enabled("council-a", False)
+    assert not store.set_enabled("council-a", False).enabled
+    assert not store.load_catalog().get("council-a").enabled
     assert template_path.read_text(encoding="utf-8") == before_profile
 
 
@@ -777,8 +954,13 @@ def test_catalog_store_mutation_lock_failure_paths(tmp_path, monkeypatch):
     store = _write_store(tmp_path, monkeypatch)
 
     # 1. PermissionError from os.fchmod on an existing lockfile owned by another UID is tolerated.
+    real_fchmod = os.fchmod
+    lock_path = store.catalog_dir / f".{store.catalog_path.name}.lock"
+
     def deny_fchmod(fd: int, mode: int) -> None:
-        raise PermissionError("operation not permitted")
+        if os.path.samestat(os.fstat(fd), lock_path.stat()):
+            raise PermissionError("operation not permitted")
+        real_fchmod(fd, mode)
 
     with monkeypatch.context() as mp:
         mp.setattr(catalog_store.os, "fchmod", deny_fchmod)

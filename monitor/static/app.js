@@ -16,6 +16,11 @@ const HEALTH_POLL_MS = 5000; // each /healthz call probes the council
 const FETCH_TIMEOUT_MS = 10000;
 const HISTORY_POINTS = 300; // 5 minutes at 1s cadence
 const LEDGER_PAGE_SIZE = 100;
+// A full ledger check reads every entry; give it longer than a poll.
+const VERIFY_TIMEOUT_MS = 120000;
+const SEARCH_DEBOUNCE_MS = 300;
+const F = globalThis.nomosFormat;
+const { formatAge, formatDuration } = F;
 const COUNCIL_TOOLS = new Set([
   "council_authorize",
   "council_propose_intent",
@@ -44,8 +49,9 @@ const history = {
   stageLatency: {},
   actorLatency: {},
 };
-let lastInflight = null;
-let polling = false;
+let pollingRevision = null;
+let scopeRevision = 0;
+let ledgerRevision = 0;
 let lastHealthPoll = 0;
 let windowSeconds = 60;
 let latestRows = [];
@@ -60,6 +66,13 @@ let activeTab = "dashboard";
 let selectedLedgerKey = "";
 let renderedLedgerDetailKey = "";
 let loadingLedgerDetailKey = "";
+let ledgerLoaded = false; // the Ledger tab loads on first open, then only on request
+let ledgerLoadedAt = 0;
+let ledgerVerification = null; // result of the last full chain check, until the next refresh
+let ledgerVerifying = false;
+let selectedCouncil = ""; // "" = all councils
+let ledgerSource = "";
+let latencyTargets = {}; // stage name (or "request") -> expected p95 in ms; empty = no colouring
 
 // ── DOM ───────────────────────────────────────────────────────────
 const $ = (id) => document.getElementById(id);
@@ -67,9 +80,15 @@ const els = {
   upstreamPill: $("upstream-pill"),
   windowPill: $("window-pill"),
   lastPollPill: $("last-poll-pill"),
+  sourcePill: $("source-pill"),
+  councilControl: $("council-control"),
+  councilFilter: $("council-filter"),
+  exportCsv: $("export-csv"),
   endpointValue: $("endpoint-value"),
   healthValue: $("health-value"),
   sampleValue: $("sample-value"),
+  metricsPanels: $("metrics-panels"),
+  metricsStatus: $("metrics-status"),
   inflight: $("stat-inflight"),
   inflightSub: $("stat-inflight-sub"),
   inflightCard: document.querySelector('[data-stat="inflight"]'),
@@ -112,7 +131,11 @@ const els = {
   ledgerChainCount: $("ledger-chain-count"),
   ledgerEntryCount: $("ledger-entry-count"),
   ledgerIntegrity: $("ledger-integrity"),
+  ledgerIntegritySub: $("ledger-integrity-sub"),
   ledgerSignedCount: $("ledger-signed-count"),
+  ledgerSignedSub: $("ledger-signed-sub"),
+  ledgerVerify: $("ledger-verify"),
+  ledgerRefresh: $("ledger-refresh"),
   ledgerFilter: $("ledger-filter"),
   ledgerChainFilter: $("ledger-chain-filter"),
   ledgerTypeFilter: $("ledger-type-filter"),
@@ -136,7 +159,13 @@ const els = {
   wireCollapsibleRows();
   wireTableControls();
   wireLedgerControls();
+  wireCouncilControl();
+  els.recentBody.addEventListener("click", (event) => {
+    const link = event.target.closest("[data-intent]");
+    if (link) openLedgerFor(link.dataset.intent, link.dataset.councilId);
+  });
   await loadConfig();
+  await loadHistory();
   tick();
   setInterval(tick, POLL_MS);
 })();
@@ -166,22 +195,79 @@ function wireTabs() {
       }
       drawCharts();
       if (target === "requests") pollRecent();
-      if (target === "ledger" && ledgerEntries.length === 0 && !ledgerLoading) {
-        resetAndLoadLedger();
-      }
+      if (target === "ledger" && !ledgerLoaded && !ledgerLoading) resetAndLoadLedger();
     });
   }
 }
 
+function wireCouncilControl() {
+  els.councilFilter.addEventListener("input", () => {
+    const councilId = els.councilFilter.value === "all" ? "" : els.councilFilter.value;
+    if (councilId === selectedCouncil) return;
+    setCouncilScope(councilId);
+    if (activeTab === "ledger") resetAndLoadLedger();
+    else invalidateLedgerRequests();
+  });
+}
+
+function setCouncilScope(councilId) {
+  selectedCouncil = councilId;
+  els.exportCsv.href = scoped("/api/export.csv");
+  scopeRevision += 1;
+  setMetricsStatus("Loading metrics…");
+  setRecentStatus("Loading requests…");
+  els.sampleValue.textContent = "—";
+  els.sampleValue.title = "";
+  els.sampleValue.classList.remove("stale");
+  els.lastPollPill.textContent = "last poll: loading";
+  els.lastPollPill.className = "pill pill-meta";
+  globalThis.nomosPipeline?.reset();
+  for (const key of ["throughput", "p50", "p95"]) history[key] = [];
+  history.stageLatency = {};
+  history.actorLatency = {};
+  els.ledgerChainFilter.value = "all";
+  ledgerVerification = null;
+  ledgerLoaded = false;
+  loadHistory();
+  tick();
+}
+
+// `path` with the selected council (and any other parameters) as its query.
+function scoped(path, params = {}) {
+  const query = new URLSearchParams(params);
+  if (selectedCouncil) query.set("council_id", selectedCouncil);
+  const text = query.toString();
+  return text ? `${path}?${text}` : path;
+}
+
+// Jump from a request row to the ledger entries of the same intent.
+function openLedgerFor(intentId, councilId) {
+  if (ledgerSource === "api" && councilId && councilId !== selectedCouncil) {
+    setCouncilScope(councilId);
+    renderCouncilOptions([...els.councilFilter.options].slice(1).map((option) => option.value));
+  }
+  els.ledgerFilter.value = intentId;
+  // Start the scoped load before opening the tab so its first-open handler
+  // does not also request a page.
+  resetAndLoadLedger();
+  document.querySelector('[data-tab-target="ledger"]').click();
+}
+
 function wireLedgerControls() {
-  for (const el of [
-    els.ledgerFilter,
-    els.ledgerChainFilter,
-    els.ledgerTypeFilter,
-    els.ledgerIntegrityFilter,
-  ]) {
+  for (const el of [els.ledgerChainFilter, els.ledgerTypeFilter, els.ledgerIntegrityFilter]) {
     el.addEventListener("input", () => resetAndLoadLedger());
   }
+  // One request when typing stops, not one per keystroke.
+  let searchTimer = 0;
+  els.ledgerFilter.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(resetAndLoadLedger, SEARCH_DEBOUNCE_MS);
+  });
+  els.ledgerRefresh.addEventListener("click", () => {
+    ledgerVerification = null;
+    resetAndLoadLedger();
+  });
+  els.ledgerVerify.addEventListener("click", verifyLedger);
   els.ledgerPrevPage.addEventListener("click", () => showLedgerPage(ledgerPageIndex - 1));
   els.ledgerNextPage.addEventListener("click", () => showLedgerPage(ledgerPageIndex + 1));
 }
@@ -253,8 +339,13 @@ async function loadConfig() {
     if (!r.ok) return;
     const cfg = await r.json();
     windowSeconds = Number(cfg.window_seconds || 60);
+    latencyTargets = cfg.latency_targets_ms || {};
+    ledgerSource = cfg.ledger_source || "";
     els.windowPill.textContent = `window: ${formatWindow(windowSeconds)}`;
-    els.endpointValue.textContent = `/mcp -> ${trimUrl(cfg.upstream_url || "upstream")}`;
+    // Reading the telemetry stream, the monitor is not on the request path.
+    els.endpointValue.textContent = cfg.stats_source === "redis"
+      ? "council telemetry stream (Redis)"
+      : "Council timing samples (HTTP)";
   } catch (_) {
     /* ignore — config is optional */
   }
@@ -263,12 +354,15 @@ async function loadConfig() {
 async function tick() {
   // Health runs on its own schedule, even while a metrics request is pending.
   if (Date.now() - lastHealthPoll >= HEALTH_POLL_MS) pollHealth();
-  // Never overlap: a slow poll racing a newer one renders stale numbers last.
-  if (polling) return;
-  polling = true;
+  // Keep one poll per scope, but let a newly selected council load immediately.
+  const revision = scopeRevision;
+  if (pollingRevision === revision) return;
+  pollingRevision = revision;
   const t0 = performance.now();
+  if (activeTab === "requests") pollRecent();
   try {
-    const metrics = await fetchJson("/api/metrics");
+    const metrics = await fetchJson(scoped("/api/metrics"));
+    if (revision !== scopeRevision) return;
     // Each panel renders on its own so one bad field cannot blank the rest.
     safely("stats", () => renderStats(metrics));
     safely("scope labels", () => renderScopeLabels(metrics));
@@ -277,28 +371,32 @@ async function tick() {
     safely("council latency", () => renderCouncilLatency(metrics));
     safely("decision insights", () => renderDecisionInsights(metrics));
     if (globalThis.nomosPipeline) globalThis.nomosPipeline.update(metrics);
+    safely("freshness", () => renderFreshness(metrics));
+    safely("councils", () => renderCouncilOptions(metrics.councils || []));
     safely("history", () => pushHistory(metrics));
+    setMetricsStatus("");
     safely("charts", drawCharts);
     const ms = Math.round(performance.now() - t0);
     els.lastPollPill.textContent = `last poll: ${ms}ms`;
-    els.sampleValue.textContent = metrics.asof_ms
-      ? new Date(metrics.asof_ms).toLocaleTimeString()
-      : "fresh";
     els.lastPollPill.classList.remove("pill-bad");
     els.lastPollPill.classList.add("pill-meta");
   } catch (err) {
+    if (revision !== scopeRevision) return;
+    if (err.status === 503) setMetricsStatus("Telemetry unavailable");
+    else if (els.metricsPanels.hidden) setMetricsStatus("Metrics unavailable");
     els.lastPollPill.textContent = err.status === 503 ? "telemetry unavailable" : "last poll: failed";
     els.lastPollPill.classList.remove("pill-meta", "pill-ok");
     els.lastPollPill.classList.add("pill-bad");
     console.error("poll failed:", err);
   } finally {
-    polling = false;
+    if (pollingRevision === revision) pollingRevision = null;
   }
-  // Side channels never gate the metrics render above.
-  if (activeTab === "requests") pollRecent();
-  if (activeTab === "ledger" && ledgerEntries.length === 0 && !ledgerLoading) {
-    resetAndLoadLedger();
-  }
+}
+
+function setMetricsStatus(message) {
+  els.metricsPanels.hidden = Boolean(message);
+  els.metricsStatus.hidden = !message;
+  els.metricsStatus.textContent = message;
 }
 
 function safely(name, fn) {
@@ -310,9 +408,13 @@ function safely(name, fn) {
 }
 
 async function pollRecent() {
+  const revision = scopeRevision;
   try {
-    renderRecent((await fetchJson("/api/recent?limit=50")).rows);
+    const recent = await fetchJson(scoped("/api/recent", { limit: "50" }));
+    if (revision === scopeRevision) renderRecent(recent.rows);
   } catch (err) {
+    if (revision !== scopeRevision) return;
+    if (err.status === 503 || latestRows === null) setRecentStatus("Requests unavailable");
     console.error("recent poll failed:", err);
   }
 }
@@ -329,8 +431,8 @@ async function pollHealth() {
   }
 }
 
-async function fetchJson(url) {
-  const r = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+async function fetchJson(url, timeoutMs = FETCH_TIMEOUT_MS) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
   if (!r.ok) {
     const error = new Error(`${url} → ${r.status}`);
     error.status = r.status;
@@ -339,26 +441,42 @@ async function fetchJson(url) {
   return r.json();
 }
 
+// Whether data is still arriving, and from where: the age of the newest record
+// the monitor holds, and the state of the source it reads.
+function renderFreshness(m) {
+  const now = Date.now();
+  const age = F.recordAge(m, now);
+  els.sampleValue.textContent = age.text;
+  els.sampleValue.title = m.last_record_ms
+    ? `newest record ${new Date(m.last_record_ms).toLocaleTimeString()}`
+    : "";
+  els.sampleValue.classList.toggle("stale", age.stale);
+  document.querySelector(".dash")?.classList.toggle("feed-stale", age.stale);
+  const source = F.sourceStatus(m, now);
+  els.sourcePill.textContent = source.text;
+  els.sourcePill.title = source.detail || "";
+  els.sourcePill.className = `pill ${source.bad ? "pill-bad" : "pill-meta"}`;
+}
+
+function renderCouncilOptions(councils) {
+  if (selectedCouncil && !councils.includes(selectedCouncil)) {
+    councils = [...councils, selectedCouncil].sort();
+  }
+  // One council (or none reported) leaves nothing to choose between.
+  els.councilControl.hidden = councils.length < 2 && !selectedCouncil;
+  const current = [...els.councilFilter.options].slice(1).map((option) => option.value);
+  if (current.join("\n") !== councils.join("\n")) {
+    updateSelectOptions(els.councilFilter, councils, "All councils");
+  }
+  els.councilFilter.value = selectedCouncil || "all";
+}
+
 // ── Renderers ─────────────────────────────────────────────────────
 function renderStats(m) {
-  // Inflight
-  const inflight = m.inflight ?? 0;
-  if (lastInflight !== null && lastInflight !== inflight) {
-    els.inflight.parentElement.classList.add("changed");
-    setTimeout(
-      () => els.inflight.parentElement.classList.remove("changed"),
-      400,
-    );
-  }
-  // The Redis stream only carries finished requests, so inflight is unknowable there.
-  const inflightKnown = m.stats_source !== "redis";
-  els.inflight.textContent = inflightKnown ? inflight : "n/a";
-  els.inflight.classList.toggle("na", !inflightKnown);
-  els.inflightSub.textContent = inflightKnown
-    ? "requests in progress"
-    : "not reported by council telemetry";
-  els.inflightCard.classList.toggle("active", inflightKnown && inflight > 0);
-  lastInflight = inflight;
+  // Neither telemetry transport observes in-flight Gateway requests.
+  els.inflight.textContent = "n/a";
+  els.inflight.classList.add("na");
+  els.inflightSub.textContent = "not reported by council telemetry";
 
   const completed = m.completed_in_window ?? 0;
   const councilCompleted = m.council_completed_in_window ?? councilRequestCount(m);
@@ -387,39 +505,40 @@ function renderStats(m) {
   if (successRate != null && successRate < 0.95) els.successCard.classList.add("bad");
   else if (successRate != null && successRate < 0.99) els.successCard.classList.add("warn");
 
-  // Latency
-  const lat = m.latency_ms || { p50: 0, p95: 0, p99: 0 };
-  els.p50.textContent = formatMs(lat.p50);
-  els.p95.textContent = formatMs(lat.p95);
-  els.p99.textContent = formatMs(lat.p99);
-  applyLatencyTone("p95", lat.p95);
-  applyLatencyTone("p99", lat.p99);
+  // Latency: a dash, not 0, when nothing completed in the window.
+  const lat = F.windowLatency(m);
+  for (const stat of ["p50", "p95", "p99"]) {
+    els[stat].textContent = lat ? formatDuration(lat[stat]) : "—";
+    applyLatencyTone(stat, lat ? lat[stat] : null);
+  }
 
-  // Errors
-  const errs = m.error_count ?? 0;
-  els.errors.textContent = errs;
-  els.errorsSub.textContent = `${(m.error_rate * 100 || 0).toFixed(1)}% in window`;
-  els.errorsCard.classList.toggle("bad", errs > 0);
+  // Errors: transport failures and council replies of "error", named apart.
+  const errors = F.errorSummary(m);
+  els.errors.textContent = errors.count;
+  els.errorsSub.textContent = errors.sub;
+  els.errorsCard.classList.toggle("bad", errors.count > 0);
 }
 
 function applyLatencyTone(stat, ms) {
   const card = document.querySelector(`[data-stat="${stat}"]`);
   if (!card) return;
   card.classList.remove("warn", "bad");
-  if (ms >= 5000) card.classList.add("bad");
-  else if (ms >= 1500) card.classList.add("warn");
+  const tone = F.latencyTone(ms, latencyTargets.request);
+  if (tone) card.classList.add(tone);
 }
 
 function renderScopeLabels(m) {
-  // "Totals" are process-lifetime counters inline, but a bounded replay in Redis mode.
-  const text = m.stats_source === "redis"
-    ? `last ${m.completed_total ?? 0} council records (Redis stream)`
-    : "since monitor start";
+  let text = "since monitor start";
+  if (m.stats_source === "redis") {
+    text = `last ${m.completed_total ?? 0} council records (Redis stream)`;
+  } else if (m.council_id) {
+    text = "retained requests";
+  }
   for (const el of document.querySelectorAll(".scope-total")) el.textContent = text;
 }
 
 function unavailableText(m, fallback) {
-  return m.stats_source === "redis" ? "not carried by council telemetry" : fallback;
+  return F.decisionGapText(m, fallback);
 }
 
 function renderBreakdowns(m) {
@@ -497,8 +616,8 @@ function renderStageLatency(stages) {
         <td title="${escapeHtml(row.stage || "")}">${escapeHtml(row.stage || "unknown")}</td>
         <td class="num">${row.count || 0}</td>
         <td class="num">${formatDuration(row.avg_ms || 0)}</td>
-        <td class="num ${latencyTone(row.p95_ms)}">${formatDuration(row.p95_ms || 0)}</td>
-        <td class="num ${latencyTone(row.max_ms)}">${formatDuration(row.max_ms || 0)}</td>
+        <td class="num ${F.latencyTone(row.p95_ms, latencyTargets[row.stage])}">${formatDuration(row.p95_ms || 0)}</td>
+        <td class="num ${F.latencyTone(row.max_ms, latencyTargets[row.stage])}">${formatDuration(row.max_ms || 0)}</td>
         <td class="num">${formatDuration(row.last_ms || 0)}</td>
       </tr>`)
     .join("");
@@ -508,21 +627,26 @@ function renderActorLatency(actors) {
   const rows = Object.values(actors).sort((a, b) => (b.p95_ms || 0) - (a.p95_ms || 0));
   if (rows.length === 0) {
     els.actorLatencyBody.innerHTML =
-      '<tr class="empty"><td colspan="7">waiting for council telemetry</td></tr>';
+      '<tr class="empty"><td colspan="9">waiting for council telemetry</td></tr>';
     return;
   }
   els.actorLatencyBody.innerHTML = rows
     .map((row) => {
       const actor = actorDisplayName(row) || "unknown";
+      const model = F.modelText(row);
+      const failed = F.failedAttempts(row);
+      const fellBack = model.includes(" → ");
       return `
         <tr>
           <td title="${escapeHtml(row.role || "")}">${escapeHtml(actor)}</td>
-          <td title="${escapeHtml(row.provider || "")}">${escapeHtml(row.provider || "—")}</td>
+          <td title="${escapeHtml(row.backend || row.provider || "")}">${escapeHtml(row.provider || "—")}</td>
+          <td class="wrap ${fellBack ? "warn" : ""}" title="${escapeHtml(fellBack ? "configured model → model that answered" : model)}">${escapeHtml(model)}</td>
           <td class="num">${row.count || 0}</td>
           <td class="num">${formatDuration(row.avg_ms || 0)}</td>
-          <td class="num ${latencyTone(row.p95_ms)}">${formatDuration(row.p95_ms || 0)}</td>
-          <td class="num ${latencyTone(row.max_ms)}">${formatDuration(row.max_ms || 0)}</td>
+          <td class="num ${F.latencyTone(row.p95_ms, latencyTargets.llm_call)}">${formatDuration(row.p95_ms || 0)}</td>
+          <td class="num ${F.latencyTone(row.max_ms, latencyTargets.llm_call)}">${formatDuration(row.max_ms || 0)}</td>
           <td class="num" title="${escapeHtml(row.last_decision || "")}">${formatDuration(row.last_ms || 0)}</td>
+          <td class="wrap ${failed ? "warn" : "muted"}" title="LLM attempts that did not succeed">${escapeHtml(failed || "—")}</td>
         </tr>`;
     })
     .join("");
@@ -563,15 +687,20 @@ function recentToolHtml(row) {
   return `<span class="muted">${escapeHtml(row.method || "-")}</span>`;
 }
 
-function recentDurationTone(durationMs) {
-  if (durationMs >= 5000) return "bad";
-  if (durationMs >= 1500) return "warn";
-  return "";
+function recentAgentHtml(request) {
+  const agent = request.agent_id || "";
+  if (!agent) return '<span class="muted">—</span>';
+  // The council names the caller it was given when it could not authenticate one.
+  return request.agent_authenticated === false
+    ? `<span class="agent-chip unverified" title="claimed by the caller, not authenticated">${escapeHtml(agent)}</span>`
+    : `<span class="agent-chip" title="${escapeHtml(agent)}">${escapeHtml(agent)}</span>`;
 }
 
-function recentAgentHtml(agent) {
-  if (!agent) return '<span class="muted">—</span>';
-  return `<span class="agent-chip">${escapeHtml(agent)}</span>`;
+function recentIntentHtml(decision, request) {
+  const intent = decision?.decision_id || "";
+  const councilId = decision?.council_id || request.council_id || "";
+  if (!intent) return '<span class="muted">—</span>';
+  return `<button class="link-button" type="button" data-intent="${escapeHtml(intent)}" data-council-id="${escapeHtml(councilId)}" title="${escapeHtml(intent)} · show ledger entries">${escapeHtml(intent.length > 12 ? `…${intent.slice(-10)}` : intent)}</button>`;
 }
 
 function renderRecentRow(row) {
@@ -579,26 +708,24 @@ function renderRecentRow(row) {
   const tool = recentToolHtml(row);
   const decision = row.decision || null;
   const request = row.request || (decision || {}).request || {};
-  const agent = request.agent_id || "";
   const outcome = decision ? decision.outcome || "unknown" : "";
   const risk = decision ? decision.risk_level || "" : "";
-  const voteText = decision
-    ? `${decision.approval_votes || 0}/${decision.denial_votes || 0}/${decision.abstain_votes || 0}`
-    : "—";
+  const voteText = F.voteText(decision);
   const detailTitle = decisionTitle(decision);
   const status = formatStatus(row.status_code, row.ok);
   const duration = row.duration_ms != null ? formatDuration(row.duration_ms) : "…";
-  const age = row.state === "inflight"
+  const age = row.state === "inflight" || (row.age_ms || 0) < 1000
     ? formatAge(row.age_ms || 0)
     : `${formatAge(row.age_ms || 0)} ago`;
   const sourceClass = `source-${escape(row.source || "direct")}`;
-  const durationTone = recentDurationTone(row.duration_ms);
+  const durationTone = F.latencyTone(row.duration_ms, latencyTargets.request);
   return `
     <tr class="${row.state}">
       <td><span class="state-chip ${state.css}">${state.label}</span></td>
       <td>${tool}</td>
       <td><span class="source-chip ${sourceClass}">${escapeHtml(row.source || "direct")}</span></td>
-      <td title="${escapeHtml(agent)}">${recentAgentHtml(agent)}</td>
+      <td>${recentAgentHtml(request)}</td>
+      <td>${recentIntentHtml(decision, request)}</td>
       <td>${formatOutcome(outcome, detailTitle)}</td>
       <td>${formatRisk(risk)}</td>
       <td class="num" title="approve / deny / abstain">${voteText}</td>
@@ -608,28 +735,44 @@ function renderRecentRow(row) {
     </tr>`;
 }
 
+function setRecentStatus(message) {
+  latestRows = null;
+  els.recentSub.textContent = message;
+  els.recentBody.innerHTML = `<tr class="empty"><td colspan="11">${escapeHtml(message)}</td></tr>`;
+}
+
 function renderRecent(rows) {
+  if (rows === null) return;
   latestRows = Array.isArray(rows) ? rows : [];
   const viewRows = filterAndSortRows(latestRows);
   if (latestRows.length === 0) {
     els.recentBody.innerHTML =
-      '<tr class="empty"><td colspan="10">no requests yet</td></tr>';
-    els.recentSub.textContent = "inflight + last 50 completed";
+      '<tr class="empty"><td colspan="11">no requests yet</td></tr>';
+    els.recentSub.textContent = "last 50 completed";
     return;
   }
   if (viewRows.length === 0) {
     els.recentBody.innerHTML =
-      '<tr class="empty"><td colspan="10">no matching requests</td></tr>';
+      '<tr class="empty"><td colspan="11">no matching requests</td></tr>';
     els.recentSub.textContent = `0 shown from ${latestRows.length} recent`;
     return;
   }
   els.recentBody.innerHTML = viewRows.map(renderRecentRow).join("");
-  const inflight = viewRows.filter((r) => r.state === "inflight").length;
   const suffix = viewRows.length === latestRows.length ? "shown" : `shown from ${latestRows.length}`;
-  els.recentSub.textContent = `${inflight} inflight, ${viewRows.length - inflight} completed ${suffix}`;
+  els.recentSub.textContent = `${viewRows.length} completed ${suffix}`;
+}
+
+function invalidateLedgerRequests() {
+  ledgerRevision += 1;
+  ledgerLoading = false;
+  ledgerVerifying = false;
+  els.ledgerVerify.disabled = false;
 }
 
 async function resetAndLoadLedger() {
+  invalidateLedgerRequests();
+  ledgerLoaded = true;
+  latestLedger = { chains: [], entries: [], summary: {} };
   ledgerEntries = [];
   ledgerCursor = "";
   ledgerHasMore = false;
@@ -640,6 +783,7 @@ async function resetAndLoadLedger() {
   loadingLedgerDetailKey = "";
   els.ledgerList.innerHTML = '<div class="ledger-empty">loading ledger records</div>';
   els.ledgerDetail.innerHTML = '<div class="ledger-empty">select a ledger entry</div>';
+  renderLedgerAssurance();
   await fetchLedgerPage({ cursor: "", pageIndex: 0 });
 }
 
@@ -656,19 +800,22 @@ async function showLedgerPage(pageIndex) {
 
 async function fetchLedgerPage({ cursor, pageIndex }) {
   if (ledgerLoading) return;
+  const revision = ledgerRevision;
   ledgerLoading = true;
   updateLedgerPagination();
   els.ledgerPageStatus.textContent = pageIndex > 0 ? "Loading next page..." : "Loading ledger...";
   try {
-    const params = new URLSearchParams({
+    const params = {
       limit: String(LEDGER_PAGE_SIZE),
       chain_id: els.ledgerChainFilter.value === "all" ? "" : els.ledgerChainFilter.value,
       entry_type: els.ledgerTypeFilter.value === "all" ? "" : els.ledgerTypeFilter.value,
       query: els.ledgerFilter.value.trim(),
       integrity: els.ledgerIntegrityFilter.value === "all" ? "" : els.ledgerIntegrityFilter.value,
-    });
-    if (cursor) params.set("cursor", cursor);
-    const ledger = await fetchJson(`/api/ledger?${params.toString()}`);
+    };
+    if (cursor) params.cursor = cursor;
+    const ledger = await fetchJson(scoped("/api/ledger", params));
+    if (revision !== ledgerRevision) return;
+    ledgerLoadedAt = Date.now();
     const page = {
       snapshot: ledger || { chains: [], entries: [], summary: {} },
       nextCursor: (ledger || {}).next_cursor || "",
@@ -677,6 +824,7 @@ async function fetchLedgerPage({ cursor, pageIndex }) {
     ledgerPages[pageIndex] = page;
     renderLedgerPage(page, pageIndex);
   } catch (err) {
+    if (revision !== ledgerRevision) return;
     if (els.ledgerSub) els.ledgerSub.textContent = "ledger unavailable";
     els.ledgerChainCount.textContent = "—";
     els.ledgerEntryCount.textContent = "—";
@@ -688,9 +836,73 @@ async function fetchLedgerPage({ cursor, pageIndex }) {
     }
     console.error("ledger fetch failed:", err);
   } finally {
-    ledgerLoading = false;
-    updateLedgerPagination();
+    if (revision === ledgerRevision) {
+      ledgerLoading = false;
+      updateLedgerPagination();
+    }
   }
+}
+
+// Read every entry of every chain and recompute its hash and link. The page
+// load only looks at each chain's newest entry, so this is the only thing that
+// can say "valid".
+async function verifyLedger() {
+  if (ledgerVerifying) return;
+  const revision = ledgerRevision;
+  ledgerVerifying = true;
+  els.ledgerVerify.disabled = true;
+  els.ledgerIntegrity.textContent = "checking…";
+  els.ledgerIntegrity.className = "";
+  els.ledgerIntegritySub.textContent = "reading every entry";
+  try {
+    const verified = await fetchJson(
+      scoped("/api/ledger", { validate: "true", limit: "1" }),
+      VERIFY_TIMEOUT_MS,
+    );
+    if (revision !== ledgerRevision) return;
+    if (!verified || (verified.error && !verified.summary?.invalid_chain_count)) {
+      throw new Error("Ledger verification did not complete");
+    }
+    ledgerVerification = { ...verified, checkedAt: Date.now() };
+  } catch (err) {
+    if (revision !== ledgerRevision) return;
+    ledgerVerification = { failed: true };
+    console.error("ledger verification failed:", err);
+  } finally {
+    if (revision === ledgerRevision) {
+      ledgerVerifying = false;
+      els.ledgerVerify.disabled = false;
+      renderLedgerAssurance();
+    }
+  }
+}
+
+function renderLedgerAssurance() {
+  if (ledgerVerification && ledgerVerification.failed) {
+    els.ledgerIntegrity.textContent = "check failed";
+    els.ledgerIntegrity.className = "bad";
+    els.ledgerIntegritySub.textContent = "the full check did not complete; nothing was verified";
+    return;
+  }
+  if (latestLedger.error) {
+    els.ledgerIntegrity.textContent = "—";
+    els.ledgerIntegrity.className = "";
+    els.ledgerIntegritySub.textContent = "ledger unavailable";
+    els.ledgerSignedCount.textContent = "—";
+    els.ledgerSignedSub.textContent = "";
+    return;
+  }
+  // A completed full check stands until the next refresh; paging does not undo it.
+  const shown = ledgerVerification || latestLedger;
+  const integrity = F.ledgerIntegrity(shown);
+  els.ledgerIntegrity.textContent = integrity.text;
+  els.ledgerIntegrity.className = integrity.cls;
+  els.ledgerIntegritySub.textContent = ledgerVerification
+    ? `${integrity.detail} · ${new Date(ledgerVerification.checkedAt).toLocaleTimeString()}`
+    : integrity.detail;
+  const signed = F.ledgerSigned(shown);
+  els.ledgerSignedCount.textContent = signed.text;
+  els.ledgerSignedSub.textContent = signed.detail;
 }
 
 function renderLedgerPage(page, pageIndex) {
@@ -714,13 +926,12 @@ function renderLedger(snapshot) {
 
   els.ledgerChainCount.textContent = summary.chain_count ?? 0;
   els.ledgerEntryCount.textContent = summary.entry_count ?? 0;
-  const invalid = summary.invalid_chain_count ?? 0;
-  els.ledgerIntegrity.textContent = invalid ? `${invalid} broken` : "valid";
-  els.ledgerIntegrity.className = invalid ? "bad" : "ok";
-  els.ledgerSignedCount.textContent = `${summary.signed_entry_count ?? 0}/${summary.entry_count ?? 0}`;
-  els.ledgerSub.textContent = chains.length
-    ? `${chains.length} chain(s), newest entries first`
-    : "no ledger files found";
+  renderLedgerAssurance();
+  const loaded = ledgerLoadedAt ? ` · loaded ${new Date(ledgerLoadedAt).toLocaleTimeString()}` : "";
+  const scope = ledgerSource === "api" ? `${selectedCouncil || "Default council"} · ` : "";
+  if (latestLedger.error) els.ledgerSub.textContent = `${scope}ledger unavailable: ${latestLedger.error}`;
+  else if (chains.length) els.ledgerSub.textContent = `${scope}${chains.length} chain(s), newest entries first${loaded}`;
+  else els.ledgerSub.textContent = `${scope}no ledger found${loaded}`;
 
   updateLedgerFilterOptions(chains, entries);
   const rows = entries;
@@ -732,7 +943,9 @@ function renderLedger(snapshot) {
   if (!rows.length) {
     renderedLedgerDetailKey = "";
     loadingLedgerDetailKey = "";
-    els.ledgerList.innerHTML = '<div class="ledger-empty">no matching ledger entries</div>';
+    els.ledgerList.innerHTML = ledgerHasMore
+      ? '<div class="ledger-empty">no matches on this page; older entries are available</div>'
+      : '<div class="ledger-empty">no matching ledger entries</div>';
     els.ledgerDetail.innerHTML = '<div class="ledger-empty">select a ledger entry</div>';
     return;
   }
@@ -797,14 +1010,14 @@ function updateSelectOptions(select, values, allLabel) {
 function renderLedgerRow(entry) {
   const key = ledgerKey(entry);
   const selected = key === selectedLedgerKey ? " selected" : "";
-  const integrity = ledgerIntegrity(entry) ? "valid" : "broken";
+  const integrity = ledgerEntryIntegrity(entry);
   const signed = ledgerSignatureLabel(entry);
   return `
     <button class="ledger-row${selected}" type="button" data-ledger-key="${escapeHtml(key)}">
       <span class="ledger-row-top">
         <span class="ledger-seq">#${entry.sequence}</span>
         <span class="ledger-type">${escapeHtml(entry.entry_type || "unknown")}</span>
-        <span class="ledger-chip ${integrity}">${integrity}</span>
+        <span class="ledger-chip ${integrity.cls}" title="${integrity.detail}">${integrity.text}</span>
         <span class="ledger-chip ${signed.cls}">${signed.text}</span>
       </span>
       <span class="ledger-row-main">${escapeHtml(entry.intent_id || entry.command || entry.content_hash || "ledger entry")}</span>
@@ -818,31 +1031,26 @@ async function loadLedgerDetail(key) {
   if (!key) return;
   if (key === renderedLedgerDetailKey || key === loadingLedgerDetailKey) return;
   loadingLedgerDetailKey = key;
+  const revision = ledgerRevision;
   const [chainId, sequence, contentHash] = JSON.parse(key);
   try {
-    const params = new URLSearchParams({ content_hash: contentHash });
-    const detail = await fetchJson(`/api/ledger/${encodeURIComponent(chainId)}/${encodeURIComponent(sequence)}?${params}`);
-    if (selectedLedgerKey === key) {
+    const detail = await fetchJson(
+      scoped(`/api/ledger/${encodeURIComponent(chainId)}/${encodeURIComponent(sequence)}`, { content_hash: contentHash }),
+    );
+    if (revision === ledgerRevision && selectedLedgerKey === key) {
       renderLedgerDetail(detail);
       renderedLedgerDetailKey = key;
     }
   } catch (err) {
-    if (selectedLedgerKey === key) {
+    if (revision === ledgerRevision && selectedLedgerKey === key) {
       renderedLedgerDetailKey = "";
       const message = err.status === 404 ? "ledger entry not found" : "ledger entry unavailable";
       els.ledgerDetail.innerHTML = `<div class="ledger-empty">${message}</div>`;
     }
     console.error("ledger detail fetch failed:", err);
   } finally {
-    if (loadingLedgerDetailKey === key) loadingLedgerDetailKey = "";
+    if (revision === ledgerRevision && loadingLedgerDetailKey === key) loadingLedgerDetailKey = "";
   }
-}
-
-// An entry is intact only when its hash, its link and (when the monitor holds
-// trusted keys) its signature all check out. signature_valid is null when no
-// key is configured: unverified, not broken.
-function ledgerIntegrity(entry) {
-  return Boolean(entry.hash_valid && entry.link_valid && entry.signature_valid !== false);
 }
 
 function ledgerSignatureLabel(entry) {
@@ -852,8 +1060,21 @@ function ledgerSignatureLabel(entry) {
   return { cls: "unsigned", text: "unsigned" };
 }
 
+function ledgerEntryIntegrity(entry) {
+  if (entry.signature_valid === false) {
+    return { cls: "broken", text: "integrity broken", detail: "signature verification failed" };
+  }
+  if (!entry.hash_valid || entry.link_valid === false) {
+    return { cls: "broken", text: "integrity broken", detail: "the entry hash or a checked link did not match" };
+  }
+  if (entry.link_checked === false) {
+    return { cls: "valid", text: "hash ok", detail: "entry hash checked; link not checked" };
+  }
+  return { cls: "valid", text: "hash + link ok", detail: "entry hash and link checked" };
+}
+
 function renderLedgerDetail(entry) {
-  const integrity = ledgerIntegrity(entry);
+  const integrity = ledgerEntryIntegrity(entry);
   const signed = ledgerSignatureLabel(entry);
   els.ledgerDetail.innerHTML = `
     <div class="ledger-detail-head">
@@ -861,7 +1082,7 @@ function renderLedgerDetail(entry) {
         <div class="ledger-detail-title">${escapeHtml(entry.entry_type || "ledger entry")} #${entry.sequence}</div>
         <div class="ledger-detail-sub">${escapeHtml(entry.chain_id || "")}</div>
       </div>
-      <span class="ledger-chip ${integrity ? "valid" : "broken"}">${integrity ? "entry checks passed" : "entry checks failed"}</span>
+      <span class="ledger-chip ${integrity.cls}" title="${integrity.detail}">${integrity.text}</span>
     </div>
     <div class="ledger-facts">
       ${ledgerFact("Timestamp", formatLedgerTime(entry.timestamp))}
@@ -873,7 +1094,7 @@ function renderLedgerDetail(entry) {
     <div class="hash-grid">
       ${hashBlock("Content hash", entry.content_hash, entry.hash_valid)}
       ${hashBlock("Expected hash", entry.expected_hash, entry.hash_valid)}
-      ${hashBlock("Previous hash", entry.previous_hash || "genesis", entry.link_valid)}
+      ${hashBlock("Previous hash", entry.previous_hash || "genesis", entry.link_checked === false ? null : entry.link_valid)}
     </div>
     <div class="payload-block">
       <div class="payload-title">Redacted payload</div>
@@ -891,7 +1112,7 @@ function ledgerFact(label, value) {
 
 function hashBlock(label, value, ok) {
   return `
-    <div class="hash-block ${ok ? "ok" : "bad"}">
+    <div class="hash-block ${ok == null ? "" : ok ? "ok" : "bad"}">
       <span>${escapeHtml(label)}</span>
       <code>${escapeHtml(value || "—")}</code>
     </div>`;
@@ -899,20 +1120,6 @@ function hashBlock(label, value, ok) {
 
 function ledgerKey(entry) {
   return JSON.stringify([entry.chain_id, entry.sequence, entry.content_hash]);
-}
-
-function ledgerSearchText(entry) {
-  return [
-    entry.chain_id,
-    entry.entry_type,
-    entry.intent_id,
-    entry.agent_id,
-    entry.decision,
-    entry.command,
-    entry.content_hash,
-    entry.previous_hash,
-    (entry.signer_ids || []).join(" "),
-  ].filter(Boolean).join(" ").toLowerCase();
 }
 
 function matchesSourceFilter(row, source) {
@@ -1019,7 +1226,7 @@ function renderHealth(h) {
     els.healthValue.textContent = `ok (${h.upstream.status_code || 200})`;
     els.healthValue.className = "overview-value ok";
   } else {
-    const detail = h.upstream.error || h.upstream.status_code || "down";
+    const detail = h.upstream.error || h.upstream.status_code || "no reply";
     els.upstreamPill.textContent = `upstream: ${detail}`;
     els.upstreamPill.className = "pill pill-bad";
     els.healthValue.textContent = String(detail);
@@ -1034,15 +1241,46 @@ function pushHistory(m) {
   const councilTpm = m.council_throughput_per_min
     ?? councilRequestCount(m) * (60 / effectiveWindow);
   history.throughput.push({ ts, value: councilTpm });
-  history.p50.push({ ts, value: (m.latency_ms || {}).p50 || 0 });
-  history.p95.push({ ts, value: (m.latency_ms || {}).p95 || 0 });
+  history.p50.push({ ts, value: m.latency_ms?.p50 ?? null });
+  history.p95.push({ ts, value: m.latency_ms?.p95 ?? null });
   pushLatencyHistory(history.stageLatency, m.council_stage_latency_window || {}, "stage", ts);
   pushLatencyHistory(history.actorLatency, m.council_actor_latency_window || {}, "actor", ts);
+  const spanMs = POLL_MS * (HISTORY_POINTS - 1);
   for (const k of ["throughput", "p50", "p95"]) {
-    if (history[k].length > HISTORY_POINTS) history[k].shift();
+    history[k] = history[k].filter((point) => ts - point.ts <= spanMs);
   }
   pruneLatencyHistory(history.stageLatency, ts);
   pruneLatencyHistory(history.actorLatency, ts);
+}
+
+// Seed the trend charts from the samples the server already holds, so a
+// reload (or a change of council) does not start them empty.
+async function loadHistory() {
+  const revision = scopeRevision;
+  try {
+    const seeded = await fetchJson(scoped("/api/history"));
+    if (revision !== scopeRevision) return;
+    for (const point of seeded.points || []) {
+      const ts = point.ts_ms;
+      history.throughput.push({ ts, value: point.council_throughput_per_min || 0 });
+      history.p50.push({ ts, value: point.p50_ms ?? null });
+      history.p95.push({ ts, value: point.p95_ms ?? null });
+      pushLatencyHistory(history.stageLatency, point.stages || {}, "stage", ts);
+      pushLatencyHistory(history.actorLatency, point.actors || {}, "actor", ts);
+    }
+    // A metrics poll may have added a newer point before history arrived.
+    for (const points of [
+      history.throughput,
+      history.p50,
+      history.p95,
+      ...Object.values(history.stageLatency),
+      ...Object.values(history.actorLatency),
+    ]) {
+      points.sort((a, b) => a.ts - b.ts);
+    }
+  } catch (err) {
+    console.error("history load failed:", err);
+  }
 }
 
 function drawCharts() {
@@ -1054,7 +1292,7 @@ function drawCharts() {
   drawSparkline(els.chartLatency, [
     { data: history.p50, color: "#34d399" },
     { data: history.p95, color: "#fbbf24" },
-  ], { yLabel: "latency", valueFormatter: formatAxisDuration, emptyMax: 1000 });
+  ], { yLabel: "latency", valueFormatter: formatAxisDuration, emptyMax: 1000, fill: false });
   const stageSeries = topLatencySeries(history.stageLatency);
   const actorSeries = topLatencySeries(history.actorLatency);
   drawSparkline(
@@ -1081,7 +1319,6 @@ function pushLatencyHistory(store, rows, labelField, ts) {
     if (!label) continue;
     if (!store[label]) store[label] = [];
     store[label].push({ ts, value: row.p95_ms || 0 });
-    if (store[label].length > HISTORY_POINTS) store[label].shift();
   }
 }
 
@@ -1189,10 +1426,11 @@ function drawSparkline(canvas, series, options = {}) {
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     points.forEach((p, i) => {
+      if (p.value == null) return;
       const ageMs = Math.max(0, now - p.ts);
       const x = axis.right - Math.min(1, ageMs / spanMs) * axis.width;
       const y = axis.bottom - (p.value / max) * axis.height;
-      if (i === 0) ctx.moveTo(x, y);
+      if (i === 0 || points[i - 1].value == null) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
@@ -1264,20 +1502,6 @@ function drawAxes(ctx, axis, options) {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────
-function formatMs(ms) {
-  if (ms == null) return "—";
-  if (ms < 1) return "0";
-  if (ms < 1000) return `${Math.round(ms)}`;
-  return `${(ms / 1000).toFixed(1)}s`;
-}
-
-function formatDuration(ms) {
-  if (ms == null) return "—";
-  if (ms < 1) return "0ms";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
-}
-
 function formatAxisDuration(ms) {
   if (ms == null || ms < 1) return "0";
   if (ms < 1000) return `${Math.round(ms)}ms`;
@@ -1303,22 +1527,6 @@ function formatAxisNumber(value) {
   return value.toFixed(1);
 }
 
-function latencyTone(ms) {
-  if (ms >= 5000) return "bad";
-  if (ms >= 1500) return "warn";
-  return "";
-}
-
-function formatAge(ms) {
-  if (ms == null) return "—";
-  if (ms < 1000) return "now";
-  const seconds = Math.round(ms / 1000);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes}m`;
-  return `${Math.round(minutes / 60)}h`;
-}
-
 function formatLedgerTime(value) {
   if (!value) return "—";
   const date = new Date(value);
@@ -1329,7 +1537,7 @@ function formatLedgerTime(value) {
 function formatLastSeen(ms) {
   if (!ms) return "—";
   const ageMs = Date.now() - Number(ms);
-  if (ageMs < 0) return "now";
+  if (ageMs < 1000) return "now";
   return `${formatAge(ageMs)} ago`;
 }
 
@@ -1359,7 +1567,9 @@ function formatWindow(seconds) {
 }
 
 function formatStatus(statusCode, ok) {
-  if (statusCode == null) return '<span class="status-code muted">—</span>';
+  if (statusCode == null) {
+    return '<span class="status-code muted" title="Council telemetry omits HTTP status">—</span>';
+  }
   const numeric = Number(statusCode);
   const cls = !ok || numeric >= 500 ? "bad" : numeric >= 400 ? "warn" : "ok";
   return `<span class="status-code ${cls}">${escapeHtml(statusCode)}</span>`;
@@ -1394,10 +1604,6 @@ function decisionTitle(decision) {
   if (decision.debate_rounds) bits.push(`${decision.debate_rounds} debate round(s)`);
   if (decision.writ_id) bits.push(`writ: ${decision.writ_id}`);
   return bits.join(" · ");
-}
-
-function trimUrl(url) {
-  return String(url).replace(/^https?:\/\//, "");
 }
 
 function councilRequestCount(metrics) {

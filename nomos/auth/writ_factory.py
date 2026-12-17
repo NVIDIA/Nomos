@@ -37,6 +37,7 @@ from nomos.level_0.types.writ import (
     WritOfExecution,
 )
 from nomos.store.base import DurableStore
+from nomos_runtime.shell_line import shell_line_problem
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,10 @@ logger = logging.getLogger(__name__)
 class WritSigningExpiredError(RuntimeError):
     """The writ's validity window, or the approval behind it, closed before the
     writ could be returned; none was issued."""
+
+
+class WritPersistenceError(RuntimeError):
+    """A configured store did not confirm the write. The Writ was withheld."""
 
 
 class WritIssuanceAuditError(RuntimeError):
@@ -224,10 +229,15 @@ class WritFactory:
 
         writ: AuthorizationWrit
         if operation is None:
+            # Command Writs carry shell text regardless of the intent's review type.
+            command = intent.command or ""
+            problem = shell_line_problem(command)
+            if problem:
+                raise ValueError(problem)
             writ = WritOfExecution(
                 writ_id=_generate_writ_id(),
                 intent_hash=_compute_intent_hash(intent),
-                command=intent.command or "",
+                command=command,
                 working_directory=working_directory or intent.working_directory or "",
                 target_agent_id=target_agent_id,
                 packaged_files=intent.packaged_files,
@@ -347,6 +357,7 @@ class WritFactory:
         self._check_validity(now + ttl, still_approved, "while waiting for its signature")
         signed_writ = writ.with_signature(signature.signature_bytes.hex())
 
+        # A configured durable store must record the exact Writ before release.
         if self._store is not None:
             try:
                 stored_writ = (
@@ -360,6 +371,12 @@ class WritFactory:
                 event["stage"] = "store_writ"
                 event["writ_storage"] = "uncertain"
                 await self._store.store_writ(signed_writ.writ_id, stored_writ)
+            except Exception as exc:
+                logger.warning("Failed to store writ in durable storage: %s", type(exc).__name__)
+                raise WritPersistenceError("Writ could not be stored. No writ issued.") from exc
+
+            try:
+                # The secondary intent index is separate from the stored Writ.
                 event["writ_storage"] = "acknowledged"
                 event["stage"] = "link_intent"
                 event["intent_link"] = "uncertain"
@@ -381,7 +398,7 @@ class WritFactory:
                     "Writ %s minted and stored for intent %s", signed_writ.writ_id, intent.intent_id
                 )
             except Exception as e:
-                logger.warning("Failed to store writ in durable storage: %s", type(e).__name__)
+                logger.warning("Failed to index the approved intent: %s", type(e).__name__)
                 if require_persistence:
                     # Delegated grants require a durable authorization record.
                     # Keep consumption claimed; a partial write is not retried.

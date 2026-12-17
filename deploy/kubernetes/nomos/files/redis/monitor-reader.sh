@@ -20,8 +20,8 @@ monitor_reader_rule() {
           return 0
           ;;
       esac
-      printf 'user nomos-monitor reset on #%s %%R~%s +xrevrange +ping\n' \
-        "$digest" "$MONITOR_STATS_STREAM"
+      printf 'user nomos-monitor reset on #%s %%R~%s %%R~%s:preauth +xrevrange +ping\n' \
+        "$digest" "$MONITOR_STATS_STREAM" "$MONITOR_STATS_STREAM"
       ;;
     sentinel)
       # redis-py discovers the primary with SENTINEL MASTERS.

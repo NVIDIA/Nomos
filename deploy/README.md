@@ -182,9 +182,10 @@ steps for Kind, see
   Vault-backed Compose service mode defaults to
   hash and link checks until keys are provisioned. Local-signer Compose defaults to its
   exported key file. An explicit empty value selects hash and link checks in either mode.
-  API-mode full validation allows one history walk per Monitor process, with a 15-second
-  deadline. If the walk is busy or times out, Monitor returns an incomplete check rather
-  than certifying the chain.
+  API-mode validation allows one history walk per Monitor process. A second
+  concurrent request returns HTTP 503. The walk reports partial coverage if it
+  stops at the 15-second deadline or the 20,000-entry limit before reaching genesis.
+  Only a complete, valid chain with trusted keys can report verified signatures.
 - **agent-signup** runs the service-mode (Postgres) console. If the service is not
   healthy, verification reports it as a non-fatal soft failure.
 

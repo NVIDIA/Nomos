@@ -17,8 +17,7 @@ default MCP name prefix.
 When the MCP tool is required for the session, set `required = true` in
 its `mcp_servers.<server>` table so the first request waits for discovery.
 Codex also applies its own tool permission settings after the native hook.
-The [Responses streaming gateway](native-relay-compatibility.md) is required
-for this route with Relay 0.11.2.
+Use the [Relay 1.0 gateway](native-relay-compatibility.md) for this Responses streaming route.
 
 ## Excluding individual offers
 

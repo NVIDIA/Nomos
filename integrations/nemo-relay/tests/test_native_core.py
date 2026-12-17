@@ -325,6 +325,16 @@ async def test_changed_capture_and_alias_ambiguity_are_sticky(fixture):
     assert not f["council"].calls
 
 
+async def test_cli_capture_still_requires_the_broker_issued_turn(fixture):
+    capture = fixture["capture"]
+    without_turn = {key: value for key, value in capture.intent.items() if key != "turn"}
+    with pytest.raises(c.NativeError) as error:
+        fixture["core"].capture(dataclasses.replace(capture, intent=without_turn))
+    assert error.value.code == "invalid_native_intent"
+    assert error.value.execution_status == "not_executed"
+    assert not fixture["council"].calls
+
+
 async def test_cancel_during_council_never_produces_permit(fixture):
     f = fixture
     core = f["core"]

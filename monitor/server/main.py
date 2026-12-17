@@ -12,6 +12,8 @@ import hmac
 import io
 import logging
 import os
+import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -167,10 +169,9 @@ def _has_valid_basic_auth(
     user, sep, password = decoded.partition(":")
     if not sep:
         return False
-    return hmac.compare_digest(user, expected_user) and hmac.compare_digest(
-        password,
-        expected_password,
-    )
+    return hmac.compare_digest(
+        user.encode("utf-8"), expected_user.encode("utf-8")
+    ) and hmac.compare_digest(password.encode("utf-8"), expected_password.encode("utf-8"))
 
 
 def _basic_auth_challenge() -> Response:
@@ -225,7 +226,7 @@ def build_app(
     if ledger_source not in {"files", "api"}:
         logger.warning("invalid MONITOR_LEDGER_SOURCE=%r; using 'files'", ledger_source)
         ledger_source = "files"
-    # Default the API base to the council host the proxy already targets.
+    # Default the API base to the configured Council host.
     ledger_api_url = os.environ.get(
         "MONITOR_LEDGER_API_URL",
         (upstream_url or DEFAULT_UPSTREAM).rsplit("/mcp", 1)[0],
@@ -274,6 +275,10 @@ def build_app(
     app = FastAPI(title="Council Monitor", docs_url=None, redoc_url=None)
     app.add_middleware(NoStoreStaticMiddleware)
     app.add_middleware(DashboardBasicAuthMiddleware)
+    ledger_validation_lock = asyncio.Lock()
+    allowed_ledger_councils = frozenset(
+        _split_env_list(os.environ.get("MONITOR_LEDGER_COUNCILS", ""))
+    )
 
     @app.exception_handler(LedgerUnavailableError)
     async def ledger_unavailable(_request: Request, _error: LedgerUnavailableError) -> JSONResponse:
@@ -289,14 +294,7 @@ def build_app(
         window_seconds=window_seconds,
         history_limit=history_limit,
     )
-    # One long-lived AsyncClient per process keeps connection reuse to the
-    # upstream council, which matters for high-rate proxying. We set this up
-    # eagerly rather than in a lifespan handler because httpx ASGITransport
-    # (used in tests) doesn't fire lifespan events. Process exit closes the
-    # sockets — explicit shutdown isn't necessary for correctness.
-    # Must exceed the council's own budget (llm_retry_budget_seconds), or the
-    # proxy abandons a request the council would have answered. Council members
-    # run in parallel, so this bounds the slowest member, not their sum.
+    # Reuse Council connections for health probes and ledger requests.
     client_kwargs: dict[str, Any] = {"timeout": httpx.Timeout(180.0)}
     if upstream_transport is not None:
         client_kwargs["transport"] = upstream_transport
@@ -315,32 +313,54 @@ def build_app(
     app.state.upstream_health_url = upstream_health_url
     app.state.ledger_patterns = ledger_patterns
     app.state.ledger_public_keys = ledger_public_keys
-    app.state.ledger_validation_lock = asyncio.Lock()
     app.state.ledger_source = ledger_source
     app.state.ledger_api_url = ledger_api_url
     app.state.internal_token = internal_token
     app.state.dashboard_user = dashboard_user
     app.state.dashboard_password = dashboard_password
+    app.state.latency_targets_ms = _latency_targets(
+        os.environ.get("MONITOR_LATENCY_TARGETS_MS", "")
+    )
     logger.info("monitor ready; Council Service=%s", upstream_url)
     if app.state.dashboard_password:
         logger.info("monitor dashboard auth enabled; user=%s", app.state.dashboard_user)
     else:
         logger.info("monitor dashboard auth disabled; set MONITOR_DASHBOARD_PASSWORD to enable")
 
-    async def stats_registry() -> MetricsRegistry:
+    async def stats_registry(council_id: str = "") -> MetricsRegistry:
         """The registry the dashboard reads: the Redis replay when configured."""
         if stats_setup_failed:
             raise RedisStatsUnavailableError("Redis telemetry is unavailable")
         reader: RedisStatsReader | None = app.state.stats_reader
-        return await reader.registry() if reader is not None else registry
+        source = await reader.registry() if reader is not None else registry
+        return await source.for_council(council_id) if council_id else source
+
+    def source_status() -> dict[str, Any]:
+        reader: RedisStatsReader | None = app.state.stats_reader
+        if reader is not None:
+            return reader.status()
+        if stats_setup_failed:
+            return {"source": "redis", "ok": False, "error": "setup failed"}
+        return {"source": "inline", "ok": True, "error": ""}
 
     @app.get("/api/metrics")
-    async def metrics() -> dict[str, Any]:
-        return (await (await stats_registry()).snapshot()).to_dict()
+    async def metrics(council_id: str = "") -> dict[str, Any]:
+        active = await stats_registry()
+        snapshot = await active.snapshot()
+        view = await (await active.for_council(council_id)).snapshot() if council_id else snapshot
+        body = view.to_dict()
+        # The selector lists every council seen, whichever one is selected.
+        body["councils"] = sorted(snapshot.by_council_total)
+        body["source_status"] = source_status()
+        return body
+
+    @app.get("/api/history")
+    async def history(council_id: str = "") -> dict[str, Any]:
+        return await (await stats_registry(council_id)).history()
 
     @app.get("/api/export.csv")
-    async def export_csv() -> Response:
-        snap = await (await stats_registry()).snapshot()
+    async def export_csv(council_id: str = "") -> Response:
+        snap = await (await stats_registry(council_id)).snapshot()
         return Response(
             content=_snapshot_to_csv(snap),
             media_type="text/csv",
@@ -348,10 +368,10 @@ def build_app(
         )
 
     @app.get("/api/recent")
-    async def recent(limit: int = 50) -> dict[str, Any]:
+    async def recent(limit: int = 50, council_id: str = "") -> dict[str, Any]:
         # Cap to avoid unbounded responses if a client typos a huge limit.
         limit = max(1, min(limit, 500))
-        rows = await (await stats_registry()).recent(limit=limit)
+        rows = await (await stats_registry(council_id)).recent(limit=limit)
         return {"rows": [row.to_dict() for row in rows]}
 
     def ledger_keys() -> list[bytes]:
@@ -371,24 +391,34 @@ def build_app(
         query: str = "",
         integrity: str = "",
         validate: bool = False,
+        council_id: str = "",
     ) -> dict[str, Any]:
         keys = ledger_keys()
         if app.state.ledger_source == "api":
-            return await load_ledger_page_from_api(
-                app.state.upstream,
-                app.state.ledger_api_url,
-                limit=limit,
-                cursor=cursor,
-                chain_id=chain_id,
-                entry_type=entry_type,
-                query=query,
-                integrity=integrity,
-                validate=validate,
-                public_keys=keys,
-                validation_lock=app.state.ledger_validation_lock,
-            )
+            if validate and ledger_validation_lock.locked():
+                raise HTTPException(
+                    status_code=503,
+                    detail="Ledger verification is already in progress. Retry shortly.",
+                    headers={"Retry-After": "1"},
+                )
+            async with ledger_validation_lock if validate else nullcontext():
+                return await load_ledger_page_from_api(
+                    app.state.upstream,
+                    app.state.ledger_api_url,
+                    limit=limit,
+                    cursor=cursor,
+                    chain_id=chain_id,
+                    entry_type=entry_type,
+                    query=query,
+                    integrity=integrity,
+                    validate=validate,
+                    public_keys=keys,
+                    council_id=council_id,
+                    allowed_councils=allowed_ledger_councils,
+                )
         return load_ledger_page(
             patterns=app.state.ledger_patterns,
+            council_id=council_id,
             limit=limit,
             cursor=cursor,
             chain_id=chain_id,
@@ -400,7 +430,9 @@ def build_app(
         )
 
     @app.get("/api/ledger/{chain_id}/{sequence}")
-    async def ledger_entry(chain_id: str, sequence: int, content_hash: str = "") -> JSONResponse:
+    async def ledger_entry(
+        chain_id: str, sequence: int, content_hash: str = "", council_id: str = ""
+    ) -> JSONResponse:
         keys = ledger_keys()
         if app.state.ledger_source == "api":
             entry = await get_ledger_entry_from_api(
@@ -409,6 +441,8 @@ def build_app(
                 chain_id=chain_id,
                 sequence=sequence,
                 public_keys=keys,
+                council_id=council_id,
+                allowed_councils=allowed_ledger_councils,
             )
         else:
             entry = get_ledger_entry(
@@ -416,6 +450,7 @@ def build_app(
                 sequence=sequence,
                 patterns=app.state.ledger_patterns,
                 public_keys=keys,
+                council_id=council_id,
             )
         if entry is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
@@ -435,40 +470,45 @@ def build_app(
             return JSONResponse({"ok": False, "error": "invalid json"}, status_code=400)
         if not isinstance(payload, dict):
             return JSONResponse({"ok": False, "error": "payload must be object"}, status_code=400)
-        await app.state.metrics.record_council_latency(payload)
+        outcome = payload.get("outcome")
+        if isinstance(outcome, str) and outcome.strip():
+            await app.state.metrics.ingest_council_record(payload, entry_ts=time.time())
+        else:
+            # Legacy timing-only samples do not establish a completed request.
+            await app.state.metrics.record_council_latency(payload)
         return JSONResponse({"ok": True})
 
     @app.get("/healthz")
-    async def healthz() -> JSONResponse:
-        upstream_ok = False
-        upstream_detail: dict[str, Any] = {}
-        try:
-            client: httpx.AsyncClient = app.state.upstream
-            r = await client.get(app.state.upstream_health_url, timeout=2.0)
-            upstream_ok = r.status_code < 500
-            upstream_detail = {"status_code": r.status_code}
-        except Exception as exc:
-            upstream_detail = {"error": str(exc)}
-        snap = await app.state.metrics.snapshot()
-        body = {
-            "monitor": {"ok": True, "inflight": snap.inflight},
-            "upstream": {
-                "ok": upstream_ok,
-                **upstream_detail,
-                "url": app.state.upstream_health_url,
-            },
-        }
-        status = 200 if upstream_ok else 503
-        return JSONResponse(body, status_code=status)
+    async def healthz(request: Request) -> JSONResponse:
+        password = app.state.dashboard_password
+        show_diagnostics = bool(password) and _has_valid_basic_auth(
+            request.headers.get("authorization", ""),
+            expected_user=app.state.dashboard_user,
+            expected_password=password,
+        )
+        upstream_ok, upstream_detail = await _probe_upstream(
+            app.state.upstream, app.state.upstream_health_url
+        )
+        monitor_detail: dict[str, Any] = {"ok": True}
+        if show_diagnostics or (not stats_setup_failed and app.state.stats_reader is None):
+            monitor_detail["stats_source"] = source_status()
+
+        upstream: dict[str, Any] = {"ok": upstream_ok}
+        if show_diagnostics:
+            upstream.update(upstream_detail, url=app.state.upstream_health_url)
+        elif "status_code" in upstream_detail:
+            upstream["status_code"] = upstream_detail["status_code"]
+        elif not upstream_ok:
+            upstream["error"] = "unreachable"
+        return JSONResponse(
+            {"monitor": monitor_detail, "upstream": upstream},
+            status_code=200 if upstream_ok else 503,
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/livez")
     async def livez() -> JSONResponse:
-        # Process-only liveness/readiness for kubelet probes. The monitor is a
-        # reverse proxy: it is alive and ready to serve the moment it is listening,
-        # and it returns 502 per-request while the upstream council warms up. This
-        # endpoint deliberately does NOT call the council, so a slow/cold or briefly
-        # unavailable council never flaps readiness or (worse) gets the proxy killed
-        # by liveness. Aggregate upstream health stays visible at /healthz.
+        # Liveness is independent of Council availability.
         return JSONResponse({"ok": True})
 
     @app.get("/debug/tools/list")
@@ -486,11 +526,17 @@ def build_app(
 
     @app.get("/api/config")
     async def config() -> dict[str, Any]:
+        api_ledger = app.state.ledger_source == "api"
         return {
             "upstream_url": app.state.upstream_url,
             "window_seconds": registry.window_seconds,
-            "ledger_patterns": list(app.state.ledger_patterns),
             "ledger_public_key_count": len(app.state.ledger_public_keys),
+            "stats_source": source_status()["source"],
+            "ledger_source": app.state.ledger_source,
+            # Only the setting in use: a file glob means nothing in API mode.
+            "ledger_patterns": [] if api_ledger else list(app.state.ledger_patterns),
+            "ledger_api_url": app.state.ledger_api_url if api_ledger else "",
+            "latency_targets_ms": dict(app.state.latency_targets_ms),
         }
 
     if STATIC_DIR.exists():
@@ -501,6 +547,28 @@ def build_app(
             return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
 
     return app
+
+
+async def _probe_upstream(client: httpx.AsyncClient, url: str) -> tuple[bool, dict[str, Any]]:
+    """Ask the council whether it is up, and say why when it is not.
+
+    The client keeps connections open between probes and the council closes
+    idle ones, so the first request after a quiet spell can land on a dead
+    connection. That is retried once on a fresh one; only then is it "down".
+    """
+    for attempt in (1, 2):
+        try:
+            response = await client.get(url, timeout=2.0)
+            return response.status_code < 500, {"status_code": response.status_code}
+        except httpx.TimeoutException as exc:
+            return False, {"error": str(exc) or type(exc).__name__}
+        except httpx.TransportError as exc:
+            if attempt == 2:
+                # Some transport errors have an empty message; the type is the reason.
+                return False, {"error": str(exc) or type(exc).__name__}
+        except Exception as exc:
+            return False, {"error": str(exc) or type(exc).__name__}
+    return False, {"error": "unreachable"}
 
 
 def _snapshot_to_csv(snap: Snapshot) -> str:
@@ -517,6 +585,7 @@ def _snapshot_to_csv(snap: Snapshot) -> str:
         ("asof_ms", snap.asof_ms),
         ("window_seconds", snap.window_seconds),
         ("completed_total", snap.completed_total),
+        # Transport failures and council replies of "error", counted once each.
         ("error_total", snap.error_total),
         ("decisions_total", snap.decisions_total),
     ]:
@@ -542,6 +611,26 @@ def _snapshot_to_csv(snap: Snapshot) -> str:
 
 def _split_env_list(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _latency_targets(value: str) -> dict[str, float]:
+    """Parse MONITOR_LATENCY_TARGETS_MS, e.g. `total=15000,auth=50`.
+
+    Keys are council stage names, plus `request` for request latency
+    cards. A value is the p95 the operator expects; the page colours a figure
+    amber above it and red above twice it. With none set nothing is coloured.
+    """
+    targets: dict[str, float] = {}
+    for item in _split_env_list(value):
+        name, _, raw = item.partition("=")
+        try:
+            target = float(raw)
+        except ValueError:
+            logger.warning("ignoring MONITOR_LATENCY_TARGETS_MS entry %r", item)
+            continue
+        if name.strip() and target > 0:
+            targets[name.strip()] = target
+    return targets
 
 
 def _write_counter_rows(writer: Any, section: str, counts: dict[str, int]) -> None:

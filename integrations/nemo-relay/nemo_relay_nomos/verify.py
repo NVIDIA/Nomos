@@ -19,6 +19,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from jsonschema import Draft202012Validator
 
+from .runtime_context import RuntimeContextError, normalize_runtime_context
 from .wire import canonical, sha256_hex
 
 MAX_WRIT_BYTES = 65_536
@@ -95,6 +96,10 @@ TOOL_CALL_PAYLOAD_SCHEMA = _object(
         "ledger_entry_hash": S,
     }
 )
+# Optional signed execution condition; the remaining payload stays strict.
+# Shape and bounded path validation are shared with host-runtime admission.
+TOOL_CALL_PAYLOAD_SCHEMA["properties"]["runtime_context"] = {"type": "object"}
+TOOL_CALL_PAYLOAD_SCHEMA["properties"]["authorization_basis"] = {"type": "object"}
 TOOL_CALL_WRIT_SCHEMA = _object(
     {
         "writ_version": {"const": 2, "type": "integer"},
@@ -288,6 +293,8 @@ def verify_tool_call_writ(
     council_id: str,
     operation: dict,
     writ_id: str,
+    runtime_context: dict | None = None,
+    host_approval: dict | None = None,
     dispatch: bool = False,
     issued_after: float | None = None,
     now: float | None = None,
@@ -318,6 +325,53 @@ def verify_tool_call_writ(
     }
     if any(payload[key] != value for key, value in expected.items()):
         raise EvidenceError("writ_binding_mismatch")
+    # Match the condition whose host facts were reviewed, before claiming or
+    # dispatching. Neither an absent binding nor an unexpected condition grants
+    # permission to execute at a different runtime location.
+    try:
+        signed_runtime = (
+            normalize_runtime_context(payload["runtime_context"]) if "runtime_context" in payload else None
+        )
+        expected_runtime = normalize_runtime_context(runtime_context) if runtime_context is not None else None
+    except RuntimeContextError as exc:
+        raise EvidenceError("invalid_writ_runtime_context") from exc
+    if signed_runtime != expected_runtime:
+        raise EvidenceError("writ_runtime_context_mismatch")
+    basis = payload.get("authorization_basis")
+    if host_approval is None:
+        if basis is not None or payload["threshold_used"] == "host_human_approval":
+            raise EvidenceError("writ_host_approval_mismatch")
+    else:
+        if not isinstance(basis, dict) or set(basis) != set(host_approval) | {
+            "kind",
+            "authenticated_agent_id",
+            "policy_check_id",
+            "policy_decision",
+        }:
+            raise EvidenceError("writ_host_approval_mismatch")
+        if (
+            any(basis.get(key) != value for key, value in host_approval.items())
+            or basis["kind"] != "host_human_approval"
+            or payload["threshold_used"] != "host_human_approval"
+            or basis["authenticated_agent_id"] != agent_id
+            or not isinstance(basis["policy_check_id"], str)
+            or not basis["policy_check_id"]
+            or basis["policy_decision"] not in {"allow", "requires_human_approval"}
+            or basis["operation"] != operation
+        ):
+            raise EvidenceError("writ_host_approval_mismatch")
+        try:
+            if (
+                type(basis["attested_at"]) not in (int, float)
+                or type(basis["expires_at"]) not in (int, float)
+                or not 0 < basis["expires_at"] - basis["attested_at"] <= 120
+                or payload["expires_at"] > basis["expires_at"]
+                or payload["issued_at"] < basis["attested_at"] - 5
+                or now >= basis["expires_at"]
+            ):
+                raise EvidenceError("writ_host_approval_mismatch")
+        except (TypeError, KeyError, OverflowError) as exc:
+            raise EvidenceError("writ_host_approval_mismatch") from exc
     issued_at, expires_at = payload["issued_at"], payload["expires_at"]
     try:
         finite_times = math.isfinite(issued_at) and math.isfinite(expires_at)
@@ -335,6 +389,7 @@ def verify_tool_call_writ(
     if issued_after is not None and issued_at < issued_after - 30:
         raise EvidenceError("writ_not_fresh")
     return {
+        **({"authorization_basis": basis} if basis is not None else {}),
         "writ_id": payload["writ_id"],
         "intent_hash": payload["intent_hash"],
         "nonce": payload["nonce"],
