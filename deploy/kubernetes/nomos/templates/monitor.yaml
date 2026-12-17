@@ -107,6 +107,8 @@ spec:
             council API and deliberately never receives database credentials. */}}
             - name: MONITOR_LEDGER_SOURCE
               value: api
+            - name: MONITOR_LEDGER_COUNCILS
+              value: {{ join "," .Values.monitor.ledgerCouncils | quote }}
             - name: MONITOR_LEDGER_AGENT_TOKEN
               valueFrom:
                 secretKeyRef:
