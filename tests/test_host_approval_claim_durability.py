@@ -31,10 +31,14 @@ def test_claim_profile_is_disabled_by_default_and_rejects_other_modes():
     assert config.host_approval_claims == "enabled"
 
 
-def test_pending_approval_request_lifetime_defaults_to_one_day_and_accepts_a_shorter_value():
-    assert StorageConfig().host_approval_request_ttl_seconds == 86_400
-    config = StorageConfig(host_approval_request_ttl_seconds=600)
-    assert config.host_approval_request_ttl_seconds == 600
+def test_pending_approval_request_lifetime_defaults_to_one_hour():
+    assert StorageConfig().host_approval_request_ttl_seconds == 3_600
+
+
+@pytest.mark.parametrize("value", [1, 600, 86_400])
+def test_pending_approval_request_lifetime_accepts_an_override(value):
+    config = StorageConfig(host_approval_request_ttl_seconds=value)
+    assert config.host_approval_request_ttl_seconds == value
 
 
 @pytest.mark.parametrize("value", [0, -1, 86_401, True, 2.5])

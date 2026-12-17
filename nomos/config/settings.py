@@ -514,7 +514,7 @@ class StorageConfig(BaseModel):
         ),
     )
     host_approval_request_ttl_seconds: int = Field(
-        default=86_400,
+        default=3_600,
         ge=1,
         le=86_400,
         strict=True,

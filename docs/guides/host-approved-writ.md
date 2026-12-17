@@ -90,8 +90,8 @@ Both paths send a `host_approval` assertion with `version: 2`.
 The Council Service returns a `decision_id` on the first review. If it returns
 `requires_human_approval` for an authenticated structured request eligible for
 this feature, it saves a matching approval request in PostgreSQL before replying.
-The pending request lasts 24 hours by default. The Council operator can
-[set a shorter lifetime](#set-the-pending-approval-request-lifetime), and the
+The pending request lasts 3,600 seconds (1 hour) by default. The Council operator can
+[set a different lifetime](#set-the-pending-approval-request-lifetime), and the
 application can enforce an earlier deadline on its approval card. A policy-only
 inspection or a denial creates no pending request.
 
@@ -469,8 +469,8 @@ storage:
   host_approval_request_ttl_seconds: 600
 ```
 
-The field accepts whole seconds from 1 to 86,400. If omitted, new requests
-expire 24 hours after the Council Service saves them. Each pending row keeps
+The field accepts whole seconds from 1 to 86,400 seconds (24 hours). If omitted,
+new requests expire after 3,600 seconds (1 hour). Each pending row keeps
 the deadline it was saved with when the configuration changes. After that
 deadline, the host must submit the operation for a fresh review. This setting
 applies to the Council's pending request. The host's approval-card deadline

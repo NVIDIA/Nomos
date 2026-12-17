@@ -824,7 +824,7 @@ def enable_approval_requests(svc, **storage_overrides):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("storage_overrides", "ttl"),
-    [({}, 86_400), ({"host_approval_request_ttl_seconds": 600}, 600)],
+    [({}, 3_600), ({"host_approval_request_ttl_seconds": 600}, 600)],
     ids=["default", "shorter"],
 )
 async def test_pending_approval_request_expires_at_its_stored_deadline(
