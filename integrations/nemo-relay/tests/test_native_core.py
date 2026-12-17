@@ -1696,7 +1696,7 @@ def test_fixed_inventory_refuses_claude_only_selection(fixture):
     assert caught.value.code == "invalid_native_configuration"
 
 
-@pytest.mark.parametrize("name", ["Agent", "Task"])
+@pytest.mark.parametrize("name", ["Agent", "Task", "Workflow"])
 @pytest.mark.parametrize("scoped", [False, True])
 async def test_broker_refuses_child_launch_before_council_or_claim(monkeypatch, name, scoped):
     from contextlib import contextmanager

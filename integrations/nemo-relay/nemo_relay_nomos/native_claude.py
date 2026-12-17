@@ -34,6 +34,7 @@ from uuid import UUID, uuid4
 from .claude_artifact import ArtifactPolicy, artifact_digest
 from .native_claude_bootstrap import claude_bootstrap_argv, claude_hook_matcher, claude_hook_settings
 from .native_contracts import (
+    CLAUDE_CHILD_TOOLS,
     CLAUDE_PROFILE,
     BrokerPort,
     BrokerRefusal,
@@ -476,7 +477,7 @@ async def claude_pre(
     claim_pending = False
     try:
         tool = _event(event, binding, "PreToolUse")
-        if event["tool_name"] in ("Agent", "Task"):
+        if event["tool_name"] in CLAUDE_CHILD_TOOLS:
             return _deny(
                 binding,
                 {
@@ -622,7 +623,7 @@ async def _observe(
                 or value.get("backgroundedByUser") is True
                 or value.get("timedOutAfterMs")
             )
-            child_launch = event["tool_name"] in ("Agent", "Task") and (
+            child_launch = event["tool_name"] in CLAUDE_CHILD_TOOLS and (
                 value.get("isAsync") is True
                 or value.get("status") == "async_launched"
                 or (value.get("agentId") and value.get("status") != "completed" and outcome == "success")

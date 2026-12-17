@@ -29,6 +29,8 @@ Api: TypeAlias = Literal["openai_chat", "openai_responses", "anthropic_messages"
 Outcome: TypeAlias = Literal["success", "failure", "cancelled", "unknown"]
 
 CLAUDE_PROFILE = "native-claude-2.1.318-cooperative-v1"
+# A root-session claim cannot attest execution in an independent child session.
+CLAUDE_CHILD_TOOLS = ("Agent", "Task", "Workflow")
 CLAUDE_CWD_SCOPE = "claude_tool_input_cwd_v2"
 # Per-call tool results only. The automatic signed prompt is separate.
 CLAUDE_MAX_CITATIONS = 5

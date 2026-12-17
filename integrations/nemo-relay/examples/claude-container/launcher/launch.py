@@ -20,6 +20,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from bridge import council_origin
 from guard_scope import exact_guard_scope
 from host_watch import hold_host_watch
 
@@ -403,18 +404,12 @@ def run_session(args, guest, root, image, work, expected_root, audit, scratch, a
         ):
             raise ValueError("reviewer acceptance is absent, expired or for another image")
         ident = env_values(args.agent_env or root / "private/nomos.env")
-        url = urlsplit(ident["NOMOS_BASE_URL"])
-        if (
-            url.scheme != "http"
-            or url.hostname not in ("127.0.0.1", "localhost")
-            or not url.port
-            or url.path not in ("", "/")
-        ):
-            raise ValueError("expect a loopback Council MCP origin")
+        url = council_origin(ident["NOMOS_BASE_URL"])
         auth = os.environ.get("CLAUDE_UPSTREAM_AUTH", "x-api-key")
         if auth not in ("x-api-key", "bearer"):
             raise ValueError("CLAUDE_UPSTREAM_AUTH must be x-api-key or bearer")
         options = {
+            "council_origin": url.geturl(),
             "model": os.environ.get("CLAUDE_MODEL", "claude-sonnet-4-6"),
             "auth": auth,
             "upstream": os.environ.get("CLAUDE_UPSTREAM_URL", "https://api.anthropic.com"),

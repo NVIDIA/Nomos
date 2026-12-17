@@ -15,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 
-from bridge import tcp_to_unix, unix_to_tcp
+from bridge import council_origin, tcp_to_unix, unix_to_tcp
 from first_offer import FirstOffer
 from guard_scope import exact_guard_scope
 from host_watch import observe_host_watch
@@ -69,6 +69,17 @@ def positive_registration(options, signer, row):
         "council_key": options["council_key"],
         "registration_hash": digest(row),
     }
+
+
+class BridgedCouncil(McpCouncil):
+    """Keep the isolated socket as the destination and preserve the Council's HTTP authority."""
+
+    def __init__(self, connection, origin):
+        super().__init__(connection)
+        self.authority = council_origin(origin).netloc
+
+    def _headers(self):
+        return {**super()._headers(), "Host": self.authority}
 
 
 class AuditCouncil:
@@ -376,7 +387,7 @@ async def supervise(host_alive):
             auth_token=Path("/inputs/agent-token").read_text().strip(),
             timeout_s=COUNCIL_SECONDS,
         )
-        transport = McpCouncil(conn)
+        transport = BridgedCouncil(conn, options["council_origin"])
         admission.check()
         key = await transport.public_key(options["council"])
         if (

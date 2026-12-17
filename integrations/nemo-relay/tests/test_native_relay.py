@@ -2089,6 +2089,29 @@ async def test_catalog_pre_rpc_budget_and_certified_provider_instructions(invali
         assert "plugin-signed" not in result.body["messages"][-1]["content"]
 
 
+@pytest.mark.parametrize("selection", [None, ("Workflow",), ("Bash",)])
+async def test_child_session_guidance_tracks_guarded_offers(selection):
+    from nemo_relay_nomos.native_contracts import CLAUDE_PROFILE
+
+    api = "anthropic_messages"
+    names = ("Bash", "Workflow")
+    policy = RelayPolicy(
+        selection or names,
+        tuple(name for name in names if selection and name not in selection),
+        names,
+        False,
+        (api,),
+        observed_tool_inventory=True,
+        guarded_tool_names=selection,
+    )
+    adapter = NativeRelayAdapter(
+        Broker(), Resolver(), NativeLimits(), policy, lambda: 0.0, profile=CLAUDE_PROFILE
+    )
+    body = {"tools": [tool(api, name) for name in names], "messages": [{"role": "user", "content": "test"}]}
+    result = await adapter.augment(ModelRequest(binding(), api, body))
+    assert ("Do not launch Workflow." in json.dumps(result.body)) == (selection != ("Bash",))
+
+
 async def test_newly_promoted_claude_tools_are_guarded_and_the_exact_response_is_captured():
     from nemo_relay_nomos.native_codec import bind_schema_token, schema_inventory
     from nemo_relay_nomos.native_contracts import CLAUDE_PROFILE

@@ -33,6 +33,7 @@ from .native_codec import (
     stock_claude_edit,
 )
 from .native_contracts import (
+    CLAUDE_CHILD_TOOLS,
     CLAUDE_EVIDENCE_TTL_SECONDS,
     CLAUDE_MAX_CITATIONS,
     CLAUDE_PROFILE,
@@ -817,10 +818,11 @@ class NativeRelayAdapter:
                     + "Use absolute paths for path arguments that Claude expands before running a tool. "
                     "Use prior tool results to answer directly when you already have the requested information."
                 )
-                if any(s.guarded and s.tool_name in ("Agent", "Task") for s in schemas):
+                children = [s.tool_name for s in schemas if s.guarded and s.tool_name in CLAUDE_CHILD_TOOLS]
+                if children:
                     text += (
-                        " Governed Agent and Task launches are unavailable because child sessions cannot be "
-                        "verified. Use foreground actions in this session."
+                        f" Do not launch {', '.join(children)}. Nomos cannot verify child sessions."
+                        " Use foreground actions in this session."
                     )
                 if stock_edit:
                     text += " For Edit state replace_all explicitly. Use false for a single replacement."

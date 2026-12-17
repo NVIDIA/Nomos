@@ -58,7 +58,7 @@ Run as an unprivileged Linux user with Docker access. Set `NOMOS_REPO` to this c
 
 | Variable | Value |
 | --- | --- |
-| `NOMOS_BASE_URL` | Loopback Council origin such as `http://127.0.0.1:9900`. The launcher appends `/mcp`. |
+| `NOMOS_BASE_URL` | Loopback Council origin such as `http://127.0.0.1:9900`. The launcher appends `/mcp` and preserves the configured host and port in the HTTP `Host` header. If the Council restricts allowed hosts, include that exact host and port. |
 | `NOMOS_COUNCIL_ID`, `NOMOS_AGENT_ID` | Council and enrolled agent identities |
 | `NOMOS_COUNCIL_PUBLIC_KEY_HEX` | Hex-encoded pinned Ed25519 Council public key |
 | `NOMOS_EXECUTOR_ID`, `NOMOS_OBSERVER_PUBLIC_KEY_HEX` | Registered trusted executor ID and public key |
@@ -107,7 +107,7 @@ privately. A single-call correction asks for missing oversight details and prese
 A labeled status in the assistant transcript describes a withheld proposal. A Council denial arrives
 through the native pre-hook. Claude can respond to the reason without following a prescribed sequence.
 
-Guarded Agent and Task launches are refused because the root session cannot attest a child's completion.
+Guarded Agent, Task and Workflow launches are refused because the root session cannot attest a child's completion.
 An unselected launcher and its children are outside the selected oversight guarantee. An asynchronous launch
 or missing completion callback creates no citable result. A local Claude permission veto can still stop an
 approved action.

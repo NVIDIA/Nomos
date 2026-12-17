@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # Claude sends this public marker only to its local, network-isolated transport.
 LOCAL_RELAY_MARKER = "local-relay-placeholder-not-a-secret"
@@ -14,6 +15,22 @@ LOCAL_RELAY_MARKER = "local-relay-placeholder-not-a-secret"
 # Stream protocols can release their final reference while a half-closed MCP response
 # still has a live peer. Keep each forwarding task until both directions finish.
 connections = set()
+
+
+def council_origin(value):
+    """Only a loopback HTTP origin with an explicit port may cross the bridge."""
+    url = urlsplit(value)
+    if (
+        url.scheme != "http"
+        or url.hostname not in ("127.0.0.1", "localhost")
+        or not url.port
+        or url.netloc.lower() != f"{url.hostname}:{url.port}"
+        or url.path not in ("", "/")
+        or url.query
+        or url.fragment
+    ):
+        raise ValueError("expect a loopback Council MCP origin")
+    return url
 
 
 def accept(local_reader, local_writer, remote):

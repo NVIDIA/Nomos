@@ -375,6 +375,12 @@ def run_installed(directory, cli, package):
                 finally:
                     conn.close()
 
+            from provider import canary
+
+            refusal = canary(port, "fixture", False, adverse=True, governed=True, name="Bash")
+            assert refusal == {"http_status": 500, "rejected": True, "reason": "intent_schema_collision"}
+            assert not requests and not preferences and not journal.exists()
+
             # Exercise the actual HTTP codec. Native selection must retain the caller's
             # parallelism flag even when another offered tool is governed.
             native = {
@@ -611,10 +617,12 @@ def run_installed(directory, cli, package):
             thread.join(timeout=3)
 
 
-def test_installed_gateway_claude_correction(tmp_path):
+def test_installed_gateway_claude_correction(tmp_path, monkeypatch):
     import pytest
 
     cli = os.environ.get("NOMOS_TEST_RELAY_BIN")
     if not cli:
         pytest.skip("opt-in installed Relay gateway test")
-    run_installed(tmp_path, cli, Path(__file__).resolve().parents[1])
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "examples/claude-container/launcher"))
+    run_installed(tmp_path, cli, root)

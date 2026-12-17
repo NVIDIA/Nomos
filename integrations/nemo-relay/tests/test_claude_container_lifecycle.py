@@ -128,6 +128,20 @@ def test_admission_must_still_match_before_model_release(tmp_path):
     "status,raw,governed",
     [
         (503, b'{"error":{"message":"unavailable"}}', False),
+        (500, b'{"error":{"type":"nemo_relay_gateway_error","message":"intent_schema_collision"}}', True),
+        (
+            500,
+            b'{"error":{"type":"nemo_relay_gateway_error","message":"Native response refused before release (native_route_closed)."}}',
+            True,
+        ),
+        (
+            500,
+            b'{"error":{"type":"other","message":"Native response refused before release (intent_schema_collision)."}}',
+            True,
+        ),
+        (500, b'{"error":{"message":"tools.0.input_schema must be an object"}}', False),
+        (500, b'{"error":null}', True),
+        (500, b"not JSON", True),
         (401, b'{"error":{"message":"bad credential"}}', True),
         (400, b'{"error":{"message":"other problem"}}', False),
     ],
@@ -145,6 +159,41 @@ def test_adverse_transport_or_auth_errors_do_not_prove_schema_rejection(status, 
         b'{"error":{"message":"Native response refused before release (intent_schema_collision)."}}',
         governed=True,
     )["rejected"]
+
+
+def test_relay_gateway_schema_refusal_only_commissions_guarded_mode():
+    from provider import schema_refusal
+
+    error = {
+        "type": "nemo_relay_gateway_error",
+        "message": "worker.error: Native response refused before release (intent_schema_collision).",
+    }
+    raw = json.dumps({"error": error}).encode()
+    assert schema_refusal(500, raw, governed=True)["reason"] == "intent_schema_collision"
+    with pytest.raises(ValueError):
+        schema_refusal(500, raw, governed=False)
+    with pytest.raises(ValueError):
+        schema_refusal(503, raw, governed=True)
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://example.org:9900",
+        "https://localhost:9900",
+        "http://localhost",
+        "http://user@localhost:9900",
+        "http://localhost:9900/mcp",
+        "http://localhost:9900/?key=x",
+        "http://localhost:9900/#fragment",
+        "http://localhost:0",
+    ],
+)
+def test_council_bridge_refuses_non_loopback_or_ambiguous_authority(origin):
+    from bridge import council_origin
+
+    with pytest.raises(ValueError):
+        council_origin(origin)
 
 
 def test_admission_baseline_matches_the_bytes_that_were_parsed(tmp_path):
@@ -477,6 +526,7 @@ async def test_supervisor_opens_prompt_receiver_first_and_closes_real_activation
         "council": "Demo",
         "agent": "Alice",
         "council_key": key,
+        "council_origin": "http://localhost:9900",
         "guarded_tool_names": ["Alpha", "Demo"],
     }
     trace = {"image_id": "fixture", "guarded_tool_names": options["guarded_tool_names"]}
@@ -646,13 +696,16 @@ async def test_supervisor_opens_prompt_receiver_first_and_closes_real_activation
     monkeypatch.setattr(asyncio, "to_thread", inline)
     monkeypatch.setattr(supervisor, "prompt_receiver", prompts)
 
-    def transport(connection):
+    def transport(connection, origin):
         assert connection.mcp_url == "http://127.0.0.1:28901/mcp"
-        assert original_client(connection)._headers() == {"Authorization": "Bearer fixture-agent-account"}
+        assert original_client(connection, origin)._headers() == {
+            "Authorization": "Bearer fixture-agent-account",
+            "Host": "localhost:9900",
+        }
         return SimpleNamespace(public_key=transport_key)
 
-    original_client = supervisor.McpCouncil
-    monkeypatch.setattr(supervisor, "McpCouncil", transport)
+    original_client = supervisor.BridgedCouncil
+    monkeypatch.setattr(supervisor, "BridgedCouncil", transport)
     monkeypatch.setattr(supervisor, "tcp_to_unix", bridge)
     monkeypatch.setattr(supervisor, "unix_to_tcp", bridge)
     monkeypatch.setattr(supervisor, "gateway", gateway)
@@ -960,3 +1013,61 @@ def test_case_status_reports_only_known_outcomes_without_replaying_payloads(tmp_
         '"Bash"  Observed failure (certified)',
         '"Bash"  Observed success',
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
+async def test_council_allowlist_through_isolated_bridge(tmp_path, monkeypatch, host):
+    import socket
+
+    import uvicorn
+    from bridge import tcp_to_unix, unix_to_tcp
+    from mcp.server.fastmcp import FastMCP
+    from mcp.server.transport_security import TransportSecuritySettings
+    from supervisor import BridgedCouncil, Connection
+
+    monkeypatch.chdir(tmp_path)
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    authority = f"{host}:{port}"
+    mcp = FastMCP(
+        "loopback",
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True, allowed_hosts=[authority]
+        ),
+    )
+
+    @mcp.tool()
+    async def council_get_public_key(council_id: str) -> dict:
+        return {"council_id": council_id, "public_key_hex": "a" * 64}
+
+    @mcp.tool()
+    async def council_authorize(agent_id: str) -> dict:
+        return {"agent_id": agent_id, "status": "denied"}
+
+    app = mcp.streamable_http_app()
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error", ws="none"))
+    task = asyncio.create_task(server.serve(sockets=[sock]))
+    try:
+        async with asyncio.timeout(10):
+            while not server.started:
+                if task.done():
+                    await task
+                await asyncio.sleep(0.01)
+            async with (
+                await unix_to_tcp("council.sock", "127.0.0.1", port),
+                await tcp_to_unix(0, "council.sock") as bridge,
+            ):
+                local = bridge.sockets[0].getsockname()[1]
+                conn = Connection(
+                    "Alice", "Demo", mcp_url=f"http://127.0.0.1:{local}/mcp", auth_token="fixture"
+                )
+                transport = BridgedCouncil(conn, f"http://{authority}/")
+                assert (await transport.public_key("Demo"))["council_id"] == "Demo"
+                assert (await transport.authorize(agent_id="Alice"))["status"] == "denied"
+    finally:
+        server.should_exit = True
+        await task

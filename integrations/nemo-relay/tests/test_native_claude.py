@@ -1898,7 +1898,7 @@ def test_selected_binding_must_match_reviewed_settings_and_hashed_configuration(
         claude_configuration(replace(candidate, binding=replace(candidate.binding, guarded_tool_names=None)))
 
 
-@pytest.mark.parametrize("name", ["Agent", "Task"])
+@pytest.mark.parametrize("name", ["Agent", "Task", "Workflow"])
 @pytest.mark.parametrize("background", [False, True])
 async def test_guarded_child_tools_denied_before_resolution(binding, event, name, background):
     binding = replace(binding, observed_tool_inventory=True, guarded_tool_names=(name,))
@@ -1918,6 +1918,7 @@ async def test_guarded_child_tools_denied_before_resolution(binding, event, name
         ("Agent", {"isAsync": True}, "launch"),
         ("Task", {"status": "async_launched"}, "launch"),
         ("Task", {"agentId": "a1"}, "launch"),
+        ("Workflow", {"status": "async_launched", "workflowId": "w1"}, "launch"),
         ("Agent", {"agentId": "a1", "isError": True}, "terminal"),
         ("Agent", {"status": "completed", "agentId": "a1", "content": []}, "terminal"),
         (TOOL, {"isAsync": True, "status": "async_launched", "backgroundTaskId": "a1"}, "terminal"),
@@ -1945,7 +1946,7 @@ async def test_only_stock_lifecycle_markers_indicate_launch(binding, event, name
         "invocation_attempt_id": "attempt",
     }
     event.update(hook_event_name="PostToolUse", tool_name=name, tool_response=response)
-    if name in ("Agent", "Task"):
+    if name in ("Agent", "Task", "Workflow"):
         event["tool_input"] = {"description": "Report a greeting", "prompt": "Reply with hello."}
     reply = await claude_post(event, binding, broker)
     assert reply.decision == "observed"

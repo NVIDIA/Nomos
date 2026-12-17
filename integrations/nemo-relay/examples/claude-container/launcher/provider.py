@@ -186,21 +186,26 @@ def strict_recovery_probe(port, model, strict_offer):
 
 
 def schema_refusal(status, raw, *, governed):
-    if status != 400:
-        raise ValueError("adverse canary did not receive a schema refusal")
     try:
         error = json.loads(raw)["error"]
-        message = error.get("message", "") if isinstance(error, dict) else ""
-    except (ValueError, KeyError, TypeError, RecursionError):
-        message = ""
-    if not isinstance(message, str):
-        message = ""
-    lower = message.lower()
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise ValueError("malformed adverse canary refusal") from exc
+    if not isinstance(error, dict) or not isinstance(error.get("message"), str):
+        raise ValueError("malformed adverse canary refusal")
+    message = error["message"]
     if governed:
-        matched = "intent_schema_collision" in lower
+        # Relay 1.0 wraps worker refusals as gateway errors. A generic 500
+        # (including a different refusal from this worker) proves nothing.
+        refusal = "Native response refused before release (intent_schema_collision)."
+        matched = (
+            status == 500 and error.get("type") == "nemo_relay_gateway_error" and message.endswith(refusal)
+        ) or (status == 400 and message == refusal)
     else:
-        matched = "tool" in lower and any(
-            term in lower for term in ("input_schema", "input schema", "json schema")
+        lower = message.lower()
+        matched = (
+            status == 400
+            and "tool" in lower
+            and any(term in lower for term in ("input_schema", "input schema", "json schema"))
         )
     if not matched:
         raise ValueError("unexpected adverse canary refusal")

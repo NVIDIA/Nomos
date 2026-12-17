@@ -935,7 +935,7 @@ class NativeCore:
             raise _error("already_claimed", "unknown")
         # A parent permit cannot authorize calls in an unbound child session.
         # This check applies to both authorization and claim, even without the hook.
-        if self._s.profile == c.CLAUDE_PROFILE and template.native_name in ("Agent", "Task"):
+        if self._s.profile == c.CLAUDE_PROFILE and template.native_name in c.CLAUDE_CHILD_TOOLS:
             raise _error("child_session_unsupported")
         self._request(
             c.RequestHandle(
