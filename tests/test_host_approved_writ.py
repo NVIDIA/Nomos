@@ -810,13 +810,43 @@ def bound_replay(original, decision_id, *, approval_id="bound-test-approval"):
     )
 
 
-def enable_approval_requests(svc):
+def enable_approval_requests(svc, **storage_overrides):
     # Storage in this suite is a fake. Live Postgres transaction tests are separate.
     svc._settings = svc._settings.model_copy(
         update={
-            "storage": svc._settings.storage.model_copy(update={"host_approval_claims": "enabled"}),
+            "storage": svc._settings.storage.model_copy(
+                update={"host_approval_claims": "enabled", **storage_overrides}
+            ),
         }
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("storage_overrides", "ttl"),
+    [({}, 86_400), ({"host_approval_request_ttl_seconds": 600}, 600)],
+    ids=["default", "shorter"],
+)
+async def test_pending_approval_request_expires_at_its_stored_deadline(
+    tmp_path, monkeypatch, storage_overrides, ttl
+):
+    svc = service(tmp_path, monkeypatch, direct=False)
+    enable_approval_requests(svc, **storage_overrides)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    original = request().model_copy(update={"host_approval": None})
+
+    asked = await svc.authorize(original)
+    assert asked.status == "requires_human_approval"
+    _, expires_at = svc._durable_store.requests[asked.decision_id]
+    assert expires_at == now + ttl
+
+    now = expires_at
+    replay = await svc.authorize(bound_replay(original, asked.decision_id))
+    assert replay.status == "denied"
+    assert replay.error_code == "host_approval_request_invalid"
+    assert replay.writ is None
+    assert not svc._durable_store.claims
 
 
 @pytest.mark.asyncio

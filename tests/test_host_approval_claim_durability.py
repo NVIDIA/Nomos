@@ -31,6 +31,18 @@ def test_claim_profile_is_disabled_by_default_and_rejects_other_modes():
     assert config.host_approval_claims == "enabled"
 
 
+def test_pending_approval_request_lifetime_defaults_to_one_day_and_accepts_a_shorter_value():
+    assert StorageConfig().host_approval_request_ttl_seconds == 86_400
+    config = StorageConfig(host_approval_request_ttl_seconds=600)
+    assert config.host_approval_request_ttl_seconds == 600
+
+
+@pytest.mark.parametrize("value", [0, -1, 86_401, True, 2.5])
+def test_pending_approval_request_lifetime_rejects_invalid_seconds(value):
+    with pytest.raises(ValidationError, match="host_approval_request_ttl_seconds"):
+        StorageConfig(host_approval_request_ttl_seconds=value)
+
+
 @pytest.mark.asyncio
 async def test_redis_refuses_host_claims_without_writing():
     store = RedisStore(RedisConfig())

@@ -90,9 +90,10 @@ Both paths send a `host_approval` assertion with `version: 2`.
 The Council Service returns a `decision_id` on the first review. If it returns
 `requires_human_approval` for an authenticated structured request eligible for
 this feature, it saves a matching approval request in PostgreSQL before replying.
-That request is valid for up to 24 hours. The application owns any shorter
-deadline on its approval card. A policy-only inspection or a denial produces no
-approval request that can be consumed.
+The pending request lasts 24 hours by default. The Council operator can
+[set a shorter lifetime](#set-the-pending-approval-request-lifetime), and the
+application can enforce an earlier deadline on its approval card. A policy-only
+inspection or a denial creates no pending request.
 
 For example, the initial Nomos response can be:
 
@@ -275,8 +276,7 @@ Nomos review until its pending approval request expires. The Council Service
 can complete that review after verified human approval for the exact operation
 and admitted runtime context. It still checks the worker account's current
 permissions and consumes the approval request and host approval ID together
-before signing. The pending request is valid for up to 24 hours. An expired
-request requires a fresh review.
+before signing. An expired request requires a fresh review.
 
 For `origin: host_policy`, the host asked before the first Nomos review. The
 Council Service evaluates OPA, configured deny screening, and deterministic
@@ -458,6 +458,23 @@ stores, stop older Council instances from accepting new writes and preserve thei
 consumed-approval history. An empty database or an old backup must not make a consumed
 approval usable again. This feature does not automatically migrate Redis claims or
 change running deployments.
+
+### Set the pending approval request lifetime
+
+To let a newly issued Nomos approval request be replayed for 10 minutes, add
+this field to the existing `storage` block in the Council's `council.yaml`.
+
+```yaml
+storage:
+  host_approval_request_ttl_seconds: 600
+```
+
+The field accepts whole seconds from 1 to 86,400. If omitted, new requests
+expire 24 hours after the Council Service saves them. Each pending row keeps
+the deadline it was saved with when the configuration changes. After that
+deadline, the host must submit the operation for a fresh review. This setting
+applies to the Council's pending request. The host's approval-card deadline
+and signed Writ expiry are independent.
 
 ### Who guarantees what?
 

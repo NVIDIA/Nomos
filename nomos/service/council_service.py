@@ -160,7 +160,6 @@ request_agent_token: ContextVar[str] = ContextVar("mcp_request_agent_token", def
 # request input, so it is clamped to this bound before being used as a loop
 # limit to prevent an unbounded loop on hostile input (sonar S6680).
 _MAX_DEBATE_ROUNDS = 25
-_HOST_APPROVAL_REQUEST_TTL_SECONDS = 24 * 60 * 60
 _REVIEW_FAILED_MESSAGE = "Council review could not complete"
 
 # The decision recorded for each state a collected review can end in. A review
@@ -2907,7 +2906,7 @@ class CouncilService:
             if store is None:
                 raise HostApprovalDurabilityError("No durable approval store")
             await store.record_host_approval_request(
-                request, time.time() + _HOST_APPROVAL_REQUEST_TTL_SECONDS
+                request, time.time() + self._settings.storage.host_approval_request_ttl_seconds
             )
         except Exception as exc:
             logger.warning("Host approval request could not be stored: %s", type(exc).__name__)

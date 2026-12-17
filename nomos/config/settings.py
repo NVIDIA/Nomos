@@ -513,6 +513,13 @@ class StorageConfig(BaseModel):
             "acknowledged commits across recovery and any failover."
         ),
     )
+    host_approval_request_ttl_seconds: int = Field(
+        default=86_400,
+        ge=1,
+        le=86_400,
+        strict=True,
+        description="Lifetime in seconds of a new pending Nomos approval request",
+    )
     dsn: str = Field(
         default="${COUNCIL_DATABASE_URL:-}",
         validate_default=True,
