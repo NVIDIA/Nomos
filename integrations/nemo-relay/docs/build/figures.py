@@ -1776,8 +1776,9 @@ def store() -> Path:
     def once(x, yy):
         c.arrow((x, yy), (x + 2.6, yy), once=True, color=MUTED, lw=0.9)
 
+    c.text(1.5, y - 24, "The Council Service's approval claims survive worker restarts.", color=MUTED)
     end = c.legend(
-        y - 25,
+        y - 29,
         parties=("plugin",),
         extra=(
             (_swatch(c, None), "shaded: a stage, not a party"),

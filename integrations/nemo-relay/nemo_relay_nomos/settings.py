@@ -473,7 +473,13 @@ SCHEMA: dict[str, Any] = {
             "Disabled when omitted. Explicitly trust this host to validate human approval, principal, freshness "
             "and the exact local operation. Relay transports the assertion without authenticating it.",
             {
-                "source": _string("Exact trusted host source identifier.", minLength=1, maxLength=128),
+                "source": _string(
+                    "Exact trusted host source identifier. Start with an ASCII letter, followed by ASCII "
+                    "letters, digits, underscores, periods, colons, or hyphens.",
+                    minLength=1,
+                    maxLength=128,
+                    pattern=rf"^{RUNTIME_SOURCE_IDENTIFIER}(?![\s\S])",
+                ),
                 "tools": {
                     "type": "array",
                     "minItems": 1,

@@ -10,7 +10,7 @@ execution paths for which the behavior was observed.
 
 | Area | Finding | Date |
 |---|---|---|
-| Host approval | [Replay inspection and typed continuation results](#replay-inspection-and-typed-continuation-results) | — |
+| Host approval | [Cancelled authorization and typed continuation results](#cancelled-authorization-and-typed-continuation-results) | — |
 | Relay | [A finished chat choice cannot send another delta](#a-finished-chat-choice-cannot-send-another-delta) | — |
 | Relay | [An expired provider call ID stays reserved](#an-expired-provider-call-id-stays-reserved) | — |
 | Relay | [R13 (historical): Relay's codecs could not patch back more than one edited tool per request](#r13-historical-relays-codecs-could-not-patch-back-more-than-one-edited-tool-per-request) | — |
@@ -36,14 +36,31 @@ execution paths for which the behavior was observed.
 | Nomos | [This deployment accepts uncertified evidence](#this-deployment-accepts-uncertified-evidence-2026-10-13) | 2026-10-13 |
 | identity | [Structured tool authorization needs a trusted subject boundary](#structured-tool-authorization-needs-a-trusted-subject-boundary-2026-10-13) | 2026-10-13 |
 
-## Replay inspection and typed continuation results
+## Host-approved grants bind the full runtime context
 
-Cancellation during policy inspection completes the journal entry with
+The worker sends normalized runtime facts in `tool_call.runtime_context`.
+Council signs the full admitted context as a Writ payload field. The worker
+must reject a different, missing or unexpected signed context before claiming
+the Writ nonce or invoking the business callback, even if the signature is valid.
+`test_host_approved_grant_runtime_must_match_held_context` in
+[`tests/test_host_approval.py`](../tests/test_host_approval.py) pins that boundary.
+The separate local approval journal fingerprint continues to include runtime.
+
+The worker also validates approval IDs and trusted source identifiers against
+the Council Service's format. Invalid proof fields return
+`host_approval_invalid` with a field-specific message before journal admission.
+The message does not include the submitted value. Pinned by
+`test_invalid_approval_identifiers_report_the_schema_field_before_journaling`
+in [the host approval tests](../tests/test_host_approval.py).
+
+## Cancelled authorization and typed continuation results
+
+Cancellation while waiting for Council authorization completes the journal entry with
 `not_executed`. Once dispatch starts, the same cancellation leaves execution
 uncertain. The host codec receives typed continuation state without storing it
 in the approval journal or copying it into the model-visible receipt.
 
-Pinned by `test_cancelled_host_policy_inspection_completes_without_dispatch`,
+Pinned by `test_cancelled_host_authorization_completes_without_dispatch`,
 `test_cancelled_dispatch_cannot_be_retried`, and
 `test_host_approval_preserves_typed_results_without_journaling_host_state`.
 
@@ -62,6 +79,13 @@ business callbacks are fixtures; this is not live model or application-UI
 validation. The combined core-policy tier separately uses real OPA and the
 Council Service. The application's durable approval and effect records remain
 necessary for replay protection across worker replacements.
+
+Council can return `host_approval_already_consumed` with an audit reference
+after worker replacement. The worker reports that this attempt did not dispatch
+and that the original outcome is unknown. The actual-Council test
+`test_actual_signed_grant_is_required_for_continuation` covers both an available
+reference and an unavailable reference, including a repeat against the new
+worker's local journal.
 
 ## Response binding must not gate ordinary model replies (2026-11-09)
 

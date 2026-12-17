@@ -74,7 +74,7 @@ flowchart BT
 
 ## The execution hooks
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 223–267](../../nemo_relay_nomos/plugin.py#L223-L267)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 222–266](../../nemo_relay_nomos/plugin.py#L222-L266)
 
 ```python
 def register(self, context: Any, plugin_config: dict) -> None:
@@ -124,7 +124,7 @@ def register(self, context: Any, plugin_config: dict) -> None:
     context.register_scope_sanitize_end_guardrail("export-annotation", sanitize_exported_annotation)
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_unary` · lines 334–344](../../nemo_relay_nomos/plugin.py#L334-L344)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_unary` · lines 333–343](../../nemo_relay_nomos/plugin.py#L333-L343)
 
 ```python
 async def native_unary(self, model_name: str, request: Any, context: Any, next_: Any) -> Any:
@@ -140,7 +140,7 @@ async def native_unary(self, model_name: str, request: Any, context: Any, next_:
     return result
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_stream` · lines 346–368](../../nemo_relay_nomos/plugin.py#L346-L368)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_stream` · lines 345–367](../../nemo_relay_nomos/plugin.py#L345-L367)
 
 ```python
 async def native_stream(
@@ -168,7 +168,7 @@ async def native_stream(
     self._bind_native(turn, calls.complete())
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.h3` · lines 399–433](../../nemo_relay_nomos/plugin.py#L399-L433)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.h3` · lines 398–432](../../nemo_relay_nomos/plugin.py#L398-L432)
 
 ```python
 async def h3(self, ctx: Any, next_: Any) -> ToolExecutionInterceptOutcome:
@@ -210,7 +210,7 @@ async def h3(self, ctx: Any, next_: Any) -> ToolExecutionInterceptOutcome:
 
 The guarded path, from the intent to the call's conversation:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 435–517](../../nemo_relay_nomos/plugin.py#L435-L517)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 434–516](../../nemo_relay_nomos/plugin.py#L434-L516)
 
 ```python
 async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
@@ -300,7 +300,7 @@ async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
 
 Then, within the conversation, from the journal to the writ handler:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 675–870](../../nemo_relay_nomos/plugin.py#L675-L870)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 687–882](../../nemo_relay_nomos/plugin.py#L687-L882)
 
 ```python
 async def _in_conversation(

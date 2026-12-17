@@ -16,7 +16,7 @@ The authenticated native scope snapshot identifies the application Agent. The re
 schemas and messages. `_prepare_request` captures immutable internal state, injects the four business intent fields,
 and optionally appends the evidence catalog. It never sends an internal request identifier to the model.
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._native_agent` · lines 276–286](../../nemo_relay_nomos/plugin.py#L276-L286)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._native_agent` · lines 275–285](../../nemo_relay_nomos/plugin.py#L275-L285)
 
 ```python
 async def _native_agent(self) -> str:
@@ -32,7 +32,7 @@ async def _native_agent(self) -> str:
         raise NativeContextError("Native Agent context is unavailable; nothing ran.") from exc
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._prepare_request` · lines 298–328](../../nemo_relay_nomos/plugin.py#L298-L328)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._prepare_request` · lines 297–327](../../nemo_relay_nomos/plugin.py#L297-L327)
 
 ```python
 def _prepare_request(self, agent: str, request: dict, annotated: dict) -> tuple[dict, Turn]:
@@ -74,7 +74,7 @@ Each callback retains its own snapshot while awaiting `next_.call`. A response f
 change the other's origin. The worker binds every returned provider ID under the native Agent UUID, including
 wrapper calls the host later resolves into guarded leaf tools. H3 still authorizes the actual operation.
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_unary` · lines 334–344](../../nemo_relay_nomos/plugin.py#L334-L344)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_unary` · lines 333–343](../../nemo_relay_nomos/plugin.py#L333-L343)
 
 ```python
 async def native_unary(self, model_name: str, request: Any, context: Any, next_: Any) -> Any:
@@ -158,7 +158,7 @@ codecs need that declaration. Chunks pass through unchanged, while bounded IDs/n
 Bindings publish only after terminal tool-call completion, normal stream exhaustion and successful cleanup.
 Cancellation, malformed or incomplete proposals publish nothing.
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_stream` · lines 346–368](../../nemo_relay_nomos/plugin.py#L346-L368)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_stream` · lines 345–367](../../nemo_relay_nomos/plugin.py#L345-L367)
 
 ```python
 async def native_stream(

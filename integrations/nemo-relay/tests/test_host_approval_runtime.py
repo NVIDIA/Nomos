@@ -99,8 +99,10 @@ async def test_real_tool_cache_cannot_skip_host_approval_validation(setup, tmp_p
         assert third.result["status"] == "host_approval_invalid"
         assert third.result["execution_status"] == "not_executed"
         assert business_calls == [ARGS] and not council.calls
-        assert len(council.policy_calls) == 1
-        assert council.policy_calls[0]["policy_only"] is True
+        assert not council.policy_calls
+        assert len(council.host_approval_calls) == 1
+        assert "host_approval" in council.host_approval_calls[0]
+        assert first.result["writ_id"]
     finally:
         intercepts.deregister_tool_execution("host-approval-regression")
         await activation.close()
