@@ -299,7 +299,7 @@ def load_ledger_page(
 
     candidates: list[LedgerEntryView] = []
     scan_limit = FILTER_SCAN_LIMIT if any((entry_type, query, integrity)) else limit
-    for chain in chains:
+    for index, chain in enumerate(chains):
         if chain_id and chain.chain_id != chain_id:
             continue
         before_seq = before.get(chain.chain_id, chain.head_sequence + 1)
@@ -312,19 +312,20 @@ def load_ledger_page(
             )
             candidates.extend(islice(matching, limit))
             continue
-        candidates.extend(
-            _read_entries_before(
-                Path(chain.source),
-                chain_id=chain.chain_id,
-                before_sequence=before_seq,
-                limit=limit,
-                scan_limit=scan_limit,
-                entry_type=entry_type,
-                query=query,
-                integrity=integrity,
-                public_keys=public_keys,
-            )
+        entries, broken_at = _read_entries_before(
+            Path(chain.source),
+            chain_id=chain.chain_id,
+            before_sequence=before_seq,
+            limit=limit,
+            scan_limit=scan_limit,
+            entry_type=entry_type,
+            query=query,
+            integrity=integrity,
+            public_keys=public_keys,
         )
+        if broken_at is not None:
+            chains[index] = replace(chain, is_valid=False, broken_at=broken_at)
+        candidates.extend(entries)
 
     candidates.sort(
         key=lambda entry: (entry.timestamp, entry.chain_id, entry.sequence), reverse=True
@@ -492,9 +493,8 @@ def _summarize_chain(path: Path, public_keys: list[bytes] | None = None) -> Ledg
             broken_at=None,
         )
     head = _entry_from_raw(last, chain_id=chain_id, expected_previous=None, public_keys=public_keys)
-    # Fast mode only inspects the head; a head whose signature fails against
-    # the trusted keys is as broken as a head whose hash does not match.
-    head_ok = head.hash_valid and head.signature_valid is not False
+    # The bounded page scan can also invalidate this initial head verdict.
+    head_ok = head.hash_valid and head.link_valid and head.signature_valid is not False
     entry_count = max(0, head.sequence + 1)
     signed_count = entry_count if head.signature_count else 0
     summary_entry = LedgerEntryView(
@@ -529,8 +529,9 @@ def _read_entries_before(
     query: str,
     integrity: str,
     public_keys: list[bytes] | None = None,
-) -> list[LedgerEntryView]:
+) -> tuple[list[LedgerEntryView], int | None]:
     entries: list[LedgerEntryView] = []
+    broken_at: int | None = None
     scanned = 0
     previous_by_sequence: dict[int, str] = {}
     for parsed in _iter_json_reverse(path):
@@ -546,13 +547,16 @@ def _read_entries_before(
             public_keys=public_keys,
         )
         previous_by_sequence[sequence - 1] = entry.previous_hash
+        # A filter can hide a failed row, but cannot undo the observed failure.
+        if not entry.hash_valid or not entry.link_valid or entry.signature_valid is False:
+            broken_at = sequence if broken_at is None else min(broken_at, sequence)
         if _entry_matches(entry, entry_type=entry_type, query=query, integrity=integrity):
             entries.append(entry)
             if len(entries) >= limit:
                 break
         if scanned >= scan_limit:
             break
-    return entries
+    return entries, broken_at
 
 
 def _find_entry_by_sequence(

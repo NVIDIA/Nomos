@@ -320,9 +320,33 @@ def test_raw_key_whitespace_bytes_survive_newline_trim(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("integrity", ["", "valid"])
+def test_fast_summary_includes_scanned_signature_failures(tmp_path, integrity):
+    private, public = _keypair()
+    ledger = tmp_path / "signed.jsonl"
+    entries = _write_signed_ledger(ledger, private)
+    entries[1]["signatures"][0]["signature_hex"] = "00" * 64
+    ledger.write_text("".join(json.dumps(row) + "\n" for row in entries), encoding="utf-8")
+
+    head = load_ledger_page(patterns=[str(ledger)], public_keys=[public], limit=1)
+    assert head["chains"][0]["is_valid"] is True
+    assert head["chains"][0]["fully_validated"] is False
+
+    page = load_ledger_page(patterns=[str(ledger)], public_keys=[public], integrity=integrity)
+    assert [row["sequence"] for row in page["entries"]] == ([2, 0] if integrity else [2, 1, 0])
+    if not integrity:
+        assert page["entries"][1]["signature_valid"] is False
+    chain = page["chains"][0]
+    assert chain["is_valid"] is False
+    assert chain["broken_at"] == 1
+    assert chain["fully_validated"] is False
+    assert chain["signatures_verified"] is False
+    assert page["summary"]["invalid_chain_count"] == 1
+    assert page["summary"]["valid_chain_count"] == 0
+
+
 def test_fast_summary_flags_a_head_whose_signature_fails(tmp_path):
-    """Fast mode inspects only the head; a re-hashed head with a stale
-    signature must count as a broken chain, not a valid one."""
+    """A re-hashed head with a stale signature must count as a broken chain."""
     private, public = _keypair()
     ledger = tmp_path / "forged-head.jsonl"
     entries = _write_signed_ledger(ledger, private)

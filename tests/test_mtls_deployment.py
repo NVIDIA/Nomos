@@ -447,6 +447,30 @@ def test_helm_monitor_requires_dashboard_auth_for_each_stats_source(stats_source
     assert env["MONITOR_REQUIRE_DASHBOARD_PASSWORD"]["value"] == "true"
 
 
+@pytest.mark.parametrize("source", ["file", "api"])
+def test_helm_monitor_ledger_public_keys(source: str) -> None:
+    args = _helm_template_args()
+    if source == "api":
+        args.extend(["-f", "deploy/kubernetes/kind-values.yaml"])
+    keys = ["hex:" + "ab" * 32, "hex:" + "cd" * 32]
+    result = subprocess.run(
+        [*args, "--set-string", "monitor.ledgerPublicKeys={" + ",".join(keys) + "}"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    monitor = next(
+        item
+        for item in yaml.safe_load_all(result.stdout)
+        if item and (item["kind"], item["metadata"]["name"]) == ("Deployment", "nomos-monitor")
+    )
+    container = monitor["spec"]["template"]["spec"]["containers"][0]
+    env = {entry["name"]: entry for entry in container["env"]}
+    assert ("MONITOR_LEDGER_PATHS" in env) == (source == "file")
+    assert env["MONITOR_LEDGER_PUBLIC_KEYS"]["value"] == ",".join(keys)
+
+
 def test_helm_defines_a_scoped_monitor_identity_and_mcp_body_limit() -> None:
     result = subprocess.run(
         [

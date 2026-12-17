@@ -175,6 +175,10 @@ steps for Kind, see
   otherwise every entry signed before the rotation reads as tampered. If the variable is set
   but none of its entries loads, ledger reads return HTTP 503. Monitor retries key loading on
   the next ledger read. Dashboard metrics remain available while Council exports the key.
+  For Helm, set `monitor.ledgerPublicKeys` in your values file to a list of
+  quoted `hex:` strings, each followed by 64 hexadecimal digits. Both the Kind
+  API deployment and the file-backed deployment pass the list to Monitor as
+  `MONITOR_LEDGER_PUBLIC_KEYS`. The default empty list keeps hash and link checks only.
   Vault-backed Compose service mode defaults to
   hash and link checks until keys are provisioned. Local-signer Compose defaults to its
   exported key file. An explicit empty value selects hash and link checks in either mode.

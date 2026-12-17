@@ -99,6 +99,10 @@ spec:
             {{- include "nomos.redisMonitorReaderEnv" (dict "root" . "component" "monitor" "key" .Values.secrets.keys.monitorRedisPassword) | nindent 12 }}
             {{- include "nomos.mtlsClientEnv" (dict "root" . "prefix" "MONITOR_REDIS") | nindent 12 }}
             {{- end }}
+            {{- with .Values.monitor.ledgerPublicKeys }}
+            - name: MONITOR_LEDGER_PUBLIC_KEYS
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- if $ledgerFromFile }}
             - name: MONITOR_LEDGER_PATHS
               value: /app/ledger/*.jsonl
