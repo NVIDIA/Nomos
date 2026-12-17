@@ -438,6 +438,53 @@ async def test_internal_council_latency_updates_metrics(monitor_app):
 
 
 @pytest.mark.asyncio
+async def test_http_receipt_counts_council_error_without_inferring_transport(monitor_app):
+    transport = httpx.ASGITransport(app=monitor_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
+        response = await client.post(
+            "/internal/council-latency",
+            headers={"X-Council-Internal-Token": "test-monitor-token"},
+            json={
+                "tool": "council_authorize",
+                "council_id": "council-a",
+                "intent_id": "intent-1",
+                "outcome": "error",
+                "stages": {"total": 1200},
+            },
+        )
+        assert response.json() == {"ok": True}
+        data = (await client.get("/api/metrics?council_id=council-a")).json()
+        rows = (await client.get("/api/recent")).json()["rows"]
+    assert data["completed_total"] == data["error_total"] == 1
+    assert data["error_count"] == data["council_error_count"] == 1
+    assert data["transport_error_count"] is None
+    assert data["council_stage_latency"]["total"]["count"] == 1
+    assert len(rows) == 1
+    assert rows[0]["decision"]["outcome"] == "error"
+    assert rows[0]["status_code"] is None
+
+
+@pytest.mark.asyncio
+async def test_export_csv_matches_selected_council(monitor_app):
+    import time
+
+    for council in ("a", "a", "b"):
+        await monitor_app.state.metrics.ingest_council_record(
+            {"tool": "council_authorize", "council_id": council, "outcome": "approved"},
+            entry_ts=time.time(),
+        )
+    transport = httpx.ASGITransport(app=monitor_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://monitor") as client:
+        for council, count in (("a", 2), ("b", 1), ("missing", 0), ("", 3)):
+            params = {"council_id": council}
+            metrics = (await client.get("/api/metrics", params=params)).json()
+            response = await client.get("/api/export.csv", params=params)
+            rows = csv.DictReader(io.StringIO(response.text))
+            total = next(row["value"] for row in rows if row["metric"] == "completed_total")
+            assert int(total) == metrics["completed_total"] == count
+
+
+@pytest.mark.asyncio
 async def test_export_csv_includes_long_term_totals_and_latency(monitor_app):
     transport = httpx.ASGITransport(app=monitor_app)
     telemetry = {

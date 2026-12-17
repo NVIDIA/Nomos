@@ -442,7 +442,7 @@ Optional settings and their defaults:
 | `MONITOR_LEDGER_COUNCILS` | empty | Monitor | Comma-separated additional Council IDs that every dashboard user may read in API mode. By default the selector filters the upstream default Council. In Helm, set `monitor.ledgerCouncils`. |
 | `MONITOR_LEDGER_API_URL` | Council host of `MONITOR_UPSTREAM` | Monitor | Base URL of the council's tool endpoint, used when the ledger source is `api`. |
 | `MONITOR_LEDGER_API_TOKEN` | Empty | Monitor | Bearer credential for a read-only bridge. For a direct Council connection use `MONITOR_LEDGER_AGENT_TOKEN` with a scoped ledger reader account over verified HTTPS. |
-| `MONITOR_STATS_SOURCE` | `inline` | Monitor | `inline` receives HTTP timing samples. Use `redis` for completed requests and decision facts from the Council Service. |
+| `MONITOR_STATS_SOURCE` | `inline` | Monitor | `inline` receives HTTP timing and outcomes. Use `redis` for caller and decision details. |
 | `MONITOR_STATS_STREAM` | `nomos:council:telemetry` | Monitor | Redis stream read when the stats source is `redis`. Must match the council's `telemetry.redis_stream` with its key prefix. |
 | `MONITOR_LATENCY_TARGETS_MS` | Empty | Monitor | Expected p95 per council stage, for example `total=15000,auth=50,request=20000`. Keys are stage names, `request` for the request latency cards, and `llm_call` for the actor table. A figure turns amber above its target and red above twice it. With none set the dashboard colours no latency. |
 | `REDIS_BIND_ADDR` | `0.0.0.0` | Compose Redis | Host bind address. |
@@ -575,7 +575,8 @@ Gateway. NGINX returns HTTP 413 for a request above its configured limit.
 
 The Council Service writes decision telemetry to Redis. Monitor connects as
 `nomos-monitor` and reads the configured stream. The bundled Redis nodes grant
-that account `XREVRANGE` on the literal telemetry key. In Sentinel deployments,
+that account `XREVRANGE` on the literal telemetry key and its `:preauth`
+companion. In Sentinel deployments,
 the accompanying Sentinel account can discover the primary with
 `SENTINEL MASTERS`. Monitor receives the reader password only.
 
@@ -611,8 +612,8 @@ disabled. Set the same supported key on the Council writer and the Monitor reade
 before enabling that feed.
 
 Monitor also tries to read up to 100 recent authentication refusals from
-`<telemetry stream>:preauth`. The bundled reader has access only to the main
-stream. Without read access to the second key, Monitor shows that refusals
+`<telemetry stream>:preauth`. Without read access to the second key, for example
+during an ACL upgrade, Monitor shows that refusals
 are unavailable and continues to display decisions from the main stream.
 
 The dashboard shows completed reviews from the configured stream, including
@@ -631,8 +632,10 @@ dashboard shows **telemetry unavailable**.
 The metrics, recent requests, and CSV endpoints return HTTP 503 with
 `{"error": "stats_unavailable"}`. The dashboard shell and audit views remain
 available. A readable stream with no activity still returns zero. The `inline`
-stats source accepts HTTP timing records. Use the Redis source for
-completed-review counts now that MCP requests go through the Gateway.
+stats source counts HTTP receipts that include a Council outcome. Older
+timing-only samples contribute only to timing tables. Neither source observes
+client transport failures. Requests refused before an intent exists count
+toward requests and errors but do not contribute to latency percentiles.
 
 An MCP request that fails between the Gateway and the Council Service has no
 Council review record. A quiet Monitor dashboard can therefore coincide with

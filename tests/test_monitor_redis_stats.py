@@ -53,6 +53,30 @@ async def test_ingest_record_builds_completion_and_outcome():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reviewed", [False, True])
+async def test_overload_refusals_count_without_skewing_request_latency(reviewed):
+    registry = MetricsRegistry(stats_source="redis")
+    now = 1_000_000.0
+    if reviewed:
+        await registry.ingest_council_record(
+            _rec("council_authorize", "approved", 9000), entry_ts=now
+        )
+    refusal = _rec("council_authorize", "error", 1)
+    refusal.update(intent_id="", error_class="overload")
+    for _ in range(25):
+        await registry.ingest_council_record(refusal, entry_ts=now)
+    snap = (await registry.snapshot(now=now)).to_dict()
+    point = (await registry.history(now=now))["points"][-1]
+    assert snap["completed_in_window"] == point["council_throughput_per_min"] == 25 + reviewed
+    assert snap["error_count"] == 25
+    if reviewed:
+        assert snap["latency_ms"]["p95"] == point["p95_ms"] == 9000
+        assert snap["latency_ms"]["p50"] == point["p50_ms"] == 9000
+    else:
+        assert snap["latency_ms"] is point["p50_ms"] is point["p95_ms"] is None
+
+
+@pytest.mark.asyncio
 async def test_unverified_caller_does_not_change_authenticated_agent_totals():
     reg = MetricsRegistry(window_seconds=60.0)
     now = 1_000_000.0

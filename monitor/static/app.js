@@ -83,6 +83,7 @@ const els = {
   sourcePill: $("source-pill"),
   councilControl: $("council-control"),
   councilFilter: $("council-filter"),
+  exportCsv: $("export-csv"),
   endpointValue: $("endpoint-value"),
   healthValue: $("health-value"),
   sampleValue: $("sample-value"),
@@ -211,6 +212,7 @@ function wireCouncilControl() {
 
 function setCouncilScope(councilId) {
   selectedCouncil = councilId;
+  els.exportCsv.href = scoped("/api/export.csv");
   scopeRevision += 1;
   setMetricsStatus("Loading metrics…");
   setRecentStatus("Loading requests…");
@@ -1226,8 +1228,8 @@ function pushHistory(m) {
   const councilTpm = m.council_throughput_per_min
     ?? councilRequestCount(m) * (60 / effectiveWindow);
   history.throughput.push({ ts, value: councilTpm });
-  history.p50.push({ ts, value: (m.latency_ms || {}).p50 || 0 });
-  history.p95.push({ ts, value: (m.latency_ms || {}).p95 || 0 });
+  history.p50.push({ ts, value: m.latency_ms?.p50 ?? null });
+  history.p95.push({ ts, value: m.latency_ms?.p95 ?? null });
   pushLatencyHistory(history.stageLatency, m.council_stage_latency_window || {}, "stage", ts);
   pushLatencyHistory(history.actorLatency, m.council_actor_latency_window || {}, "actor", ts);
   const spanMs = POLL_MS * (HISTORY_POINTS - 1);
@@ -1248,8 +1250,8 @@ async function loadHistory() {
     for (const point of seeded.points || []) {
       const ts = point.ts_ms;
       history.throughput.push({ ts, value: point.council_throughput_per_min || 0 });
-      history.p50.push({ ts, value: point.p50_ms || 0 });
-      history.p95.push({ ts, value: point.p95_ms || 0 });
+      history.p50.push({ ts, value: point.p50_ms ?? null });
+      history.p95.push({ ts, value: point.p95_ms ?? null });
       pushLatencyHistory(history.stageLatency, point.stages || {}, "stage", ts);
       pushLatencyHistory(history.actorLatency, point.actors || {}, "actor", ts);
     }
@@ -1277,7 +1279,7 @@ function drawCharts() {
   drawSparkline(els.chartLatency, [
     { data: history.p50, color: "#34d399" },
     { data: history.p95, color: "#fbbf24" },
-  ], { yLabel: "latency", valueFormatter: formatAxisDuration, emptyMax: 1000 });
+  ], { yLabel: "latency", valueFormatter: formatAxisDuration, emptyMax: 1000, fill: false });
   const stageSeries = topLatencySeries(history.stageLatency);
   const actorSeries = topLatencySeries(history.actorLatency);
   drawSparkline(
@@ -1411,10 +1413,11 @@ function drawSparkline(canvas, series, options = {}) {
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     points.forEach((p, i) => {
+      if (p.value == null) return;
       const ageMs = Math.max(0, now - p.ts);
       const x = axis.right - Math.min(1, ageMs / spanMs) * axis.width;
       const y = axis.bottom - (p.value / max) * axis.height;
-      if (i === 0) ctx.moveTo(x, y);
+      if (i === 0 || points[i - 1].value == null) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
     ctx.stroke();

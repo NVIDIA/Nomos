@@ -146,6 +146,8 @@ class Completion:
     ok: bool
     request: RequestSummary | None = None
     decision: DecisionSummary | None = None
+    # Keep early refusals visible in Recent Requests without timing them as reviews.
+    latency_eligible: bool = True
 
 
 @dataclass(frozen=True)
@@ -238,7 +240,7 @@ class Snapshot:
     throughput_per_min: float
     council_throughput_per_sec: float
     council_throughput_per_min: float
-    latency_ms: LatencyPercentiles
+    latency_ms: LatencyPercentiles | None
     # Requests that failed either way; the two counts below say which.
     error_count: int
     error_rate: float
@@ -302,7 +304,7 @@ class Snapshot:
             "throughput_per_min": self.throughput_per_min,
             "council_throughput_per_sec": self.council_throughput_per_sec,
             "council_throughput_per_min": self.council_throughput_per_min,
-            "latency_ms": self.latency_ms.to_dict(),
+            "latency_ms": self.latency_ms.to_dict() if self.latency_ms else None,
             "error_count": self.error_count,
             "error_rate": self.error_rate,
             "transport_error_count": self.transport_error_count,
@@ -581,7 +583,7 @@ class MetricsRegistry:
                 self._limiter_gauges[council_id] = (ts, cleaned)
 
     async def ingest_council_record(self, record: dict[str, Any], *, entry_ts: float) -> None:
-        """Replay one council telemetry stream record into the registry.
+        """Record one Council outcome from HTTP or Redis.
 
         The Redis stats reader replays the windowed stream into a FRESH registry
         on each request (stateless → identical across monitor replicas). Builds a
@@ -657,6 +659,7 @@ class MetricsRegistry:
                     ok=True,
                     request=request,
                     decision=decision,
+                    latency_eligible=record.get("intent_id") != "" and total_ms is not None,
                 )
             )
             self._record_latency_samples_unlocked(record, entry_ts)
@@ -710,10 +713,12 @@ class MetricsRegistry:
         ts = time.time() if now is None else now
         async with self._lock:
             in_window = [c for c in self._history if c.end_ts >= ts - self._window_seconds]
-            durations = [c.duration_ms for c in in_window]
-            latency = _percentiles(durations)
+            latency = _request_latency(in_window)
             errors = sum(1 for c in in_window if _failed(c))
-            transport_errors = sum(1 for c in in_window if not c.ok)
+            # Only a proxy observes the client transport. HTTP telemetry, like
+            # Redis replay, carries Council outcomes without an HTTP status.
+            observed = [c for c in in_window if c.status_code is not None]
+            transport_errors = sum(1 for c in observed if not c.ok) if observed else None
             council_errors = sum(1 for c in in_window if _council_error(c))
             count = len(in_window)
             council_count = sum(1 for c in in_window if c.tool in COUNCIL_TOOLS)
@@ -764,7 +769,7 @@ class MetricsRegistry:
                 latency_ms=latency,
                 error_count=errors,
                 error_rate=(errors / count) if count else 0.0,
-                transport_error_count=transport_errors if self._stats_source == "inline" else None,
+                transport_error_count=transport_errors,
                 council_error_count=council_errors,
                 by_council=dict(by_council),
                 by_council_total=dict(self._by_council_total),
@@ -868,13 +873,13 @@ class MetricsRegistry:
             start = at - self._window_seconds
             window = completions[bisect.bisect_left(ends, start) : bisect.bisect_right(ends, at)]
             council = sum(1 for c in window if c.tool in COUNCIL_TOOLS)
-            latency = _percentiles([c.duration_ms for c in window])
+            latency = _request_latency(window)
             points.append(
                 {
                     "ts_ms": int(at * 1000.0),
                     "council_throughput_per_min": council * (60.0 / self._window_seconds),
-                    "p50_ms": latency.p50,
-                    "p95_ms": latency.p95,
+                    "p50_ms": latency.p50 if latency else None,
+                    "p95_ms": latency.p95 if latency else None,
                     "stages": _stage_latency_snapshot(
                         stages[
                             bisect.bisect_left(stage_ts, start) : bisect.bisect_right(stage_ts, at)
@@ -1070,6 +1075,11 @@ def _agent_activity_snapshot(
             else None,
         }
     return rows
+
+
+def _request_latency(window: list[Completion]) -> LatencyPercentiles | None:
+    durations = [c.duration_ms for c in window if c.latency_eligible]
+    return _percentiles(durations) if durations else None
 
 
 def _percentiles(values: list[float]) -> LatencyPercentiles:

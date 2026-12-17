@@ -198,6 +198,31 @@ function dashboard() {
   };
 }
 
+test('the CSV link follows the selected council and resets for all councils', () => {
+  const page = dashboard();
+  const selector = page.element('council-filter');
+  selector.value = 'council-b';
+  selector.listeners.get('input')();
+  assert.equal(page.element('export-csv').href, '/api/export.csv?council_id=council-b');
+  selector.value = 'all';
+  selector.listeners.get('input')();
+  assert.equal(page.element('export-csv').href, '/api/export.csv');
+});
+
+test('a refusal-only window has no latency sample in live or seeded charts', async () => {
+  const page = dashboard();
+  page.run('pushHistory({ completed_in_window: 2, latency_ms: null })');
+  const seeded = page.run('loadHistory()');
+  page.reply((url) => url === '/api/history', {
+    points: [{ ts_ms: 1, p50_ms: null, p95_ms: null }],
+  });
+  await seeded;
+  for (const key of ['p50', 'p95']) {
+    assert.equal(page.run(`history.${key}.length`), 2);
+    assert.equal(page.run(`history.${key}.every(point => point.value === null)`), true);
+  }
+});
+
 test('the ledger starts a new council request and ignores the previous reply', async () => {
   const page = dashboard();
   page.run('activeTab = "ledger"; ledgerSource = "api"; selectedCouncil = "council-a"');

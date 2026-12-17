@@ -12,6 +12,7 @@ import hmac
 import io
 import logging
 import os
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -351,8 +352,8 @@ def build_app(
         return await (await stats_registry(council_id)).history()
 
     @app.get("/api/export.csv")
-    async def export_csv() -> Response:
-        snap = await (await stats_registry()).snapshot()
+    async def export_csv(council_id: str = "") -> Response:
+        snap = await (await stats_registry(council_id)).snapshot()
         return Response(
             content=_snapshot_to_csv(snap),
             media_type="text/csv",
@@ -444,7 +445,12 @@ def build_app(
             return JSONResponse({"ok": False, "error": "invalid json"}, status_code=400)
         if not isinstance(payload, dict):
             return JSONResponse({"ok": False, "error": "payload must be object"}, status_code=400)
-        await app.state.metrics.record_council_latency(payload)
+        outcome = payload.get("outcome")
+        if isinstance(outcome, str) and outcome.strip():
+            await app.state.metrics.ingest_council_record(payload, entry_ts=time.time())
+        else:
+            # Legacy timing-only samples do not establish a completed request.
+            await app.state.metrics.record_council_latency(payload)
         return JSONResponse({"ok": True})
 
     @app.get("/healthz")
