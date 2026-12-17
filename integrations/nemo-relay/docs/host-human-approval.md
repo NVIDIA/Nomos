@@ -305,8 +305,9 @@ including the opt-in Response Cache check. The installed-worker test verifies
 approval transport, exact arguments, replay protection, downstream execution,
 and refusal when the Council denies the operation or returns no signed grant.
 
-For the combined policy contract, use a current Nomos core checkout and an OPA
-binary. From `integrations/nemo-relay`:
+For the combined policy contract, use an OPA binary and a Council Service
+checkout with [approval request binding](https://github.com/NVIDIA/Nomos/pull/219).
+From `integrations/nemo-relay`:
 
 ```bash
 export NOMOS_TEST_NOMOS_SOURCE=/path/to/current-nomos
@@ -316,11 +317,12 @@ NOMOS_TEST_CORE_POLICY=1 NOMOS_TEST_HOST_APPROVED_CORE=1 \
   pytest -q tests/test_core_policy_runtime.py tests/test_host_approved_core.py
 ```
 
-These checks use the real Council and a verified HTTPS connection to loopback
-OPA. They cover an ordinary OPA approval requirement, a signed grant after
-human approval, a policy denial after human approval, and duplicate approval
-claims. The in-process middleware and synthetic callback keep model inference,
-shell commands, and live connectors out of the test.
+These checks run the real Council Service with a verified HTTPS connection to
+local OPA. They verify decisions and duplicate approval claims for host-first
+replay. For Nomos-first replay, the test saves the `policy.decision_id` from the
+original response, rejects an unrelated ID, and uses the original ID to obtain
+a signed Writ and invoke one callback. The test uses an in-memory substitute
+for the PostgreSQL claim store and a callback that only records its arguments.
 
 ### Explain why human review is required
 

@@ -33,15 +33,42 @@ from nemo_relay import (  # noqa: E402
     tools,
 )
 from nomos.auth.authenticator import AgentIdentity  # noqa: E402
+from nomos.auth.writ_factory import WritFactory  # noqa: E402
 from nomos.config.settings import CouncilSettings, OPAConfig  # noqa: E402
 from nomos.service.council_service import CouncilService  # noqa: E402
 from nomos.service.schemas import AuthorizeInput  # noqa: E402
 from scripts.generate_dev_mtls_pki import generate  # noqa: E402
-from support import DurableClaims, base_config, call, turn  # noqa: E402
+from support import DurableClaims, Next, base_config, call, turn  # noqa: E402
 
 from nemo_relay_nomos.plugin import EXECUTION_PRIORITY  # noqa: E402
 
 TOOL = "run_shell"
+
+
+class ApprovalRequests(DurableClaims):
+    """Keep approval requests in memory. Council storage tests cover PostgreSQL."""
+
+    def __init__(self):
+        super().__init__()
+        self.requests = {}
+
+    async def record_host_approval_request(self, request, expires_at):
+        self.requests[request.decision_id] = request.binding
+
+    async def host_approval_request_matches(self, request):
+        return self.requests.get(request.decision_id) == request.binding
+
+    async def get_host_approval_intent_id(self, key):
+        return None
+
+    async def claim_host_approval(self, key, intent_id, *, request=None):
+        if request is not None and not await self.host_approval_request_matches(request):
+            return False
+        if not await super().claim_host_approval(key, intent_id):
+            return False
+        if request is not None:
+            del self.requests[request.decision_id]
+        return True
 
 
 @pytest.fixture
@@ -136,10 +163,13 @@ class CoreCouncil:
     def __init__(self, service):
         self.service = service
         self.calls = []
+        self.replies = []
 
     async def authorize(self, **fields):
         self.calls.append(fields)
-        return (await self.service.authorize(AuthorizeInput.model_validate(fields))).model_dump(mode="json")
+        reply = (await self.service.authorize(AuthorizeInput.model_validate(fields))).model_dump(mode="json")
+        self.replies.append(reply)
+        return reply
 
 
 @pytest.mark.parametrize(
@@ -177,11 +207,12 @@ async def test_real_core_policy_routes_ordinary_proposal_without_effect(
 
 
 @pytest.mark.parametrize(
-    "command,expected",
+    "command,expected,nomos_first",
     [
-        ("/bin/echo hello", "continuation_returned"),
-        ("rm note.txt", "continuation_returned"),
-        ("rm -rf *", "denied"),
+        pytest.param("/bin/echo hello", "continuation_returned", False, id="host-first-allow"),
+        pytest.param("rm note.txt", "continuation_returned", False, id="host-first-ask"),
+        pytest.param("rm -rf *", "denied", False, id="host-first-deny"),
+        pytest.param("rm note.txt", "continuation_returned", True, id="nomos-first"),
     ],
 )
 async def test_real_relay_context_and_core_policy_recheck_on_approved_replay(
@@ -191,6 +222,7 @@ async def test_real_relay_context_and_core_policy_recheck_on_approved_replay(
     monkeypatch,
     command,
     expected,
+    nomos_first,
 ):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("NEMO_RELAY_TEST_SKIP_IMPLICIT_CONFIG", "1")
@@ -201,6 +233,8 @@ async def test_real_relay_context_and_core_policy_recheck_on_approved_replay(
         guard={"include": [TOOL]},
         tools={TOOL: {"executor": "local"}},
         host_approval={"source": "example.application", "tools": [TOOL]},
+        # The initial review uses the fixture's native turn and no executor registry.
+        council_context={"include_user_request": False},
     )
     config["trust"]["council_public_key_hex"] = core_policy._key_manager.key_pair.public_key.hex()
     config["connection"]["mcp_url"] = "https://council.example/mcp"
@@ -224,9 +258,8 @@ async def test_real_relay_context_and_core_policy_recheck_on_approved_replay(
         effects.append(actual)
         return ToolExecutionResult({"success": True, "data": "synthetic effect only"})
 
-    intercepts.register_tool_execution("core-policy-runtime", EXECUTION_PRIORITY, govern)
-    try:
-        result = await tools.execute(
+    async def replay(approval_id, **provenance):
+        return await tools.execute(
             TOOL,
             arguments,
             business,
@@ -234,19 +267,70 @@ async def test_real_relay_context_and_core_policy_recheck_on_approved_replay(
                 "data": {
                     "host_approval": {
                         "version": 2,
-                        "origin": "host_policy",
                         "source": "example.application",
-                        "approval_id": "test-approved-operation",
+                        "approval_id": approval_id,
                         "tool_name": TOOL,
                         "approved_arguments": arguments,
+                        **provenance,
                     }
-                },
+                }
             },
         )
-        assert result.result["status"] == expected
+
+    intercepts.register_tool_execution("core-policy-runtime", EXECUTION_PRIORITY, govern)
+    try:
+        if nomos_first:
+            store = ApprovalRequests()
+            core_policy._durable_store = store
+            # Enable the Council path that records pending requests. Backend
+            # durability is outside this in-process Relay contract test.
+            monkeypatch.setattr(core_policy._settings.storage, "host_approval_claims", "enabled")
+            monkeypatch.setattr(
+                core_policy,
+                "_resolve_pre_intent_agent",
+                AsyncMock(
+                    return_value=(
+                        AgentIdentity(
+                            "agent", "Fixture worker", {"tool:write", "host_approval:attest"}, {"council"}
+                        ),
+                        None,
+                    )
+                ),
+            )
+            unopened = Next()
+            original = await worker.h3(call(name=TOOL, turn=turn(worker), **arguments), unopened)
+            assert original.result["status"] == "requires_human_approval", original.result
+            decision_id = original.result["policy"]["decision_id"]
+            assert decision_id == council.replies[0]["decision_id"]
+            assert set(store.requests) == {decision_id}
+            assert not unopened.calls and not store.writs
+
+            wrong_id = await replay(
+                "wrong-review", origin="nomos_review", approval_request_id="unrelated-review"
+            )
+            assert wrong_id.result["status"] == "denied", wrong_id.result
+            assert wrong_id.result["execution_status"] == "not_executed"
+            assert council.replies[-1]["error_code"] == "host_approval_request_invalid"
+            assert not effects and not store.writs
+
+            result = await replay(
+                "test-approved-operation", origin="nomos_review", approval_request_id=decision_id
+            )
+            assert len(council.calls) == 3
+            assert council.calls[-1]["host_approval"]["approval_request_id"] == decision_id
+            assert not store.requests
+            writ = WritFactory.deserialize_writ(council.replies[-1]["writ"])
+            assert writ.verify(core_policy._key_manager.key_pair.public_key)
+            basis = writ.payload().authorization_basis
+            assert basis.origin == "nomos_review"
+            assert basis.approval_request_id == decision_id
+        else:
+            result = await replay("test-approved-operation", origin="host_policy")
+            assert len(council.calls) == 1
+        assert result.result["status"] == expected, result.result
         assert effects == ([arguments] if expected == "continuation_returned" else [])
-        assert len(council.calls) == 1 and "host_approval" in council.calls[0]
-        assert "policy_only" not in council.calls[0]
+        assert "host_approval" in council.calls[-1]
+        assert "policy_only" not in council.calls[-1]
         assert bool(result.result.get("writ_id")) == (expected == "continuation_returned")
         assert len(core_policy._durable_store.writs) == int(expected == "continuation_returned")
     finally:
