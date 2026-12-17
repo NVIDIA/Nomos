@@ -52,6 +52,10 @@ the Council Service's format. Invalid proof fields return
 The message does not include the submitted value. Pinned by
 `test_invalid_approval_identifiers_report_the_schema_field_before_journaling`
 in [the host approval tests](../tests/test_host_approval.py).
+The v2 provenance checks use the same diagnostic for missing, malformed, or
+disallowed request IDs. A legacy proof missing `origin` reports the version
+mismatch first. Covered by `test_malformed_origin_never_reaches_council_or_continuation`
+and `test_approval_without_origin_never_reaches_council`.
 
 ## Cancelled authorization and typed continuation results
 

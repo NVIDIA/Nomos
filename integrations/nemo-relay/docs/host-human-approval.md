@@ -84,11 +84,13 @@ The worker checks the same identifier format as the Council Service:
 | --- | --- | --- |
 | `source` | 1–128 characters. Start with an ASCII letter and use only ASCII letters, digits, underscores, periods, colons, or hyphens. | `example.application` |
 | `approval_id` | 1–256 characters, with no ASCII spaces or control characters. | `ticket-42` |
+| `approval_request_id` | The original Nomos decision ID. 1–256 characters, with no ASCII spaces or control characters. Required for `nomos_review` and omitted for `host_policy`. | `intent-original-review` |
 
 The worker rejects an invalid configured source during startup. A malformed
 proof returns `host_approval_invalid` before journaling or contacting the
 Council Service. The `message` field can name the invalid field and its
-format without including the submitted value. If an existing approval ID is
+format without including the submitted value. For example, a version 1 proof
+reports that version 2 and an explicit origin are required. If an existing approval ID is
 incompatible, request a fresh approval and save it with a valid ID. Rewriting
 the existing ID would change its replay identity.
 

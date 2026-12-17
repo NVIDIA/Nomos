@@ -34,6 +34,12 @@ class HostApprovalError(ValueError):
 
 
 _SCHEMA_FIELD_MESSAGES = {
+    "version": "host_approval.version must be 2. Rebuild the proof with an explicit origin.",
+    "origin": "host_approval.origin must be host_policy or nomos_review.",
+    "approval_request_id": (
+        "host_approval.approval_request_id is required for nomos_review and must be absent for host_policy. "
+        "When present, it must be a string of 1–256 characters with no ASCII spaces or control characters."
+    ),
     "approval_id": (
         "host_approval.approval_id must be a string of 1–256 characters with no ASCII spaces "
         "or control characters. Request a fresh approval."
@@ -152,10 +158,19 @@ def verify_host_approval(
     # The packaged Nomos schema owns assertion shape, including the reserved
     # obsolete decision key. Relay deliberately does not interpret this payload.
     # Extra application fields never replace the operational checks below.
-    error = next(_VALIDATOR.iter_errors(proof), None)
+    errors = _VALIDATOR.iter_errors(proof)
+    error = next(errors, None)
     if error is not None:
         # Schema diagnostics may quote the submitted value. Use only known field names.
         field = error.path[0] if error.path else None
+        if error.validator == "required" and isinstance(proof, dict):
+            field = next((name for name in error.validator_value if name not in proof), None)
+            # A legacy proof usually lacks origin too. Tell the host to upgrade the proof first.
+            if field == "origin" and any(list(issue.path) == ["version"] for issue in errors):
+                field = "version"
+        elif list(error.schema_path) == ["else", "properties"]:
+            # The false schema forbidding this field on host-first proofs reports at the root.
+            field = "approval_request_id"
         raise HostApprovalError(
             "host_approval_invalid",
             message=_SCHEMA_FIELD_MESSAGES.get(

@@ -192,36 +192,57 @@ async def test_version_two_approval_origin_reaches_council(setup, extensions, ex
 
 
 @pytest.mark.parametrize(
-    "extensions",
+    "extensions,field,hint",
     [
-        {"version": 1},
-        {"version": 2, "origin": "nomos_review"},
-        {"version": 2, "origin": "host_policy", "approval_request_id": "intent-1"},
-        {"version": 2, "origin": "unknown"},
-        {"version": 2, "origin": None},
-        {"version": 2, "origin": "nomos_review", "approval_request_id": None},
-        {"version": 2, "origin": "nomos_review", "approval_request_id": ""},
-        {"version": 2, "origin": "nomos_review", "approval_request_id": "intent with space"},
-        {"version": 2, "origin": "nomos_review", "approval_request_id": "intent-with-newline\n"},
-        {"version": 2, "origin": "nomos_review", "approval_request_id": "x" * 257},
+        ({"version": 1}, "version", "must be 2"),
+        ({"origin": "nomos_review"}, "approval_request_id", "required for nomos_review"),
+        ({"approval_request_id": "intent-1"}, "approval_request_id", "absent for host_policy"),
+        ({"origin": "unknown"}, "origin", "host_policy or nomos_review"),
+        ({"origin": None}, "origin", "host_policy or nomos_review"),
+        ({"origin": "nomos_review", "approval_request_id": None}, "approval_request_id", "string"),
+        ({"origin": "nomos_review", "approval_request_id": ""}, "approval_request_id", "1–256 characters"),
+        (
+            {"origin": "nomos_review", "approval_request_id": "intent with space"},
+            "approval_request_id",
+            "no ASCII spaces or control characters",
+        ),
+        (
+            {"origin": "nomos_review", "approval_request_id": "intent-with-newline\n"},
+            "approval_request_id",
+            "no ASCII spaces or control characters",
+        ),
+        (
+            {"origin": "nomos_review", "approval_request_id": "x" * 257},
+            "approval_request_id",
+            "1–256 characters",
+        ),
     ],
 )
-async def test_malformed_origin_never_reaches_council_or_continuation(setup, extensions):
+async def test_malformed_origin_never_reaches_council_or_continuation(setup, extensions, field, hint):
     plugin, council, _, _ = setup(config=config())
     nxt = Next()
     result = await plugin.h3(context(assertion=proof(**extensions)), nxt)
     assert result.result["status"] == "host_approval_invalid"
-    assert not nxt.calls and not council.calls and not council.host_approval_calls
+    message = result.result["message"]
+    assert f"host_approval.{field}" in message and hint in message
+    value = extensions.get(field)
+    if isinstance(value, str) and value:
+        assert value not in message
+    assert (
+        not nxt.calls and not council.calls and not council.host_approval_calls and not council.policy_calls
+    )
+    assert plugin.store.db.execute("SELECT count(*) FROM calls").fetchone()[0] == 0
 
 
-@pytest.mark.parametrize("version", [1, 2])
-async def test_approval_without_origin_never_reaches_council(setup, version):
+@pytest.mark.parametrize("version,field", [(1, "version"), (2, "origin")])
+async def test_approval_without_origin_never_reaches_council(setup, version, field):
     plugin, council, _, _ = setup(config=config())
     assertion = proof(version=version)
     del assertion["data"]["host_approval"]["origin"]
     nxt = Next()
     result = await plugin.h3(context(assertion=assertion), nxt)
     assert result.result["status"] == "host_approval_invalid"
+    assert f"host_approval.{field}" in result.result["message"]
     assert not nxt.calls and not council.calls and not council.host_approval_calls
 
 
