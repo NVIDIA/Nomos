@@ -9,12 +9,12 @@
 # (YARA injection detection, context-bloat thresholds) — no GPU, no API keys.
 FROM python:3.12-slim
 
-COPY disable_conversation_cache.py /opt/nomos/disable_conversation_cache.py
+COPY configure_screening.py /opt/nomos/configure_screening.py
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir "nemoguardrails[server]==0.24.0" "yara-python==4.5.4" \
-    && python /opt/nomos/disable_conversation_cache.py \
+    && python /opt/nomos/configure_screening.py \
     && useradd --create-home --uid 10001 guardrails
 USER guardrails
 

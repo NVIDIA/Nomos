@@ -170,6 +170,10 @@ base-image digest. The adapter sends a screen-only input-rails
 request to `/v1/chat/completions` with the selected `config_id`.
 The bundled image disables NeMo's implicit multi-turn cache because each screen
 is an independent request. The adapter never sends a thread identifier.
+The bundled server disables verbose tracing and Python logging process-wide
+to keep submitted prose out of container logs. This also suppresses server
+diagnostics. Use health probes and Council screening outcomes to monitor the
+sidecar. The HTTP response still includes structured rail evidence.
 A clean response must contain typed executed-input evidence and exactly echo
 the submitted prose. Transformations, invalid responses, transport failures,
 and budget overruns are normalized errors. The adapter does not follow
