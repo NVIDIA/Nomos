@@ -19,8 +19,8 @@ a later change to stdin. An approved call can finish without delivering its resu
 then blocks further governed work in that session with the outcome still unknown. Disabling the native
 profile controls Nomos participation. Codex can still run independently.
 
-Before enabling a cooperative profile, check that unsupported tools, PTYs, background execution and
-child paths are excluded from the selected runtime. A signature on a native observation identifies the observer
+Before enabling a cooperative profile, check that unsupported tools, PTYs, background shell execution and
+unsupported child paths are excluded from the selected runtime. A signature on a native observation identifies the observer
 and the bytes it captured. Independent evidence of execution requires another source.
 
 The [native workflow diagram](../README.md#native-cli-mode-for-claude-code-and-codex) follows one call
@@ -207,7 +207,8 @@ retains the model proposal for audit. The Council, execution claim and signed ob
 all use the command Claude actually presented at the hook.
 
 For each authorization the broker sends the Council the final native tool arguments and adds
-the absolute directory reported by `PreToolUse` under the reserved `nomos.cwd` field.
+the absolute directory reported by `PreToolUse` under the reserved `nomos.cwd` field. For
+[child calls](#claude-code-subagents) it also binds `nomos.claude_agent_id`.
 OPA can still inspect a configured shell command or workspace argument at its original
 top-level key. The writ binds the digest of the entire object. The claim must match the same
 directory and tool input. A terminal hook joins its pre-hook claim by the session and native
@@ -257,7 +258,35 @@ cannot establish an omission.
 | A manual permission veto interrupts the turn before the batch hook fires | On the next Claude Messages request, Relay pairs the immediately preceding assistant tool-use ID, name and arguments with the following structured error result for that ID. The broker compares that pair with the outstanding claim. It records an indeterminate outcome and admits the new request atomically, without signing evidence. |
 | Claude exits before either continuation arrives, or an observation reports interruption or background execution | The broker retains the unresolved outcome for reconciliation. An unrelated batch or call cannot clear it. |
 
-A late matching native batch after cancellation can close an unobserved foreground claim as indeterminate. An already observed interruption or background launch keeps its reconciliation requirement. The batch observer does not interpret tool-result prose or read transcripts. A batch completion reports what Claude’s harness finished processing. It cannot establish downstream effects. The root session covers local tools for which Claude emits matching hooks. Guarded Agent, Task and Workflow launches are denied before claim. An unselected child launcher operates outside this coverage. Launch acknowledgments cannot certify completed work. Provider-hosted tools have no local hook boundary and their offers are refused. [Claude hook events](https://code.claude.com/docs/en/hooks#posttoolbatch)
+A late matching native batch after cancellation can close an unobserved foreground claim as indeterminate. An already observed interruption or background launch keeps its reconciliation requirement. The batch observer does not interpret tool-result prose or read transcripts. A batch completion reports what Claude’s harness finished processing. It cannot establish downstream effects. Provider-hosted tools have no local hook boundary and their offers are refused. [Claude hook events](https://code.claude.com/docs/en/hooks#posttoolbatch)
+
+## Claude Code subagents
+
+With `--guard-tools Bash,Edit,Write`, Claude controls delegation. Suppose two children both
+read a file and then run `wc -w note.txt`. Read uses Claude's permissions. Each Bash call needs
+a separate Council decision and an exact one-use claim, even if both commands are identical.
+A native-only batch completes without a broker call.
+
+1. In the observed-inventory profile, Relay exposes the Claude Code 2.1.318 Messages headers
+   `x-claude-code-session-id` and `x-claude-code-agent-id`. The worker checks the session and
+   associates the child ID with the model request before preparing its evidence catalog. Only
+   a successful Relay request can create this child scope.
+2. The [Claude hooks](https://code.claude.com/docs/en/hooks#common-input-fields) carry
+   `session_id`, `agent_id` and `agent_type`. The broker matches the child, native tool-use ID,
+   captured proposal and final input. A type such as `general-purpose` cannot identify siblings.
+   An unknown child or a mismatched proposal cannot use a parent's claim.
+3. The original signed operator prompt follows its exact `prompt_id`. A delegation message
+   cannot replace it. The registered Nomos agent and observer key stay the same. Each child
+   ID is included in the arguments covered by the writ and the signed observation.
+4. Success, failure and batch callbacks resolve within that child's scope. Claims, retry
+   state and citable tool results are private to each actor. A parent can read a child's
+   summary but cannot cite its receipts. Closing the activation retires every child's requests.
+
+This is cooperative attribution for local tools that pass through Relay and deliver the matching
+hooks. The runtime supplies the child ID. It does not authenticate the child independently. A launcher
+acknowledgment cannot prove what the child did. When Agent, Task or Workflow is itself selected,
+including by the default all-tools policy, the wrapper refuses that launch before claim. Detached
+processes and tools outside these hooks remain outside this coverage.
 
 ## Prepare and launch a test session
 

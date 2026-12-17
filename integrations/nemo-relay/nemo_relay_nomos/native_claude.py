@@ -59,6 +59,7 @@ from .native_contracts import (
     RequestBinding,
     RuntimeManifest,
     SessionBinding,
+    claude_child_session,
     valid_working_directory,
 )
 from .native_rpc import BrokerClient, require_native_host
@@ -258,6 +259,14 @@ def _binding_check(binding: HookBinding) -> None:
             raise _invalid()
 
 
+def _actor(event: JsonObject, binding: HookBinding) -> HookBinding:
+    if binding.observed_tool_inventory and ("agent_id" in event or "agent_type" in event):
+        # This launch profile excludes --agent. Do not treat a partial child identity as root.
+        _text(event.get("agent_type"))
+        return replace(binding, session=claude_child_session(binding.session, event.get("agent_id")))
+    return binding
+
+
 def _event(event: JsonObject, binding: HookBinding, kind: str) -> NativeToolBinding:
     _binding_check(binding)
     post_event = kind in ("PostToolUse", "PostToolUseFailure")
@@ -276,7 +285,7 @@ def _event(event: JsonObject, binding: HookBinding, kind: str) -> NativeToolBind
         "duration_ms",
     }
     if binding.observed_tool_inventory:
-        extra.update(("scratchpad_dir", "mcp_server"))
+        extra.update(("scratchpad_dir", "mcp_server", "agent_type"))
     if kind == "PostToolUse":
         required.add("tool_response")
     elif kind == "PostToolUseFailure":
@@ -476,6 +485,7 @@ async def claude_pre(
     """Allow only after the exact resolved call has an exact one-use claim."""
     claim_pending = False
     try:
+        binding = _actor(event, binding)
         tool = _event(event, binding, "PreToolUse")
         if event["tool_name"] in CLAUDE_CHILD_TOOLS:
             return _deny(
@@ -486,7 +496,7 @@ async def claude_pre(
                     "code": "child_session_unsupported",
                     "execution_status": "not_executed",
                     "decision_id": None,
-                    "message": "Nomos cannot bind a child session to this guarded call.",
+                    "message": "Nomos cannot certify child completion from a launch acknowledgment.",
                     "action": "Use foreground tools in the current session.",
                 },
             )
@@ -594,6 +604,7 @@ async def _observe(
         kind: Literal["PostToolUseFailure", "PostToolUse"] = (
             "PostToolUseFailure" if failure else "PostToolUse"
         )
+        binding = _actor(event, binding)
         _event(event, binding, kind)
         resolved = await _resolve(event, binding, broker)
         if resolved.native is None or resolved.claim_id is None:
@@ -741,6 +752,7 @@ async def claude_batch(
     """Report the identities in the native completed batch; tool result text is never evidence here."""
     _binding_check(binding)
     entries: list[JsonValue] = []
+    binding = _actor(event, binding)
     for call in _selected_batch_calls(event, binding):
         name = call["tool_name"]
         arguments = call.get("tool_input")
@@ -1504,7 +1516,7 @@ def claude_main(argv: Sequence[str] | None = None) -> int:
             if (
                 command == "batch"
                 and spec.binding.guarded_tool_names is not None
-                and not _selected_batch_calls(event, spec.binding)
+                and not _selected_batch_calls(event, _actor(event, spec.binding))
             ):
                 # Stock Claude has no tool matcher for PostToolBatch. A batch outside
                 # this authenticated scope has no broker state and needs no RPC or readiness.

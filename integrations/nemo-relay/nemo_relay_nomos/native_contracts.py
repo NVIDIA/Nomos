@@ -58,6 +58,7 @@ def valid_working_directory(value: object) -> bool:
 __all__ = (
     "RESPONSE_DIAGNOSTICS",
     "CLAUDE_PROFILE",
+    "claude_child_session",
     "CLAUDE_CWD_SCOPE",
     "CLAUDE_MAX_CITATIONS",
     "CLAUDE_EVIDENCE_TTL_SECONDS",
@@ -240,6 +241,18 @@ class SessionBinding:
     subject: str
     native_session_id: str
     native_agent_id: str
+
+
+def claude_child_session(root: SessionBinding, agent_id: object) -> SessionBinding:
+    """Derive a cooperative actor scope. Only the broker can admit its first model request."""
+    if (
+        root.native_agent_id != "root"
+        or not isinstance(agent_id, str)
+        or agent_id == "root"
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", agent_id)
+    ):
+        raise NativeError("native_session_mismatch", "not_executed", "Invalid Claude child identity.")
+    return replace(root, native_agent_id=agent_id)
 
 
 @dataclass(frozen=True)

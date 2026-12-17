@@ -2166,3 +2166,99 @@ async def test_five_supporting_results_plus_prompt_from_larger_catalog(fixture, 
         submission.certificate,
         *core._certificates(f["session"], tuple(ids[1:])),
     ]
+
+
+@pytest.mark.parametrize("fixture", ["scoped-claude"], indirect=True)
+async def test_claude_children_same_ids_isolate_permits_observations_and_evidence(fixture):
+    from nemo_relay_nomos.tool_call import canonical_tool_arguments
+
+    f = fixture
+    core = f["core"]
+    schema = {"name": TOOL_NAME, "input_schema": TOOL_SCHEMA["function"]["parameters"]}
+    tools = (c.ToolSchema(TOOL_NAME, schema, True),)
+    submission = signed_prompt(f, "Check both copies.")
+    core._prompts = lambda session, key: submission if key == "submitted" else None
+
+    async def approve(**fields):
+        f["council"].calls.append(fields)
+        writ = make_tool_call_writ(fields, now=1000.0)
+        return {
+            "status": "approved",
+            "writ_id": json.loads(base64.b64decode(writ["payload_base64"]))["writ_id"],
+            "writ": base64.b64encode(canonical(writ)).decode(),
+        }
+
+    f["council"].authorize = approve
+    children = []
+    for actor in ("a1234", "a5678"):
+        session = dataclasses.replace(f["session"], native_agent_id=actor)
+        binding = dataclasses.replace(f["request"].binding, session=session)
+        # An untrusted hook, a different session or a rejected admission cannot enroll an actor.
+        with pytest.raises(c.NativeError):
+            core.open_request(
+                dataclasses.replace(
+                    binding, session=dataclasses.replace(session, native_session_id="foreign")
+                ),
+                tools,
+                "",
+            )
+        with pytest.raises(c.NativeError):
+            core.open_request(dataclasses.replace(binding, route_id="wrong"), tools, "")
+        with pytest.raises(c.NativeError):
+            core.catalog(session, ())
+        request = core.open_request(binding, tools, "", evidence_enabled=True, previous_tool_errors=[])
+        assert core.catalog(session, (), request=request) == ()
+        key = dataclasses.replace(f["capture"].key, request=binding)
+        capture = dataclasses.replace(
+            f["capture"], key=key, request=request, intent={**INTENT, "turn": request.turn_token}
+        )
+        invocation = dataclasses.replace(
+            f["invocation"], call=key, native=dataclasses.replace(f["invocation"].native, session=session)
+        )
+        core.capture(capture)
+        assert core.resolve_native(session, "call-test-1").call == key
+        children.append(
+            {**f, "session": session, "request": request, "capture": capture, "invocation": invocation}
+        )
+
+    first, second = children
+    with pytest.raises(c.NativeError):
+        core.resolve_native(f["session"], "call-test-1")
+    mixed = dataclasses.replace(first["invocation"], native=second["invocation"].native)
+    assert (await core.authorize(mixed, prompt_id="submitted")).status == "denied"
+    assert not f["council"].calls
+    for child, other in ((second, first), (first, second)):
+        decision = await core.authorize(child["invocation"], prompt_id="submitted")
+        assert decision.status == "authorized"
+        fields = f["council"].calls[-1]
+        assert (
+            fields["tool_call"]["arguments"]["nomos"]["claude_agent_id"] == child["session"].native_agent_id
+        )
+        assert json.loads(fields["certified_evidence"][0]["stdout"])["prompt_id"] == "submitted"
+        with pytest.raises(c.NativeError):
+            core.claim(decision.permit_id, other["invocation"])
+        child["claim"] = core.claim(decision.permit_id, child["invocation"])
+
+    for child, other in ((first, second), (second, first)):
+        event = dataclasses.replace(
+            observed(child, child["claim"]),
+            executed_arguments_sha256=sha256_hex(canonical_tool_arguments(ARGUMENTS)),
+        )
+        with pytest.raises(c.NativeError):
+            core.observe(dataclasses.replace(event, native=other["invocation"].native))
+        receipt = core.observe(event)
+        assert receipt.citable
+        child["receipt"] = receipt
+
+    for child, other in ((first, second), (second, first)):
+        ids = (child["receipt"].evidence_id,)
+        assert len(core.catalog(child["session"], ids)) == 1
+        for outsider in (other, f):
+            assert core.catalog(outsider["session"], ids) == ()
+            with pytest.raises(c.NativeError) as refused:
+                core._certificates(outsider["session"], ids)
+            assert refused.value.code == "evidence_scope_mismatch"
+        core.open_request(dataclasses.replace(child["request"].binding, request_id="next"), tools, "")
+    core.close_activation(f["session"].activation_id, "finished")
+    for actor in (f, first, second):
+        assert core._get("request", core._key(actor["request"].binding))["state"] == "CANCELLED"

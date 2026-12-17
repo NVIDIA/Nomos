@@ -102,13 +102,20 @@ def _claude_evidence_expiry(certificate: dict) -> float:
         raise _error("evidence_integrity_failure") from exc
 
 
+def _claude_arguments(business: dict, cwd: str, session: c.SessionBinding, observed: bool) -> dict:
+    provenance = {"cwd": cwd}
+    if observed and session.native_agent_id != "root":
+        provenance["claude_agent_id"] = session.native_agent_id
+    return {**business, "nomos": provenance}
+
+
 def _claude_observation_views(
-    metadata: dict, business: dict, observation: c.NativeObservation, observed_at: float
+    metadata: dict, business: dict, observation: c.NativeObservation, observed_at: float, observed: bool
 ) -> tuple[dict, dict]:
     """Derive both views from the claimed action and captured bytes, never the model's rationale."""
     operation = metadata["operation"]
     cwd = metadata["tool_binding"]["context"]["cwd"]
-    arguments = {**business, "nomos": {"cwd": cwd}}
+    arguments = _claude_arguments(business, cwd, observation.native.session, observed)
     if sha256_hex(canonical_tool_arguments(arguments)) != operation["arguments_sha256"]:
         raise _error("observation_binding_mismatch", "unknown")
 
@@ -548,15 +555,44 @@ class NativeCore:
             raise _error("activation_unavailable", "unknown")
         return row
 
-    def _session(self, session: c.SessionBinding, *, cleanup: bool = False) -> dict:
+    def _session(
+        self, session: c.SessionBinding, *, cleanup: bool = False, admission: list[tuple] | None = None
+    ) -> dict:
         for value in dataclasses.astuple(session):
             _identifier(value)
         activation = self._activation(session.activation_id, cleanup=cleanup)
         if session.epoch != self.epoch:
             raise _error("native_session_mismatch", "unknown")
-        if activation["value"]["binding"] != _data(session):
+        data = activation["value"]
+        if data["binding"] == _data(session):
+            return self._get("session", self._key(session))
+        if (
+            self._s.profile != c.CLAUDE_PROFILE
+            or not self._s.observed_tool_inventory
+            or not data["binding"]
+            or c.claude_child_session(c.SessionBinding(**data["binding"]), session.native_agent_id) != session
+        ):
             raise _error("native_session_mismatch")
-        return self._get("session", self._key(session))
+        if session.native_agent_id in data.get("children", ()):
+            return self._get("session", self._key(session))
+        # Only request.open (Relay role) can enroll a child. Hooks can only resolve
+        # existing captures. Publish the index, session and request atomically.
+        if admission is None:
+            raise _error("native_session_mismatch")
+        data.setdefault("children", []).append(session.native_agent_id)
+        key = self._key(session)
+        child = self._change(
+            "session", key, key, {"binding": _data(session), "busy": None, "blocked": False}, "ACTIVE"
+        )
+        admission.extend(
+            [
+                self._change(
+                    "activation", session.activation_id, session.activation_id, data, "ACTIVE", activation
+                ),
+                child,
+            ]
+        )
+        return child[0]
 
     def open_activation(self, spec: c.ActivationSpec, capabilities: c.CapabilityReport) -> c.Activation:
         if "enforced" in spec.profile or capabilities.supports_enforced is not False:
@@ -662,7 +698,8 @@ class NativeCore:
         evidence_enabled: bool = False,
         previous_tool_errors: list[dict] | None = None,
     ) -> c.RequestHandle:
-        session = self._session(binding.session)
+        admission: list[tuple] = []
+        session = self._session(binding.session, admission=admission)
         for identity in (binding.request_id, binding.attempt_id, binding.route_id):
             _identifier(identity)
         if binding.route_id != self._activation(binding.session.activation_id)["value"]["spec"]["route_id"]:
@@ -729,6 +766,7 @@ class NativeCore:
         }
         self._commit(
             [
+                *admission,
                 *completion,
                 self._change("request", self._key(binding), self._key(binding.session), value, "OPEN"),
             ]
@@ -1102,7 +1140,12 @@ class NativeCore:
                 # fields at the top level for the Council and configured OPA projections.
                 if "nomos" in arguments:
                     raise _error("native_binding_mismatch")
-                arguments = {**arguments, "nomos": {"cwd": invocation.context.cwd}}
+                arguments = _claude_arguments(
+                    arguments,
+                    invocation.context.cwd,
+                    invocation.native.session,
+                    self._s.observed_tool_inventory,
+                )
                 data["authorization_scope"] = c.CLAUDE_CWD_SCOPE
             operation = StructuredToolCall.build(capture["tool_name"], arguments, self._s.subject)
             request = self._get("request", self._key(invocation.call.request))
@@ -1623,7 +1666,7 @@ class NativeCore:
         observed_at = self.clock() if self._s.profile == c.CLAUDE_PROFILE else None
         if observed_at is not None:
             envelope["nomos.claude_review"], catalog_inputs = _claude_observation_views(
-                metadata, catalog_inputs, observation, observed_at
+                metadata, catalog_inputs, observation, observed_at, self._s.observed_tool_inventory
             )
             if envelope["nomos.claude_review"]["arguments_omitted"]:
                 # A reviewer can decode Base64 even without a visible source.
@@ -1875,8 +1918,11 @@ class NativeCore:
         with self.store.native_transaction():
             row = self._activation(activation_id, cleanup=True)
             value = row["value"]
-            binding = value["binding"]
-            if binding:
+            root = value["binding"]
+            actors = [root, *({**root, "native_agent_id": child} for child in value.get("children", ()))]
+            for binding in actors:
+                if not binding:
+                    continue
                 scope = _hash(binding)
                 for request in self.store.native_scan("request", scope, now=self.clock()):
                     if request["value"]["cancelled"]:

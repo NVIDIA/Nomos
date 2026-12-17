@@ -2065,3 +2065,50 @@ async def test_submit_prompt_before_manifest_and_reject_conflicting_reuse(
         assert lookup("local", "original").text == "literal user text"
     assert not manifest.exists()
     assert "literal user text" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("failure", [True, False])
+async def test_child_hooks_match_actor_on_pre_terminal_and_batch(binding, event, failure):
+    from nemo_relay_nomos.native_claude import claude_batch
+
+    binding = replace(
+        binding,
+        session=replace(binding.session, native_agent_id="root"),
+        observed_tool_inventory=True,
+        guarded_tool_names=(TOOL,),
+    )
+    actor = replace(binding, session=replace(binding.session, native_agent_id="a1234"))
+    event = {**event, "agent_id": "a1234", "agent_type": "general-purpose", "prompt_id": "submitted"}
+
+    def observed(result):
+        return {
+            "binding": {**result["binding"], "observed_tool_name": TOOL, "observed_schema_sha256": "3" * 64}
+        }
+
+    broker = AlterBroker(actor, "native.resolve", observed)
+    for invalid in ({"agent_id": "root"}, {"agent_id": None}, {"agent_id": "a/b"}, {"agent_type": ""}):
+        assert (await claude_pre({**event, **invalid}, binding, broker)).decision == "deny"
+    partial = {k: v for k, v in event.items() if k != "agent_id"}
+    assert (await claude_pre(partial, binding, broker)).decision == "deny"
+    assert not broker.calls
+    assert (await claude_pre({**event, "agent_id": "sibling"}, binding, broker)).decision == "deny"
+    assert (await claude_pre(event, binding, broker)).decision == "allow"
+    terminal = (
+        {"hook_event_name": "PostToolUseFailure", "error": "failed", "is_interrupt": False}
+        if failure
+        else {"hook_event_name": "PostToolUse", "tool_response": "ok"}
+    )
+    post = claude_failure if failure else claude_post
+    assert (await post({**event, **terminal}, binding, broker)).decision == "observed"
+    assert broker.calls[-1][1]["observation"]["native"]["session"] == wire(actor.session)
+
+    class Batch:
+        async def call(self, method, payload):
+            assert method == "batch.complete" and payload["binding"] == wire(actor.session)
+            assert [call["tool_name"] for call in payload["calls"]] == [TOOL]
+            return {"recorded": True}
+
+    batch = {**event, "hook_event_name": "PostToolBatch", "tool_calls": [{"tool_name": "Read"}]}
+    assert (await claude_batch(batch, binding, None, 1.0)).exit_code == 0
+    batch["tool_calls"].append(event)
+    assert (await claude_batch(batch, binding, Batch(), 1.0)).exit_code == 0

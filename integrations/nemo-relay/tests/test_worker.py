@@ -2082,3 +2082,59 @@ async def test_observed_h1_projection_overflow_never_strands_a_provisional_slot(
     assert [name for name, _ in broker.calls] == ([] if overflow else ["request.open", "request.cancel"] * 5)
     tool["description"] = "ordinary"
     await hook("test", request, await codec.decode(request))
+
+
+async def test_claude_child_headers_survive_reversed_relay_execution():
+    import test_native_relay as relay
+
+    resolver, _, _ = setup_resolver(observed=True)
+    resolver._session = replace(resolver._session, native_agent_id="root")
+
+    class OpeningBroker(relay.Broker):
+        async def call(self, method, payload):
+            if method == "request.open":
+                self.calls.append((method, payload))
+                return {
+                    "request": {
+                        **asdict(relay.handle()),
+                        "turn_token": "nt_" + f"{len(self.calls):032x}",
+                        "binding": payload["binding"],
+                    }
+                }
+            return await super().call(method, payload)
+
+    broker = OpeningBroker()
+    adapter = relay.NativeRelayAdapter(
+        broker, resolver, NativeLimits(), resolver._policy, lambda: 0.0, profile=relay.CLAUDE_PROFILE
+    )
+    context = relay.RealisticRegistration()
+    relay.register_native_relay(context, adapter)
+    codec = relay.ExecutionCodec()
+    hook = context.hooks["native-intent-h1"][0]
+
+    async def send(headers):
+        request = {
+            "headers": headers,
+            "content": {
+                "model": "test",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        }
+        await hook("test", request, await codec.decode(request))
+
+    for session, actor in (("wrong", "a1"), ("session", "root"), ("session", ""), (None, "a1")):
+        with pytest.raises(NativeError):
+            await send({"x-claude-code-session-id": session, "x-claude-code-agent-id": actor})
+    assert not broker.calls
+    for actor in ("a1", "a2", "root"):
+        headers = {"x-claude-code-session-id": "session"}
+        if actor != "root":
+            headers["x-claude-code-agent-id"] = actor
+        await send(headers)
+    for handle, actor in zip(reversed(list(adapter._requests.values())), ("root", "a2", "a1"), strict=True):
+        binding = await resolver.resolve(
+            scope("stream", augmented_schemas=[], tool_free_turn=handle.turn_token)
+        )
+        assert binding.session.native_agent_id == actor
+        assert await resolver.resolve(scope("finished", request=asdict(handle))) == binding

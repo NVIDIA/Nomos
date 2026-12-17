@@ -37,6 +37,7 @@ from .native_contracts import (
     RequestBinding,
     RequestHandle,
     SessionBinding,
+    claude_child_session,
     valid_guarded_tool_names,
 )
 from .native_relay import NativeRelayAdapter
@@ -452,6 +453,13 @@ class _NativeBindingResolver:
                 isinstance(row, dict) and row.get("guarded") is False for row in scope["augmented_schemas"]
             )
         )
+        session = self._session
+        if phase == "request" and self._policy.observed_tool_inventory and "claude_child" in scope:
+            extra[phase] = (*extra[phase], "claude_child")
+            child = _join_object(scope["claude_child"], ("session_id", "agent_id"))
+            if child["session_id"] != session.native_session_id:
+                _join_fail("native_binding_unavailable")
+            session = claude_child_session(session, child["agent_id"])
         keys = ("phase", "scope_stack_id", "parent_scope_id", "scopes", *extra[phase])
         _join_object(scope, (*keys, "tool_free_turn") if tool_free else keys)
         for key in ("scope_stack_id", "parent_scope_id"):
@@ -464,7 +472,7 @@ class _NativeBindingResolver:
             _join_text(record["scope_id"])
             _join_text(record["scope_type"])
         _join_json(scope)
-        data: dict[str, Any] = {}
+        data: dict[str, Any] = {"session": session}
         if tool_free:
             token = _join_text(scope["tool_free_turn"])
             if not re.fullmatch(r"nt_[0-9a-f]{32}", token):
@@ -480,7 +488,10 @@ class _NativeBindingResolver:
             )
         if "request" in scope:
             handle = _join_handle(scope["request"])
-            if handle.binding.session != self._session or handle.binding.route_id != self._route:
+            actual = handle.binding.session
+            if self._policy.observed_tool_inventory and actual != session:
+                session = claude_child_session(session, actual.native_agent_id)
+            if actual != session or handle.binding.route_id != self._route:
                 _join_fail("native_binding_unavailable")
             data["handle"], data["key"] = handle, _join_json(asdict(handle.binding))
         return phase, data
@@ -603,7 +614,7 @@ class _NativeBindingResolver:
                     _join_fail()
                 if request_id == attempt_id or request_id in self._ids or attempt_id in self._ids:
                     _join_fail("native_binding_replayed")
-                binding = RequestBinding(self._session, request_id, attempt_id, self._route)
+                binding = RequestBinding(data["session"], request_id, attempt_id, self._route)
                 key = _join_json(asdict(binding))
                 self._entries[key] = _JoinEntry(binding, data["original_bytes"], now)
                 self._ids.update((request_id, attempt_id))

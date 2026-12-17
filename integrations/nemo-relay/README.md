@@ -55,7 +55,10 @@ extend its lifetime. The prompt stays attached throughout that submission. The s
 hook reported. It cannot establish who typed the request or grant permission.
 The container guards all offered local tools by default. A reviewed
 `--guard-tools Bash,Edit,Write` scope leaves Read and other unselected tools under Claude's own
-permissions, without Nomos receipts. Guarded Agent, Task and Workflow launches are unsupported.
+permissions, without Nomos receipts. With this scope Claude can delegate work. Each subagent's
+Bash, Edit and Write calls require their own Council approvals. Each actor has a separate
+evidence catalog. Selecting Agent, Task or Workflow for review blocks that launch, including
+under the default all-tools policy. [Subagent coverage](docs/native-governance-integrator.md#claude-code-subagents)
 [Prompt, repair and evidence rules](docs/native-governance-integrator.md#claude-code-response-validation-and-recovery)
 
 For example, when Claude Code is about to run `Bash`, its pre-tool hook presents the actual invocation

@@ -107,10 +107,16 @@ privately. A single-call correction asks for missing oversight details and prese
 A labeled status in the assistant transcript describes a withheld proposal. A Council denial arrives
 through the native pre-hook. Claude can respond to the reason without following a prescribed sequence.
 
-Guarded Agent, Task and Workflow launches are refused because the root session cannot attest a child's completion.
-An unselected launcher and its children are outside the selected oversight guarantee. An asynchronous launch
-or missing completion callback creates no citable result. A local Claude permission veto can still stop an
-approved action.
+With `--guard-tools Bash,Edit,Write`, Claude can launch a subagent under its own permissions.
+A child's Bash, Edit and Write calls go through the same review as the parent's. Check
+`audit/council.jsonl` for `tool_call.arguments.nomos.claude_agent_id` on those calls. Each child
+has its own citable results. The parent can read the child's report as conversation text.
+The launch and report supply no signed proof of completion. A local Claude permission veto
+can still stop an approved action.
+
+The default all-tools policy guards Agent, Task and Workflow themselves and refuses these
+launches. See [subagent coverage](../../docs/native-governance-integrator.md#claude-code-subagents)
+for the required hooks and matching rules.
 
 The supervisor also tests a synthetic tool with the provider’s strict schema option. It enables strict proposal recovery only when the provider receives that option and returns a complete, valid test proposal. The synthetic tool has no executor. A session with only native tools can start with guarded verification pending. Before forwarding a newly guarded offer, the supervisor verifies complete and streamed capture and stripping. It cancels diagnostic proposals without claiming them. See `audit/gateway-canaries.json` for the verification state.
 

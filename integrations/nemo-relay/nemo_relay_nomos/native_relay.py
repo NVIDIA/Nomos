@@ -821,7 +821,7 @@ class NativeRelayAdapter:
                 children = [s.tool_name for s in schemas if s.guarded and s.tool_name in CLAUDE_CHILD_TOOLS]
                 if children:
                     text += (
-                        f" Do not launch {', '.join(children)}. Nomos cannot verify child sessions."
+                        f" Do not launch {', '.join(children)}. A launch acknowledgment cannot certify child completion."
                         " Use foreground actions in this session."
                     )
                 if stock_edit:
@@ -1309,6 +1309,15 @@ def register_native_relay(
                 raise refuse("unsupported_tool_choice")
         original = schema_inventory(api, body, adapter.policy)
         scope = await _scope(context, "request")
+        if observed_claude:
+            # Relay exposes Claude Code's request headers here, before the provider runs.
+            # The existing per-request turn token carries this binding through execution.
+            headers = obj(request.get("headers", {}))
+            if "x-claude-code-agent-id" in headers:
+                scope["claude_child"] = {
+                    "session_id": headers.get("x-claude-code-session-id"),
+                    "agent_id": headers["x-claude-code-agent-id"],
+                }
         scope["original_schemas"] = [_record(schema) for schema in original]
         binding = await adapter.bindings.resolve(scope)
         model_request = ModelRequest(binding, api, body)

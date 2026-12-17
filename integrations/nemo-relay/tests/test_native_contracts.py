@@ -369,3 +369,14 @@ def test_unavailable_hint_never_returns_an_evidence_id(receipt, terminal, size, 
     assert ("no citable receipt" in reply.stdout) is visible
     assert receipt.evidence_id not in reply.stdout
     assert reply.exit_code == 0
+
+
+@pytest.mark.parametrize("agent", ["root", "", "a b", "a/b", "x" * 129, "a\n", False, None])
+def test_claude_child_requires_distinct_bounded_identity(agent):
+    root = keys()[1].session
+    with pytest.raises(c.NativeError):
+        c.claude_child_session(root, agent)
+    child = c.claude_child_session(root, "a123")
+    assert dataclasses.replace(child, native_agent_id="root") == root
+    with pytest.raises(c.NativeError):
+        c.claude_child_session(child, "a456")
