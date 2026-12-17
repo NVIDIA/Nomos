@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+umask 077
+: "${RUN_DIR:?Set the deployment RUN_DIR}" "${NOMOS_REPO:?Set the pinned source directory}"
+kit=$(cd -- "$(dirname -- "$0")" && pwd -P)
+mkdir -p "$RUN_DIR/tmp" "$RUN_DIR/private"
+export TMPDIR="$RUN_DIR/tmp" TMP="$RUN_DIR/tmp" TEMP="$RUN_DIR/tmp" PYTHONDONTWRITEBYTECODE=1
+if [[ ${1:-} == build ]]; then exec "$kit/launcher/build.sh"; fi
+exec python3 "$kit/launcher/launch.py" "$@"
