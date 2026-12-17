@@ -286,6 +286,7 @@ class SubmittedPrompt:
     certificate: dict = dataclasses.field(repr=False)
     previous: str | None = dataclasses.field(default=None, repr=False)
     earlier_omitted: bool = False
+    continuation_of: str | None = None
 
     @staticmethod
     def _record(session_id: str, prompt_id: str, text: str) -> str:
@@ -1164,21 +1165,23 @@ class NativeCore:
                     return self._deny("operator_prompt_too_large")
                 if self.signer is None or not self._observer_accepted():
                     return self._deny("operator_prompt_untrusted")
+                source_id = submitted.continuation_of or prompt_id
                 prompt_certificate = submitted.verified(
                     session_id,
-                    prompt_id,
+                    source_id,
                     signer=self.signer,
                     agent_id=self._s.agent_id,
                     council_id=self._s.council_id,
                 )
                 data["operator_context"] = {
                     "source": "UserPromptSubmit",
-                    "prompt_id": prompt_id,
+                    "prompt_id": source_id,
+                    **({"continuation_id": prompt_id} if source_id != prompt_id else {}),
                     "sha256": sha256_hex(submitted.text),
                     "truncated": False,
                 }
                 if self._s.profile == c.CLAUDE_PROFILE:
-                    data["review_key"] = _review_key(prompt_id, invocation)
+                    data["review_key"] = _review_key(source_id, invocation)
                     if state.get("last_failed_review") == data["review_key"]:
                         return self._deny("council_retry_blocked")
                 request_fields = {"context": context}

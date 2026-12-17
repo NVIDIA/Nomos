@@ -519,6 +519,7 @@ async def test_supervisor_opens_prompt_receiver_first_and_closes_real_activation
 
     key = "a" * 64
     options = {
+        "print": False,
         "workdir": "/case/work",
         "model": "demo",
         "cli_args": ["--model", "demo"],
@@ -574,7 +575,8 @@ async def test_supervisor_opens_prompt_receiver_first_and_closes_real_activation
     withdrawn = threading.Event()
 
     @contextlib.asynccontextmanager
-    async def prompts(path, session_id, *, signer, agent_id, council_id):
+    async def prompts(path, session_id, *, signer, agent_id, council_id, single_input):
+        assert single_input is False
         assert path == tmp_path and session_id == options["session_id"]
         assert not (path / "startup.json").exists()
         events.append("prompts")

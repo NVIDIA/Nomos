@@ -429,6 +429,8 @@ async def supervise(host_alive):
                         signer=signer,
                         agent_id=identity["agent"],
                         council_id=identity["council"],
+                        # --print supplies one argument and launches Docker without -i.
+                        single_input=options["print"] is True,
                     ) as prompts,
                 ):
                     # Native hooks are installed before the client starts. Its first real

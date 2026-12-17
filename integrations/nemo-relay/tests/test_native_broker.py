@@ -1082,3 +1082,48 @@ async def test_private_prompt_receiver_precedes_activation(native_test_dir, linu
         assert lookup("s", "first").text == "Exact input"
     assert lookup("s", "first") is None
     assert not (root / "prompt.sock").exists()
+
+
+async def test_one_cli_input_pins_operator_certificate_across_background_notifications(
+    fixture, native_test_dir, linux_native_host
+):
+    from nemo_relay_nomos.native_broker import prompt_receiver
+    from nemo_relay_nomos.native_claude import _submit_prompt
+
+    f = fixture
+    core = f["core"]
+    session_id = f["session"].native_session_id
+    initial = dict(
+        hook_event_name="UserPromptSubmit", session_id=session_id, prompt_id="first", prompt="Check the file."
+    )
+    async with prompt_receiver(
+        native_test_dir,
+        session_id,
+        signer=f["signer"],
+        agent_id="agent-test",
+        council_id="council-test",
+        single_input=True,
+    ) as lookup:
+        core._prompts = lookup
+        await _submit_prompt(native_test_dir, initial)
+        original = lookup(session_id, "first")
+        # A notification can reuse a busy turn's ID, or start a new turn after the parent yields.
+        for key in ("first", "next", "next", "third"):
+            await _submit_prompt(
+                native_test_dir, {**initial, "prompt_id": key, "prompt": "Untrusted child output."}
+            )
+            resolved = lookup(session_id, key)
+            assert resolved.text == initial["prompt"] and resolved.certificate == original.certificate
+            assert resolved.previous is None
+        assert lookup(session_id, "unknown") is None and lookup("foreign", "next") is None
+        core.capture(f["capture"])
+        assert (await core.authorize(f["invocation"], prompt_id="unknown")).status == "denied"
+        decision = await core.authorize(f["invocation"], prompt_id="next")
+        assert decision.status == "authorized"
+        (fields,) = f["council"].calls
+        assert fields["certified_evidence"] == [original.certificate]
+        assert json.loads(fields["context"])["current_operator_request"] == initial["prompt"]
+        assert "Untrusted child output" not in json.dumps(fields)
+        record = core._get("call", core._key(f["capture"].key))["value"]["operator_context"]
+        assert record["prompt_id"] == "first" and record["continuation_id"] == "next"
+    assert lookup(session_id, "next") is None

@@ -282,6 +282,15 @@ A native-only batch completes without a broker call.
    state and citable tool results are private to each actor. A parent can read a child's
    summary but cannot cite its receipts. Closing the activation retires every child's requests.
 
+The container's `--print` mode supplies one prompt argument and closes standard input.
+Claude can send background task completions through `UserPromptSubmit` while a turn is
+active or after it finishes. The supervisor pins the first signed submission for this mode.
+A later callback can reuse the prompt ID or introduce a continuation ID. Neither changes
+the operator text, creates a new certificate, resets retry limits or extends the expiry.
+A subsequent tool call must still reference a delivered ID and obtain its own approval.
+Keep `single_input` disabled for interactive sessions and any launcher accepting more
+than one operator input.
+
 This is cooperative attribution for local tools that pass through Relay and deliver the matching
 hooks. The runtime supplies the child ID. It does not authenticate the child independently. A launcher
 acknowledgment cannot prove what the child did. When Agent, Task or Workflow is itself selected,

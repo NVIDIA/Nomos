@@ -49,9 +49,15 @@ def _refuse(code: str = "invalid_broker_protocol", *, uncertain: bool = False) -
 
 @contextlib.asynccontextmanager
 async def prompt_receiver(
-    root: Path, session_id: str, *, signer: PluginSigner, agent_id: str, council_id: str
+    root: Path,
+    session_id: str,
+    *,
+    signer: PluginSigner,
+    agent_id: str,
+    council_id: str,
+    single_input: bool = False,
 ) -> AsyncIterator[Callable[[str, str], SubmittedPrompt | None]]:
-    """Certify each accepted hook submission once inside the private supervisor."""
+    """Certify submissions. Only a trusted launcher with one input and closed stdin may pin it."""
     endpoint = root / "prompt.sock"
     info = root.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -105,7 +111,23 @@ async def prompt_receiver(
                     or type(prompt) is not str
                 ):
                     return
-                if key in prompts:
+                if single_input and prompts:
+                    # With one CLI input and no stdin, later UserPromptSubmit events are
+                    # harness continuations. Claude can reuse the active ID or assign a new
+                    # one. Never sign their text, infer authority from markup or extend TTL.
+                    source = next(iter(prompts))
+                    expires_at, original, _ = prompts[source]
+                    if expires_at <= time.monotonic():
+                        return
+                    if key not in prompts:
+                        if len(prompts) >= 4096:
+                            return
+                        prompts[key] = (
+                            expires_at,
+                            dataclasses.replace(original, continuation_of=source),
+                            None,
+                        )
+                elif key in prompts:
                     existing = lookup(session_id, key)
                     if existing is None or existing.text != prompt:
                         return
