@@ -210,8 +210,9 @@ CASES = json.loads((ROOT / "tests/fixtures/causal_attribution_review.json").read
 class LocalStore:
     """External trust registry and persistence only; no evidence verifier stub."""
 
-    def __init__(self, identity):
+    def __init__(self, identity, council_id):
         self.identity = identity
+        self.observation = observation_writ(council_id)
         self.writs = {}
         self.intents = {}
 
@@ -219,6 +220,12 @@ class LocalStore:
         if fingerprint != self.identity.key_fingerprint:
             return None
         return {"enabled": "1", "public_key_hex": self.identity.public_key_hex}
+
+    async def get_writ(self, writ_id):
+        # Keep the prior observation separate from writs issued during this review.
+        if writ_id == self.observation.writ_id:
+            return self.observation.model_dump()
+        return self.writs.get(writ_id)
 
     async def store_writ(self, writ_id, data):
         self.writs[writ_id] = data
@@ -242,9 +249,8 @@ class LocalAuthenticator:
         )
 
 
-def signed_observation(identity, council_id, stdout):
-    """Sign synthetic bytes through the existing executor contract; execute nothing."""
-    writ = WritOfExecution(
+def observation_writ(council_id):
+    return WritOfExecution(
         writ_id="writ-offline-index",
         intent_hash="ab" * 32,
         command="/usr/bin/cat /srv/reports/index.txt",
@@ -258,6 +264,11 @@ def signed_observation(identity, council_id, stdout):
         threshold_used="unanimous",
         chairman_risk_level="low",
     )
+
+
+def signed_observation(identity, council_id, stdout):
+    """Sign synthetic bytes through the existing executor contract; execute nothing."""
+    writ = observation_writ(council_id)
     result = ExecutionResult(
         executor_id=f"offline:{identity.key_fingerprint[:16]}",
         writ_id=writ.writ_id,
@@ -328,7 +339,7 @@ def make_service(monkeypatch, tmp_path, template, case, *, baseline=False, execu
     service = CouncilService(settings)
     identity = executor_identity or load_or_create_executor_identity()
     service._authenticator = LocalAuthenticator(settings.council_id)
-    service._durable_store = LocalStore(identity)
+    service._durable_store = LocalStore(identity, service.council_id)
     assert all(isinstance(agent, CouncilMemberAgent) for agent in service._agents)
     assert len(service._agents) == len(settings.members)
     return service, backends, identity
