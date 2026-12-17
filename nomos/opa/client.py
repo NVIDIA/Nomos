@@ -495,7 +495,7 @@ def build_intent_filter_input(
         intent.command,
         working_directory=working_directory,
         target_resource=intent.target_resource,
-        shell=is_shell,
+        is_shell=is_shell,
     )
     input_doc: dict[str, Any] = {
         "request": {

@@ -164,11 +164,11 @@ def _legacy_normalized_path_references(
 
 
 def opa_path_references(
-    command: str, *, working_directory: str = "", target_resource: str = "", shell: bool = True
+    command: str, *, working_directory: str = "", target_resource: str = "", is_shell: bool = True
 ) -> tuple[list[str], list[str], list[str]]:
     """Bound the classified and legacy passes independently during policy upgrades."""
     legacy = _legacy_normalized_path_references(command, working_directory, target_resource)
-    if not shell:
+    if not is_shell:
         # Typed commands retain the original path metadata without shell expansion.
         return legacy, legacy.copy(), []
     literals, globs = _extract_references(
@@ -182,14 +182,14 @@ def references_sensitive_path(
     *,
     working_directory: str = "",
     target_resource: str = "",
-    shell: bool = True,
+    is_shell: bool = True,
     sensitive_paths: set[str] | frozenset[str] = SENSITIVE_PATHS,
 ) -> bool:
     """Return True when command metadata might reference a sensitive path."""
     if not sensitive_paths:
         return False
     try:
-        if not shell:
+        if not is_shell:
             refs = _legacy_normalized_path_references(command, working_directory, target_resource)
             return any(_literal_matches(ref, s) for ref in refs for s in sensitive_paths)
         literals, globs = _extract_references(

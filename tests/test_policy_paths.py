@@ -34,6 +34,17 @@ def test_detects_sensitive_path_references() -> None:
     assert references_sensitive_path("/bin/cat council.key", working_directory="/app/./keys")
 
 
+def test_typed_paths_remain_literal_in_both_policy_checks() -> None:
+    command = "inspect /reports/*.txt"
+    legacy, literals, globs = opa_path_references(command, is_shell=False)
+    assert legacy == literals == ["/reports/*.txt"]
+    assert globs == []
+    assert references_sensitive_path(command, is_shell=False, sensitive_paths={"/reports"})
+    protected = {"/reports/private.txt"}
+    assert not references_sensitive_path(command, is_shell=False, sensitive_paths=protected)
+    assert references_sensitive_path(command, is_shell=True, sensitive_paths=protected)
+
+
 def test_double_slash_prefix_matches_sensitive() -> None:
     # POSIX lets normpath keep exactly two leading slashes; the kernel resolves
     # //app/keys as /app/keys, so the deny list must see it the same way.
