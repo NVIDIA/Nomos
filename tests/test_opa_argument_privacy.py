@@ -80,8 +80,10 @@ def test_default_profile_preserves_metadata_input_despite_private_review_materia
 
 
 @pytest.mark.parametrize("forward", [False, True])
-def test_path_projections_use_only_the_working_directory_admitted_for_opa(forward):
+@pytest.mark.parametrize("command_type", ["shell", "api"])
+def test_path_projections_use_only_the_working_directory_admitted_for_opa(forward, command_type):
     intent = _intent()
+    intent.command_type = command_type
     intent.working_directory = "/public/workspace"
     intent.command = "cat ./report.txt ./logs/*.txt"
     projected = _input(
@@ -92,7 +94,11 @@ def test_path_projections_use_only_the_working_directory_admitted_for_opa(forwar
     assert projected["working_directory"] == root
     assert f"{root}/report.txt" in projected["normalized_path_refs"]
     assert f"{root}/report.txt" in projected["normalized_literal_path_refs"]
-    assert f"{root}/logs/*.txt" in projected["normalized_glob_refs"]
+    if command_type == "shell":
+        assert f"{root}/logs/*.txt" in projected["normalized_glob_refs"]
+    else:
+        assert f"{root}/logs/*.txt" in projected["normalized_literal_path_refs"]
+        assert projected["normalized_glob_refs"] == []
     if not forward:
         assert "/host/project" not in str(projected)
 

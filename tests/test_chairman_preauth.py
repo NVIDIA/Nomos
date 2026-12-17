@@ -410,3 +410,21 @@ class TestChairmanPreAuthDecisionModel:
     def test_threshold_normalization(self):
         d = ChairmanPreAuthDecision(authorized=True, threshold="INVALID")
         assert d.threshold == "unanimous"
+
+
+@pytest.mark.asyncio
+async def test_sql_count_does_not_raise_the_shell_path_threshold():
+    chairman = _make_chairman(allow_quorum=True)
+    intent = Intent.create(
+        agent_id="test-agent",
+        description="Count the reports",
+        command="SELECT COUNT(*) FROM reports",
+        command_type="sql",
+        working_directory="/",
+        target_resource="reports",
+    )
+    result = await chairman.pre_authorize(
+        intent=intent, agent_permissions={"sql:read"}, required_permissions={"sql:read"}
+    )
+    assert result.authorized
+    assert result.threshold == "quorum"

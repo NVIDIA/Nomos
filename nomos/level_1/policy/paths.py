@@ -164,13 +164,16 @@ def _legacy_normalized_path_references(
 
 
 def opa_path_references(
-    command: str, *, working_directory: str = "", target_resource: str = ""
+    command: str, *, working_directory: str = "", target_resource: str = "", shell: bool = True
 ) -> tuple[list[str], list[str], list[str]]:
     """Bound the classified and legacy passes independently during policy upgrades."""
+    legacy = _legacy_normalized_path_references(command, working_directory, target_resource)
+    if not shell:
+        # Typed commands retain the original path metadata without shell expansion.
+        return legacy, legacy.copy(), []
     literals, globs = _extract_references(
         command, working_directory=working_directory, target_resource=target_resource
     )
-    legacy = _legacy_normalized_path_references(command, working_directory, target_resource)
     return legacy, sorted(literals), sorted(globs)
 
 
@@ -179,12 +182,16 @@ def references_sensitive_path(
     *,
     working_directory: str = "",
     target_resource: str = "",
+    shell: bool = True,
     sensitive_paths: set[str] | frozenset[str] = SENSITIVE_PATHS,
 ) -> bool:
     """Return True when command metadata might reference a sensitive path."""
     if not sensitive_paths:
         return False
     try:
+        if not shell:
+            refs = _legacy_normalized_path_references(command, working_directory, target_resource)
+            return any(_literal_matches(ref, s) for ref in refs for s in sensitive_paths)
         literals, globs = _extract_references(
             command, working_directory=working_directory, target_resource=target_resource
         )
@@ -214,6 +221,8 @@ def _extract_references(
     else:
         glob_base = ""
 
+    # Escape once and charge the encoded length each time we prepend the base.
+    glob_base = glob.escape(glob_base)
     for word, syntax in _classified_tokens(command):
         start = len(word) - len(word.lstrip(_SHELL_WORD_EDGE_CHARS))
         end = len(word.rstrip(_SHELL_WORD_EDGE_CHARS))
@@ -385,7 +394,7 @@ def _has_glob_chars(value: str) -> bool:
 
 def _glob_pattern(word: str, syntax: str) -> str:
     """Encode literal wildcard characters for both fnmatch and OPA."""
-    if word == syntax and not any(mark in word for mark in ("[-", "[!-")):
+    if word == syntax and "[" not in word:
         return word
     parts = []
     last_close = syntax.rfind("]")
@@ -402,11 +411,14 @@ def _glob_pattern(word: str, syntax: str) -> str:
             members = word[start:end]
             active = syntax[start:end]
             literal_hyphen = members.count("-") != active.count("-")
-            if (literal_hyphen and ("-" in active or "]" in members)) or (
-                members.startswith("-") and "-" in active[1:]
+            if (
+                "]" in members
+                or (members.startswith(("!", "^")) and start == i + 1)
+                or (literal_hyphen and "-" in active)
+                or (members.startswith("-") and "-" in active[1:])
             ):
-                # OPA cannot combine a range and a list in one class. Moving a
-                # leading ] would also change its meaning. Keep a one-character bound.
+                # Literal delimiters can become negation or close the class early.
+                # OPA also cannot combine a range and a list in one class.
                 parts.append("?")
             elif literal_hyphen:
                 # A hyphen is literal as the first member, after any negation.
@@ -418,7 +430,7 @@ def _glob_pattern(word: str, syntax: str) -> str:
         parts.append(glob.escape(word[i]) if syntax[i] == "\0" else word[i])
         i += 1
     pattern = "".join(parts)
-    if not any(escape in pattern for escape in _LITERAL_GLOB_MARKERS):
+    if "[:" not in pattern and not any(escape in pattern for escape in _LITERAL_GLOB_MARKERS):
         return pattern
     # Locale classes and dialect-specific syntax cannot be matched identically
     # by Python and OPA. Widen only the affected component, keeping the known

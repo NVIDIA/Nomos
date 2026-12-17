@@ -444,3 +444,28 @@ def test_opa_http_client_refuses_credentials_in_a_plaintext_url(url):
 
 def test_opa_http_client_accepts_a_plaintext_url_without_credentials():
     OPAHttpClient(OPAConfig(enabled=True, url="http://127.0.0.1:8181"))
+
+
+@pytest.mark.parametrize("command_type", ["sql", "python", "api", "kubectl", "script"])
+def test_typed_commands_keep_original_path_metadata(command_type):
+    intent = Intent.create(
+        agent_id="agent-opa",
+        description="Inspect a report",
+        command="inspect ./reports/*.txt",
+        command_type=command_type,
+        target_resource="/workspace/reports",
+        working_directory="/workspace",
+    )
+    shaped = build_intent_filter_input(intent, request_type="authorize", authenticated=True)[
+        "intent"
+    ]
+    assert shaped["normalized_glob_refs"] == []
+    assert (
+        shaped["normalized_literal_path_refs"]
+        == shaped["normalized_path_refs"]
+        == [
+            "/workspace",
+            "/workspace/reports",
+            "/workspace/reports/*.txt",
+        ]
+    )
