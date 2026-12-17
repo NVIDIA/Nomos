@@ -289,6 +289,47 @@ async def test_policy_inspection_failure_consumes_no_effect_and_cannot_auto_retr
     nxt = Next()
     replay = await plugin.h3(context(), nxt)
     assert replay.result["status"] == "host_approval_replayed"
+    assert replay.result["prior_execution_status"] == "not_executed"
+    assert "worker closed the previous attempt" in replay.result["message"]
+    assert "prior_decision_id" not in replay.result
+    assert not nxt.calls and len(council.host_approval_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "error_code,reference,expected_reference",
+    [
+        ("host_approval_authorization_failed", "intent-issuance", "intent-issuance"),
+        ("host_approval_durability_unavailable", "intent-issuance", "intent-issuance"),
+        ("host_approval_authorization_failed", "", None),
+        ("host_approval_authorization_failed", "intent-\nother", None),
+        ("host_approval_authorization_failed", "x" * 257, None),
+        ("unrelated_error", "intent-inspection", None),
+    ],
+)
+async def test_authorization_failure_preserves_scoped_audit_reference(
+    setup, error_code, reference, expected_reference
+):
+    plugin, council, _, _ = setup(config=config())
+    council.host_approval_reply = {
+        "status": "error",
+        "error_code": error_code,
+        "decision_id": reference,
+        "error": "Private issuer detail",
+    }
+    nxt = Next()
+    first = await plugin.h3(context(), nxt)
+    # Even if Council could now grant a Writ, the worker must not retry a closed attempt.
+    council.host_approval_reply = "approved"
+    replay = await plugin.h3(context(), nxt)
+
+    assert first.result["status"] == "policy_unavailable"
+    assert first.result["execution_status"] == "not_executed"
+    assert first.result.get("decision_id") == expected_reference
+    assert "Private issuer detail" not in first.result["message"]
+    assert replay.result["status"] == "host_approval_replayed"
+    assert replay.result["execution_status"] == replay.result["prior_execution_status"] == "not_executed"
+    assert replay.result.get("prior_decision_id") == expected_reference
+    assert "worker closed the previous attempt" in replay.result["message"]
     assert not nxt.calls and len(council.host_approval_calls) == 1
 
 

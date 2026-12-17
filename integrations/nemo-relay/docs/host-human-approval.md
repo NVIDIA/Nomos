@@ -236,9 +236,13 @@ The host can use it to reconcile the original effect before retrying the
 operation. Further repeats return the same result without dispatch.
 
 An authorization failure or cancellation while waiting for Council closes the
-local journal attempt without dispatch. Council may already have consumed the
-approval ID. A fresh attempt requires a new host approval ID. An outage never
-turns into a request for human approval.
+local journal attempt without dispatch. When Council returns a valid audit
+reference with a host-approval authorization or durability error, Relay keeps
+it as `decision_id` on `policy_unavailable` and as `prior_decision_id` on an
+identical local retry. The reference identifies the Council attempt for
+reconciliation. Among these error responses, only
+`host_approval_already_consumed` confirms consumption. A fresh attempt
+requires a new host approval ID.
 
 ## Decisions before human approval
 

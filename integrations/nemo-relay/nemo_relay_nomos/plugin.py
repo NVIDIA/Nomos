@@ -570,12 +570,15 @@ class NomosPlugin(WorkerPlugin):
                     # A fresh worker may have learned of the prior claim from Council.
                     # Keep that result, including the unresolved original outcome.
                     return previous, None
-                return response(
+                out = response(
                     "host_approval_replayed",
                     authorization_source="host_human_approval",
                     prior_execution_status=previous["execution_status"],
-                    message="This host approval was already consumed; no new call was dispatched.",
-                ), None
+                    message="This worker closed the previous attempt for this approval. No new call was dispatched.",
+                )
+                if previous["status"] == "policy_unavailable" and (reference := previous.get("decision_id")):
+                    out["prior_decision_id"] = reference
+                return out, None
             requested_at = time.time()
             assertion = {
                 "version": 2,
@@ -586,6 +589,7 @@ class NomosPlugin(WorkerPlugin):
                 "expires_at": min(requested_at + 60, s.trust.valid_until),
                 **provenance,
             }
+            failure_reference = None
             try:
                 decision = await self._council.authorize(
                     api_version="v2",
@@ -619,18 +623,16 @@ class NomosPlugin(WorkerPlugin):
                             "Reconcile the original attempt before retrying the operation."
                         ),
                     )
-                    reference = decision.get("decision_id")
-                    # An audit reference is useful only if it can be used as returned.
-                    if (
-                        isinstance(reference, str)
-                        and 1 <= len(reference) <= 256
-                        and reference.isprintable()
-                        and reference == reference.strip()
-                    ):
+                    if (reference := _approval_decision_reference(decision)) is not None:
                         out["prior_decision_id"] = reference
                     store.finish(conversation, identity, out)
                     return out, None
                 if decision.get("status") != "approved":
+                    if decision.get("status") == "error" and decision.get("error_code") in (
+                        "host_approval_authorization_failed",
+                        "host_approval_durability_unavailable",
+                    ):
+                        failure_reference = _approval_decision_reference(decision)
                     raise ValueError("authorization did not return a signed grant")
                 writ = decode_tool_call_writ(decision.get("writ"))
             except asyncio.CancelledError:
@@ -649,6 +651,8 @@ class NomosPlugin(WorkerPlugin):
                     "policy_unavailable",
                     message="A signed host-approved authorization could not be obtained. Nothing ran.",
                 )
+                if failure_reference is not None:
+                    out["decision_id"] = failure_reference
                 store.finish(conversation, identity, out)
                 return out, None
             call = WritCall(
@@ -1300,6 +1304,19 @@ def _bounded_json(value: Any, *, max_chars: int = 8192, max_items: int = 50, dep
             for k, v in list(value.items())[:max_items]
         }
     return value if isinstance(value, (int, float, bool)) or value is None else repr(value)
+
+
+def _approval_decision_reference(decision: dict) -> str | None:
+    """Keep a scoped Council audit reference only if it can be used verbatim."""
+    reference = decision.get("decision_id")
+    if (
+        isinstance(reference, str)
+        and 1 <= len(reference) <= 256
+        and reference.isprintable()
+        and reference == reference.strip()
+    ):
+        return reference
+    return None
 
 
 def _kept_council_response(decision: dict) -> Any:
