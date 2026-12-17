@@ -307,7 +307,11 @@ def create_backend(
     effective base URL share an in-process concurrency limiter.
     """
     backend_cls = _backend_class(config.provider)
+    options: dict[str, Any] = {}
+    if config.provider == LLMProvider.NV_INFERENCE and config.reasoning_effort is not None:
+        options["reasoning_effort"] = config.reasoning_effort
     backend: LLMBackend = backend_cls(
+        **options,
         api_key=config.api_key,
         model=config.model,
         base_url=config.base_url or None,

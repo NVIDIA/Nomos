@@ -16,7 +16,7 @@ Hermes and LangChain use direct mode with no harness-specific settings. **Claude
 ## Direct mode for Hermes and LangChain
 
 Hermes has built-in Relay support. Enable `nomos.council` in the Relay `plugins.toml` that Hermes loads.
-LangChain applications use the middleware shipped with Relay 0.11.2. Include `NemoRelayMiddleware()` in
+LangChain applications use the middleware shipped with Relay. Include `NemoRelayMiddleware()` in
 `create_agent(..., middleware=[...])` and activate the plugin in Relay. Both integrations route managed
 model and tool calls through Relay. [Hermes integration](https://hermes-agent.nousresearch.com/docs/integrations/nemo-relay) · [LangChain integration](https://docs.nvidia.com/nemo/relay/v0.11.2/supported-integrations/langchain)
 
@@ -38,21 +38,41 @@ H3 returns the outcome through the original tool call. LangChain wraps it in a c
 
 **The Claude Code and Codex profiles are experimental and disabled by default.**
 These CLIs send model traffic through the Relay gateway and dispatch their own tools. Before the
-provider sees the request, H1 adds intent fields to each guarded tool schema and gives the model
-a session-bound turn token. With evidence enabled, it also lists eligible receipts visible in the
+provider sees the request, H1 adds intent fields to each guarded tool schema and binds the request
+to a fresh turn token. The observed Claude wrapper keeps that token inside Relay. Codex returns
+the token in its proposal. With evidence enabled, the wrapper lists eligible receipts visible in the
 transcript. The model supplies its intent and chooses any citations in the tool call. H2 captures
 the proposal and provider call ID, then strips the Nomos fields before releasing the complete or
 streamed response to the CLI. Authorization happens when the CLI is about to act.
 
 [![Wrapped CLI workflow showing capture before release, the pre-tool claim, the post-tool observation and the missing-report path.](docs/figures/wrapped-lifecycle.svg)](docs/figures/wrapped-lifecycle.svg)
 
+The [Claude container](examples/claude-container/README.md) signs the exact text received by
+`UserPromptSubmit` once per session and prompt ID. Every guarded review automatically includes that
+certificate alongside up to five model-selected tool observations. Each tool result leaves the
+catalog and becomes ineligible for citation 10 minutes after observation. Citing it does not
+extend its lifetime. The prompt stays attached throughout that submission. The signature attests to what the
+hook reported. It cannot establish who typed the request or grant permission.
+The container guards all offered local tools by default. A reviewed
+`--guard-tools Bash,Edit,Write` scope leaves Read and other unselected tools under Claude's own
+permissions, without Nomos receipts. With this scope Claude can delegate work. Each subagent's
+Bash, Edit and Write calls require their own Council approvals. Each actor has a separate
+evidence catalog. Selecting Agent, Task or Workflow for review blocks that launch, including
+under the default all-tools policy. [Subagent coverage](docs/native-governance-integrator.md#claude-code-subagents)
+[Prompt, repair and evidence rules](docs/native-governance-integrator.md#claude-code-response-validation-and-recovery)
+
 For example, when Claude Code is about to run `Bash`, its pre-tool hook presents the actual invocation
 to the broker. The broker matches the session, call ID, tool and arguments, asks the Council, verifies
 the writ, and issues a permit the hook must claim once. On denial, Claude receives bounded feedback,
 including Council guidance when available. A revised proposal needs its own authorization.
-After a successful claim, Claude dispatches the tool. Its post-hook reports what the CLI observed.
+After a successful claim, Claude applies its own permissions before dispatch. Its post-hook reports what the CLI observed.
 With evidence enabled and an accepted observer key, the hook returns a receipt ID for a citable
 success or failure. On a later turn, the model can select visible receipts through `nomos.evidence`.
+Claude receives a compact index after the latest user text or tool results, before any trailing system messages.
+It can match an observation to the original tool-use ID without seeing the file contents repeated.
+A new receipt leaves the system prompt and tool definitions stable for caching.
+The [interactive Council example](examples/claude-container/README.md#interactive-review-profile)
+checks operator scope, disclosure and the source of conditional evidence.
 The broker verifies the selection and sends those signed observations to the Council. Independent confirmation of execution requires
 a separate trusted source. A native worker receiving an ordinary H3 call returns `unsupported_native_path`.
 
@@ -73,7 +93,7 @@ Arrows show which component initiates each connection or invokes a hook.
 ```mermaid
 flowchart TB
     accTitle: Native CLI deployment for Claude Code and Codex
-    accDescr: The CLI sends model traffic to Relay and invokes native tool hooks. The Relay gateway calls the model provider and the Nomos worker. The worker and hooks connect to the same broker over a Unix socket. The broker owns an in-memory SQLite database and asks the Council for authorization through the Monitor.
+    accDescr: The CLI sends model traffic to Relay and invokes native tool hooks. The Relay gateway calls the model provider and the Nomos worker. The worker and hooks connect to the same broker over a Unix socket. The broker records claims in SQLite and authenticates directly to Council MCP with the agent account token.
     subgraph host["Operator's Linux host"]
         cli["Claude Code or Codex CLI<br/>Dispatches the tool"]
         gateway["Relay gateway"]
@@ -81,7 +101,7 @@ flowchart TB
         hooks["Native pre- and post-tool hooks"]
         subgraph broker["Nomos broker process"]
             core["Authorization, claims and observations"]
-            db[("In-memory SQLite")]
+            db[("SQLite journal")]
             core --> db
         end
         cli -->|Model API| gateway
@@ -91,13 +111,14 @@ flowchart TB
         hooks -->|Authorize, claim and report via Unix socket| core
     end
     gateway -->|Model API| provider["Model provider"]
-    core -->|MCP over HTTP via the Monitor| council["Nomos Council"]
+    core -->|Council MCP with agent bearer token| council["Nomos Council"]
 ```
 
 The Council returns a signed writ or a denial. The broker verifies the writ and records claims and
-observations in its own SQLite database. Stopping the broker discards that state.
+observations in SQLite. The default broker uses memory. The Claude container keeps a private journal
+for later inspection. Stopping the session ends its authority.
 
-### Harness coverage in Relay 0.11.2
+### Harness coverage in Relay 1.0.0
 
 If policy requires Council approval
 before every tool action and a terminal record for each one, leave the Codex profile disabled.
@@ -108,9 +129,9 @@ Codex’s model traffic at that worker alone leaves Codex in control of local to
 |---|---|
 | Hermes | Built-in Relay dispatch. Hermes can continue after Relay initialization fails, and can skip middleware for overlapping turns or calls nested inside a managed callback. [Hermes coverage](https://hermes-agent.nousresearch.com/docs/integrations/nemo-relay) |
 | LangChain | Relay’s `NemoRelayMiddleware` wraps the agent’s model and tool calls. Nomos decides whether the wrapped tool handler may run. |
-| Claude Code 2.1.318 on Linux | Experimental cooperative profile for Anthropic Messages. The adapter handles `PreToolUse`, `PostToolUse` and `PostToolUseFailure`. |
-| Codex CLI 0.166.0 on Linux | Experimental cooperative profile for OpenAI Responses, including supported namespaced MCP tools. The adapter uses `PreToolUse` and `PostToolUse`. Responses streaming requires the patched gateway. |
-| Pi and other CLI versions | Relay 0.11.2 includes a Pi launcher. Nomos has no Pi native profile. Each native profile admits its configured runtime version and tool inventory. |
+| Claude Code 2.1.318 on Linux | Experimental cooperative profile for Anthropic Messages. The wrapper observes each Messages request’s local tools, checks native calls before execution and records completed tool results. [Run stock Claude Code in a container](examples/claude-container/README.md). |
+| Codex CLI 0.166.0 on Linux | Experimental cooperative profile for OpenAI Responses, including supported namespaced MCP tools. The adapter uses `PreToolUse` and `PostToolUse`. Responses streaming uses the published Relay 1.0.0 gateway. |
+| Pi and other CLI versions | Relay 1.0.0 includes a Pi launcher. Nomos has no Pi native profile. Each native profile admits its configured runtime version and tool inventory. |
 
 The two native adapters share the broker and authorization workflow. Coverage depends on the CLI delivering
 the hooks for the selected tools. Codex can continue if a hook crashes or times out. When an approved
@@ -436,6 +457,8 @@ A dedicated worker captures proposals and a separately supervised broker holds C
 claims and observation records. Select the cooperative profile for the installed CLI and its supported
 tool inventory. See the [native workflow and harness coverage](#native-cli-mode-for-claude-code-and-codex).
 
+The [Claude container example](examples/claude-container/README.md) starts stock Claude with its normal tool inventory and local permission prompts. By default, Relay guards every offered local tool, including newly discovered tools. An operator can select exact tool names with the container launcher’s `--guard-tools Bash,Edit,Write` option. With that selection Claude can still use Read and its other tools under its own permissions. Only Bash, Edit and Write go through the Council and can produce certified tool results. The model adds intent and selects any certified evidence; the operator types ordinary requests. A Council approval lets Claude continue its own permission check. If the individual outcome is missing, the broker can close the exact claim as indeterminate when Claude reports the completed batch or sends a matching structured error result on its next request. It issues no certificate for that outcome. See the [Claude observer and permission lifecycle](docs/native-governance-integrator.md#stock-claude-tool-discovery-and-native-permissions).
+
 Enforced profiles refuse activation. Use the published Relay 1.0.0 gateway for OpenAI Responses streaming. Before launch the operator must verify the binary and route, run
 gateway and worker canaries, and establish native path coverage and Council acceptance.
 See the [operator guide](docs/native-governance-integrator.md) and
@@ -455,6 +478,7 @@ See the [operator guide](docs/native-governance-integrator.md) and
   [reconstructed-root contract and risks](docs/native-correlation.md#temporary-compatibility-for-a-reconstructed-agent-root).
 - `council_context.include_user_request = false` omits user-request text from snapshots and Council context.
 - The tested Relay 0.11.1 codec supports editing multiple guarded tool schemas in one request (former R13).
+- In the observed Claude wrapper, the broker binds the turn internally. Other native profiles require the model to return the turn token.
 - Structured local tools require the paired Nomos structured-operation API. Existing command tools continue to use
   the v1 command contract unchanged.
 - The v2 path verifies the Council signature over the original payload bytes and rechecks the exact operation and
@@ -498,8 +522,8 @@ The 35 s slow-Council regression is skipped by default, including ordinary CI ru
 `NOMOS_TEST_LIVE_CONFIG=<operator config> make test-live` runs
 the live tier against a real Council and Executor. The tiers, and what each one simulates: [testing](docs/architecture/09-testing.md).
 
-For the bounded local Kind checks, point the live config at loopback port forwards for the Monitor
-and Executor and pin both signing keys. The fixture sends read-only echo requests. It checks the
+For the bounded local Kind checks, point the live config at loopback port forwards for Council MCP
+and the Executor and pin both signing keys. The fixture sends read-only echo requests. It checks the
 Council key, signed execution, two overlapping approvals, and citation of a real Executor receipt
 through the installed Relay worker. Each measured phase reports elapsed time and fails at the
 configured `connection.timeout_s` deadline.
