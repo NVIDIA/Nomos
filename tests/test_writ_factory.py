@@ -16,6 +16,7 @@ import pytest
 from nomos.auth.writ_factory import (
     WritFactory,
     WritIssuanceEvent,
+    WritPersistenceError,
     WritSigningExpiredError,
     _compute_intent_hash,
 )
@@ -80,16 +81,17 @@ async def test_audit_distinguishes_writ_issuance_outcomes(failure, storage, link
         else None,
         audit_issuance=auditor,
     )
-    if failure == "signing":
-        with pytest.raises(OSError):
+    if failure in {"signing", "store_writ"}:
+        with pytest.raises(OSError if failure == "signing" else WritPersistenceError):
             await factory.mint_writ(intent, "agent-dev", "quorum", [], "low")
+        store.store_intent.assert_not_awaited()
         writ = None
     else:
         writ = await factory.mint_writ(intent, "agent-dev", "quorum", [], "low")
 
     started, outcome = (call.args[0] for call in auditor.await_args_list)
     assert started["outcome"] == "started"
-    assert outcome["outcome"] == ("failed" if failure == "signing" else "completed")
+    assert outcome["outcome"] == ("failed" if writ is None else "completed")
     assert started["writ_id"] == outcome["writ_id"]
     assert outcome["intent_id"] == intent.intent_id
     assert outcome["signature_confirmed"] is (failure != "signing")
@@ -169,6 +171,43 @@ async def test_ordinary_mint_still_succeeds_if_audit_is_unavailable():
 
 
 class TestMintWrit:
+    @pytest.mark.asyncio
+    async def test_writ_is_withheld_when_configured_storage_fails(self):
+        store = AsyncMock()
+        store.store_writ.side_effect = OSError("internal storage detail")
+        key = KeyPair.generate(key_id="council-test")
+        factory = WritFactory(council_key_pair=key, council_id="council-test", store=store)
+
+        with pytest.raises(WritPersistenceError, match="No writ issued") as exc:
+            await factory.mint_writ(
+                intent=_make_intent(),
+                target_agent_id="agent-dev",
+                threshold_used="quorum",
+                member_votes=[],
+                chairman_risk_level="low",
+            )
+
+        assert "internal storage detail" not in str(exc.value)
+        store.store_writ.assert_awaited_once()
+        store.store_intent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_writ_survives_secondary_index_failure_after_persistence(self):
+        store = AsyncMock()
+        store.store_intent.side_effect = OSError("intent index unavailable")
+        key = KeyPair.generate(key_id="council-test")
+        factory = WritFactory(council_key_pair=key, council_id="council-test", store=store)
+        writ = await factory.mint_writ(
+            intent=_make_intent(),
+            target_agent_id="agent-dev",
+            threshold_used="quorum",
+            member_votes=[],
+            chairman_risk_level="low",
+        )
+
+        store.store_writ.assert_awaited_once_with(writ.writ_id, writ.model_dump(mode="json"))
+        assert writ.verify(key.public_key)
+
     @pytest.mark.asyncio
     async def test_minted_writ_verifies(self):
         """Minted writ signature verifies against council public key."""
