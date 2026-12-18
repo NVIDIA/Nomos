@@ -8,4 +8,7 @@ redis>=6.0.0
 # Service mode: write accounts/trusted-executors to the durable store (PostgreSQL)
 # the council reads, and generate ed25519 trusted-executor keypairs server-side.
 cryptography>=50.0.0  # CVE-2026-69247/69249 and GHSA-537c-gmf6-5ccf
+# PostgreSQL-backed signup imports shared settings and their tool-schema validator.
+jsonschema>=4.26.0,<5
+referencing>=0.37.0,<0.38
 psycopg[binary,pool]>=3.2
