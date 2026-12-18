@@ -151,6 +151,7 @@ async def test_readiness_retries_auth_initialization_after_redis_recovers(
     monkeypatch.setenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", "true")
     catalog = load_council_catalog(str(_write_catalog(tmp_path)))
     catalog.get("council-b").require_auth = require_auth
+    catalog.get("council-b").council_key_path = str(tmp_path / "b")
     clock = Mock(return_value=100.0)
     monkeypatch.setattr(service_registry, "monotonic", clock)
     registry = CouncilRegistry(catalog)
@@ -173,6 +174,9 @@ async def test_readiness_retries_auth_initialization_after_redis_recovers(
         assert blocked == failed
         recovered.connect.assert_not_awaited()
         clock.return_value += service_registry._AUTH_RETRY_SECONDS
+        key = json.loads(await call("council_get_public_key", query, bearer=bearer))
+        assert key["public_key_hex"]
+        recovered.connect.assert_not_awaited()
         ready = json.loads(await call("council_runtime_readiness", query, bearer=bearer))
         assert ready["success"] is True
         async with registry.request_scope():

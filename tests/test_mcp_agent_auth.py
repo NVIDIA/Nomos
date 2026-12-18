@@ -231,7 +231,7 @@ async def test_http_auth_retries_default_council_initialization_after_outage(
     from tests.test_council_registry import _write_catalog
     from tests.test_stateless_worker import _run_asgi_lifespan
 
-    catalog = str(_write_catalog(tmp_path))
+    catalog = str(_write_catalog(tmp_path, default_key_path=str(tmp_path / "a")))
     monkeypatch.setattr(service_registry, "_registries", {})
     clock = Mock(return_value=100.0)
     monkeypatch.setattr(service_registry, "monotonic", clock)
@@ -277,9 +277,29 @@ async def test_http_auth_retries_default_council_initialization_after_outage(
                 assert blocked.status_code == 503
             assert stores.call_count == 1
             clock.return_value += service_registry._AUTH_RETRY_SECONDS / 2
-            denied = await client.post(
-                "/mcp", json=request, headers={"Authorization": "Bearer wrong-account"}
+            bootstrap = await client.get("/internal/council-public-key")
+            assert bootstrap.status_code == 200 and bootstrap.json()["public_key_hex"]
+            assert stores.call_count == 1
+
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def slow_connect():
+                started.set()
+                await release.wait()
+
+            recovered.connect.side_effect = slow_connect
+            retry = asyncio.create_task(
+                client.post("/mcp", json=request, headers={"Authorization": "Bearer wrong-account"})
             )
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                during_retry = await asyncio.wait_for(
+                    client.get("/internal/council-public-key"), timeout=2
+                )
+                assert during_retry.json() == bootstrap.json()
+            finally:
+                release.set()
+                denied = await retry
             assert denied.status_code == 401
             recovered.health_check.assert_awaited_once()
             admitted = await client.post("/mcp", json=request)

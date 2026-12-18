@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 import yaml  # type: ignore[import-untyped]
@@ -476,12 +476,12 @@ class CouncilRegistry:
     async def get(self, council_id: str = "", *, for_readiness: bool = False) -> CouncilService:
         """Select a current service; request_scope supplies its operation lifetime."""
         await self.reload_if_changed()
-        return await self._get_current(council_id, for_readiness=for_readiness)
+        return await self._get_current(council_id, purpose="readiness" if for_readiness else "read")
 
     async def get_transport_auth_service(self) -> CouncilService:
         """Use the default profile's account store even when its review tools are disabled."""
         await self.reload_if_changed()
-        return await self._get_current("", for_transport_auth=True)
+        return await self._get_current("", purpose="transport")
 
     def set_authorize_observer(
         self,
@@ -517,8 +517,14 @@ class CouncilRegistry:
                 else:
                     self._auth_retry_at[selected] = monotonic() + _AUTH_RETRY_SECONDS
 
+    def _lease(self, service: CouncilService) -> CouncilService:
+        scope = _request_scope.get()
+        if scope is not None:
+            scope.acquire(self, service)
+        return service
+
     async def _get_current(
-        self, council_id: str, *, for_transport_auth: bool = False, for_readiness: bool = False
+        self, council_id: str, *, purpose: Literal["read", "readiness", "transport", "review"]
     ) -> CouncilService:
         """Select after the caller's reload check, rechecking generations on awaits."""
         while True:
@@ -527,16 +533,21 @@ class CouncilRegistry:
             generation = self._generation
             selected = (
                 self.default_council_id
-                if for_transport_auth
+                if purpose == "transport"
                 else self.resolve_council_id(council_id)
             )
+            # Loaded reads (including the executor bootstrap key) neither start
+            # nor wait for a Redis retry. Selection and leasing have no await.
+            if purpose == "read" and selected in self._services:
+                return self._lease(self._services[selected])
             lock = self._locks.setdefault(selected, asyncio.Lock())
             async with lock:
                 if generation != self._generation:
                     continue
                 settings = self._catalog.get(selected)
-                needs_auth = for_transport_auth or (
-                    for_readiness and (settings.require_auth or bool(request_agent_token.get()))
+                needs_auth = purpose == "transport" or (
+                    purpose == "readiness"
+                    and (settings.require_auth or bool(request_agent_token.get()))
                 )
                 service = self._services.get(selected)
                 if service is None:
@@ -563,16 +574,15 @@ class CouncilRegistry:
                         self._retire(service)
                         continue
                     self._services[selected] = service
-                if selected in self._auth_retry_at or (needs_auth and not service.auth_available):
+                if (purpose == "review" and selected in self._auth_retry_at) or (
+                    needs_auth and not service.auth_available
+                ):
                     await self._retry_authentication(selected, service)
                     if self._closed or generation != self._generation:
                         continue
                     if needs_auth and not service.auth_available:
                         raise DependencyUnavailableError("Authentication")
-                scope = _request_scope.get()
-                if scope is not None:
-                    scope.acquire(self, service)
-                return service
+                return self._lease(service)
 
     async def service_for_propose(
         self,
@@ -590,7 +600,7 @@ class CouncilRegistry:
         normalized = input_data.model_copy(
             update={"council_id": selected, "api_version": api_version}
         )
-        return await self._get_current(selected), normalized
+        return await self._get_current(selected, purpose="review"), normalized
 
     async def service_for_authorize(
         self,
@@ -608,7 +618,7 @@ class CouncilRegistry:
         normalized = input_data.model_copy(
             update={"council_id": selected, "api_version": api_version}
         )
-        return await self._get_current(selected), normalized
+        return await self._get_current(selected, purpose="review"), normalized
 
 
 _registries: dict[Path, CouncilRegistry] = {}

@@ -883,7 +883,12 @@ class CouncilService:
         finally:
             if redis is not None and not ready:
                 with anyio.CancelScope(shield=True):
-                    await redis.close()
+                    try:
+                        await redis.close()
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to close unhealthy Redis client: %s", type(exc).__name__
+                        )
         return None
 
     async def init_stores(self) -> None:

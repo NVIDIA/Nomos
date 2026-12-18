@@ -15,7 +15,7 @@ from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 from nomos.store.redis_store import RedisStore
 
 
-def _write_catalog(tmp_path):
+def _write_catalog(tmp_path, *, default_key_path=""):
     path = tmp_path / "multi.yaml"
     path.write_text(
         yaml.safe_dump(
@@ -33,7 +33,7 @@ def _write_catalog(tmp_path):
                     "storage": {"mode": "redis"},
                 },
                 "councils": {
-                    "council-a": {},
+                    "council-a": {"council_key_path": default_key_path} if default_key_path else {},
                     "council-b": {},
                 },
             }
@@ -73,7 +73,9 @@ async def test_readiness_keeps_executor_key_bound_to_default_council(
 
 
 @pytest.mark.asyncio
-async def test_readiness_retries_only_redis_and_keeps_postgres_maintenance(tmp_path, monkeypatch):
+async def test_readiness_retries_only_redis_and_keeps_postgres_maintenance(
+    tmp_path, monkeypatch, caplog
+):
     catalog = load_council_catalog(str(_write_catalog(tmp_path)))
     settings = catalog.get("council-b")
     settings.require_auth = True
@@ -86,6 +88,7 @@ async def test_readiness_retries_only_redis_and_keeps_postgres_maintenance(tmp_p
     monkeypatch.setattr("nomos.service.council_service.PostgresStore", pools)
     first, second, recovered = (Mock(spec=RedisStore) for _ in range(3))
     first.health_check.return_value = second.health_check.return_value = False
+    first.close.side_effect = RuntimeError("private cleanup details")
     recovered.health_check.return_value = True
     redis = Mock(side_effect=[first, second, recovered])
     monkeypatch.setattr("nomos.service.council_service.RedisStore", redis)
@@ -98,6 +101,8 @@ async def test_readiness_retries_only_redis_and_keeps_postgres_maintenance(tmp_p
             with pytest.raises(DependencyUnavailableError):
                 await registry.get("council-b", for_readiness=True)
             service = await registry.get("council-b")
+            assert "Failed to close unhealthy Redis client: RuntimeError" in caplog.text
+            assert "private cleanup details" not in caplog.text
             janitor = service._workflow_janitor
             assert janitor is not None
         clock.return_value += service_registry._AUTH_RETRY_SECONDS
@@ -111,8 +116,18 @@ async def test_readiness_retries_only_redis_and_keeps_postgres_maintenance(tmp_p
             second.close.assert_awaited_once()
         clock.return_value += service_registry._AUTH_RETRY_SECONDS
         async with registry.request_scope():
-            assert (await registry.get("council-b", for_readiness=True)) is service
+            current, _ = await registry.service_for_propose(
+                ProposeIntentInput(
+                    council_id="council-b",
+                    agent_id="agent-1",
+                    description="Read workspace contents for diagnostics",
+                    target_resource="/workspace",
+                    justification="Need to verify workspace state",
+                )
+            )
+            assert current is service
             assert service.auth_available and service.redis_store is recovered
+            assert (await registry.get("council-b", for_readiness=True)) is service
             assert service._durable_store is postgres
             assert service._workflow_janitor is janitor and not janitor.done()
             pools.assert_called_once()
