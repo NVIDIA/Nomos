@@ -144,6 +144,7 @@ from nomos.system_one import (
     FastPathResult,
     SystemOneChairmanAgent,
     SystemOneClient,
+    SystemOneTimeoutError,
     evaluate_fast_path,
     evaluate_mutation_fast_path,
 )
@@ -1388,8 +1389,7 @@ class CouncilService:
         Generates the attestation vector and attaches it to the intent, which
         carries it into the council prompt, the system one chairman, the fast-path
         check, and the ledger. Failure returns no vector. Informational callers
-        continue to Council with unanimous/high fallback for a System One chairman;
-        enforced-screening callers treat the missing vector as an error and stop.
+        continue to Council with unanimous/high fallback for a System One chairman.
         """
         if self._system_one_client is None:
             return intent, None
@@ -1418,24 +1418,41 @@ class CouncilService:
         A screening error never becomes a human approval request.
         """
         config = self._settings.system_one.screening
-        vector = None
         selected = selected_screening_rules(config, policy_only=policy_only)
-        if selected:
-            if policy_only:
-                try:
-                    if self._system_one_client is not None:
-                        vector = await self._system_one_client.evaluate(
-                            intent, question_ids=set(selected), policy_only=True
-                        )
-                        intent = self._intent_with_attestation(intent, vector)
-                except Exception:
-                    # Record a safe failure, not a provider body or credentials.
-                    logger.warning(
-                        "Decision-model replay screening failed for %s", intent.intent_id
+        vector = None
+        try:
+            if selected and self._system_one_client is not None:
+                if policy_only:
+                    vector = await self._system_one_client.evaluate(
+                        intent, question_ids=set(selected), policy_only=True
                     )
-            else:
-                intent, vector = await self._run_pre_council_filter(intent)
-        result = evaluate_screening(vector, config, policy_only=policy_only)
+                else:
+                    vector = await self._system_one_client.evaluate(intent)
+        except SystemOneTimeoutError:
+            # Log the classified failure in both modes without provider text or input.
+            logger.warning(
+                "Decision-model screening timed out: error_code=screening_timeout "
+                "intent_id=%s mode=%s policy_only=%s",
+                intent.intent_id,
+                config.mode,
+                policy_only,
+            )
+            result = ScreeningResult(
+                "error",
+                config.mode,
+                error="Decision-model screening timed out.",
+                error_code="screening_timeout",
+            )
+        except Exception as exc:
+            # Provider errors can echo submitted intent data. Log only the error type.
+            logger.warning(
+                "system one attestation skipped for %s (%s)", intent.intent_id, type(exc).__name__
+            )
+            result = evaluate_screening(None, config, policy_only=policy_only)
+        else:
+            if vector is not None:
+                intent = self._intent_with_attestation(intent, vector)
+            result = evaluate_screening(vector, config, policy_only=policy_only)
         metadata = dict(intent.metadata)
         metadata["attestation"] = {
             **metadata.get("attestation", {}),
@@ -1474,7 +1491,9 @@ class CouncilService:
     ) -> str:
         """Commit a terminal screening outcome before exposing it to callers."""
         decision = result.enforced_decision
-        if decision == "error":
+        if result.error_code == "screening_timeout":
+            reason = "Decision-model screening timed out. The operation was not authorized."
+        elif decision == "error":
             reason = (
                 "Decision-model screening unavailable or invalid; operation was not authorized."
             )
@@ -3279,6 +3298,7 @@ class CouncilService:
                     intent_id=intent.intent_id,
                     state=screening.enforced_decision,
                     error=reason,
+                    error_code=screening.error_code,
                     requires_approval=screening.enforced_decision == "requires_human_approval",
                 )
         if opa_decision is not None and not opa_decision.allow:
@@ -4904,6 +4924,7 @@ class CouncilService:
                     status=screening.enforced_decision,
                     decision_id=intent.intent_id,
                     error=reason,
+                    error_code=screening.error_code,
                     policy=PolicyFeedback(
                         source="decision_model",
                         reason=reason,
