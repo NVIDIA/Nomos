@@ -97,6 +97,7 @@ from nomos.opa import (
     build_intent_filter_input,
 )
 from nomos.opa.client import describe_opa_evaluation
+from nomos.opa.shell_analysis import ShellAnalysis, add_timeout_command_facts
 from nomos.opa.shell_parser import ShellParser
 from nomos.service.audit import (
     _is_duplicate_review_violation,
@@ -1089,8 +1090,7 @@ class CouncilService:
         )
         analysis = input_doc["intent"].get("shell_analysis")
         if isinstance(analysis, dict):
-            intent._opa_shell_analysis_complete = analysis.get("fully_parsed") is True
-            if not intent._opa_shell_analysis_complete and self._shell_parser is not None:
+            if analysis.get("fully_parsed") is not True and self._shell_parser is not None:
                 material = intent._tool_review_material
                 assert material is not None
                 key = self._settings.opa.shell_command_arguments[material.tool_name]
@@ -1125,6 +1125,8 @@ class CouncilService:
                     for fact in result.commands:
                         if fact not in commands:
                             commands.append(fact)
+            add_timeout_command_facts(cast(ShellAnalysis, analysis))
+            intent._opa_shell_analysis_complete = analysis["fully_parsed"]
         try:
             return await self._opa_client.evaluate(input_doc)
         except OPAEvaluationError:
@@ -1362,8 +1364,7 @@ class CouncilService:
             attestation["missing_advisory_questions"] = list(vector._missing_advisory_questions)
         metadata["attestation"] = attestation
         annotated = intent.model_copy(update={"metadata": metadata})
-        # Partial answers can inform screening and appear in the audit. Require
-        # a complete vector before using it for fast paths or Council deliberation.
+        # The chairman and fast paths consume only complete vectors.
         annotated._attestation = None if vector._missing_advisory_questions else vector
         return annotated
 
@@ -1400,17 +1401,20 @@ class CouncilService:
                 "system one attestation skipped for %s (%s)", intent.intent_id, type(exc).__name__
             )
             return intent, None
-        return self._intent_with_attestation(intent, vector), vector
+        annotated = self._intent_with_attestation(intent, vector)
+        if not self._settings.system_one.screening.enabled and vector._missing_advisory_questions:
+            annotated._partial_attestation = vector
+        return annotated, vector
 
     async def _run_system_one_screening(
         self, intent: Intent, *, policy_only: bool = False
-    ) -> tuple[Intent, AttestationVector | None, ScreeningResult]:
+    ) -> tuple[Intent, ScreeningResult]:
         """Screen an operation, selecting only effective deny rules on replay.
 
         A host approval satisfies human-review rules, not hard denials. Replay
         therefore asks a request-local subset without an original conversation
-        snapshot. Ordinary authorization shares a complete vector with the
-        Council and fast paths. Partial answers are usable for screening only.
+        snapshot. Ordinary authorization shares complete answers with all
+        existing consumers and validated partial evidence with voting members.
         A screening error never becomes a human approval request.
         """
         config = self._settings.system_one.screening
@@ -1449,7 +1453,15 @@ class CouncilService:
                 ),
             },
         }
-        return intent.model_copy(update={"metadata": metadata}), intent._attestation, result
+        annotated = intent.model_copy(update={"metadata": metadata})
+        if (
+            not policy_only
+            and result.decision != "error"
+            and vector is not None
+            and vector._missing_advisory_questions
+        ):
+            annotated._partial_attestation = vector
+        return annotated, result
 
     async def _record_screening_outcome(
         self,
@@ -3240,7 +3252,7 @@ class CouncilService:
         screened_opa_ask = opa_asks and screening_config.enabled
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
             stage_start = time.perf_counter()
-            intent, _, screening = await self._run_system_one_screening(intent)
+            intent, screening = await self._run_system_one_screening(intent)
             _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
             if screening.enforced_decision != "continue":
                 reason = await self._record_screening_outcome(
@@ -4855,7 +4867,6 @@ class CouncilService:
                 error_code=inspection_error_code,
                 retryable=inspection_error_code == "shell_parser_unavailable",
             )
-        attestation_vector = None
         screening_config = self._settings.system_one.screening
         opa_asks = (
             opa_decision is not None
@@ -4865,7 +4876,7 @@ class CouncilService:
         screened_opa_ask = opa_asks and screening_config.enabled
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
             stage_start = time.perf_counter()
-            intent, attestation_vector, screening = await self._run_system_one_screening(
+            intent, screening = await self._run_system_one_screening(
                 intent, policy_only=input_data.policy_only
             )
             _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
@@ -4984,9 +4995,9 @@ class CouncilService:
         # chairman and the council prompt, and may fast-path a read-only intent.
         if not screening_config.enabled:
             stage_start = time.perf_counter()
-            intent, attestation_vector = await self._run_pre_council_filter(intent)
+            intent, _ = await self._run_pre_council_filter(intent)
             _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
-        if attestation_vector is not None:
+        if intent._attestation is not None:
             fast_path, mutation_path = await self._evaluate_fast_path(
                 intent, opa_decision, authenticated=agent_identity is not None
             )
