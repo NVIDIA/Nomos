@@ -13,6 +13,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import anyio
@@ -35,6 +36,7 @@ from nomos.service.schemas import (
 
 logger = logging.getLogger(__name__)
 _default_load_council_catalog = load_council_catalog
+_AUTH_RETRY_SECONDS = 1.0
 
 StatEntry = tuple[str, str, bool, tuple[int, int, int, int, int] | None]
 StatSignature = tuple[StatEntry, ...]
@@ -259,6 +261,7 @@ class CouncilRegistry:
             self._ref_paths = refs
             self._fingerprint = fp
         self._services: dict[str, CouncilService] = {}
+        self._auth_retry_at: dict[str, float] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._reload_lock = asyncio.Lock()
         self._generation = 0
@@ -448,6 +451,7 @@ class CouncilRegistry:
             for service in list(self._services.values()):
                 self._retire(service)
             self._services.clear()
+            self._auth_retry_at.clear()
             self._locks.clear()
             return True
 
@@ -510,6 +514,16 @@ class CouncilRegistry:
             async with lock:
                 if generation != self._generation:
                     continue
+                settings = self._catalog.get(selected)
+                needs_auth = for_transport_auth or (
+                    for_readiness and (settings.require_auth or bool(request_agent_token.get()))
+                )
+                # Admission runs before bearer verification. Bound rebuilds during
+                # an outage even when several requests are waiting on this lock.
+                if needs_auth and selected in self._auth_retry_at:
+                    if monotonic() < self._auth_retry_at[selected]:
+                        raise DependencyUnavailableError("Authentication")
+                    del self._auth_retry_at[selected]
                 service = self._services.get(selected)
                 if service is None:
                     service_kwargs: dict[str, Any] = {"limiter_pool": self._limiter_pool}
@@ -519,7 +533,7 @@ class CouncilRegistry:
                         service_kwargs["export_public_key"] = False
                     if self._on_authorize_output is not None:
                         service_kwargs["on_authorize_output"] = self._dispatch_authorize_output
-                    service = CouncilService(self._catalog.get(selected), **service_kwargs)
+                    service = CouncilService(settings, **service_kwargs)
                     self._initializing.add(service)
                     try:
                         await service.init_redis()
@@ -536,10 +550,8 @@ class CouncilRegistry:
                         continue
                 # Store initialization can complete without an authenticator. Retire
                 # that instance under the selection lock so a later call can retry.
-                needs_auth = for_transport_auth or (
-                    for_readiness and (service.auth_required or bool(request_agent_token.get()))
-                )
                 if needs_auth and not service.auth_available:
+                    self._auth_retry_at[selected] = monotonic() + _AUTH_RETRY_SECONDS
                     self._services.pop(selected, None)
                     self._retire(service)
                     raise DependencyUnavailableError("Authentication")

@@ -158,10 +158,11 @@ on authenticated authorization responses to detect runtime drift.
 
 Readiness can initialize the selected Council.
 If the Council or HTTP transport requires authentication and initialization
-leaves the authenticator unavailable, readiness fails. A later request can
-retry initialization after Redis recovers. This also applies to the default
-Council that authenticates HTTP requests. The Council Service returns
-HTTP 503 when it cannot authenticate the transport during the outage.
+leaves the authenticator unavailable, readiness fails. Each registry waits
+one second before allowing another authentication initialization attempt
+for that Council. During this window the Council Service rejects HTTP
+admission with HTTP 503 if the default Council's authenticator is unavailable.
+The next attempt after the window still requires a valid bearer.
 
 In a multi-Council catalog, only the default Council publishes its local
 verification key to `COUNCIL_PUBLIC_KEY_EXPORT_PATH`. This matches the

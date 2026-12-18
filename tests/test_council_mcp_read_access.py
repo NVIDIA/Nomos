@@ -19,6 +19,7 @@ from nomos.config.settings import CouncilSettings, OPAConfig, load_council_catal
 from nomos.level_0.types import Intent
 from nomos.level_4.council.workflow import IntentWorkflow, WorkflowState
 from nomos.mcp_server import tools as mcp_tools
+from nomos.service import registry as service_registry
 from nomos.service.council_service import CouncilService, request_agent_token
 from nomos.service.registry import CouncilRegistry
 from nomos.store.redis_store import RedisStore
@@ -150,6 +151,8 @@ async def test_readiness_retries_auth_initialization_after_redis_recovers(
     monkeypatch.setenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", "true")
     catalog = load_council_catalog(str(_write_catalog(tmp_path)))
     catalog.get("council-b").require_auth = require_auth
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(service_registry, "monotonic", clock)
     registry = CouncilRegistry(catalog)
     monkeypatch.setattr(mcp_tools, "get_registry", AsyncMock(return_value=registry))
     offline = Mock(spec=RedisStore)
@@ -166,6 +169,10 @@ async def test_readiness_retries_auth_initialization_after_redis_recovers(
         assert failed["success"] is False
         assert failed["loaded_runtime_identity"] is None
         offline.close.assert_awaited_once()
+        blocked = json.loads(await call("council_runtime_readiness", query, bearer=bearer))
+        assert blocked == failed
+        recovered.connect.assert_not_awaited()
+        clock.return_value += service_registry._AUTH_RETRY_SECONDS
         ready = json.loads(await call("council_runtime_readiness", query, bearer=bearer))
         assert ready["success"] is True
         async with registry.request_scope():

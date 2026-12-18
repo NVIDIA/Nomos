@@ -233,6 +233,8 @@ async def test_http_auth_retries_default_council_initialization_after_outage(
 
     catalog = str(_write_catalog(tmp_path))
     monkeypatch.setattr(service_registry, "_registries", {})
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(service_registry, "monotonic", clock)
     offline = Mock(spec=RedisStore)
     offline.health_check.return_value = False
     recovered = Mock(spec=RedisStore)
@@ -246,9 +248,8 @@ async def test_http_auth_retries_default_council_initialization_after_outage(
     recovered.get_account_permissions.return_value = set()
     recovered.get_account_councils.return_value = {"council-a"}
     recovered.verify_account_integrity.return_value = True
-    monkeypatch.setattr(
-        "nomos.service.council_service.RedisStore", Mock(side_effect=[offline, recovered])
-    )
+    stores = Mock(side_effect=[offline, recovered])
+    monkeypatch.setattr("nomos.service.council_service.RedisStore", stores)
     monkeypatch.setattr(CouncilService, "start_workflow_maintenance", Mock())
     app = create_asgi_app(catalog)
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
@@ -268,6 +269,14 @@ async def test_http_auth_retries_default_council_initialization_after_outage(
             assert rejected.status_code == 503
             assert rejected.content == b""
             offline.health_check.assert_awaited_once()
+            clock.return_value += service_registry._AUTH_RETRY_SECONDS / 2
+            for _ in range(3):
+                blocked = await client.post(
+                    "/mcp", json=request, headers={"Authorization": "Bearer wrong-account"}
+                )
+                assert blocked.status_code == 503
+            assert stores.call_count == 1
+            clock.return_value += service_registry._AUTH_RETRY_SECONDS / 2
             denied = await client.post(
                 "/mcp", json=request, headers={"Authorization": "Bearer wrong-account"}
             )
@@ -275,6 +284,7 @@ async def test_http_auth_retries_default_council_initialization_after_outage(
             recovered.health_check.assert_awaited_once()
             admitted = await client.post("/mcp", json=request)
             assert admitted.status_code == 200
+            assert stores.call_count == 2
             assert "council_runtime_readiness" in admitted.text
             assert (await registry.get()).redis_store is recovered
             if original is not None:
