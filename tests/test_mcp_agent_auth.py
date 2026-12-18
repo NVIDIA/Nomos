@@ -3,7 +3,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -218,46 +218,69 @@ async def test_agent_header_enforces_native_mcp_permissions(monkeypatch, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_http_auth_retries_default_council_initialization_after_outage(monkeypatch, tmp_path):
+@pytest.mark.parametrize("cached", [False, True])
+async def test_http_auth_retries_default_council_initialization_after_outage(
+    monkeypatch, tmp_path, cached
+):
+    import hashlib
+
     from nomos.mcp_server.app import create_asgi_app
     from nomos.service import registry as service_registry
-    from tests.fixtures.mcp_account import MCP_ACCOUNT_HEADERS, init_test_account
+    from nomos.store.redis_store import RedisStore
+    from tests.fixtures.mcp_account import MCP_ACCOUNT_HEADERS, MCP_ACCOUNT_TOKEN
     from tests.test_council_registry import _write_catalog
     from tests.test_stateless_worker import _run_asgi_lifespan
 
     catalog = str(_write_catalog(tmp_path))
     monkeypatch.setattr(service_registry, "_registries", {})
-    initialized = []
-
-    async def init_stores(service):
-        initialized.append(service)
-        if len(initialized) > 1:
-            await init_test_account(service)
-
-    monkeypatch.setattr(CouncilService, "init_stores", init_stores)
+    offline = Mock(spec=RedisStore)
+    offline.health_check.return_value = False
+    recovered = Mock(spec=RedisStore)
+    recovered.health_check.return_value = True
+    recovered.get_rate_limit_count.return_value = 0
+    recovered.find_agent_by_token_hash.return_value = "reader"
+    recovered.get_account.return_value = {
+        "token_hash": hashlib.sha256(MCP_ACCOUNT_TOKEN.encode()).hexdigest(),
+        "enabled": "1",
+    }
+    recovered.get_account_permissions.return_value = set()
+    recovered.get_account_councils.return_value = {"council-a"}
+    recovered.verify_account_integrity.return_value = True
+    monkeypatch.setattr(
+        "nomos.service.council_service.RedisStore", Mock(side_effect=[offline, recovered])
+    )
+    monkeypatch.setattr(CouncilService, "start_workflow_maintenance", Mock())
     app = create_asgi_app(catalog)
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
     async with (
         _run_asgi_lifespan(app),
         httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://127.0.0.1:9901",
-            headers=MCP_ACCOUNT_HEADERS,
+            headers={**MCP_ACCOUNT_HEADERS, "Accept": "application/json, text/event-stream"},
         ) as client,
     ):
         registry = await service_registry.get_registry(catalog)
         async with registry.request_scope():
-            # A concurrent request still holds the instance that failed initialization.
-            original = await registry.get()
-            rejected = await client.post("/mcp")
+            # Exercise both cold admission and a service leased by another operation.
+            original = await registry.get() if cached else None
+            rejected = await client.post("/mcp", json=request)
             assert rejected.status_code == 503
             assert rejected.content == b""
-            assert original._close_task is None
-            admitted = await client.get("/internal/mcp/auth")
-            assert admitted.status_code == 204
-            assert len(initialized) == 2
-            assert await registry.get() is initialized[1]
-            assert original._close_task is None
-    assert original._close_task.done()
+            offline.health_check.assert_awaited_once()
+            denied = await client.post(
+                "/mcp", json=request, headers={"Authorization": "Bearer wrong-account"}
+            )
+            assert denied.status_code == 401
+            recovered.health_check.assert_awaited_once()
+            admitted = await client.post("/mcp", json=request)
+            assert admitted.status_code == 200
+            assert "council_runtime_readiness" in admitted.text
+            assert (await registry.get()).redis_store is recovered
+            if original is not None:
+                assert original._close_task is None
+    if original is not None:
+        assert original._close_task.done()
 
 
 @pytest.mark.asyncio
