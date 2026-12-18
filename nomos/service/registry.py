@@ -574,9 +574,7 @@ class CouncilRegistry:
                         self._retire(service)
                         continue
                     self._services[selected] = service
-                if (purpose == "review" and selected in self._auth_retry_at) or (
-                    needs_auth and not service.auth_available
-                ):
+                if (purpose == "review" or needs_auth) and not service.auth_available:
                     await self._retry_authentication(selected, service)
                     if self._closed or generation != self._generation:
                         continue

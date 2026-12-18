@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -13,6 +14,7 @@ from nomos.service.errors import DependencyUnavailableError
 from nomos.service.registry import CouncilRegistry
 from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 from nomos.store.redis_store import RedisStore
+from tests.fixtures.mcp_account import MCP_ACCOUNT_TOKEN
 
 
 def _write_catalog(tmp_path, *, default_key_path=""):
@@ -137,6 +139,59 @@ async def test_readiness_retries_only_redis_and_keeps_postgres_maintenance(
         await registry.aclose()
     postgres.close.assert_awaited_once()
     assert janitor.done()
+
+
+@pytest.mark.asyncio
+async def test_first_proposal_recovers_non_default_council_without_readiness(tmp_path, monkeypatch):
+    catalog = load_council_catalog(str(_write_catalog(tmp_path)))
+    catalog.get("council-b").require_auth = True
+    proposal = ProposeIntentInput(
+        council_id="council-b",
+        agent_id="reader",
+        auth_token=MCP_ACCOUNT_TOKEN,
+        description="Read workspace contents for diagnostics",
+        target_resource="/workspace",
+        justification="Need to verify workspace state",
+    )
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(service_registry, "monotonic", clock)
+    offline = Mock(spec=RedisStore)
+    offline.health_check.return_value = False
+    recovered = Mock(spec=RedisStore)
+    recovered.health_check.return_value = True
+    recovered.get_rate_limit_count.return_value = 0
+    recovered.find_agent_by_token_hash.return_value = "reader"
+    recovered.get_account.return_value = {
+        "token_hash": hashlib.sha256(MCP_ACCOUNT_TOKEN.encode()).hexdigest(),
+        "enabled": "1",
+    }
+    recovered.get_account_permissions.return_value = set()
+    recovered.get_account_councils.return_value = {"council-b"}
+    recovered.verify_account_integrity.return_value = True
+    stores = Mock(side_effect=[offline, recovered])
+    monkeypatch.setattr("nomos.service.council_service.RedisStore", stores)
+    monkeypatch.setattr(CouncilService, "start_workflow_maintenance", Mock())
+
+    registry = CouncilRegistry(catalog)
+    try:
+        service, _ = await registry.service_for_propose(proposal)
+        assert service.council_id == "council-b"
+        offline.health_check.assert_awaited_once()
+        assert not service.auth_available
+
+        clock.return_value += 0.5
+        await registry.service_for_propose(proposal)
+        assert stores.call_count == 1
+
+        clock.return_value += 0.5
+        current, request = await registry.service_for_propose(proposal)
+        assert current is service
+        identity, error = await current._resolve_request_agent(request.agent_id, request.auth_token)
+        assert error is None
+        assert identity.agent_id == "reader"
+        recovered.health_check.assert_awaited_once()
+    finally:
+        await registry.aclose()
 
 
 @pytest.mark.asyncio
