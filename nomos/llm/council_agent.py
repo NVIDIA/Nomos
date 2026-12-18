@@ -1663,6 +1663,7 @@ def _deterministic_threshold_floor(intent: Intent) -> ChairmanDecision | None:
             command,
             working_directory=intent.working_directory,
             target_resource=intent.target_resource,
+            is_shell=intent.command_type == "shell",
             sensitive_paths=frozenset({"/app/keys"}),
         ):
             return ChairmanDecision(

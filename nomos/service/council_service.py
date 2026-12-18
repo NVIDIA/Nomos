@@ -68,6 +68,7 @@ from nomos.level_1.ledger import (
     LedgerEntryType,
 )
 from nomos.level_1.policy import DecisionType
+from nomos.level_1.policy.paths import PathNormalizationLimitError
 from nomos.level_2.quorum import VoteType
 from nomos.level_4.council import (
     CouncilConfig,
@@ -1119,16 +1120,25 @@ class CouncilService:
         if self._opa_client is None:
             return None
 
-        input_doc = build_intent_filter_input(
-            intent,
-            request_type=request_type,
-            authenticated=authenticated,
-            opa_config=self._settings.opa,
-            agent_permissions=agent_permissions,
-            agent_councils=agent_councils,
-            required_permissions=required_permissions,
-            stages=stages,
-        )
+        try:
+            input_doc = build_intent_filter_input(
+                intent,
+                request_type=request_type,
+                authenticated=authenticated,
+                opa_config=self._settings.opa,
+                agent_permissions=agent_permissions,
+                agent_councils=agent_councils,
+                required_permissions=required_permissions,
+                stages=stages,
+            )
+        except PathNormalizationLimitError:
+            return OPAPolicyDecision(
+                allow=False,
+                reasons=["Intent path normalization exceeds its safety limits"],
+                guidance=["Use shorter paths or split the intent into smaller commands."],
+                metadata={"path_normalization_limit": True},
+                evaluation_state="local_validation_rejected",
+            )
         analysis = input_doc["intent"].get("shell_analysis")
         if isinstance(analysis, dict):
             if analysis.get("fully_parsed") is not True and self._shell_parser is not None:
@@ -1192,6 +1202,8 @@ class CouncilService:
 
     @staticmethod
     def _opa_denial_error(decision: OPAPolicyDecision) -> str:
+        if decision.evaluation_state == "local_validation_rejected":
+            return f"Rejected by local validation: {'; '.join(decision.reasons)}"
         if decision.evaluation_state == "error":
             return "OPA evaluation failed; blocked by fail-closed configuration."
         if decision.evaluation_state == "undefined":
@@ -4900,7 +4912,10 @@ class CouncilService:
         inspection_error = ""
         inspection_error_code = None
         if input_data.policy_only:
-            if opa_decision is None or opa_decision.evaluation_state != "evaluated":
+            if opa_decision is None or opa_decision.evaluation_state not in {
+                "evaluated",
+                "local_validation_rejected",
+            }:
                 inspection_error = "Policy inspection requires an enabled, healthy OPA decision."
             elif intent._opa_shell_parser_failure and (
                 opa_decision.allow or opa_decision.decision == "requires_human_approval"

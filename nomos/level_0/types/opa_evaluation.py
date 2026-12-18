@@ -18,7 +18,7 @@ class OPAEvaluationSummary(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    state: Literal["evaluated", "disabled", "undefined", "error"]
+    state: Literal["evaluated", "disabled", "undefined", "error", "local_validation_rejected"]
     policy_id: str
     effective_allow: bool | None = Field(
         default=None,
@@ -26,7 +26,7 @@ class OPAEvaluationSummary(BaseModel):
     )
     decision: Literal["allow", "deny", "requires_human_approval"] | None = Field(
         default=None,
-        description="Evaluated policy verdict only; absent for disabled/undefined/errors",
+        description="Verdict returned by OPA, when available",
     )
     reason: str = ""
 

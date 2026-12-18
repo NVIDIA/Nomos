@@ -673,6 +673,8 @@ def test_control_no_catalog_opa_full_legacy_shape():
             "context": "",
             "shell_command_words": ["ls"],
             "normalized_path_refs": ["/tmp", "/tmp/scratch"],
+            "normalized_literal_path_refs": ["/tmp", "/tmp/scratch"],
+            "normalized_glob_refs": [],
             "packaged_files": [],
             "evidence_count": 0,
             "has_rollback_plan": False,
