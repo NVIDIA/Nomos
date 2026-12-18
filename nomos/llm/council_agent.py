@@ -17,6 +17,7 @@ import re
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
+from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -36,7 +37,8 @@ from .base import (
     LLMRole,
     LLMTimeoutError,
 )
-from .limiter import _retry_after, _status_code, classify_availability_error
+from .call_accounting import Attempt, observe_completion, parsing
+from .limiter import LimitedBackend, _retry_after, _status_code, classify_availability_error
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -321,8 +323,6 @@ def create_backend(
     if limiter_pool is None:
         return backend
 
-    from .limiter import LimitedBackend
-
     effective_base_url = config.base_url or getattr(backend_cls, "DEFAULT_BASE_URL", "")
     limiter = limiter_pool.get(
         config.provider.value,
@@ -330,7 +330,7 @@ def create_backend(
         max_concurrent=config.max_concurrent,
         overload_latency_threshold=config.overload_latency_threshold_seconds,
     )
-    return LimitedBackend(backend, limiter)
+    return LimitedBackend(backend, limiter, sdk_max_retries=config.sdk_max_retries)
 
 
 CERTIFIED_EVIDENCE_LABEL = "CERTIFIED EXECUTOR EVIDENCE"
@@ -736,6 +736,7 @@ async def _complete_within(
     temperature: float,
     max_tokens: int,
     remaining: float,
+    call: Attempt,
 ) -> LLMResponse:
     """Run one completion, bounded by the time left in the retry budget.
 
@@ -744,15 +745,26 @@ async def _complete_within(
     are the same thing from the retry loop's point of view.
     """
     try:
-        return await asyncio.wait_for(
-            backend.complete(
+        if isinstance(backend, LimitedBackend):
+            completion = backend.complete(
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 response_format={"type": "json_object"},
-            ),
-            timeout=remaining,
-        )
+                attempt=call,
+            )
+        else:
+            # Direct agents may have no limiter. SDK retry behavior is unknown.
+            completion = observe_completion(
+                call,
+                backend.complete(
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_format={"type": "json_object"},
+                ),
+            )
+        return await asyncio.wait_for(completion, timeout=remaining)
     except TimeoutError as e:
         raise LLMTimeoutError(
             f"call exceeded the {remaining:.1f}s remaining in the retry budget"
@@ -771,6 +783,8 @@ async def _complete_approved_route(
     retry_budget_seconds: float,
     max_retry_after_seconds: float,
     call_candidates: tuple[LLMCallCandidate, ...],
+    role: str,
+    member_id: str | None,
 ) -> tuple["T", LLMResponse, int, float]:
     """Walk direct approvals once under one deadline; never re-ask a decision."""
     if not call_candidates or call_candidates[0].backend is not backend:
@@ -786,6 +800,7 @@ async def _complete_approved_route(
         raise ValueError("approved routes require finite positive candidate timeouts")
     start = time.monotonic()
     deadline = start + retry_budget_seconds
+    invocation_id = uuid4().hex
     execution = LLMExecution(requested_backend=call_candidates[0].backend_id)
     # Keep a private copy: even an adapter modifying its inputs cannot change
     # the original review sent to the next approved candidate.
@@ -799,10 +814,20 @@ async def _complete_approved_route(
             if remaining <= 0:
                 break
             call_start = time.perf_counter()
+            call = Attempt(
+                invocation_id,
+                index + 1,
+                role,
+                member_id,
+                execution.requested_backend,
+                candidate.backend_id,
+                "fallback" if index else "primary",
+            )
             response: LLMResponse | None = None
             try:
                 response = await _complete_within(
                     candidate.backend,
+                    call=call,
                     messages=[message.model_copy(deep=True) for message in original_messages],
                     temperature=temperature,
                     max_tokens=max_tokens,
@@ -812,20 +837,21 @@ async def _complete_approved_route(
                 attempt_input, attempt_output = _token_split(response.usage)
                 input_tokens += attempt_input
                 output_tokens += attempt_output
-                parsed = parse(response.content)
-                # Chairman's legacy parser tolerates missing reasoning. In
-                # configured mode malformed reviews must fail closed too.
-                reasoning = getattr(parsed, "reasoning", None)
-                if isinstance(reasoning, str) and reasoning.strip().lower() in {
-                    "",
-                    "null",
-                    "none",
-                    "n/a",
-                    "na",
-                    "see above",
-                    "see below",
-                }:
-                    raise ValueError("review reasoning must be specific and nonempty")
+                with parsing(call):
+                    parsed = parse(response.content)
+                    # Chairman's legacy parser tolerates missing reasoning. In
+                    # configured mode malformed reviews must fail closed too.
+                    reasoning = getattr(parsed, "reasoning", None)
+                    if isinstance(reasoning, str) and reasoning.strip().lower() in {
+                        "",
+                        "null",
+                        "none",
+                        "n/a",
+                        "na",
+                        "see above",
+                        "see below",
+                    }:
+                        raise ValueError("review reasoning must be specific and nonempty")
             except asyncio.CancelledError:
                 execution.attempts.append(
                     LLMAttempt(
@@ -948,6 +974,8 @@ async def _complete_with_retry(
     retry_budget_seconds: float = DEFAULT_RETRY_BUDGET_SECONDS,
     max_retry_after_seconds: float = DEFAULT_MAX_RETRY_AFTER_SECONDS,
     call_candidates: tuple[LLMCallCandidate, ...] | None = None,
+    role: str = "council_member",
+    member_id: str | None = None,
 ) -> tuple["T", LLMResponse, int, float]:
     """Run a JSON completion with bounded retries.
 
@@ -977,7 +1005,11 @@ async def _complete_with_retry(
             retry_budget_seconds=retry_budget_seconds,
             max_retry_after_seconds=max_retry_after_seconds,
             call_candidates=call_candidates,
+            role=role,
+            member_id=member_id,
         )
+    invocation_id = uuid4().hex
+    backend_id = backend.backend_id if isinstance(backend, LimitedBackend) else None
     start = time.monotonic()
     deadline = start + retry_budget_seconds
     invalid_response = ""
@@ -1005,8 +1037,18 @@ async def _complete_with_retry(
             # The SDK's own timeout is fixed at client construction, so it
             # cannot shrink for a later attempt. Bounding the await is what
             # makes the remaining budget authoritative.
+            call = Attempt(
+                invocation_id,
+                attempt + 1,
+                role,
+                member_id,
+                backend_id,
+                backend_id,
+                "retry" if attempt else "primary",
+            )
             response = await _complete_within(
                 backend,
+                call=call,
                 messages=_messages_for_attempt(messages, invalid_response),
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -1017,7 +1059,8 @@ async def _complete_with_retry(
             input_tokens += attempt_input
             output_tokens += attempt_output
             responded = True
-            parsed = parse(response_content)
+            with parsing(call):
+                parsed = parse(response_content)
             response = response.model_copy(
                 update={
                     "timing": {
@@ -1163,6 +1206,8 @@ class CouncilMemberAgent:
                 temperature=self._temperature,
                 max_tokens=self._max_tokens,
                 parse=_parse_evaluation,
+                role="council_member",
+                member_id=self.member_id,
                 log_ctx=f"Council member {self.member_id} evaluating {intent.intent_id}",
                 max_retries=self._max_retries,
                 retry_budget_seconds=self._retry_budget_seconds,
@@ -1235,6 +1280,8 @@ class CouncilMemberAgent:
                 temperature=self._temperature,
                 max_tokens=self._max_tokens,
                 parse=_parse_evaluation,
+                role="debate",
+                member_id=self.member_id,
                 log_ctx=f"Council member {self.member_id} debating {intent.intent_id}",
                 max_retries=self._max_retries,
                 retry_budget_seconds=self._retry_budget_seconds,
@@ -1388,6 +1435,7 @@ class CodeReviewAgent:
                 temperature=self._temperature,
                 max_tokens=self._max_tokens,
                 parse=lambda content: _parse_code_review_evaluation(content, intent),
+                role="code_review",
                 log_ctx=f"Code reviewer evaluating {intent.intent_id}",
                 max_retries=self._max_retries,
                 retry_budget_seconds=self._retry_budget_seconds,
@@ -1847,6 +1895,7 @@ class ChairmanAgent:
                 temperature=self._temperature,
                 max_tokens=self._max_tokens,
                 parse=lambda content: _parse_chairman_decision(content, raise_on_parse_error=True),
+                role="chairman",
                 log_ctx=f"Chairman evaluating {intent.intent_id}",
                 max_retries=self._max_retries,
                 retry_budget_seconds=self._retry_budget_seconds,

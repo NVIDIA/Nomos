@@ -9,6 +9,8 @@ Provides a unified interface for calling different LLM providers
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
@@ -68,6 +70,32 @@ class LLMExecution(BaseModel):
     requested_backend: str
     selected_backend: str | None = None
     attempts: list[LLMAttempt] = Field(default_factory=list)
+
+
+def token_count(value: object) -> int | None:
+    """Leave ample room to sum SDK counts exactly in JSON and protobuf Struct."""
+    return value if type(value) is int and 0 <= value <= 2**31 - 1 else None
+
+
+@contextmanager
+def reported_usage(response: object, *fields: str) -> Iterator[dict[str, int]]:
+    """Keep reported usage even if decoding the rest of the SDK response fails."""
+    counts = {}
+    for field in fields:
+        try:
+            count = token_count(getattr(getattr(response, "usage", None), field, None))
+        except Exception:
+            # Optional SDK metadata must never change the Council's retry route.
+            count = None
+        if count is not None:
+            counts[field] = count
+    try:
+        yield counts
+    except Exception as exc:
+        # Preserve the original exception type for availability classification.
+        if counts:
+            exc.__dict__["usage"] = counts
+        raise
 
 
 class LLMResponse(BaseModel):

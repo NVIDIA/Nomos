@@ -11,7 +11,7 @@ Requires: pip install openai
 
 from typing import Any
 
-from .base import LLMBackend, LLMMessage, LLMResponse
+from .base import LLMBackend, LLMMessage, LLMResponse, reported_usage
 
 
 class NIMBackend(LLMBackend):
@@ -64,21 +64,16 @@ class NIMBackend(LLMBackend):
 
         response = await self._client.chat.completions.create(**kwargs)
 
-        choice = response.choices[0]
-        usage = {}
-        if response.usage:
-            usage = {
-                "prompt_tokens": response.usage.prompt_tokens,
-                "completion_tokens": response.usage.completion_tokens,
-                "total_tokens": response.usage.total_tokens,
-            }
-
-        return LLMResponse(
-            content=choice.message.content or "",
-            model=response.model,
-            usage=usage,
-            raw={"id": response.id, "finish_reason": choice.finish_reason},
-        )
+        with reported_usage(
+            response, "prompt_tokens", "completion_tokens", "total_tokens"
+        ) as usage:
+            choice = response.choices[0]
+            return LLMResponse(
+                content=choice.message.content or "",
+                model=response.model,
+                usage=usage,
+                raw={"id": response.id, "finish_reason": choice.finish_reason},
+            )
 
     def provider_name(self) -> str:
         return "nim"
