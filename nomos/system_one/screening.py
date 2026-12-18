@@ -95,6 +95,7 @@ class ScreeningResult:
     mode: ScreeningMode
     evaluated: tuple[ScreeningRuleResult, ...] = ()
     error: str = ""
+    error_code: Literal["screening_timeout"] | None = None
 
     @property
     def matched(self) -> tuple[ScreeningRuleResult, ...]:
@@ -115,6 +116,7 @@ class ScreeningResult:
             "evaluated": [rule.to_dict() for rule in self.evaluated],
             "matched": [rule.question_id for rule in self.matched],
             "error": self.error,
+            **({"error_code": self.error_code} if self.error_code is not None else {}),
         }
 
 
