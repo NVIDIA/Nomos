@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict
+
+from nomos.level_0.types.tool_definition import TrustedToolDefinition
 
 if TYPE_CHECKING:
     from nomos.config.settings import CouncilSettings
@@ -34,16 +37,31 @@ def _digest(value: dict[str, Any]) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def _source_digest(root: Path) -> str:
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    hashes = {}
+    for package in ("nomos", "nomos_runtime", "trusted_executor_contract"):
+        try:
+            for directory, _, files in os.walk(root / package, onerror=raise_walk_error):
+                for name in files:
+                    if name.endswith(".py"):
+                        path = Path(directory) / name
+                        hashes[path.relative_to(root).as_posix()] = hashlib.sha256(
+                            path.read_bytes()
+                        ).hexdigest()
+        except OSError as exc:
+            raise RuntimeError(f"Cannot fingerprint Python package {package}") from exc
+        if f"{package}/__init__.py" not in hashes:
+            raise RuntimeError(f"Incomplete Python package {package}")
+    return _digest(hashes)
+
+
 @cache
 def source_digest() -> str:
-    root = Path(__file__).resolve().parents[2]
-    return _digest(
-        {
-            p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-            for package in ("nomos", "nomos_runtime", "trusted_executor_contract")
-            for p in (root / package).rglob("*.py")
-        }
-    )
+    # Both the source tree and the wheel install these packages as siblings.
+    return _source_digest(Path(__file__).resolve().parents[2])
 
 
 def _endpoint(url: str) -> tuple[str, str | None, int | None, str]:
@@ -72,7 +90,11 @@ def runtime_identity(settings: CouncilSettings) -> RuntimeIdentity:
         },
     )
     configuration["tools"] = (
-        None if settings.tools is None else [tool.to_public_dict() for tool in settings.tools]
+        None
+        if settings.tools is None
+        else [
+            TrustedToolDefinition.model_validate(tool).to_public_dict() for tool in settings.tools
+        ]
     )
     configuration["member_prompts"] = [
         hashlib.sha256(member.build_system_prompt().encode()).hexdigest()

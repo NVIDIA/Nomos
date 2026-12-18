@@ -12,6 +12,7 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from executors.common import certify_execution_result, load_or_create_executor_identity
 from nomos.auth.authenticator import AgentIdentity
@@ -2975,6 +2976,39 @@ async def _cite(service: CouncilService, result: ExecutionResult):
 
 class TestCertifiedEvidenceStages:
     """Which signed outcomes a council accepts, and how they bind to its writs."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lookup", ["get_trusted_executor", "get_writ"])
+    async def test_evidence_lookup_timeout_is_retryable_and_withholds_writ(
+        self, lookup, monkeypatch
+    ):
+        identity = load_or_create_executor_identity()
+        store = StubRedisStore(
+            trusted_executors={identity.key_fingerprint: _trusted_executor_record(identity)},
+        )
+        timeout = AsyncMock(side_effect=RedisTimeoutError("private store details"))
+        monkeypatch.setattr(store, lookup, timeout)
+        service = CouncilService(_make_settings_no_backends())
+        service._redis_store = store
+        try:
+            result = await service.authorize(
+                AuthorizeInput(
+                    agent_id="agent-1",
+                    command="echo followup",
+                    working_directory="/workspace",
+                    description="Cites certified evidence",
+                    certified_evidence=[_certified_execution_result(identity)],
+                )
+            )
+            timeout.assert_awaited_once()
+            assert result.status == "error"
+            assert result.error_code == "trust_store_unavailable"
+            assert result.retryable is True
+            assert result.writ is None
+            assert "private store details" not in result.model_dump_json()
+        finally:
+            service._redis_store = None
+            await service.aclose()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
