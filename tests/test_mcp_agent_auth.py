@@ -288,6 +288,7 @@ async def test_http_auth_retries_default_council_initialization_after_outage(
             assert "council_runtime_readiness" in admitted.text
             assert (await registry.get()).redis_store is recovered
             if original is not None:
+                assert (await registry.get()) is original
                 assert original._close_task is None
     if original is not None:
         assert original._close_task.done()

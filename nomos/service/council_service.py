@@ -864,6 +864,28 @@ class CouncilService:
         """
         return self._durable_store if self._durable_store is not None else self._redis_store
 
+    async def _connect_redis(self) -> RedisStore | None:
+        """Only publish a Redis client after it passes the health check."""
+        redis_cfg = self._settings.redis
+        redis: RedisStore | None = None
+        ready = False
+        try:
+            redis = RedisStore(redis_cfg)
+            await redis.connect()
+            if await redis.health_check():
+                logger.info("Redis connected at %s:%d", redis_cfg.host, redis_cfg.port)
+                self._telemetry.attach_redis(redis.client)
+                ready = True
+                return redis
+            logger.warning("Redis health check failed — authentication disabled")
+        except Exception as exc:
+            logger.warning("Redis not available — authentication disabled: %s", type(exc).__name__)
+        finally:
+            if redis is not None and not ready:
+                with anyio.CancelScope(shield=True):
+                    await redis.close()
+        return None
+
     async def init_stores(self) -> None:
         """Initialize stores and the authenticator (call after __init__).
 
@@ -872,27 +894,7 @@ class CouncilService:
         durable store (accounts/writs/intents/executors) is PostgreSQL;
         in redis mode the same RedisStore fills both roles.
         """
-        redis_cfg = self._settings.redis
-        try:
-            self._redis_store = RedisStore(redis_cfg)
-            await self._redis_store.connect()
-            if await self._redis_store.health_check():
-                logger.info("Redis connected at %s:%d", redis_cfg.host, redis_cfg.port)
-                # Stats sink shares the council's redis client (fail-soft).
-                self._telemetry.attach_redis(self._redis_store.client)
-            else:
-                logger.warning("Redis health check failed — authentication disabled")
-                await self._redis_store.close()
-                self._redis_store = None
-        except BaseException as e:
-            if self._redis_store is not None:
-                await self._redis_store.close()
-                self._redis_store = None
-            self._authenticator = None
-            if not isinstance(e, Exception):
-                raise
-            logger.warning("Redis not available — authentication disabled: %s", type(e).__name__)
-
+        self._redis_store = await self._connect_redis()
         storage_cfg = self._settings.storage
         if storage_cfg.mode == "postgres":
             store = PostgresStore(
@@ -900,7 +902,7 @@ class CouncilService:
                 pool_min_size=storage_cfg.pool_min_size,
                 pool_max_size=storage_cfg.pool_max_size,
                 connect_timeout_s=storage_cfg.connect_timeout_s,
-                account_integrity_key=redis_cfg.account_integrity_key,
+                account_integrity_key=self._settings.redis.account_integrity_key,
                 host_approval_claims=storage_cfg.host_approval_claims,
             )
             if not await store.connect_with_retry():
@@ -910,9 +912,19 @@ class CouncilService:
                     "storage.mode=postgres but PostgreSQL is unreachable; refusing to start"
                 )
             self._durable_store = store
-        else:
-            self._durable_store = self._redis_store
+        self._activate_stores()
+        if self._shell_parser is not None:
+            await self._shell_parser.start()
 
+    async def retry_authentication(self) -> None:
+        """Retry only Redis under the registry lock, keeping durable maintenance live."""
+        if self._redis_store is None:
+            self._redis_store = await self._connect_redis()
+            self._activate_stores()
+
+    def _activate_stores(self) -> None:
+        if self._settings.storage.mode == "redis":
+            self._durable_store = self._redis_store
         if self._redis_store is not None and self._durable_store is not None:
             self._authenticator = AgentAuthenticator(self._durable_store, self._redis_store)
             logger.info(
@@ -923,8 +935,6 @@ class CouncilService:
             # Expire rows left by replicas that stopped, without waiting for
             # this replica's first propose/authorize.
             self.start_workflow_maintenance()
-        if self._shell_parser is not None:
-            await self._shell_parser.start()
 
     async def init_redis(self) -> None:
         """Deprecated alias for init_stores()."""

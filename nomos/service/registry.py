@@ -497,6 +497,26 @@ class CouncilRegistry:
         if observer is not None:
             observer(output)
 
+    async def _retry_authentication(self, selected: str, service: CouncilService) -> None:
+        """Retry Redis under the selection lock without retiring a live Council."""
+        # Admission runs before bearer verification. Limit attempts even when
+        # multiple requests are already waiting on the same lock.
+        now = monotonic()
+        if now < self._auth_retry_at.setdefault(selected, now + _AUTH_RETRY_SECONDS):
+            return
+        # Reload or shutdown can retire the service while Redis is connecting.
+        lease = _RequestScope()
+        lease.acquire(self, service)
+        try:
+            await service.retry_authentication()
+        finally:
+            lease.release()
+            if self._services.get(selected) is service:
+                if service.auth_available:
+                    self._auth_retry_at.pop(selected, None)
+                else:
+                    self._auth_retry_at[selected] = monotonic() + _AUTH_RETRY_SECONDS
+
     async def _get_current(
         self, council_id: str, *, for_transport_auth: bool = False, for_readiness: bool = False
     ) -> CouncilService:
@@ -518,12 +538,6 @@ class CouncilRegistry:
                 needs_auth = for_transport_auth or (
                     for_readiness and (settings.require_auth or bool(request_agent_token.get()))
                 )
-                # Admission runs before bearer verification. Bound rebuilds during
-                # an outage even when several requests are waiting on this lock.
-                if needs_auth and selected in self._auth_retry_at:
-                    if monotonic() < self._auth_retry_at[selected]:
-                        raise DependencyUnavailableError("Authentication")
-                    del self._auth_retry_at[selected]
                 service = self._services.get(selected)
                 if service is None:
                     service_kwargs: dict[str, Any] = {"limiter_pool": self._limiter_pool}
@@ -548,14 +562,13 @@ class CouncilRegistry:
                     if self._closed or generation != self._generation:
                         self._retire(service)
                         continue
-                # Store initialization can complete without an authenticator. Retire
-                # that instance under the selection lock so a later call can retry.
-                if needs_auth and not service.auth_available:
-                    self._auth_retry_at[selected] = monotonic() + _AUTH_RETRY_SECONDS
-                    self._services.pop(selected, None)
-                    self._retire(service)
-                    raise DependencyUnavailableError("Authentication")
-                self._services[selected] = service
+                    self._services[selected] = service
+                if selected in self._auth_retry_at or (needs_auth and not service.auth_available):
+                    await self._retry_authentication(selected, service)
+                    if self._closed or generation != self._generation:
+                        continue
+                    if needs_auth and not service.auth_available:
+                        raise DependencyUnavailableError("Authentication")
                 scope = _request_scope.get()
                 if scope is not None:
                     scope.acquire(self, service)

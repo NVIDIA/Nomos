@@ -1,16 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
 
-from nomos.config.settings import load_council_catalog
+from nomos.config.settings import StorageConfig, load_council_catalog
+from nomos.service import registry as service_registry
 from nomos.service.council_service import CouncilService
 from nomos.service.errors import DependencyUnavailableError
 from nomos.service.registry import CouncilRegistry
 from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
+from nomos.store.redis_store import RedisStore
 
 
 def _write_catalog(tmp_path):
@@ -68,6 +70,58 @@ async def test_readiness_keeps_executor_key_bound_to_default_council(
             assert export.read_bytes() == expected
     finally:
         await registry.aclose()
+
+
+@pytest.mark.asyncio
+async def test_readiness_retries_only_redis_and_keeps_postgres_maintenance(tmp_path, monkeypatch):
+    catalog = load_council_catalog(str(_write_catalog(tmp_path)))
+    settings = catalog.get("council-b")
+    settings.require_auth = True
+    settings.storage = StorageConfig(mode="postgres", dsn="postgresql://localhost/nomos")
+    monkeypatch.setattr(CouncilService, "_build_postgres_ledger_storage", lambda self, cid: None)
+    monkeypatch.setattr(CouncilService, "_build_workflow_store", lambda self: None)
+    postgres = AsyncMock()
+    postgres.connect_with_retry.return_value = True
+    pools = Mock(return_value=postgres)
+    monkeypatch.setattr("nomos.service.council_service.PostgresStore", pools)
+    first, second, recovered = (Mock(spec=RedisStore) for _ in range(3))
+    first.health_check.return_value = second.health_check.return_value = False
+    recovered.health_check.return_value = True
+    redis = Mock(side_effect=[first, second, recovered])
+    monkeypatch.setattr("nomos.service.council_service.RedisStore", redis)
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(service_registry, "monotonic", clock)
+
+    registry = CouncilRegistry(catalog)
+    try:
+        async with registry.request_scope():
+            with pytest.raises(DependencyUnavailableError):
+                await registry.get("council-b", for_readiness=True)
+            service = await registry.get("council-b")
+            janitor = service._workflow_janitor
+            assert janitor is not None
+        clock.return_value += service_registry._AUTH_RETRY_SECONDS
+        async with registry.request_scope():
+            with pytest.raises(DependencyUnavailableError):
+                await registry.get("council-b", for_readiness=True)
+            assert (await registry.get("council-b")) is service
+            assert not service.auth_available
+            assert not janitor.done()
+            first.close.assert_awaited_once()
+            second.close.assert_awaited_once()
+        clock.return_value += service_registry._AUTH_RETRY_SECONDS
+        async with registry.request_scope():
+            assert (await registry.get("council-b", for_readiness=True)) is service
+            assert service.auth_available and service.redis_store is recovered
+            assert service._durable_store is postgres
+            assert service._workflow_janitor is janitor and not janitor.done()
+            pools.assert_called_once()
+            postgres.connect_with_retry.assert_awaited_once()
+            postgres.close.assert_not_awaited()
+    finally:
+        await registry.aclose()
+    postgres.close.assert_awaited_once()
+    assert janitor.done()
 
 
 @pytest.mark.asyncio

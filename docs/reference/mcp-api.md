@@ -159,8 +159,9 @@ on authenticated authorization responses to detect runtime drift.
 Readiness can initialize the selected Council.
 If the Council or HTTP transport requires authentication and initialization
 leaves the authenticator unavailable, readiness fails. Each registry waits
-one second before allowing another authentication initialization attempt
-for that Council. During this window the Council Service rejects HTTP
+one second before retrying Redis on the next request for that Council.
+The Council stays loaded and PostgreSQL workflow maintenance continues
+during the outage. During this window the Council Service rejects HTTP
 admission with HTTP 503 if the default Council's authenticator is unavailable.
 The next attempt after the window still requires a valid bearer.
 
