@@ -965,6 +965,68 @@ def test_verify_token_reports_an_unreachable_store_distinctly(monkeypatch):
         asyncio.run(agent_accounts.verify_token(_verify_args()))
 
 
+def _run_show_cli(monkeypatch, open_store, capsys):
+    """Run ``show`` through the real parser and exit-status mapping."""
+    monkeypatch.delenv("COUNCIL_STORAGE_MODE", raising=False)
+    monkeypatch.delenv("COUNCIL_DATABASE_URL", raising=False)
+    monkeypatch.setattr(agent_accounts, "open_durable_store", open_store)
+    args = agent_accounts.build_parser().parse_args(
+        ["show", "--redis-url", "redis://unused", _VERIFY_AGENT]
+    )
+    status = asyncio.run(agent_accounts.run(args))
+    return status, capsys.readouterr().err
+
+
+def test_show_reports_a_store_that_cannot_be_opened_as_unavailable(monkeypatch, capsys):
+    """The deploy script reads exit 1 from ``show`` as "no such account"."""
+
+    @contextlib.asynccontextmanager
+    async def _refuse_to_open(_args):
+        raise agent_accounts.AccountCliError("cannot connect to Redis: no route to host")
+        yield  # pragma: no cover - unreachable, keeps this a generator
+
+    status, err = _run_show_cli(monkeypatch, _refuse_to_open, capsys)
+
+    assert status == agent_accounts.EXIT_STORE_UNAVAILABLE
+    assert "cannot reach the account store" in err
+
+
+def test_show_reports_a_failed_store_read_as_unavailable(monkeypatch, capsys):
+    client = _verify_client(raw_token="unused", error=ConnectionError("redis is down"))
+
+    @contextlib.asynccontextmanager
+    async def _open_store(_args):
+        yield client
+
+    status, err = _run_show_cli(monkeypatch, _open_store, capsys)
+
+    assert status == agent_accounts.EXIT_STORE_UNAVAILABLE
+    assert "cannot read the account store" in err
+
+
+def test_show_keeps_exit_1_for_an_account_that_does_not_exist(monkeypatch, capsys):
+    client = _verify_client(raw_token="unused", account_present=False)
+
+    @contextlib.asynccontextmanager
+    async def _open_store(_args):
+        yield client
+
+    status, err = _run_show_cli(monkeypatch, _open_store, capsys)
+
+    assert status == 1
+    assert "does not exist" in err
+
+
+def test_show_keeps_exit_1_when_postgres_mode_has_no_url(monkeypatch, capsys):
+    """A misconfiguration is not an outage; retrying would never succeed."""
+    monkeypatch.setenv("COUNCIL_STORAGE_MODE", "postgres")
+    monkeypatch.delenv("COUNCIL_DATABASE_URL", raising=False)
+    args = agent_accounts.build_parser().parse_args(["show", _VERIFY_AGENT])
+
+    assert asyncio.run(agent_accounts.run(args)) == 1
+    assert "requires --database-url" in capsys.readouterr().err
+
+
 def test_password_only_redis_urls_are_redacted(monkeypatch):
     """Nomos' Redis URLs carry no username, which the first pattern required.
 
