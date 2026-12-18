@@ -147,6 +147,55 @@ class PostgresStore:
 
     # ── accounts ──────────────────────────────────────────────────────
 
+    async def insert_signup_account(
+        self,
+        *,
+        agent_id: str,
+        token_hash: str,
+        display_name: str,
+        role: str,
+        permissions: tuple[str, ...],
+        council_id: str,
+    ) -> bool:
+        """Publish a new Signup account and its complete grants in one transaction."""
+        now = str(time.time())
+        async with self.pool.connection() as conn, conn.transaction():
+            inserted = await (
+                await conn.execute(
+                    "INSERT INTO accounts "
+                    "(agent_id, token_hash, display_name, role, created_at, updated_at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s) "
+                    "ON CONFLICT (agent_id) DO NOTHING RETURNING agent_id",
+                    (agent_id, token_hash, display_name, role, now, now),
+                )
+            ).fetchone()
+            if inserted is None:
+                return False
+
+            for permission in permissions:
+                await conn.execute(
+                    "INSERT INTO account_permissions (agent_id, permission) VALUES (%s, %s)",
+                    (agent_id, permission),
+                )
+            await conn.execute(
+                "INSERT INTO account_councils (agent_id, council_id) VALUES (%s, %s)",
+                (agent_id, council_id),
+            )
+            await self._refresh_integrity_in(conn, agent_id)
+            await conn.execute(
+                "INSERT INTO token_index (token_hash, agent_id) VALUES (%s, %s)",
+                (token_hash, agent_id),
+            )
+        return True
+
+    async def delete_account_if_token_matches(self, agent_id: str, token_hash: str) -> None:
+        """Roll back an issuance without deleting an account that replaced it."""
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                "DELETE FROM accounts WHERE agent_id = %s AND token_hash = %s",
+                (agent_id, token_hash),
+            )
+
     async def set_account(
         self,
         agent_id: str,

@@ -25,6 +25,7 @@ import redis.asyncio as aioredis
 from fastapi import FastAPI, HTTPException, Response, status
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
+from redis.exceptions import WatchError
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 
@@ -56,22 +57,30 @@ def _log_signup_failure(what: str, agent_id: str, exc: BaseException) -> None:
 
 
 async def _rollback_redis_account(
-    client: Any, settings: SignupSettings, agent_id: str, token_hash: str, council_id: str
+    client: aioredis.Redis, settings: SignupSettings, agent_id: str, token_hash: str
 ) -> None:
     """Undo a just-created Redis account whose token will never be returned.
 
-    Revokes reachability first: the token index is what find_agent_by_token_hash
-    consults, so removing it before the record means an interrupted rollback
-    leaves something unusable rather than something half-authenticating.
+    Delete the account only while this signup's token hash still owns it.
     """
     try:
-        pipe = client.pipeline()
-        pipe.delete(token_index_key(settings.redis_prefix, token_hash))
-        pipe.delete(account_key(settings.redis_prefix, agent_id))
-        pipe.delete(perms_key(settings.redis_prefix, agent_id))
-        pipe.delete(account_councils_key(settings.redis_prefix, agent_id))
-        pipe.srem(council_agents_key(settings.redis_prefix, council_id), agent_id)
-        await pipe.execute()
+        key = account_key(settings.redis_prefix, agent_id)
+        memberships_key = account_councils_key(settings.redis_prefix, agent_id)
+        async with client.pipeline() as pipe:
+            await pipe.watch(key, memberships_key)
+            if await pipe.hget(key, "token_hash") != token_hash:
+                return
+            memberships = await pipe.smembers(memberships_key)
+            pipe.multi()
+            pipe.delete(
+                token_index_key(settings.redis_prefix, token_hash),
+                key,
+                perms_key(settings.redis_prefix, agent_id),
+                memberships_key,
+            )
+            for council_id in memberships:
+                pipe.srem(council_agents_key(settings.redis_prefix, council_id), agent_id)
+            await pipe.execute()
     except Exception as exc:  # pragma: no cover - best effort
         _log_signup_failure(
             "ORPHANED ACCOUNT: rollback after a failed signup did not complete; "
@@ -722,6 +731,13 @@ def validate_settings(settings: SignupSettings) -> None:
             raise ValueError("redis_sentinel_nodes is required in sentinel mode")
 
 
+def _signup_account_conflict() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="agent_id already exists; choose a different id",
+    )
+
+
 async def create_agent_account(
     settings: SignupSettings,
     request: SignupRequest,
@@ -750,31 +766,44 @@ async def create_agent_account(
     try:
         await client.ping()
         key = account_key(settings.redis_prefix, request.agent_id)
-        if await client.exists(key):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="agent_id already exists; choose a different id",
+        account = {
+            "token_hash": hashed_token,
+            "display_name": display_name,
+            "created_at": now,
+            "updated_at": now,
+            "enabled": "1",
+            "role": role,
+        }
+        if settings.account_integrity_key:
+            account[ACCOUNT_INTEGRITY_FIELD] = sign_account_record(
+                key=settings.account_integrity_key,
+                agent_id=request.agent_id,
+                account=account,
+                permissions=set(permissions),
+                councils={council_id},
             )
-
-        pipe = client.pipeline()
-        pipe.hset(
-            key,
-            mapping={
-                "token_hash": hashed_token,
-                "display_name": display_name,
-                "created_at": now,
-                "updated_at": now,
-                "enabled": "1",
-                "role": role,
-            },
-        )
-        if permissions:
-            pipe.sadd(perms_key(settings.redis_prefix, request.agent_id), *permissions)
-        pipe.sadd(account_councils_key(settings.redis_prefix, request.agent_id), council_id)
-        pipe.sadd(council_agents_key(settings.redis_prefix, council_id), request.agent_id)
-        pipe.set(token_index_key(settings.redis_prefix, hashed_token), request.agent_id)
-        await pipe.execute()
-        await refresh_account_integrity(client, settings, request.agent_id)
+        permission_key = perms_key(settings.redis_prefix, request.agent_id)
+        memberships_key = account_councils_key(settings.redis_prefix, request.agent_id)
+        try:
+            async with client.pipeline() as pipe:
+                await pipe.watch(key)
+                if await pipe.exists(key):
+                    raise _signup_account_conflict()
+                pipe.multi()
+                # An incomplete older write may have left orphaned sets. Start with
+                # this request's exact grants before making its token reachable.
+                pipe.delete(permission_key, memberships_key)
+                pipe.hset(key, mapping=account)
+                if permissions:
+                    pipe.sadd(permission_key, *permissions)
+                pipe.sadd(memberships_key, council_id)
+                pipe.sadd(council_agents_key(settings.redis_prefix, council_id), request.agent_id)
+                pipe.set(token_index_key(settings.redis_prefix, hashed_token), request.agent_id)
+                await pipe.execute()
+        except WatchError as exc:
+            if await client.exists(key):
+                raise _signup_account_conflict() from exc
+            raise
         if request.has_trusted_executor:
             # The account and its token index are already committed above, so the
             # account authenticates from here on while its raw token exists only
@@ -784,9 +813,7 @@ async def create_agent_account(
                     _RedisTrustedExecutors(client, settings.redis_prefix), request
                 )
             except Exception as te_exc:
-                await _rollback_redis_account(
-                    client, settings, request.agent_id, hashed_token, council_id
-                )
+                await _rollback_redis_account(client, settings, request.agent_id, hashed_token)
                 if isinstance(te_exc, HTTPException):
                     raise
                 _log_signup_failure(
@@ -2321,46 +2348,27 @@ async def create_agent_account_pg(
         )
     permissions = permissions_for_role(role)
     display_name = request.display_name or request.agent_id
+    raw_token = provisioning.generate_token()
+    hashed_token = provisioning.token_hash(raw_token)
     te_fields: dict[str, str] = {}
 
     try:
-        # nomos.auth.provisioning owns the write sequence, its ordering (token
-        # index published last so a partial write cannot authenticate), and the
-        # post-write integrity check. This console previously reimplemented all
-        # three, which is how the orderings drifted apart.
-        created = await provisioning.create_account(
-            store,
+        created = await store.insert_signup_account(
             agent_id=request.agent_id,
+            token_hash=hashed_token,
             role=role,
             display_name=display_name,
-            councils=[council_id],
+            permissions=permissions,
+            council_id=council_id,
         )
-        raw_token = created["token"]
-    except provisioning.AccountExistsError as exc:
-        # A distinct type, not a substring match on the message: "the caller asked
-        # for something already there" (409) and "we could not write" (500) are
-        # different answers, and deciding between them by text meant a reworded
-        # message would silently turn a conflict into an internal error.
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="agent_id already exists; choose a different id",
-        ) from exc
-    except provisioning.ProvisioningError as exc:
-        # Do NOT return str(exc). Provisioning messages describe internal state --
-        # store backend, integrity-key configuration, driver errors -- and this
-        # endpoint is reachable by anyone who can reach the signup console.
-        _log_signup_failure("account provisioning failed", request.agent_id, exc)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="could not create agent account",
-        ) from exc
-    except HTTPException:
-        raise
     except Exception as exc:
+        _log_signup_failure("account provisioning failed", request.agent_id, exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="could not create agent account",
         ) from exc
+    if not created:
+        raise _signup_account_conflict()
 
     # Trusted-executor registration runs AFTER the account is published. At this
     # point the account is fully authenticable while its raw token exists only in
@@ -2371,7 +2379,7 @@ async def create_agent_account_pg(
             te_fields = await _resolve_and_register_te(store, request)
         except Exception as exc:
             try:
-                await provisioning.delete_account(store, agent_id=request.agent_id)
+                await store.delete_account_if_token_matches(request.agent_id, hashed_token)
             except Exception as rollback_exc:  # pragma: no cover - best effort
                 _log_signup_failure(
                     "ORPHANED ACCOUNT: trusted-executor registration failed and "
