@@ -28,6 +28,7 @@ from tests.test_council_registry import _write_catalog
 
 
 class FakeService:
+    auth_available = True
     instances: ClassVar[list] = []
     init_release = None
     init_entered = None
@@ -184,7 +185,7 @@ async def test_multiple_tool_owners_drain_callback_before_shutdown(registry):
     request = _call_tool_task(server, "council_authorize", _request_args(True))
     await _wait_until(lambda: bool(FakeService.instances))
     service = FakeService.instances[0]
-    await service.entered.wait()
+    await asyncio.wait_for(service.entered.wait(), timeout=2)
     await registry.release_owner()
     assert not registry._closed
     close = asyncio.create_task(registry.release_owner())
@@ -476,7 +477,6 @@ async def test_reload_during_auth_retry_drains_old_service_and_reselects(registr
         await self.release.wait()
         self.active = False
 
-    monkeypatch.setattr(FakeService, "auth_available", True, raising=False)
     monkeypatch.setattr(FakeService, "retry_authentication", retry, raising=False)
     old = await registry.get()
     old.auth_available = False

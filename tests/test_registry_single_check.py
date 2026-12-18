@@ -18,6 +18,7 @@ from tests.test_council_registry import _write_catalog
 class FakeService:
     """Minimal CouncilService stand-in for stat-gated registry reload tests."""
 
+    auth_available = True
     instances: ClassVar[list] = []
     init_release = None
     init_entered = None
