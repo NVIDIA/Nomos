@@ -299,7 +299,7 @@ def _assert_success_json_and_structured_content(result: Any) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_list_tools_returns_all_18_tools_with_output_schema(tmp_path: Path) -> None:
+async def test_list_tools_returns_all_tools_with_output_schema(tmp_path: Path) -> None:
     from nomos.mcp_server.app import create_asgi_app, create_mcp_server
 
     assert callable(create_mcp_server)

@@ -18,6 +18,7 @@ from mcp.server.lowlevel import Server
 from pydantic import BaseModel, ValidationError
 
 from nomos.mcp_server.security import redact_validation_error, workflow_max_concurrency
+from nomos.service.errors import DependencyUnavailableError
 from nomos.service.management import CatalogManagementService, authorize_management_call
 from nomos.service.registry import CouncilRegistry, get_registry
 from nomos.service.schemas import (
@@ -293,8 +294,8 @@ async def _handle_runtime_readiness(
     registry = await get_registry(ctx.config_file, on_authorize_output=ctx.on_authorize_output)
     async with registry.request_scope():
         try:
-            service = await registry.get(input_data.council_id)
-        except ValueError:
+            service = await registry.get(input_data.council_id, for_readiness=True)
+        except (ValueError, DependencyUnavailableError):
             return CouncilRuntimeReadinessOutput(
                 success=False,
                 council_id=input_data.council_id,

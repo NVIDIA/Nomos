@@ -153,9 +153,18 @@ validation remains available and catalog changes go through static configuration
 `council_show_council` reads the configured profile. Call
 `council_runtime_readiness` to select the active Council and receive its
 `loaded_runtime_identity`. Readiness can initialize the selected Council.
+If the Council or HTTP transport requires authentication and initialization
+leaves the authenticator unavailable, readiness fails. A later request can
+retry initialization after Redis recovers.
 Compare the returned Council ID, first-party Python source digest, and
 configuration digest with `loaded_runtime_identity` on authenticated
 authorization responses to detect runtime drift.
+
+The source digest covers Python files in `nomos`, `nomos_runtime`, and
+`trusted_executor_contract`. Council initialization fails if a package is
+missing or its source cannot be read. The configuration digest covers
+selected authorization settings. Pin the effective management read policy,
+Writ signer and key, and external policy contents separately.
 
 ### Per-agent HTTP authentication
 

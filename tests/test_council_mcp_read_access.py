@@ -7,7 +7,7 @@ import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -21,6 +21,7 @@ from nomos.level_4.council.workflow import IntentWorkflow, WorkflowState
 from nomos.mcp_server import tools as mcp_tools
 from nomos.service.council_service import CouncilService, request_agent_token
 from nomos.service.registry import CouncilRegistry
+from nomos.store.redis_store import RedisStore
 from tests.test_council_registry import _write_catalog
 
 COUNCIL_ID = "council-a"
@@ -119,6 +120,60 @@ async def test_catalog_read_and_runtime_readiness_are_separate(registered_reads,
     assert ready["loaded_runtime_identity"] == service.loaded_runtime_identity.model_dump()
     assert "council" not in ready
     mcp_tools.get_registry.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_runtime_readiness_allows_configured_reads_and_hides_catalog(
+    registered_reads, monkeypatch
+):
+    service, call = registered_reads
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", "true")
+    ready = json.loads(await call("council_runtime_readiness", {"council_id": COUNCIL_ID}))
+    assert ready["success"] is True
+    assert ready["loaded_runtime_identity"] == service.loaded_runtime_identity.model_dump()
+
+    registry = mcp_tools.get_registry.return_value
+    registry.get.side_effect = ValueError("Unknown council_id. Known councils: private-catalog")
+    missing = json.loads(await call("council_runtime_readiness", {"council_id": "missing"}))
+    assert missing["success"] is False
+    assert missing["loaded_runtime_identity"] is None
+    assert missing["error"] == "Selected Council is unavailable"
+    assert "private-catalog" not in json.dumps(missing)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("require_auth", "bearer"), [(True, ""), (False, AGENT_TOKEN)])
+async def test_readiness_retries_auth_initialization_after_redis_recovers(
+    registered_reads, tmp_path, monkeypatch, require_auth, bearer
+):
+    _, call = registered_reads
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", "true")
+    catalog = load_council_catalog(str(_write_catalog(tmp_path)))
+    catalog.get("council-b").require_auth = require_auth
+    registry = CouncilRegistry(catalog)
+    monkeypatch.setattr(mcp_tools, "get_registry", AsyncMock(return_value=registry))
+    offline = Mock(spec=RedisStore)
+    offline.health_check.return_value = False
+    recovered = Mock(spec=RedisStore)
+    recovered.health_check.return_value = True
+    monkeypatch.setattr(
+        "nomos.service.council_service.RedisStore", Mock(side_effect=[offline, recovered])
+    )
+    monkeypatch.setattr(CouncilService, "start_workflow_maintenance", Mock())
+    query = {"council_id": "council-b"}
+    try:
+        failed = json.loads(await call("council_runtime_readiness", query, bearer=bearer))
+        assert failed["success"] is False
+        assert failed["loaded_runtime_identity"] is None
+        offline.close.assert_awaited_once()
+        ready = json.loads(await call("council_runtime_readiness", query, bearer=bearer))
+        assert ready["success"] is True
+        async with registry.request_scope():
+            service = await registry.get("council-b")
+            assert service.auth_available
+            assert ready["loaded_runtime_identity"] == service.loaded_runtime_identity.model_dump()
+    finally:
+        await registry.aclose()
 
 
 @pytest.mark.asyncio

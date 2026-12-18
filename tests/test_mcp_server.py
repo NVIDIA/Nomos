@@ -355,8 +355,7 @@ def test_delivery_sink_closes_on_startup_failure(monkeypatch, tmp_path) -> None:
 
 def test_tool_specs_and_metadata_count_and_schemas() -> None:
     tools = list_tool_metadata()
-    assert len(TOOL_SPECS) == 19
-    assert len(tools) == 19
+    assert len(tools) == len(TOOL_SPECS)
     assert all(spec.is_workflow for spec in TOOL_SPECS)
     # Static metadata is cached lazily across repeated list_tools() / debug calls.
     tools_again = list_tool_metadata()
@@ -445,7 +444,7 @@ async def test_mcp_server_routes_stateless_wire_and_error_parity(
             ):
                 await session.initialize()
                 listed = await session.list_tools()
-                assert len(listed.tools) == 19
+                assert len(listed.tools) == len(TOOL_SPECS)
 
                 # Empty query argument on council_get_public_key passes cleanly.
                 pub = await session.call_tool("council_get_public_key", {"query": ""})

@@ -24,7 +24,8 @@ from nomos.config.settings import (
     load_council_catalog,
 )
 from nomos.llm.limiter import LimiterPool
-from nomos.service.council_service import CouncilService
+from nomos.service.council_service import CouncilService, request_agent_token
+from nomos.service.errors import DependencyUnavailableError
 from nomos.service.schemas import (
     API_VERSION_V2,
     AuthorizeInput,
@@ -468,10 +469,10 @@ class CouncilRegistry:
             ],
         }
 
-    async def get(self, council_id: str = "") -> CouncilService:
+    async def get(self, council_id: str = "", *, for_readiness: bool = False) -> CouncilService:
         """Select a current service; request_scope supplies its operation lifetime."""
         await self.reload_if_changed()
-        return await self._get_current(council_id)
+        return await self._get_current(council_id, for_readiness=for_readiness)
 
     async def get_transport_auth_service(self) -> CouncilService:
         """Use the default profile's account store even when its review tools are disabled."""
@@ -493,7 +494,7 @@ class CouncilRegistry:
             observer(output)
 
     async def _get_current(
-        self, council_id: str, *, for_transport_auth: bool = False
+        self, council_id: str, *, for_transport_auth: bool = False, for_readiness: bool = False
     ) -> CouncilService:
         """Select after the caller's reload check, rechecking generations on awaits."""
         while True:
@@ -529,7 +530,17 @@ class CouncilRegistry:
                     if self._closed or generation != self._generation:
                         self._retire(service)
                         continue
-                    self._services[selected] = service
+                # Store initialization can complete without an authenticator. Retire
+                # that instance under the selection lock so a later call can retry.
+                if (
+                    for_readiness
+                    and (service.auth_required or request_agent_token.get())
+                    and not service.auth_available
+                ):
+                    self._services.pop(selected, None)
+                    self._retire(service)
+                    raise DependencyUnavailableError("Authentication")
+                self._services[selected] = service
                 scope = _request_scope.get()
                 if scope is not None:
                     scope.acquire(self, service)
