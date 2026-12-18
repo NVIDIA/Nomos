@@ -23,12 +23,18 @@ import hmac
 import json
 import logging
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 
 from nomos.auth.account_integrity import ACCOUNT_INTEGRITY_FIELD, sign_account_record
-from nomos.store.base import AccountAuthSnapshot, HostApprovalDurabilityError
+from nomos.store.base import (
+    AccountAuthSnapshot,
+    HostApprovalDurabilityError,
+    HostApprovalRequestRef,
+)
 
 if TYPE_CHECKING:
     import psycopg
@@ -39,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 MAX_RETRY_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = [1, 2, 4]
+HOST_APPROVAL_EXPIRY_BATCH = 100
 
 
 class PostgresStore:
@@ -614,8 +621,15 @@ class PostgresStore:
             "executor_id": executor_id,
         }
 
-    async def claim_host_approval(self, approval_key: str, intent_id: str) -> bool:
-        """Consume one approval and wait for its independent transaction to commit.
+    def _require_host_approval_claims(self) -> None:
+        if self._host_approval_claims != "enabled":
+            raise HostApprovalDurabilityError(
+                "Host approval consumption requires storage.host_approval_claims=enabled"
+            )
+
+    @asynccontextmanager
+    async def _host_approval_transaction(self) -> AsyncIterator[psycopg.AsyncConnection[Any]]:
+        """Wait for an independent host approval transaction to commit.
 
         Force synchronous_commit=on even if the connection defaults to async
         commits. PostgreSQL then waits for local WAL flush and, when configured,
@@ -624,10 +638,7 @@ class PostgresStore:
         PostgreSQL can send a warning and return a successful COMMIT after
         abandoning its standby wait. Treat that claim as uncertain too.
         """
-        if self._host_approval_claims != "enabled":
-            raise HostApprovalDurabilityError(
-                "Host approval consumption requires storage.host_approval_claims=enabled"
-            )
+        self._require_host_approval_claims()
         from psycopg.pq import TransactionStatus
 
         async with self.pool.connection() as conn:
@@ -635,12 +646,12 @@ class PostgresStore:
                 raise HostApprovalDurabilityError(
                     "Approval consumption requires an independent committing transaction"
                 )
-            claim_warning = False
+            commit_warning = False
 
             def observe_warning(diagnostic: Diagnostic) -> None:
-                nonlocal claim_warning
+                nonlocal commit_warning
                 if diagnostic.severity_nonlocalized == "WARNING":
-                    claim_warning = True
+                    commit_warning = True
 
             conn.add_notice_handler(observe_warning)
             try:
@@ -649,21 +660,85 @@ class PostgresStore:
                     # warnings reach the client, regardless of message locale.
                     await conn.execute("SET LOCAL synchronous_commit = 'on'")
                     await conn.execute("SET LOCAL client_min_messages = 'warning'")
-                    cursor = await conn.execute(
-                        "INSERT INTO host_approval_claims (approval_key, intent_id) "
-                        "VALUES (%s, %s) "
-                        "ON CONFLICT (approval_key) DO NOTHING RETURNING approval_key",
-                        (approval_key, intent_id),
-                    )
-                    claimed = await cursor.fetchone() is not None
+                    yield conn
             finally:
                 conn.remove_notice_handler(observe_warning)
-            if claimed and claim_warning:
+            if commit_warning:
                 raise HostApprovalDurabilityError(
                     "PostgreSQL warned during the approval claim transaction. "
                     "The commit may have succeeded locally. Reconcile before retrying."
                 )
-        return claimed
+
+    async def record_host_approval_request(
+        self, request: HostApprovalRequestRef, expires_at: float
+    ) -> None:
+        """Persist a pending request and opportunistically retire a bounded expiry batch."""
+        async with self._host_approval_transaction() as conn:
+            await conn.execute(
+                "WITH expired AS ("
+                "  SELECT decision_id FROM host_approval_requests "
+                "  WHERE expires_at <= statement_timestamp() ORDER BY expires_at, decision_id "
+                "  LIMIT %s FOR UPDATE SKIP LOCKED"
+                ") "
+                "DELETE FROM host_approval_requests AS requests USING expired "
+                "WHERE requests.decision_id = expired.decision_id",
+                (HOST_APPROVAL_EXPIRY_BATCH,),
+            )
+            cursor = await conn.execute(
+                "INSERT INTO host_approval_requests (decision_id, binding, expires_at) "
+                "SELECT %s, %s, to_timestamp(%s) "
+                "WHERE to_timestamp(%s) > clock_timestamp() RETURNING decision_id",
+                (request.decision_id, request.binding, expires_at, expires_at),
+            )
+            if await cursor.fetchone() is None:
+                raise HostApprovalDurabilityError(
+                    "The Council approval request expired before it could be recorded."
+                )
+
+    async def host_approval_request_matches(self, request: HostApprovalRequestRef) -> bool:
+        """Check the pending request using the database clock."""
+        self._require_host_approval_claims()
+        async with self.pool.connection() as conn:
+            cursor = await conn.execute(
+                "SELECT 1 FROM host_approval_requests "
+                "WHERE decision_id = %s AND binding = %s AND expires_at > clock_timestamp()",
+                (request.decision_id, request.binding),
+            )
+            return await cursor.fetchone() is not None
+
+    async def claim_host_approval(
+        self,
+        approval_key: str,
+        intent_id: str,
+        *,
+        request: HostApprovalRequestRef | None = None,
+    ) -> bool:
+        """Consume the host approval and, if supplied, its pending Council request."""
+        async with self._host_approval_transaction() as conn:
+            cursor = await conn.execute(
+                "INSERT INTO host_approval_claims (approval_key, intent_id) "
+                "VALUES (%s, %s) "
+                "ON CONFLICT (approval_key) DO NOTHING RETURNING approval_key",
+                (approval_key, intent_id),
+            )
+            if await cursor.fetchone() is None:
+                return False
+            if request is not None:
+                from psycopg import Rollback
+
+                cursor = await conn.execute(
+                    "DELETE FROM host_approval_requests WHERE decision_id = %s AND binding = %s "
+                    "AND expires_at > clock_timestamp() RETURNING expires_at > clock_timestamp()",
+                    (request.decision_id, request.binding),
+                )
+                row = await cursor.fetchone()
+                if row is None or not row[0]:
+                    # psycopg rolls back the claim insert and suppresses Rollback
+                    # when leaving the transaction. Recheck the clock in RETURNING
+                    # because a conflicting row lock can outlast the request.
+                    raise Rollback()
+            return True
+        return False
 
     async def get_host_approval_intent_id(self, approval_key: str) -> str | None:
         """Read the intent ID that won the approval claim."""

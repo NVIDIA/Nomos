@@ -11,6 +11,12 @@ application validates a saved approval, the Nomos Relay worker asks the Nomos Co
 service to recheck current policy and issue that grant. The worker verifies the returned
 grant before allowing the application to execute the tool.
 
+Start with [v2 approval fields and origins](#bind-the-approval-to-its-origin)
+for the two replay paths. Today, the Council Service checks the pending Nomos
+request when applicable and rechecks policy for both origins. The
+[intended replay semantics](#intended-replay-semantics) describe how a later
+implementation can reuse the original Nomos review until it expires.
+
 **The Council service owns the database transaction and Writ signing. The Relay worker
 calls Council's API; it does not connect to Council's PostgreSQL database.**
 
@@ -69,6 +75,67 @@ The tool-execution callback runs only if every applicable check permits it. The 
 service relies on the trusted application's approval assertion; it does not
 independently observe the human approval or the host filesystem.
 
+## Bind the approval to its origin
+
+A host application can ask a person before it submits an operation to Nomos.
+Nomos can also ask after its own review. The application saves which path
+created the prompt and passes that origin through the worker after approval.
+Both paths send a `host_approval` assertion with `version: 2`.
+
+| Who asks first | Fields in `host_approval` | Current checks in the Council Service |
+| --- | --- | --- |
+| Host application | `origin: host_policy` and the host's `approval_id` | The worker account has both `host_approval:attest` and `host_approval:attest_host_first`. The service rechecks OPA, hard-denial screening, and deterministic Council policy before issuing a Writ. |
+| Nomos | `origin: nomos_review`, the host's `approval_id`, and `approval_request_id` | The worker account has `host_approval:attest`. The referenced Nomos decision asked for approval for this account, Council, operation, and admitted runtime context. The service then performs the same policy rechecks. |
+
+The Council Service returns a `decision_id` on the first review. If it returns
+`requires_human_approval` for an authenticated structured request eligible for
+this feature, it saves a matching approval request in PostgreSQL before replying.
+The pending request lasts 3,600 seconds (1 hour) by default. The Council operator can
+[set a different lifetime](#set-the-pending-approval-request-lifetime), and the
+application can enforce an earlier deadline on its approval card. A policy-only
+inspection or a denial creates no pending request.
+
+For example, the initial Nomos response can be:
+
+```yaml
+status: requires_human_approval
+decision_id: intent-initial-review
+policy:
+  source: opa
+  reason: "Removing the fixture requires human approval."
+```
+
+After the person approves, the worker includes the original `decision_id`
+as `host_approval.approval_request_id`. The separate `approval_id` identifies
+the saved human response in the host application:
+
+```yaml
+host_approval:
+  version: 2
+  source: example.application
+  origin: nomos_review
+  approval_id: approval-123
+  approval_request_id: intent-initial-review
+  # Include operation, attested_at, and expires_at as in the full request below.
+```
+
+For a host-first prompt, set `origin: host_policy` and omit
+`approval_request_id`. The host application and its worker are the trusted
+source of that origin. When the same worker account can attest both origins,
+it has the authority to attest a host-first prompt. Grant that additional
+authority only to accounts that need it.
+
+Before signing, the Council Service consumes the original Nomos request and
+claims the application's approval ID in **one PostgreSQL transaction**. A
+missing, expired, mismatched or previously consumed Nomos request cannot
+authorize execution. The original request and the new policy inspection are
+separate records. In the signed authorization basis, `approval_request_id`
+names the first review and `policy_check_id` names the replay check.
+If the transaction commits and the review audit is still unavailable on retry,
+the service can report that the authenticated account's approval ID was
+consumed. It supplies a decision reference only when it can verify the
+matching audit record. A consumption response grants no execution authority.
+
 ## Request: assert approval for the exact structured operation
 
 The Nomos Relay worker validates the host's `execution_context.data.host_approval`
@@ -102,9 +169,11 @@ uses illustrative placeholders for the argument hash and times:
     }
   },
   "host_approval": {
-    "version": 1,
+    "version": 2,
     "source": "example.application",
+    "origin": "nomos_review",
     "approval_id": "approval-123",
+    "approval_request_id": "intent-initial-review",
     "operation": {
       "kind": "tool_call",
       "schema_version": 1,
@@ -121,7 +190,8 @@ uses illustrative placeholders for the argument hash and times:
 
 Supply the normal authentication credential and review fields as well. Placeholders
 illustrate the contract; real digests are 64 lowercase hex characters and times are
-finite numbers. When supplied, `tool_call.runtime_context` carries the full runtime
+finite numbers. The `runtime_context.version` field belongs to the separate
+runtime schema. When supplied, `tool_call.runtime_context` carries the full runtime
 facts separately from the approval assertion. Council admits those facts and includes
 them in the signed Writ; the worker compares the signed context with the context held
 for execution. The worker uses a 60-second assertion window. The Council service accepts
@@ -162,6 +232,9 @@ runtime_context:  # Omitted when no runtime context was supplied.
     workspace_mappings: []
 authorization_basis:
   kind: host_human_approval
+  version: 2
+  origin: nomos_review
+  approval_request_id: intent-initial-review
   authenticated_agent_id: example-worker
   approval_id: approval-123
   policy_check_id: intent-100  # Council-generated ID of this request's policy recheck.
@@ -181,6 +254,7 @@ The example uses different IDs for these different records:
 | Field | Example | What it identifies |
 | --- | --- | --- |
 | `approval_id` | `approval-123` | The host application's saved human approval, reported by the worker. |
+| `approval_request_id` | `intent-initial-review` | The initial Nomos decision that asked for human approval. The worker copies its `decision_id` for the Nomos-first path. |
 | `authorization_basis.policy_check_id` | `intent-100` | Council's internal policy-recheck record for this request. |
 | Response `decision_id` / claim row `intent_id` | `intent-456` | The host-approved authorization request that consumes the approval and can produce a Writ. |
 | `writ_id` | `writ-789` | The resulting signed execution grant. |
@@ -194,6 +268,23 @@ operation, expected runtime, recipient, Council, expiry and replay protection be
 proceeding. The approval basis and runtime facts are both covered by the Council
 signature. No Council-member votes or chairman assessment are invented. The grant lasts
 at most 30 seconds and cannot outlive the assertion.
+
+## Intended replay semantics
+
+For `origin: nomos_review`, the intended contract is to honor the original
+Nomos review until its pending approval request expires. The Council Service
+can complete that review after verified human approval for the exact operation
+and admitted runtime context. It still checks the worker account's current
+permissions and consumes the approval request and host approval ID together
+before signing. An expired request requires a fresh review.
+
+For `origin: host_policy`, the host asked before the first Nomos review. The
+Council Service evaluates OPA, configured deny screening, and deterministic
+Council policy during replay before it can sign a Writ.
+
+The implementation described below validates and consumes the pending request.
+It currently rechecks policy for both origins. Reusing the original
+`nomos_review` result requires a separate implementation change.
 
 ## Policy, consumption and signing
 
@@ -214,15 +305,21 @@ This distinction matters for custom policies that allow inspection but prohibit
 execution. For example, a deletion denied for `request.type: authorize` must not receive
 a Writ just because inspecting that deletion is permitted.
 
-OPA must be enabled and return a real usable verdict. A fail-open error, undefined
-result or disabled OPA cannot authorize this path. If decision-model screening is
-installed and configured, its hard-denial checks also apply; questions used only to
-request human approval are not asked again.
+The Council Service runs the same replay checks for both approval origins.
+It evaluates the exact operation against current policy without reopening
+Council voting.
 
-An OPA `requires_human_approval` requirement can be satisfied by the accepted assertion.
-A hard deny still stops the operation. Existing deterministic Council hard denials,
-multi-party/quorum requirements, escalation requirements and additional policy
-conditions also cannot be waived by a single host approval.
+| Check | What passes and what stops replay |
+| --- | --- |
+| **OPA execution policy** | OPA must evaluate the operation and return `allow` or `requires_human_approval`. The verified approval satisfies the latter. An OPA denial, an undefined decision, or an unavailable or disabled OPA check prevents Writ issuance. |
+| **Decision-model screening** | Once OPA allows or asks for approval, enabled screening asks only the questions under `system_one.screening.rules` whose effective action is `deny`. An omitted rule action inherits `default_action`, which defaults to `deny`. In enforce mode, a score at or above the rule's threshold denies replay, and a missing or invalid required answer stops it with an error. Shadow mode records the result and leaves enforcement to the other checks. Questions whose action is `requires_human_approval` are skipped on replay. |
+| **Native Council policy** | A single verified host approval can satisfy a single-approver rule with no additional conditions. A native denial, explicit quorum, escalation, requirement for multiple approvers or more than one unit of quorum weight, or an additional policy condition prevents Writ issuance. |
+
+For example, if a credential-disclosure question is configured with
+`action: deny` and a package-installation question with
+`action: requires_human_approval`, replay evaluates the credential-disclosure
+question using its current threshold. That question can still deny an operation
+the user approved.
 
 Before signing, the Council service must also commit an approval claim, as explained in
 [approval-claim storage](#enable-durable-approval-claims). Policy acceptance alone is
@@ -237,7 +334,14 @@ existing operation permissions and Council memberships. This is the worker's
 service account, not the human user's sign-in account. If that worker also reports runtime
 context, it independently needs
 [`runtime_context:attest`](tool-runtime-context.md#grant-runtime-reporting-through-the-account-cli).
-For example, when the complete intended permission set is these three scopes:
+Both approval paths require `host_approval:attest`. The additional
+`host_approval:attest_host_first` grant lets the worker attest a host-requested
+approval without a pending Nomos request. Account presets, including
+`admin`, omit both approval grants.
+
+**Example A — The worker completes approvals requested by Nomos.** This
+worker also invokes the tool and reports runtime context. Its only approval
+grant is `host_approval:attest`.
 
 ```sh
 python scripts/agent_accounts.py set-permissions example-worker \
@@ -246,14 +350,25 @@ python scripts/agent_accounts.py set-permissions example-worker \
   --permission runtime_context:attest
 ```
 
-`set-permissions` replaces the set; retain every permission the account still needs.
+**Example B — The worker also attests approvals requested by the host.**
+The account needs both approval grants. The payload for this path still uses
+`origin: host_policy`.
+
+```sh
+python scripts/agent_accounts.py set-permissions example-worker \
+  --permission tool:write \
+  --permission host_approval:attest \
+  --permission host_approval:attest_host_first \
+  --permission runtime_context:attest
+```
+
+`set-permissions` replaces the set. Retain every permission the account still needs.
 Council uses the existing account store and permissions for this delegation; there is no
 separate Council-side trusted-worker registry. Enable approval-claim storage separately
 below, and configure the [worker's trusted application source and
 tools](https://github.com/NVIDIA/Nomos/blob/feat/relay-host-approved-writ/integrations/nemo-relay/docs/host-human-approval.md).
-Existing tool permissions still apply. The runtime-reporting permission is unnecessary
-for calls without runtime context; neither attestation permission substitutes for the
-other. Account presets, including `admin`, omit both attestation permissions.
+Existing tool permissions still apply. The separate runtime grant applies when
+the worker supplies runtime context.
 Grant each permission explicitly to the accounts that need it. The preset
 change applies when provisioning or resetting a role, and existing account grants persist.
 
@@ -343,6 +458,23 @@ stores, stop older Council instances from accepting new writes and preserve thei
 consumed-approval history. An empty database or an old backup must not make a consumed
 approval usable again. This feature does not automatically migrate Redis claims or
 change running deployments.
+
+### Set the pending approval request lifetime
+
+To let a newly issued Nomos approval request be replayed for 10 minutes, add
+this field to the existing `storage` block in the Council's `council.yaml`.
+
+```yaml
+storage:
+  host_approval_request_ttl_seconds: 600
+```
+
+The field accepts whole seconds from 1 to 86,400 seconds (24 hours). If omitted,
+new requests expire after 3,600 seconds (1 hour). Each pending row keeps
+the deadline it was saved with when the configuration changes. After that
+deadline, the host must submit the operation for a fresh review. This setting
+applies to the Council's pending request. The host's approval-card deadline
+and signed Writ expiry are independent.
 
 ### Who guarantees what?
 
@@ -531,7 +663,8 @@ review before starting a new policy inspection.
 }
 ```
 
-Look up `intent-123` as the original review and issuance records' `intent_id`.
+Look up `intent-123` as the prior host-approved authorization's `intent_id` in
+the review and Writ-issuance audit records.
 The duplicate response does not report whether signing or storage succeeded.
 Check the audit events for that outcome. Council returns the reference only if
 the committed review matches the authenticated account, Council, approval and
@@ -597,7 +730,27 @@ is introduced.
 
 ## Compatibility and deployment
 
-Update Council and the worker together for this opt-in path. The worker requires
+Apply migration `0011_host_approval_requests.sql` using the existing startup
+migration mechanism. It adds the pending approval request records. The
+`host_approval_claims` setting enables this storage alongside migration 0009's
+existing consumption records.
+
+Start with a fresh deployment or replace every Council Service replica before
+enabling host-approved issuance. Upgrade the Relay worker and host application
+in the same rollout. If you roll back to an older Council Service, set
+`storage.host_approval_claims` to `disabled` before routing worker traffic
+to it. A fresh approval store has no earlier claims to reconcile.
+
+**Ask for approval again for cards from before the upgrade.** The worker
+and Council Service reject older host approval proofs. For a
+Nomos-requested card, submit the original operation for a fresh Nomos review.
+If it still requires human approval, present a new card and use its
+`decision_id` as `host_approval.approval_request_id`. The Council Service
+returns `host_approval_request_invalid` when a referenced decision has no
+matching pending request. For an approval required by the host's own policy,
+follow the host approval flow again and send `origin: host_policy`.
+
+The worker requires
 `approved` **and** a valid signed Writ carrying the matching approval basis; inspection
 statuses, an old ordinary Writ or an older service that ignores the new field cannot
 dispatch the tool. The normal signature, recipient, Council, operation, runtime, expiry

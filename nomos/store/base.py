@@ -32,6 +32,14 @@ class HostApprovalDurabilityError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class HostApprovalRequestRef:
+    """A Council review ID and the digest of its authenticated operation and runtime."""
+
+    decision_id: str
+    binding: str
+
+
+@dataclass(frozen=True)
 class AccountAuthSnapshot:
     """Owned account data from one backend read; no shared mutable state."""
 
@@ -131,9 +139,27 @@ class DurableStore(Protocol):
 
     async def list_trusted_executors(self) -> list[dict[str, str]]: ...
 
-    async def claim_host_approval(self, approval_key: str, intent_id: str) -> bool:
+    async def record_host_approval_request(
+        self, request: HostApprovalRequestRef, expires_at: float
+    ) -> None:
+        """Record a pending Council approval request that expires at Unix time `expires_at`."""
+        ...
+
+    async def host_approval_request_matches(self, request: HostApprovalRequestRef) -> bool:
+        """Check whether the bound Council request is still pending and unexpired."""
+        ...
+
+    async def claim_host_approval(
+        self,
+        approval_key: str,
+        intent_id: str,
+        *,
+        request: HostApprovalRequestRef | None = None,
+    ) -> bool:
         """Consume approval only after the configured durability barrier completes.
 
+        A supplied request must be pending, unexpired, and consumed atomically
+        with the host approval ID.
         Unsupported deployments raise HostApprovalDurabilityError. An ambiguous
         commit must propagate without reporting success or automatically retrying.
         """
