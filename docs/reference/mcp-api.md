@@ -152,13 +152,21 @@ validation remains available and catalog changes go through static configuration
 
 `council_show_council` reads the configured profile. Call
 `council_runtime_readiness` to select the active Council and receive its
-`loaded_runtime_identity`. Readiness can initialize the selected Council.
+`loaded_runtime_identity`. Compare the returned Council ID, first-party
+Python source digest, and configuration digest with `loaded_runtime_identity`
+on authenticated authorization responses to detect runtime drift.
+
+Readiness can initialize the selected Council.
 If the Council or HTTP transport requires authentication and initialization
 leaves the authenticator unavailable, readiness fails. A later request can
-retry initialization after Redis recovers.
-Compare the returned Council ID, first-party Python source digest, and
-configuration digest with `loaded_runtime_identity` on authenticated
-authorization responses to detect runtime drift.
+retry initialization after Redis recovers. This also applies to the default
+Council that authenticates HTTP requests. The Council Service returns
+HTTP 503 when it cannot authenticate the transport during the outage.
+
+In a multi-Council catalog, only the default Council publishes its local
+verification key to `COUNCIL_PUBLIC_KEY_EXPORT_PATH`. This matches the
+executor bootstrap endpoint. Use `council_get_public_key` with an explicit
+`council_id` to retrieve another Council's key.
 
 The source digest covers Python files in `nomos`, `nomos_runtime`, and
 `trusted_executor_contract`. Council initialization fails if a package is

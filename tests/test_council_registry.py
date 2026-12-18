@@ -1,10 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from unittest.mock import AsyncMock
+
 import pytest
 import yaml
 
 from nomos.config.settings import load_council_catalog
+from nomos.service.council_service import CouncilService
+from nomos.service.errors import DependencyUnavailableError
 from nomos.service.registry import CouncilRegistry
 from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
@@ -34,6 +38,36 @@ def _write_catalog(tmp_path):
         )
     )
     return path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_auth", [False, True])
+async def test_readiness_keeps_executor_key_bound_to_default_council(
+    tmp_path, monkeypatch, require_auth
+):
+    export = tmp_path / "executor" / "council.pub"
+    monkeypatch.setenv("COUNCIL_PUBLIC_KEY_EXPORT_PATH", str(export))
+    catalog = load_council_catalog(str(_write_catalog(tmp_path)))
+    catalog.get("council-a").council_key_path = str(tmp_path / "a")
+    catalog.get("council-b").council_key_path = str(tmp_path / "b")
+    catalog.get("council-b").require_auth = require_auth
+
+    monkeypatch.setattr(CouncilService, "init_stores", AsyncMock())
+    registry = CouncilRegistry(catalog)
+    try:
+        async with registry.request_scope():
+            default = await registry.get()
+            expected = bytes.fromhex(default.get_public_key().public_key_hex)
+            assert export.read_bytes() == expected
+            if require_auth:
+                with pytest.raises(DependencyUnavailableError):
+                    await registry.get("council-b", for_readiness=True)
+            else:
+                other = await registry.get("council-b", for_readiness=True)
+                assert other.get_public_key().public_key_hex != expected.hex()
+            assert export.read_bytes() == expected
+    finally:
+        await registry.aclose()
 
 
 @pytest.mark.asyncio

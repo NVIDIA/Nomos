@@ -513,6 +513,10 @@ class CouncilRegistry:
                 service = self._services.get(selected)
                 if service is None:
                     service_kwargs: dict[str, Any] = {"limiter_pool": self._limiter_pool}
+                    # The shared executor key file represents the same default
+                    # signer as the HTTP bootstrap endpoint.
+                    if selected != self.default_council_id:
+                        service_kwargs["export_public_key"] = False
                     if self._on_authorize_output is not None:
                         service_kwargs["on_authorize_output"] = self._dispatch_authorize_output
                     service = CouncilService(self._catalog.get(selected), **service_kwargs)
@@ -532,11 +536,10 @@ class CouncilRegistry:
                         continue
                 # Store initialization can complete without an authenticator. Retire
                 # that instance under the selection lock so a later call can retry.
-                if (
-                    for_readiness
-                    and (service.auth_required or request_agent_token.get())
-                    and not service.auth_available
-                ):
+                needs_auth = for_transport_auth or (
+                    for_readiness and (service.auth_required or bool(request_agent_token.get()))
+                )
+                if needs_auth and not service.auth_available:
                     self._services.pop(selected, None)
                     self._retire(service)
                     raise DependencyUnavailableError("Authentication")

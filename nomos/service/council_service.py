@@ -447,6 +447,8 @@ class CouncilService:
         settings: CouncilSettings,
         limiter_pool: LimiterPool | None = None,
         on_authorize_output: Callable[[AuthorizeOutput], None] | None = None,
+        *,
+        export_public_key: bool = True,
     ):
         settings.validate_screening_readiness()
         if settings.llm_fallbacks:
@@ -500,7 +502,7 @@ class CouncilService:
                 logger.warning("system one filter disabled: could not initialize (%s)", exc)
         self._telemetry = CouncilTelemetryPublisher(settings)
         self._redis_configured: bool = bool(settings.redis.host)
-        self._init_signer()
+        self._init_signer(export_public_key=export_public_key)
 
         signer = self._active_signer()
         ledger = self._build_ledger(signer)
@@ -818,7 +820,7 @@ class CouncilService:
         )
         logger.info("Code reviewer initialized (backend=%s)", cfg.backend)
 
-    def _init_signer(self) -> None:
+    def _init_signer(self, *, export_public_key: bool) -> None:
         """Initialize the council signer (local key files or Vault transit)."""
         signing = self._settings.signing
         if signing.provider == "vault":
@@ -834,7 +836,7 @@ class CouncilService:
                 self._key_manager = CouncilKeyManager(key_path)
                 self._key_manager.load_or_generate()
                 public_export_path = os.environ.get("COUNCIL_PUBLIC_KEY_EXPORT_PATH", "")
-                if public_export_path:
+                if export_public_key and public_export_path:
                     self._key_manager.export_public_key(public_export_path)
             except Exception as e:
                 logger.warning("Failed to initialize council key manager: %s", e)
