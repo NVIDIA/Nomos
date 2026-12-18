@@ -120,6 +120,45 @@ the old instance. A fresh synchronous council using the same store can then
 load the stale record, verify that it still needs retirement, and repeat the
 explicit abort. Confirm `FAILED` in the store before marking recovery complete.
 
+## Roll back after Council human-approval votes
+
+An older Council image cannot read a saved workflow whose state is
+`requires_human_approval`. This affects direct workflow status lookups for
+those rows. Their audit records remain readable through the ledger, and the
+separate host-approved replay does not use those workflow snapshots.
+
+If the deployment shares a PostgreSQL workflow store, drain the affected
+rows before switching status traffic to an older Council image.
+
+1. Pause new structured authorization requests and let in-flight reviews
+   finish. Keep the upgraded Council available for status lookups and workflow
+   maintenance. For a shared store, keep all active Council replicas on the
+   upgraded version while they drain.
+2. Let the built-in workflow cleanup retire the rows after their retention
+   deadlines. Durable cleanup is disabled by default. If it is disabled,
+   follow the [rollout gate](#rollout-gate) before enabling it on the upgraded
+   deployment. If you cannot enable cleanup, keep status traffic on the
+   upgraded version until you have a separate migration plan.
+3. Run this read-only query against the workflow database to identify the affected
+   Councils. After a reload, a dynamically loaded Council starts maintenance when
+   it first receives a request. Call `council_check_status` on the upgraded image
+   with each listed `council_id` and `sample_intent_id` to start maintenance
+   without admitting new authorizations. Repeat the query as the rows retire.
+
+   ```sql
+   SELECT council_id, count(*) AS retained_workflows,
+          min(intent_id) AS sample_intent_id,
+          max(retire_after) AS latest_retirement
+   FROM council_workflows
+   WHERE state = 'requires_human_approval'
+   GROUP BY council_id;
+   ```
+
+4. Once the query returns no rows, disable durable cleanup before starting a
+   mixed-version deployment and confirm the query still returns no rows after
+   draining the upgraded writers. Then roll back the Council image and resume
+   new requests. Use the ledger for the history of retired reviews.
+
 ## Configuration and validation
 
 These are CouncilSettings YAML keys. For a single council, put them beside

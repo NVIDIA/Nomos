@@ -245,12 +245,27 @@ class SecurityCouncil:
             return workflow.submitted_at + timedelta(seconds=self._config.default_token_ttl_seconds)
         return None
 
+    def conditional_audit_pending(self, workflow: IntentWorkflow) -> bool:
+        """Whether a conditional ballot's terminal outcome still owes its audit."""
+        return (
+            self._config.consolidated_review_audit
+            and workflow.is_terminal
+            and workflow.vote_record is not None
+            and workflow.vote_record.outcome == VoteType.REQUIRES_HUMAN_APPROVAL
+            and not workflow.metadata.get("audit_committed")
+        )
+
     def _persist_workflow(self, workflow: IntentWorkflow) -> None:
         """Capture status, which is distinct from the authoritative audit receipt.
 
         Loop-owned mode only captures immutable JSON here. The service awaits
         the asynchronous write attempt before releasing its request lease.
         """
+        if self.conditional_audit_pending(workflow):
+            # The durable snapshot omits the ballots. Publish the terminal
+            # state only after the service records the complete audit.
+            return
+
         if self._config.loop_owned_workflows:
             from nomos.level_0.types.workflow_snapshot import WorkflowSnapshot
 
@@ -516,12 +531,31 @@ class SecurityCouncil:
         denial_reason: str = "",
     ) -> None:
         """Apply the current quorum outcome to the workflow state."""
-        if status == QuorumStatus.APPROVED and workflow.state == WorkflowState.AWAITING_APPROVAL:
+        if workflow.state != WorkflowState.AWAITING_APPROVAL:
+            return
+
+        if status == QuorumStatus.REQUIRES_HUMAN_APPROVAL:
+            evaluation = workflow.evaluation_result
+            block_reason = workflow.intent._host_approval_handoff_block_reason
+            if evaluation is None or not evaluation.decision.permits_host_approval():
+                block_reason = (
+                    "Council policy requires further authorization beyond a single human approval."
+                )
+            if block_reason:
+                # Keep the recorded ballot and publish the reason replay cannot proceed.
+                status = QuorumStatus.DENIED
+                denial_reason = block_reason
+
+        if status == QuorumStatus.APPROVED:
             workflow.transition_to(WorkflowState.APPROVED)
             workflow.approved_at = self._clock.now()
             workflow.denial_reason = ""
             self._persist_workflow(workflow)
-        elif status == QuorumStatus.DENIED and workflow.state == WorkflowState.AWAITING_APPROVAL:
+        elif status == QuorumStatus.REQUIRES_HUMAN_APPROVAL:
+            workflow.transition_to(WorkflowState.REQUIRES_HUMAN_APPROVAL)
+            workflow.completed_at = self._clock.now()
+            self._persist_workflow(workflow)
+        elif status == QuorumStatus.DENIED:
             workflow.transition_to(WorkflowState.DENIED)
             workflow.denied_at = self._clock.now()
             workflow.denial_reason = denial_reason
@@ -802,6 +836,13 @@ class SecurityCouncil:
                 error=f"Intent is not awaiting approval (state: {workflow.state.value})",
             )
 
+        if vote_type == VoteType.REQUIRES_HUMAN_APPROVAL and workflow.intent.operation is None:
+            return SubmitResult(
+                success=False,
+                workflow=workflow,
+                error="Human-approval votes require a structured tool call",
+            )
+
         result = self._quorum_manager.cast_vote(
             intent_id=intent_id,
             voter_id=voter_id,
@@ -832,6 +873,8 @@ class SecurityCouncil:
         Unlike ``approve_intent``/``deny_intent``, this allows a member
         who already voted to change their position and records the change
         as a ``DEBATE_VOTE`` ledger entry.
+        Call ``finalize_intent_review()`` to settle a conditional outcome
+        after collecting revisions for the round.
         """
         workflow, problem = self._workflow_for_action(intent_id)
         if workflow is None:
@@ -847,13 +890,21 @@ class SecurityCouncil:
                 error=f"Intent is not awaiting approval (state: {workflow.state.value})",
             )
 
-        from nomos.level_2.quorum.vote import VoteType
+        try:
+            vote_type = VoteType(vote_type_str)
+        except ValueError:
+            return SubmitResult(success=False, workflow=workflow, error="Invalid vote type")
+        if vote_type == VoteType.REQUIRES_HUMAN_APPROVAL and workflow.intent.operation is None:
+            return SubmitResult(
+                success=False,
+                workflow=workflow,
+                error="Human-approval votes require a structured tool call",
+            )
 
-        vt = VoteType.APPROVE if vote_type_str == "approve" else VoteType.DENY
         result = self._quorum_manager.revise_vote(
             intent_id=intent_id,
             voter_id=voter_id,
-            vote_type=vt,
+            vote_type=vote_type,
             reason=reason,
             debate_round=debate_round,
             auto_close=finalize,
@@ -873,7 +924,12 @@ class SecurityCouncil:
         allow_pending: bool = False,
         partial_voters: set[str] | None = None,
     ) -> SubmitResult:
-        """Finalize a batched council review round and sync workflow state."""
+        """Tally the completed review round and sync its workflow state.
+
+        Call after reviewers have responded or their time to vote has ended.
+        For an incomplete round, pass the member IDs that voted in that round
+        as ``partial_voters`` so older ballots from missing members are excluded.
+        """
         workflow, problem = self._workflow_for_action(intent_id)
         if workflow is None:
             return SubmitResult(success=False, error="Intent not found")

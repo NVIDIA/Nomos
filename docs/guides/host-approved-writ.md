@@ -69,6 +69,135 @@ The tool-execution callback runs only if every applicable check permits it. The 
 service relies on the trusted application's approval assertion; it does not
 independently observe the human approval or the host filesystem.
 
+## When Council reviewers ask for human approval
+
+For a structured tool call, any Council reviewer can vote `approve`, `deny`,
+or `requires_human_approval`. The third vote means the reviewer is willing
+to let the exact operation proceed once a person approves it. A reviewer
+who believes consent would leave a concern unresolved should vote `deny`.
+Each reviewer still supplies their reasoning. Legacy command reviews and
+the separate packaged-file Code Review member keep their two-vote format.
+
+The built-in reviewer prompt lists all three votes for structured tool calls.
+If you supply a full `system_prompt_override`, include the third vote in your
+own response instructions when you want that reviewer to request consent.
+
+### How the Council counts the votes
+
+The Council uses the required vote weight already selected for the review.
+With three equally weighted reviewers, majority normally requires two votes and
+unanimity requires three. A stricter configured minimum still applies.
+
+1. If the **approve** votes alone reach the required weight, approve.
+2. Otherwise, if **approve + require human approval** reach the weight,
+   ask for human approval.
+3. If the votes cannot reach either threshold, the review grants no authorization.
+   A completed ballot without enough support is denied.
+
+| Final votes from three equal reviewers | Majority | Unanimity |
+| --- | --- | --- |
+| Approve, approve, require human approval | Approve | Ask for approval |
+| Require human approval, require human approval, deny | Ask for approval | Deny |
+| Approve, require human approval, deny | Ask for approval | Deny |
+| Approve, approve, deny | Approve | Deny |
+
+An enforced OPA or decision-model hard denial can stop a request before
+the vote. A dissenting reviewer vote is counted under the Council's voting
+rule, so two unconditional approvals can still outweigh one reviewer who
+identifies a credential concern. Use a hard-deny rule when an independently
+confirmed condition must always block execution.
+
+A native `REQUIRE_APPROVAL` rule with one required approver and no extra
+conditions or quorum requirement can be satisfied by one verified host approval.
+If the request goes to Council and conditional votes reach the threshold,
+Council can ask the host to prompt the user. If the host already obtained
+approval, the signed-replay request goes directly through current policy
+checks without another Council vote.
+
+An explicit `REQUIRE_QUORUM` rule still requires Council votes. If the tally
+reaches its threshold only by counting conditional votes, the service returns
+`denied` with no Writ. The audit preserves the ballots and explains the
+native policy requirement. Enough outright approvals can authorize the
+operation through the ordinary Council flow.
+
+For `council_authorize` to return a Council-originated approval request, the
+caller needs an authenticated `host_approval:attest` grant, the current proposal
+needs an evaluated OPA `allow`, and the Council needs a signer and PostgreSQL
+with [durable approval claims enabled](#enable-durable-approval-claims). If a
+prerequisite is missing, Council records the conditional votes and returns a
+denial explaining what blocks signed replay. An outright Council approval still
+follows the ordinary authorization path. Existing OPA and screening approvals
+retain their own continuation rules.
+
+If the conditional review is decided but its ledger append fails, the service
+withholds the authorization response and retries the original audit payload
+while the process is running. The retry uses the same decision ID, votes and
+review context.
+
+### When a reviewer times out
+
+While reviewers are still responding, a conditional majority stays open.
+An outstanding reviewer might supply enough outright approval weight for the
+Council to approve the operation without asking a person.
+
+When the round ends, `council_authorize` tallies the valid votes received in that
+round. A timeout contributes zero weight. With three equally weighted reviewers,
+one `approve`, one `requires_human_approval`, and one timeout meet a two-vote
+majority for human approval. If unanimity is required, those two votes fall short
+and the service reports an incomplete review. Independently enforced policy
+denials still stop execution.
+
+Python callers that manage their own round through `SecurityCouncil` can use
+`finalize_intent_review()` after their reviewers respond or the round ends.
+Call it explicitly to close a conditional outcome after revising ballots.
+For an incomplete round, pass the IDs of the reviewers who voted in that round
+as `partial_voters`. This excludes ballots left over from an earlier debate
+round. Once an end-of-round tally closes the vote, a later ballot cannot change it.
+
+The Council Service commits the consolidated vote audit before returning a
+conditional outcome or publishing it to the shared workflow store. If the
+append fails, the service retries the original audit while the process is alive.
+If the append is delayed or the process stops before commit, the shared
+workflow cache can continue to show the earlier pending state or expire it.
+Use the Council response or consolidated ledger record for the review outcome.
+The service returns a human-approval handoff only after the audit commits.
+
+### Walkthrough for a package install
+
+1. An application proposes installing dependencies from its project's
+   lockfile. Its decision-model screening does not detect the installation
+   with enough confidence to ask for approval, so the Council reviews the
+   proposal. The application's review instructions say to ask before installing.
+2. Two reviewers vote `requires_human_approval` and the third votes `approve`.
+   When the required weight is three, the Council reaches it only by counting
+   the two conditional votes. The service returns the following fields from
+   `council_authorize` and records the votes in the review audit.
+
+   ```json
+   {
+     "status": "requires_human_approval",
+     "decision_id": "<council-decision-id>",
+     "error": "Council review requires human approval before this tool call can run.",
+     "writ": null
+   }
+   ```
+
+3. A compatible host displays an approval request for the exact operation.
+   If the person approves, the host verifies that saved approval and submits
+   the existing [host approval assertion](#request-assert-approval-for-the-exact-structured-operation).
+   The Council rechecks current OPA policy and enforced deny-only screening
+   before it can issue a Writ. A denial at either check stops execution.
+   The full Council ballot is not repeated during this replay.
+
+To run an operation through this flow, the host and any Relay worker must support
+the `requires_human_approval` response and the host-approved replay described
+in this guide. Signed replay also requires an evaluated OPA result, a worker
+account with `host_approval:attest`, and PostgreSQL approval claims. Upgrade
+Council replicas that share workflow storage together before serving reviews
+that can produce the new `requires_human_approval` workflow state.
+For an older-image rollback with shared PostgreSQL workflow storage, follow the
+[rollback steps for retained status](../workflow-state-retention.md#roll-back-after-council-human-approval-votes).
+
 ## Request: assert approval for the exact structured operation
 
 The Nomos Relay worker validates the host's `execution_context.data.host_approval`

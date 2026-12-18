@@ -144,6 +144,11 @@ application must also:
 3. Claim `nonce` atomically in the shared nonce store, and refuse the call if
    it was already claimed.
 
+The Council can return `status: requires_human_approval` without a Writ for a
+structured tool call. The host holds the call and can request approval from a
+person. See [how Council votes can require human approval](../guides/host-approved-writ.md#when-council-reviewers-ask-for-human-approval)
+and how to authorize the approved replay.
+
 The authenticated agent needs the dedicated `tool:write` scope. Existing shell
 requests and trusted-executor writs retain their current command contract.
 

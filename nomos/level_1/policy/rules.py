@@ -49,6 +49,15 @@ class PolicyDecision:
             DecisionType.ESCALATE,
         )
 
+    def permits_host_approval(self) -> bool:
+        """Whether one host-verified approval can satisfy this native policy."""
+        return (
+            self.decision in (DecisionType.ALLOW, DecisionType.REQUIRE_APPROVAL)
+            and self.required_approvers <= 1
+            and self.required_quorum_weight <= 1
+            and not self.conditions
+        )
+
     def to_dict(self) -> dict:
         return {
             "decision": self.decision.value,

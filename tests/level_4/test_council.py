@@ -10,6 +10,7 @@ Following Lakos: integration tests using all lower-level components.
 import pytest
 
 from nomos.level_0.types import AgentRole, CouncilMember, Intent
+from nomos.level_0.types.tool_call import ToolCallRequest
 from nomos.level_2.quorum.vote import VoteType
 from nomos.level_3.executor import LogHandler, NoOpHandler
 from nomos.level_4.council import CouncilConfig, SecurityCouncil
@@ -114,6 +115,86 @@ class TestSecurityCouncil:
 
         workflow = deny_result2.workflow
         assert workflow.state == WorkflowState.DENIED
+
+    @pytest.mark.parametrize("revise", [False, True], ids=["cast", "revise"])
+    @pytest.mark.parametrize("structured", [False, True], ids=["legacy", "structured"])
+    def test_conditional_vote_requires_structured_tool_call(
+        self, council, members, revise, structured
+    ):
+        operation = None
+        if structured:
+            operation = ToolCallRequest(
+                tool_name="example.read", subject="test-user", arguments={"path": "notes.txt"}
+            ).to_operation()
+        intent = Intent.create(
+            agent_id="agent-1",
+            action_type="secrets.read",
+            description="Read the requested test artifact",
+            target_resource="notes.txt",
+            justification="Test conditional vote scope",
+            operation=operation,
+        )
+        submitted = council.submit_intent(intent)
+        assert submitted.requires_approval
+
+        voter = members[0].member_id
+        vote = VoteType.REQUIRES_HUMAN_APPROVAL
+        if revise:
+            initial = council.cast_member_vote(
+                intent.intent_id, voter, VoteType.APPROVE, finalize=False
+            )
+            assert initial.success
+
+        quorum_manager = council._quorum_manager
+        before = quorum_manager.get_status(intent.intent_id).record.to_dict()
+        ledger_length = council.ledger.length()
+        if revise:
+            result = council.revise_vote(intent.intent_id, voter, vote.value, finalize=False)
+        else:
+            result = council.cast_member_vote(intent.intent_id, voter, vote, finalize=False)
+
+        record = quorum_manager.get_status(intent.intent_id).record
+        assert result.success == structured
+        assert result.workflow.state == WorkflowState.AWAITING_APPROVAL
+        if structured:
+            assert record.votes[voter].vote_type == vote
+        else:
+            assert result.error == "Human-approval votes require a structured tool call"
+            assert record.to_dict() == before
+            assert council.ledger.length() == ledger_length
+
+    def test_invalid_vote_revision_preserves_existing_ballot_and_audit(self, council, members):
+        intent = Intent.create(
+            agent_id="agent-1",
+            action_type="secrets.read",
+            description="Read the requested artifact",
+            target_resource="notes.txt",
+            justification="Test vote revision",
+        )
+        submitted = council.submit_intent(intent)
+        assert submitted.requires_approval
+        voter = members[0].member_id
+        initial = council.cast_member_vote(
+            intent.intent_id, voter, VoteType.APPROVE, finalize=False
+        )
+        assert initial.success
+        record = initial.workflow.vote_record
+        previous = record.to_dict()
+        ledger_length = council.ledger.length()
+
+        invalid = council.revise_vote(intent.intent_id, voter, "garbage", finalize=False)
+
+        assert not invalid.success
+        assert invalid.error == "Invalid vote type"
+        assert record.to_dict() == previous
+        assert council.ledger.length() == ledger_length
+
+        abstain = council.revise_vote(intent.intent_id, voter, "abstain", finalize=False)
+
+        assert abstain.success
+        assert record.votes[voter].vote_type == VoteType.ABSTAIN
+        assert record.approve_weight == record.deny_weight == 0
+        assert council.ledger.length() == ledger_length + 1
 
     def test_finalize_full_review_with_legacy_quorum_adapter(self, council, members, monkeypatch):
         intent = Intent.create(

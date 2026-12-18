@@ -27,6 +27,7 @@ class WorkflowState(Enum):
     AWAITING_APPROVAL = "awaiting_approval"
     APPROVED = "approved"
     DENIED = "denied"
+    REQUIRES_HUMAN_APPROVAL = "requires_human_approval"
     TOKEN_MINTED = "token_minted"  # noqa: S105
     EXECUTING = "executing"
     EXECUTED = "executed"
@@ -91,6 +92,7 @@ class IntentWorkflow:
             WorkflowState.COMPLETED,
             WorkflowState.FAILED,
             WorkflowState.DENIED,
+            WorkflowState.REQUIRES_HUMAN_APPROVAL,
             WorkflowState.EXPIRED,
             WorkflowState.ROLLED_BACK,
         )
@@ -112,6 +114,7 @@ class IntentWorkflow:
         WorkflowState.AWAITING_APPROVAL: {
             WorkflowState.APPROVED,
             WorkflowState.DENIED,
+            WorkflowState.REQUIRES_HUMAN_APPROVAL,
             WorkflowState.EXPIRED,
             WorkflowState.FAILED,
         },
@@ -145,6 +148,7 @@ class IntentWorkflow:
         WorkflowState.COMPLETED: set(),
         WorkflowState.FAILED: set(),
         WorkflowState.DENIED: set(),
+        WorkflowState.REQUIRES_HUMAN_APPROVAL: set(),
         WorkflowState.EXPIRED: set(),
     }
 

@@ -19,6 +19,7 @@ class VoteType(Enum):
 
     APPROVE = "approve"
     DENY = "deny"
+    REQUIRES_HUMAN_APPROVAL = "requires_human_approval"
     ABSTAIN = "abstain"
 
 
@@ -88,6 +89,13 @@ class VoteRecord:
         return sum(v.weight for v in self.votes.values() if v.vote_type == VoteType.APPROVE)
 
     @property
+    def human_approval_weight(self) -> int:
+        """Total weight of votes for proceeding only with human approval."""
+        return sum(
+            v.weight for v in self.votes.values() if v.vote_type == VoteType.REQUIRES_HUMAN_APPROVAL
+        )
+
+    @property
     def deny_weight(self) -> int:
         """Total weight of denial votes."""
         return sum(v.weight for v in self.votes.values() if v.vote_type == VoteType.DENY)
@@ -107,14 +115,14 @@ class VoteRecord:
 
     def is_decided(self) -> bool:
         """Check if quorum has been reached in either direction."""
-        return (
-            self.approve_weight >= self.required_weight or self.deny_weight >= self.required_weight
-        )
+        return self.get_outcome() is not None
 
     def get_outcome(self) -> VoteType | None:
         """Get the outcome if decided."""
         if self.approve_weight >= self.required_weight:
             return VoteType.APPROVE
+        if self.approve_weight + self.human_approval_weight >= self.required_weight:
+            return VoteType.REQUIRES_HUMAN_APPROVAL
         if self.deny_weight >= self.required_weight:
             return VoteType.DENY
         return None
@@ -128,6 +136,7 @@ class VoteRecord:
             "closed_at": self.closed_at.isoformat() if self.closed_at else None,
             "outcome": self.outcome.value if self.outcome else None,
             "approve_weight": self.approve_weight,
+            "human_approval_weight": self.human_approval_weight,
             "deny_weight": self.deny_weight,
         }
 
