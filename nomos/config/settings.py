@@ -12,17 +12,34 @@ import copy
 import logging
 import math
 import os
+import sys
+import unicodedata
+from collections.abc import Mapping
 from enum import StrEnum
 from itertools import pairwise
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
-import yaml  # type: ignore[import-untyped]
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
+from nomos.config.strict_yaml import strict_safe_load
+from nomos.level_0.tool_catalog import resolve_tool_review_context
+from nomos.level_0.types.tool_definition import TrustedToolDefinition
 from nomos_runtime import BindCheck, SecretCheck, validate_deployment_preflight
 
 logger = logging.getLogger(__name__)
+
+
+class ScreeningConfigurationError(ValueError):
+    """An enabled Council cannot apply its configured screening policy."""
+
 
 # Security-relevant keys that earlier revisions accepted but never enforced. They
 # have been removed from the models, so Pydantic's default extra="ignore" would
@@ -96,6 +113,10 @@ class LLMBackendConfig(BaseModel):
     base_url: str = Field(default="", description="Custom API base URL")
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=1024, ge=1)
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = Field(
+        default=None,
+        description="Optional NVIDIA Inference Hub reasoning effort. Omit for provider defaults.",
+    )
     max_concurrent: int = Field(
         default=4,
         ge=1,
@@ -128,6 +149,12 @@ class LLMBackendConfig(BaseModel):
             "itself. 0 disables shedding"
         ),
     )
+
+    @model_validator(mode="after")
+    def validate_reasoning_provider(self) -> "LLMBackendConfig":
+        if self.reasoning_effort is not None and self.provider != LLMProvider.NV_INFERENCE:
+            raise ValueError("reasoning_effort requires the nv_inference provider")
+        return self
 
     @field_validator("api_key", mode="before")
     @classmethod
@@ -267,13 +294,53 @@ class CouncilMemberConfig(BaseModel):
         return "\n".join(prompt_parts)
 
 
-class NATConfig(BaseModel):
-    """Configuration for NAT (NeMo Agent Toolkit) integration."""
+class MCPServerConfig(BaseModel):
+    """Configuration for the Nomos MCP server."""
 
     host: str = Field(default="localhost", description="MCP server host")
     port: int = Field(default=9901, ge=1, le=65535, description="MCP server port")
     transport: str = Field(default="streamable-http", description="MCP transport type")
     server_name: str = Field(default="Nomos Council", description="MCP server name")
+    enable_debate: bool = Field(
+        default=False,
+        description="Enable debate rounds when council vote is not unanimous",
+    )
+    max_debate_rounds: int = Field(
+        default=1,
+        ge=1,
+        le=25,
+        description="Maximum number of debate rounds (1-25)",
+    )
+    max_concurrency: int | None = Field(
+        default=None,
+        ge=0,
+        description="Optional per-tool concurrency cap override (0 = uncapped)",
+    )
+    max_request_bytes: int = Field(
+        default=16 * 1024 * 1024,
+        ge=1,
+        description="Maximum HTTP request body size in bytes",
+    )
+    body_read_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        description="Timeout in seconds for reading an HTTP request body",
+    )
+    allowed_hosts: list[str] = Field(
+        default_factory=list,
+        description="Explicit allowed HTTP Host header values",
+    )
+    allowed_origins: list[str] = Field(
+        default_factory=list,
+        description="Explicit allowed HTTP Origin header values",
+    )
+    allow_unauthenticated_management_read: bool | None = Field(
+        default=None,
+        description=(
+            "Allow unauthenticated council_list_councils and council_show_council calls "
+            "(None falls back to COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ, default true)"
+        ),
+    )
 
     @field_validator("host", "transport", "server_name", mode="before")
     @classmethod
@@ -284,6 +351,9 @@ class NATConfig(BaseModel):
     @classmethod
     def resolve_port_env_var(cls, value: Any) -> Any:
         return _resolve_env_reference(value, 9901)
+
+
+NATConfig = MCPServerConfig
 
 
 class RedisConfig(BaseModel):
@@ -445,6 +515,14 @@ class StorageConfig(BaseModel):
         validate_default=True,
         description="Durable storage backend: redis or postgres",
     )
+    host_approval_claims: Literal["disabled", "enabled"] = Field(
+        default="disabled",
+        description=(
+            "Enable PostgreSQL approval claims before issuing host-approved Writs. "
+            "Claims use synchronous_commit=on; the database deployment must preserve "
+            "acknowledged commits across recovery and any failover."
+        ),
+    )
     dsn: str = Field(
         default="${COUNCIL_DATABASE_URL:-}",
         validate_default=True,
@@ -483,6 +561,11 @@ class StorageConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_postgres_requirements(self) -> "StorageConfig":
+        if self.host_approval_claims != "disabled" and self.mode != "postgres":
+            raise ValueError(
+                "storage.host_approval_claims=enabled requires storage.mode=postgres; "
+                f"received {self.mode}"
+            )
         if self.mode == "postgres" and not self.dsn:
             raise ValueError(
                 "storage.dsn (or COUNCIL_DATABASE_URL) is required when storage.mode=postgres"
@@ -719,6 +802,17 @@ class CodeReviewConfig(BaseModel):
 class OPAConfig(BaseModel):
     """Configuration for Open Policy Agent intent filtering."""
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_obsolete_shell_binding_name(cls, data: Any) -> Any:
+        """Reject the draft field name rather than silently disabling shell analysis."""
+        if isinstance(data, Mapping) and "shell_tool_arguments" in data:
+            raise ValueError(
+                "opa.shell_tool_arguments was renamed to opa.shell_command_arguments; "
+                "update the configuration key"
+            )
+        return data
+
     enabled: bool = Field(default=True, description="Evaluate intents with OPA before council")
     url: str = Field(default="http://localhost:8181", description="OPA base URL")
     decision_path: str = Field(
@@ -746,12 +840,21 @@ class OPAConfig(BaseModel):
         default=True,
         description="Deny intents when OPA is enabled but cannot return a decision",
     )
+    forward_tool_arguments: bool = Field(
+        default=False,
+        description=(
+            "Opt in to forwarding exact structured tool arguments, admitted runtime context "
+            "and explicitly bound shell/workspace facts to OPA under any policy profile. "
+            "Requires verified HTTPS; when off, preserve existing metadata input."
+        ),
+    )
     policy_id: str = Field(
         default="strict-shell",
         description=(
             "Named bundled OPA policy profile. strict-shell requires absolute "
             "executables; git-workflow-local and read-only-relaxed may permit "
-            "configured bare command words under configured working directories."
+            "configured bare command words under configured working directories. "
+            "local-bash classifies explicitly bound structured shell tools."
         ),
     )
     relaxed_bare_command_words: list[str] = Field(
@@ -769,10 +872,109 @@ class OPAConfig(BaseModel):
         ),
     )
 
-    @field_validator("enabled", "fail_closed", mode="before")
+    shell_command_arguments: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Exact structured tool names mapped to their command argument key. "
+            "Derives intent.shell_analysis under any policy profile when argument forwarding "
+            "is enabled. Empty adds no shell analysis; command keys are never inferred."
+        ),
+    )
+    shell_parser_fallback: bool = Field(
+        default_factory=lambda data: (
+            sys.platform == "linux" and data["enabled"] and data["policy_id"] == "local-bash"
+        ),
+        description=(
+            "Use an isolated Linux Bash parser for incomplete analysis. Defaults to true "
+            "on Linux when OPA is enabled and policy_id is local-bash. "
+            "Additional command facts can only supplement the existing policy input."
+        ),
+    )
+
+    workspace_arguments: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Exact structured tool names mapped to the top-level argument containing "
+            "the host-declared workspace root. Exposes intent.workspace to OPA under "
+            "any policy profile; mapping does not authenticate the argument."
+        ),
+    )
+
+    denied_shell_commands: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Exact executable basenames forbidden by the local-bash policy. "
+            "Operator configuration, not tool arguments; names are case-sensitive "
+            "and are not paths or patterns. This does not identify binary contents "
+            "or commands hidden inside arbitrary programs."
+        ),
+    )
+
+    @field_validator("denied_shell_commands")
+    @classmethod
+    def validate_denied_shell_commands(cls, value: list[str]) -> list[str]:
+        """Normalize exact names without accepting paths or silently trimming typos."""
+        for name in value:
+            if not name or any(
+                char in "/\\*?[]" or char.isspace() or unicodedata.category(char) == "Cc"
+                for char in name
+            ):
+                raise ValueError(
+                    "OPA denied_shell_commands must be nonempty executable basenames "
+                    "without paths, whitespace, control characters or glob patterns; "
+                    "command names are literal"
+                )
+        return sorted(set(value))
+
+    @field_validator("shell_command_arguments")
+    @classmethod
+    def validate_shell_command_arguments(cls, value: dict[str, str]) -> dict[str, str]:
+        """Reject empty bindings instead of silently leaving a guarded tool unclassified."""
+        if any(not key.strip() or not argument.strip() for key, argument in value.items()):
+            raise ValueError("OPA shell tool names and command argument keys must not be empty")
+        return value
+
+    @model_validator(mode="after")
+    def require_local_bash_binding(self) -> "OPAConfig":
+        """Reject incomplete argument policies before a review can omit required inputs."""
+        if self.policy_id == "local-bash" and not self.shell_command_arguments:
+            raise ValueError("local-bash requires at least one shell_command_arguments binding")
+        if (
+            self.shell_command_arguments or self.workspace_arguments
+        ) and not self.forward_tool_arguments:
+            raise ValueError("OPA argument bindings require forward_tool_arguments: true")
+        if self.forward_tool_arguments and not self.url.startswith("https://"):
+            raise ValueError("OPA forward_tool_arguments requires an https:// URL")
+        if self.shell_parser_fallback and (not self.enabled or self.policy_id != "local-bash"):
+            raise ValueError(
+                "opa.shell_parser_fallback requires enabled OPA with policy_id local-bash"
+            )
+        if self.shell_parser_fallback and sys.platform != "linux":
+            raise ValueError(
+                "opa.shell_parser_fallback requires Linux with seccomp. "
+                "Disable the fallback or run the Council Service on Linux."
+            )
+        return self
+
+    @field_validator("workspace_arguments")
+    @classmethod
+    def validate_workspace_arguments(cls, value: dict[str, str]) -> dict[str, str]:
+        """Reject ambiguous bindings without rewriting exact JSON argument keys."""
+        if any(
+            not item or item != item.strip() or any(unicodedata.category(c) == "Cc" for c in item)
+            for pair in value.items()
+            for item in pair
+        ):
+            raise ValueError(
+                "OPA workspace tool names and argument keys must be nonempty, "
+                "without surrounding whitespace or control characters"
+            )
+        return value
+
+    @field_validator("enabled", "fail_closed", "forward_tool_arguments", mode="before")
     @classmethod
     def resolve_bool_env_vars(cls, value: Any, info) -> Any:
-        default = True
+        default = info.field_name != "forward_tool_arguments"
         return _resolve_env_reference(value, default)
 
     @field_validator("url", mode="before")
@@ -866,6 +1068,64 @@ _SYSTEM_ONE_PROVIDER_DEFAULTS: dict[SystemOneProvider, dict[str, str]] = {
         "api_key_env": "SYSTEM_ONE_API_KEY",  # pragma: allowlist secret
     },
 }
+
+
+class SystemOneScreeningRule(BaseModel):
+    """One selected yes/no question and the probability that triggers its policy.
+
+    ``action`` inherits ``screening.default_action`` when omitted. Thresholds
+    are deployment decisions, so none is invented by the runtime. Only a match
+    activates an action; merely listing a question never denies a request.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    threshold: Annotated[float, Field(strict=True, ge=0.0, le=1.0, allow_inf_nan=False)]
+    action: Literal["deny", "requires_human_approval"] | None = None
+
+
+class SystemOneScreeningConfig(BaseModel):
+    """Opt-in policy screening, separate from informational attestations.
+
+    Shadow mode records the proposed result without changing authorization.
+    Enforce mode applies matching rules before Council or an approval fast
+    path. Both omitted actions default to deny; missing answers are errors,
+    never evidence that a question did not match.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    enabled: bool = False
+    mode: Literal["shadow", "enforce"] = "shadow"
+    default_action: Literal["deny", "requires_human_approval"] = "deny"
+    rules: dict[str, SystemOneScreeningRule] = Field(default_factory=dict)
+
+    @field_validator("rules")
+    @classmethod
+    def validate_question_ids(
+        cls, rules: dict[str, SystemOneScreeningRule]
+    ) -> dict[str, SystemOneScreeningRule]:
+        """Reject ambiguous or unbounded policy keys before catalog lookup."""
+        import re
+
+        if any(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", key) is None for key in rules):
+            raise ValueError(
+                "screening question IDs must be 1-128 ASCII letters, digits, _, . or -"
+            )
+        return rules
+
+    @model_validator(mode="after")
+    def require_selected_rules(self) -> "SystemOneScreeningConfig":
+        """An enabled but empty policy is probably an incomplete deployment."""
+        if self.enabled and not self.rules:
+            raise ValueError("system_one.screening.enabled requires at least one rule")
+        return self
+
+    def action_for(
+        self, rule: SystemOneScreeningRule
+    ) -> Literal["deny", "requires_human_approval"]:
+        """Use the profile default when a screening rule omits its action."""
+        return rule.action if rule.action is not None else self.default_action
 
 
 class SystemOneFastPathConfig(BaseModel):
@@ -1006,8 +1266,9 @@ class SystemOneConfig(BaseModel):
     attestation vector is attached to the intent, shown to the council, and
     recorded in the ledger. ``chairman.provider: system_one`` derives the chairman's
     risk level and threshold from the same vector, and ``fast_path`` optionally
-    mints read-only writs without the council. A system one failure never blocks: the
-    intent goes to the council, with the chairman (if system one) at unanimous/high.
+    mints read-only writs without the council. Informational failures fall back to
+    the council, with a system one chairman at unanimous/high. Enforced screening
+    instead stops on unavailable or invalid answers; it cannot silently disappear.
 
     ``provider`` selects the backend and is the single field that drives every
     difference between them: base_url, model_version, which environment variable
@@ -1076,7 +1337,8 @@ class SystemOneConfig(BaseModel):
         le=200000,
         description=(
             "Upper bound on the (redacted) intent state sent to system one. Larger state is not "
-            "sent (never truncated); the intent goes to the council without a vector"
+            "sent or truncated. Informational evaluation can continue without a vector; "
+            "enforced screening returns an error when a required answer is unavailable."
         ),
     )
     include_evidence: bool = Field(
@@ -1087,6 +1349,10 @@ class SystemOneConfig(BaseModel):
             "default: in testing it added little and pushed a few certified requests over "
             "unrelated limits. The council always sees the evidence."
         ),
+    )
+    screening: SystemOneScreeningConfig = Field(
+        default_factory=SystemOneScreeningConfig,
+        description="Opt-in question policy: shadow outcomes or enforce deny/human approval",
     )
     fast_path: SystemOneFastPathConfig = Field(
         default_factory=SystemOneFastPathConfig,
@@ -1130,6 +1396,8 @@ class SystemOneConfig(BaseModel):
         convenes the council, so both are configuration errors, not silent
         no-ops. A reserved level cannot be enabled at all.
         """
+        if self.screening.enabled and not self.enabled:
+            raise ValueError("system_one.screening.enabled requires system_one.enabled")
         for name in SYSTEM_ONE_RESERVED_FAST_PATHS:
             if getattr(self, name).enabled:
                 raise ValueError(
@@ -1156,11 +1424,13 @@ class SystemOneConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def require_https_in_strict_profile(self) -> "SystemOneConfig":
-        """Every request carries the provider key, so a strict profile refuses plaintext."""
+    def require_https_for_screening_and_strict_profiles(self) -> "SystemOneConfig":
+        """Require encrypted transport for screening and strict deployments."""
         if self.enabled and not self.base_url.startswith("https://"):
             from nomos_runtime import strict_transport_profile
 
+            if self.screening.enabled:
+                raise ValueError("system_one.base_url must use https:// when screening is enabled")
             if strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")):
                 raise ValueError("system_one.base_url must use https:// in this deployment profile")
         return self
@@ -1322,6 +1592,47 @@ class CouncilSettings(BaseModel):
     def reject_unenforced_council_controls(cls, data: Any) -> Any:
         return _reject_unenforced_keys(data, _UNENFORCED_COUNCIL_KEYS, "council")
 
+    tools: tuple[TrustedToolDefinition, ...] | None = None
+
+    @field_validator("tools", mode="before")
+    @classmethod
+    def validate_tools_presence(cls, value: Any) -> Any:
+        if not isinstance(value, list | tuple) or len(value) > 32:
+            raise ValueError(
+                "tools must be a list of at most 32 definitions; omit it for legacy behavior"
+            )
+        return value
+
+    @field_validator("tools")
+    @classmethod
+    def validate_tool_catalog(
+        cls, value: tuple[TrustedToolDefinition, ...] | None
+    ) -> tuple[TrustedToolDefinition, ...] | None:
+        resolve_tool_review_context(council_id="", tools=value)
+        return value
+
+    @model_serializer(mode="wrap")
+    def serialize_tools(self, handler: Any):
+        # No return annotation: preserve the model's field-level serialization
+        # schema instead of replacing it with an unstructured dict.
+        data: dict[str, Any] = handler(self)
+        if self.tools is None:
+            data.pop("tools", None)
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_obsolete_runtime_trust_config(cls, data: Any) -> Any:
+        """Do not silently discard an older deployment's runtime trust restrictions."""
+        if isinstance(data, Mapping) and "runtime_context" in data:
+            raise ValueError(
+                "Council runtime_context.trusted_hosts configuration has been removed. "
+                "Grant runtime_context:attest through the account CLI's --permission option "
+                "to each trusted reporting account, then remove the Council runtime_context block. "
+                "This account permission replaces source/tool allowlists; no grant is automatic."
+            )
+        return data
+
     council_id: str = Field(default="council-default", description="Unique council identifier")
     enabled: bool = Field(default=True, description="Whether this council can receive requests")
     metadata: dict[str, Any] = Field(
@@ -1428,7 +1739,45 @@ class CouncilSettings(BaseModel):
         description="Signer provider selection (local key files or Vault transit)",
     )
 
-    nat: NATConfig = Field(default_factory=NATConfig, description="NAT/MCP server settings")
+    server: MCPServerConfig = Field(
+        default_factory=MCPServerConfig,
+        validation_alias=AliasChoices("server", "mcp", "nat"),
+        description="MCP server settings",
+    )
+
+    @property
+    def nat(self) -> MCPServerConfig:
+        """Backward-compatible alias for ``server``."""
+        return self.server
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_server_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        present = []
+        null_keys = []
+        for key in _SERVER_CONFIG_KEYS:
+            if key not in data:
+                continue
+            val = data[key]
+            if val is None:
+                null_keys.append(key)
+                continue
+            if not isinstance(val, (dict, MCPServerConfig)):
+                raise ValueError(f"council {key!r} must be a mapping when provided")
+            present.append((key, val))
+        if len(present) > 1:
+            keys = ", ".join(key for key, _ in present)
+            raise ValueError(f"council cannot define multiple server config sections: {keys}")
+        if null_keys:
+            # Strip explicit null aliases (e.g. `server: null` alongside `nat: ...`) on a copy so
+            # Pydantic's AliasChoices does not pick a None field ahead of a populated alias.
+            cleaned = dict(data)
+            for key in null_keys:
+                cleaned.pop(key, None)
+            return cleaned
+        return data
 
     @field_validator("allow_uncertified_evidence", mode="before")
     @classmethod
@@ -1517,6 +1866,30 @@ class CouncilSettings(BaseModel):
             raise ValueError("chairman.provider 'system_one' requires system_one.enabled")
         return self
 
+    def validate_screening_readiness(self) -> None:
+        """Check prerequisites when a Council activates its screening policy."""
+        model = self.system_one
+        screening = model.screening
+        if not self.enabled or not screening.enabled:
+            return
+        if (
+            not self.opa.enabled
+            and screening.mode == "enforce"
+            and any(
+                screening.action_for(rule) == "requires_human_approval"
+                for rule in screening.rules.values()
+            )
+        ):
+            raise ScreeningConfigurationError(
+                f"Council {self.council_id!r}: opa.enabled must be true when enforced screening "
+                "can require human approval"
+            )
+        if not model.api_key.strip():
+            raise ScreeningConfigurationError(
+                f"Council {self.council_id!r}: decision-model screening requires "
+                f"system_one.api_key (provider default: {model.api_key_env})"
+            )
+
 
 class CouncilCatalogSettings(BaseModel):
     """Resolved deployment catalog for one or more councils."""
@@ -1541,8 +1914,8 @@ def validate_council_deployment_preflight(
 ) -> None:
     """Run deployment-profile checks for council settings.
 
-    The default profile is development, so this is non-breaking unless operators
-    explicitly opt into Alpha behavior with NOMOS_DEPLOY_PROFILE=alpha.
+    The default profile is development. Operators can opt in to stricter
+    checks with NOMOS_DEPLOY_PROFILE=alpha.
     """
 
     selected_profile = profile if profile is not None else os.environ.get("NOMOS_DEPLOY_PROFILE")
@@ -1583,7 +1956,7 @@ def validate_council_deployment_preflight(
     validate_deployment_preflight(
         profile=selected_profile,
         secrets=secrets,
-        binds=[BindCheck("nat.host", settings.nat.host, allow_public=allow_public_bind)],
+        binds=[BindCheck("nat.host", settings.server.host, allow_public=allow_public_bind)],
     )
 
 
@@ -1598,35 +1971,185 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
-def _load_raw_config(path: str) -> dict[str, Any]:
+def validate_referenced_profile(council_id: str, config_ref: str, profile: dict[str, Any]) -> None:
+    """Reject a ``config_file`` target whose keys a catalog would silently drop.
+
+    The catalog store calls this before writing a profile, so a saved profile
+    always loads.
+    """
+    if "councils" in profile:
+        # A catalog's councils key would be merged in and ignored, leaving
+        # this council with no members and no error.
+        raise ValueError(
+            f"council {council_id!r} config_file {config_ref!r} must be a "
+            "single-council file, not a catalog"
+        )
+    if "member_overrides" in profile:
+        # Inheritance is one level: the key would be dropped silently here.
+        raise ValueError(
+            f"council {council_id!r} config_file {config_ref!r} cannot contain member_overrides"
+        )
+
+
+def _override_members_by_id(council_id: str, members: Any, overrides: Any) -> list[dict[str, Any]]:
+    """Deep-merge each override into the inherited member with the same id.
+
+    Lists inside a member (such as ``priorities``) are replaced, as in
+    ``_deep_merge``. Member order is the inherited order.
+    """
+    if not isinstance(overrides, list):
+        raise ValueError(f"council {council_id!r} member_overrides must be a list")
+    if not isinstance(members, list):
+        raise ValueError(f"council {council_id!r} member_overrides requires inherited members")
+    by_id: dict[str, dict[str, Any]] = {}
+    for override in overrides:
+        member_id = override.get("id") if isinstance(override, dict) else None
+        if not isinstance(member_id, str) or not member_id:
+            raise ValueError(f"council {council_id!r} member_overrides entries need a string id")
+        if member_id in by_id:
+            raise ValueError(f"council {council_id!r} member_overrides repeats id {member_id!r}")
+        by_id[member_id] = override
+    inherited_ids = [m.get("id") for m in members if isinstance(m, dict)]
+    unknown = sorted(set(by_id) - set(inherited_ids))
+    if unknown:
+        raise ValueError(f"council {council_id!r} member_overrides names unknown ids {unknown}")
+    ambiguous = sorted({i for i in by_id if inherited_ids.count(i) > 1})
+    if ambiguous:
+        # One override would silently change every inherited member with that id.
+        raise ValueError(
+            f"council {council_id!r} member_overrides target ids that repeat in the "
+            f"inherited file: {ambiguous}"
+        )
+    return [
+        _deep_merge(m, by_id[m["id"]]) if isinstance(m, dict) and m.get("id") in by_id else m
+        for m in members
+    ]
+
+
+def load_council_yaml_mapping(path: str | Path) -> dict[str, Any]:
+    """Read a Council YAML document without dropping duplicate keys."""
     config_path = Path(path)
     if not config_path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
 
-    with open(config_path) as f:
-        raw = yaml.safe_load(f)
+    with config_path.open() as stream:
+        try:
+            raw = strict_safe_load(stream)
+        except ValueError as exc:
+            # Keep the parser's exception type while identifying the Council file.
+            raise type(exc)(f"{config_path}: {exc}") from None
     if not isinstance(raw, dict):
         raise ValueError(f"Config file {path} must contain a YAML mapping")
     return raw
 
 
+_SERVER_CONFIG_KEYS = ("server", "mcp", "nat")
+
+
+def _extract_server_section(mapping: dict[str, Any], *, where: str) -> dict[str, Any] | None:
+    """Return the single server/mcp/nat mapping from a config dict without mutating it."""
+    present: list[tuple[str, dict[str, Any]]] = []
+    for key in _SERVER_CONFIG_KEYS:
+        if key not in mapping:
+            continue
+        val = mapping[key]
+        if val is None:
+            continue
+        if not isinstance(val, dict):
+            raise ValueError(f"{where} {key!r} must be a mapping when provided")
+        present.append((key, val))
+    if len(present) > 1:
+        keys = ", ".join(key for key, _ in present)
+        raise ValueError(f"{where} cannot define multiple server config sections: {keys}")
+    return present[0][1] if present else None
+
+
+def _normalize_server_section_in_place(
+    mapping: dict[str, Any], *, where: str
+) -> dict[str, Any] | None:
+    """Collapse any server/mcp/nat key into canonical ``server`` on a copied mapping."""
+    extracted = _extract_server_section(mapping, where=where)
+    for key in _SERVER_CONFIG_KEYS:
+        mapping.pop(key, None)
+    if extracted is not None:
+        mapping["server"] = copy.deepcopy(extracted)
+    return extracted
+
+
 def _normalize_catalog_council_runtime(
     council_raw: dict[str, Any],
     *,
-    server_nat: dict[str, Any] | None,
+    server_config: dict[str, Any] | None = None,
+    server_nat: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Normalize fields that are process-level when councils share one MCP server."""
-    if server_nat is None:
-        return council_raw
+    effective_server = server_config if server_config is not None else server_nat
     normalized = copy.deepcopy(council_raw)
-    profile_nat = normalized.get("nat")
-    if profile_nat is None:
-        normalized["nat"] = copy.deepcopy(server_nat)
-    elif isinstance(profile_nat, dict):
-        normalized["nat"] = _deep_merge(profile_nat, server_nat)
+    profile_server = _normalize_server_section_in_place(normalized, where="council")
+    if effective_server is None:
+        return normalized
+    if profile_server is None:
+        normalized["server"] = copy.deepcopy(effective_server)
     else:
-        raise ValueError("council nat config must be a mapping when provided")
+        normalized["server"] = _deep_merge(profile_server, effective_server)
     return normalized
+
+
+def resolve_catalog_council_settings(
+    raw_catalog: dict[str, Any],
+    council_id: str,
+    profile: dict[str, Any],
+    *,
+    entry_overrides: dict[str, Any] | None = None,
+    run_preflight: bool = True,
+) -> CouncilSettings:
+    """Resolve and optionally preflight-check a council profile within a multi-council catalog."""
+    server_config = _extract_server_section(raw_catalog, where="catalog-level")
+
+    shared = raw_catalog.get("shared", {})
+    if shared is None:
+        shared = {}
+    if not isinstance(shared, dict):
+        raise ValueError("'shared' must be a mapping when provided")
+    normalized_shared = copy.deepcopy(shared)
+    _normalize_server_section_in_place(normalized_shared, where="shared")
+
+    candidate = copy.deepcopy(profile)
+    candidate_has_null_server = any(
+        k in candidate and candidate[k] is None for k in _SERVER_CONFIG_KEYS
+    )
+    candidate_server = _normalize_server_section_in_place(
+        candidate, where=f"council {council_id!r}"
+    )
+    clear_server_from_shared = candidate_server is None and candidate_has_null_server
+    if entry_overrides:
+        overrides = copy.deepcopy(entry_overrides)
+        overrides_has_null_server = any(
+            k in overrides and overrides[k] is None for k in _SERVER_CONFIG_KEYS
+        )
+        override_server = _normalize_server_section_in_place(
+            overrides, where=f"council {council_id!r}"
+        )
+        if override_server is None and overrides_has_null_server:
+            candidate.pop("server", None)
+            clear_server_from_shared = True
+        elif override_server is not None:
+            clear_server_from_shared = False
+        candidate = _deep_merge(candidate, overrides)
+
+    candidate = _normalize_catalog_council_runtime(candidate, server_config=server_config)
+    if clear_server_from_shared and server_config is None:
+        normalized_shared.pop("server", None)
+    resolved = _deep_merge(normalized_shared, candidate)
+    resolved["council_id"] = resolved.get("council_id") or council_id
+    if resolved["council_id"] != council_id:
+        raise ValueError(
+            f"council map key {council_id!r} does not match council_id {resolved['council_id']!r}"
+        )
+    settings = CouncilSettings.model_validate(resolved)
+    if run_preflight:
+        validate_council_deployment_preflight(settings)
+    return settings
 
 
 def load_council_catalog(path: str) -> CouncilCatalogSettings:
@@ -1646,21 +2169,45 @@ def load_council_catalog(path: str) -> CouncilCatalogSettings:
       council-infra:
         members: [...]
     ```
-    """
-    raw = _load_raw_config(path)
-    base_dir = Path(path).resolve().parent
 
+    A council can inherit a whole file with ``config_file`` and override
+    fields of it. Mappings merge; lists are replaced. ``member_overrides``
+    changes inherited members by ``id`` without restating the list:
+
+    ```yaml
+    councils:
+      council-chat-agent:
+        config_file: ../../council.yaml
+        council_id: council-chat-agent
+        member_overrides:
+          - id: command-integrity
+            evaluation_criteria:
+              task_support: "..."
+    ```
+    """
+    return resolve_council_catalog(load_council_yaml_mapping(path), Path(path).resolve().parent)
+
+
+def resolve_council_catalog(
+    raw: dict[str, Any],
+    base_dir: Path,
+    *,
+    run_preflight: bool = True,
+) -> CouncilCatalogSettings:
+    """Validate and resolve catalog data and its relative profile references."""
     if "councils" not in raw:
+        if "member_overrides" in raw:
+            # CouncilSettings would silently drop the key.
+            raise ValueError("member_overrides requires a councils entry with config_file")
         settings = CouncilSettings.model_validate(raw)
-        validate_council_deployment_preflight(settings)
+        if run_preflight:
+            validate_council_deployment_preflight(settings)
         return CouncilCatalogSettings(
             default_council_id=settings.council_id,
             councils={settings.council_id: settings},
         )
 
-    server_nat = raw.get("nat")
-    if server_nat is not None and not isinstance(server_nat, dict):
-        raise ValueError("catalog-level 'nat' must be a mapping when provided")
+    _extract_server_section(raw, where="catalog-level")
 
     councils_raw = raw.get("councils")
     if not isinstance(councils_raw, dict) or not councils_raw:
@@ -1687,22 +2234,30 @@ def load_council_catalog(path: str) -> CouncilCatalogSettings:
             ref_path = Path(config_ref)
             if not ref_path.is_absolute():
                 ref_path = base_dir / ref_path
-            referenced = _load_raw_config(str(ref_path))
-            overrides = {k: v for k, v in council_raw.items() if k != "config_file"}
-            council_raw = _deep_merge(referenced, overrides)
-        council_raw = _normalize_catalog_council_runtime(
-            council_raw,
-            server_nat=server_nat,
-        )
-        resolved = _deep_merge(shared, council_raw)
-        resolved["council_id"] = resolved.get("council_id") or council_id
-        if resolved["council_id"] != council_id:
-            raise ValueError(
-                f"council map key {council_id!r} does not match council_id "
-                f"{resolved['council_id']!r}"
+            referenced = load_council_yaml_mapping(ref_path)
+            validate_referenced_profile(council_id, config_ref, referenced)
+            overrides = {key: value for key, value in council_raw.items() if key != "config_file"}
+            if "member_overrides" in overrides:
+                if "members" in overrides:
+                    raise ValueError(
+                        f"council {council_id!r} cannot combine members with member_overrides"
+                    )
+                overrides["members"] = _override_members_by_id(
+                    council_id, referenced.get("members"), overrides.pop("member_overrides")
+                )
+            settings = resolve_catalog_council_settings(
+                raw,
+                council_id,
+                referenced,
+                entry_overrides=overrides,
+                run_preflight=run_preflight,
             )
-        settings = CouncilSettings.model_validate(resolved)
-        validate_council_deployment_preflight(settings)
+        else:
+            if "member_overrides" in council_raw:
+                raise ValueError(f"council {council_id!r} member_overrides requires config_file")
+            settings = resolve_catalog_council_settings(
+                raw, council_id, council_raw, run_preflight=run_preflight
+            )
         councils[council_id] = settings
 
     default_id = raw.get("default_council_id") or next(iter(councils))

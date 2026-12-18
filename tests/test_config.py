@@ -13,6 +13,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from nomos.config.council_catalog_store import CouncilCatalogStore, CouncilCatalogStoreError
 from nomos.config.settings import (
     ChairmanConfig,
     CouncilMemberConfig,
@@ -21,7 +22,9 @@ from nomos.config.settings import (
     LLMProvider,
     OPAConfig,
     RedisConfig,
+    ScreeningConfigurationError,
     StorageConfig,
+    SystemOneConfig,
     load_config,
     load_council_catalog,
 )
@@ -454,6 +457,90 @@ class TestRedisConfig:
 
 class TestLoadConfig:
     """Tests for YAML config loading."""
+
+    @pytest.mark.parametrize("load_path", ["standalone", "referenced", "managed"])
+    def test_duplicate_screening_rules_rejected_before_overlay(self, tmp_path, load_path):
+        profile = tmp_path / "council.yaml"
+        profile.write_text(
+            "system_one:\n"
+            "  enabled: true\n"
+            "  screening:\n"
+            "    enabled: true\n"
+            "    rules: {disclosure: {threshold: 0.9}}\n"
+            "    rules: {installation: {threshold: 0.8}}\n"
+        )
+        catalog = tmp_path / "catalog.yaml"
+        catalog.write_text("councils: {example: {config_file: council.yaml}}\n")
+        duplicate_error = r"council\.yaml: duplicate YAML mapping key at line 6, column 5"
+        if load_path == "managed":
+            store = CouncilCatalogStore(catalog, tmp_path / "profiles")
+            with pytest.raises(CouncilCatalogStoreError, match=duplicate_error):
+                store.update_council_from_file("example", profile)
+        else:
+            with pytest.raises(ValueError, match=duplicate_error):
+                load_council_catalog(str(catalog if load_path == "referenced" else profile))
+
+    def test_council_yaml_keeps_explicit_overrides_of_merged_values(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "dev")
+        monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+        settings_file = tmp_path / "council.yaml"
+        settings_file.write_text(
+            "defaults: &defaults {package_installation: {threshold: 0.7}}\n"
+            "system_one:\n"
+            "  enabled: true\n"
+            "  screening:\n"
+            "    enabled: true\n"
+            "    rules:\n"
+            "      <<: *defaults\n"
+            "      package_installation: {threshold: 0.9}\n"
+        )
+        settings = load_config(str(settings_file))
+        assert settings.system_one.screening.rules["package_installation"].threshold == 0.9
+
+    @pytest.mark.parametrize("mode", ["shadow", "enforce"])
+    def test_screening_rejects_plaintext_in_development(self, monkeypatch, mode):
+        monkeypatch.delenv("NOMOS_DEPLOY_PROFILE", raising=False)
+        with pytest.raises(ValidationError, match="must use https:// when screening is enabled"):
+            SystemOneConfig(
+                enabled=True,
+                base_url="http://provider.example",
+                screening={"enabled": True, "mode": mode, "rules": {"q": {"threshold": 0.8}}},
+            )
+
+    @pytest.mark.parametrize(
+        ("enabled", "mode", "opa_enabled", "default_action", "action", "expect_error"),
+        [
+            (True, "enforce", False, "deny", "requires_human_approval", True),
+            (True, "enforce", False, "requires_human_approval", None, True),
+            (True, "enforce", False, "requires_human_approval", "deny", False),
+            (True, "enforce", False, "deny", None, False),
+            (True, "enforce", True, "deny", "requires_human_approval", False),
+            (True, "shadow", False, "deny", "requires_human_approval", False),
+            (False, "enforce", False, "deny", "requires_human_approval", False),
+        ],
+    )
+    def test_enforced_human_approval_screening_requires_opa(
+        self, enabled, mode, opa_enabled, default_action, action, expect_error
+    ):
+        config = {
+            "opa": {"enabled": opa_enabled},
+            "system_one": {
+                "enabled": True,
+                "api_key": "fixture-model-key",  # pragma: allowlist secret
+                "screening": {
+                    "enabled": enabled,
+                    "mode": mode,
+                    "default_action": default_action,
+                    "rules": {"package_installation": {"threshold": 0.8, "action": action}},
+                },
+            },
+        }
+        settings = CouncilSettings.model_validate(config)
+        if expect_error:
+            with pytest.raises(ScreeningConfigurationError, match=r"opa\.enabled must be true"):
+                settings.validate_screening_readiness()
+        else:
+            settings.validate_screening_readiness()
 
     def test_load_valid_yaml(self):
         config_data = {
@@ -958,6 +1045,124 @@ class TestLoadConfig:
         assert catalog.get("council-a").nat.server_name == "Shared MCP"
 
 
+class TestMemberOverrides:
+    """``member_overrides`` changes inherited members by id."""
+
+    @staticmethod
+    def base():
+        first = {"id": "first", "backend": "b", "priorities": ["p1"]}
+        first["evaluation_criteria"] = {"a": "A"}
+        return {
+            "council_id": "base",
+            "require_auth": False,
+            "llm_backends": {"b": {"provider": "openai", "model": "gpt-4o", "api_key": ""}},
+            "members": [
+                first,
+                {"id": "second", "backend": "b", "priorities": ["p2"]},
+                {"id": "third", "backend": "b", "priorities": ["p3"]},
+            ],
+        }
+
+    def load(self, entry):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "base.yaml"), "w") as f:
+                yaml.dump(self.base(), f)
+            catalog_path = os.path.join(tmp, "catalog.yaml")
+            with open(catalog_path, "w") as f:
+                yaml.dump({"councils": {"derived": entry}}, f)
+            return load_council_catalog(catalog_path).get("derived")
+
+    def test_override_merges_into_member_and_keeps_order(self):
+        settings = self.load(
+            {
+                "config_file": "base.yaml",
+                "council_id": "derived",
+                "member_overrides": [
+                    {"id": "second", "priorities": ["p2", "extra"]},
+                    {"id": "first", "evaluation_criteria": {"b": "B"}},
+                ],
+            }
+        )
+        assert [m.id for m in settings.members] == ["first", "second", "third"]
+        first, second, third = settings.members
+        assert first.priorities == ["p1"]
+        assert first.evaluation_criteria == {"a": "A", "b": "B"}
+        assert second.priorities == ["p2", "extra"]
+        assert third.priorities == ["p3"]
+        assert all(m.backend == "b" for m in settings.members)
+
+    @pytest.mark.parametrize(
+        ("overrides", "message"),
+        [
+            ([{"id": "missing", "priorities": []}], "unknown ids"),
+            ([{"id": "first"}, {"id": "first"}], "repeats id"),
+            ([{"priorities": []}], "need a string id"),
+            ({"id": "first"}, "must be a list"),
+        ],
+    )
+    def test_invalid_overrides_are_rejected(self, overrides, message):
+        entry = {"config_file": "base.yaml", "council_id": "derived", "member_overrides": overrides}
+        with pytest.raises(ValueError, match=message):
+            self.load(entry)
+
+    def test_replacement_members_cannot_be_combined_with_overrides(self):
+        entry = {
+            "config_file": "base.yaml",
+            "council_id": "derived",
+            "members": [{"id": "replacement", "backend": "b"}],
+            "member_overrides": [{"id": "replacement"}],
+        }
+        with pytest.raises(ValueError, match="cannot combine members with member_overrides"):
+            self.load(entry)
+
+    def test_override_of_a_repeated_inherited_id_is_rejected(self):
+        base = self.base()
+        base["members"].append({"id": "first", "backend": "b", "priorities": ["p4"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "base.yaml"), "w") as f:
+                yaml.dump(base, f)
+            catalog_path = os.path.join(tmp, "catalog.yaml")
+            entry = {"config_file": "base.yaml", "member_overrides": [{"id": "first"}]}
+            with open(catalog_path, "w") as f:
+                yaml.dump({"councils": {"derived": entry}}, f)
+            with pytest.raises(ValueError, match="repeat in the inherited file"):
+                load_council_catalog(catalog_path)
+
+    def test_overrides_need_an_inherited_file(self):
+        entry = {**self.base(), "council_id": "derived", "member_overrides": [{"id": "first"}]}
+        with pytest.raises(ValueError, match="requires config_file"):
+            self.load(entry)
+
+    def test_overrides_in_a_single_council_file_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "council.yaml")
+            with open(path, "w") as f:
+                yaml.dump({**self.base(), "member_overrides": [{"id": "first"}]}, f)
+            with pytest.raises(ValueError, match="requires a councils entry with config_file"):
+                load_config(path)
+
+    def test_overrides_inside_the_referenced_file_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "base.yaml"), "w") as f:
+                yaml.dump({**self.base(), "member_overrides": [{"id": "first"}]}, f)
+            catalog_path = os.path.join(tmp, "catalog.yaml")
+            with open(catalog_path, "w") as f:
+                yaml.dump({"councils": {"derived": {"config_file": "base.yaml"}}}, f)
+            with pytest.raises(ValueError, match="cannot contain member_overrides"):
+                load_council_catalog(catalog_path)
+
+    def test_a_referenced_catalog_is_rejected(self):
+        nested = {"councils": {"inner": {**self.base(), "member_overrides": [{"id": "first"}]}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "base.yaml"), "w") as f:
+                yaml.dump(nested, f)
+            catalog_path = os.path.join(tmp, "catalog.yaml")
+            with open(catalog_path, "w") as f:
+                yaml.dump({"councils": {"derived": {"config_file": "base.yaml"}}}, f)
+            with pytest.raises(ValueError, match="single-council file, not a catalog"):
+                load_council_catalog(catalog_path)
+
+
 class TestUnenforcedSecurityControls:
     """Config may not claim a security control the runtime does not apply.
 
@@ -1029,3 +1234,139 @@ def test_redis_hostname_verification_env_fallback(monkeypatch, value):
     )
     assert config.tls is False
     assert config.tls_verify_hostname is (value != "false")
+
+
+@pytest.mark.parametrize("pair", [("server", "nat"), ("server", "mcp"), ("mcp", "nat")])
+def test_conflicting_server_config_aliases_rejected_consistently(tmp_path, pair):
+    k1, k2 = pair
+    payload = {
+        "council_id": "council-a",
+        "require_auth": False,
+        "llm_backends": {},
+        "members": [],
+        k1: {"port": 9902},
+        k2: {"port": 9903},
+    }
+    # 1. Direct CouncilSettings construction
+    with pytest.raises(ValidationError, match="multiple server config sections"):
+        CouncilSettings.model_validate(payload)
+
+    # 2. Single-council load_council_catalog
+    single_path = tmp_path / "single.yaml"
+    single_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    with pytest.raises(ValidationError, match="multiple server config sections"):
+        load_council_catalog(str(single_path))
+
+    # 3. Multi-council load_council_catalog (catalog-level & council-level)
+    multi_path = tmp_path / "multi.yaml"
+    multi_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                k1: {"port": 9902},
+                k2: {"port": 9903},
+                "councils": {"council-a": {"require_auth": False}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="multiple server config sections"):
+        load_council_catalog(str(multi_path))
+
+    # 4. Multi-council load_council_catalog with conflict inside a council entry only
+    council_level_path = tmp_path / "multi-council-entry.yaml"
+    council_level_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "councils": {
+                    "council-a": {
+                        "require_auth": False,
+                        k1: {"port": 9902},
+                        k2: {"port": 9903},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="multiple server config sections"):
+        load_council_catalog(str(council_level_path))
+
+
+def test_single_council_null_server_alias_falls_back_to_nat(tmp_path) -> None:
+    """Explicit null `server:` must not shadow populated legacy `nat:` config."""
+    raw = {
+        "council_id": "council-null-alias",
+        "require_auth": False,
+        "llm_backends": {},
+        "members": [],
+        "server": None,
+        "nat": {"host": "127.0.0.1", "port": 9905},
+    }
+    direct = CouncilSettings.model_validate(raw)
+    assert direct.server.host == "127.0.0.1"
+    assert direct.server.port == 9905
+    assert raw["server"] is None
+
+    single_path = tmp_path / "single-null-server.yaml"
+    single_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    loaded = load_council_catalog(str(single_path))
+    assert loaded.get("council-null-alias").server.host == "127.0.0.1"
+    assert loaded.get("council-null-alias").server.port == 9905
+
+
+def test_catalog_entry_nat_null_resets_profile_server_while_sibling_null_ignored(tmp_path) -> None:
+    """`nat: null` in a referenced catalog entry resets profile server before catalog server."""
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(
+        yaml.safe_dump(
+            {
+                "council_id": "council-a",
+                "require_auth": False,
+                "llm_backends": {},
+                "members": [],
+                "server": {"port": 9905},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reset_catalog = tmp_path / "catalog-reset.yaml"
+    reset_catalog.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "nat": {"host": "127.0.0.1"},
+                "councils": {
+                    "council-a": {
+                        "config_file": "profile.yaml",
+                        "nat": None,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_reset = load_council_catalog(str(reset_catalog))
+    assert loaded_reset.get("council-a").server.host == "127.0.0.1"
+    assert loaded_reset.get("council-a").server.port == 9901
+
+    sibling_catalog = tmp_path / "catalog-sibling-null.yaml"
+    sibling_catalog.write_text(
+        yaml.safe_dump(
+            {
+                "default_council_id": "council-a",
+                "councils": {
+                    "council-a": {
+                        "config_file": "profile.yaml",
+                        "server": None,
+                        "nat": {"port": 9902},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_sibling = load_council_catalog(str(sibling_catalog))
+    assert loaded_sibling.get("council-a").server.port == 9902

@@ -141,7 +141,7 @@ def lane(s: Svg, x, y, w, h, title, subtitle):
 
 
 # ── 1. Request lifecycle ────────────────────────────────────────────────────
-# Order follows council_authorize in nomos/nat/functions.py (authenticate,
+# Order follows council_authorize in nomos/service/council_service.py (authenticate,
 # certified evidence, permissions, OPA, chairman + members, mint) and the
 # executor in executors/docker/{api,enforcer}.py (agent binding, signature,
 # expiry, nonce claim, local checks, files, run, signed result).
@@ -232,7 +232,7 @@ def request_lifecycle(theme: dict[str, str]) -> Svg:
             "justification",
             "blast_radius",
             "certified_evidence",
-            "agent_id, auth_token",
+            "agent_id",
         ]
     ):
         s.text(ax + 16, row(1) + 56 + i * 17, field, size=10.5, mono=True, color="muted")
@@ -388,7 +388,7 @@ def agent_adapter(theme: dict[str, str]) -> Svg:
     s.text(
         452,
         108,
-        "MCP: /mcp (Bearer proxy token)",
+        "MCP: /mcp (account bearer)",
         size=10.5,
         color="muted",
         anchor="middle",
@@ -424,7 +424,7 @@ def agent_adapter(theme: dict[str, str]) -> Svg:
         (
             2,
             "Authorize",
-            ["council_authorize(...)", "agent_id, auth_token,", "council_id, evidence"],
+            ["council_authorize(...)", "agent_id, council_id,", "evidence"],
         ),
         (3, "Decide", ['status == "approved"?', "no: return guidance", "yes: take the writ"]),
         (4, "Execute", ['POST {"writ": ...}', "header X-Agent-ID", "check success, stage"]),
@@ -643,7 +643,7 @@ def modularity(theme: dict[str, str]) -> Svg:
 
 
 # ── 4. System one ───────────────────────────────────────────────────────────
-# Follows _run_system_one and the fast-path checks in nomos/nat/functions.py,
+# Follows _run_system_one and the fast-path checks in nomos/service/council_service.py,
 # nomos/system_one/{router,chairman}.py, and the system_one and chairman blocks
 # of configs/council.yaml.
 

@@ -14,6 +14,7 @@ from nemo_relay_nomos.native_codec import (
     bind_schema_token,
     json_bytes,
     prepare_tools,
+    refuse,
     schema_inventory,
     strict_arguments,
     tool_schema,
@@ -56,6 +57,7 @@ def test_const_inventory_is_exact_and_inbound_reserved_field_refuses(api):
     assert "nomos" not in json.dumps(dataclasses.asdict(original[0]))
     fn = augmented[0].get("function", augmented[0])
     schema = fn.get("parameters", fn.get("input_schema"))
+    assert "turn" in schema["properties"]["nomos"]["required"]
     schema["properties"]["nomos"]["properties"]["turn"]["const"] = "foreign"
     with pytest.raises(NativeError):
         schema_inventory(api, body, adapter().policy, augmented=True)
@@ -476,3 +478,223 @@ async def test_completed_refusal_stream_preserves_text_without_captures():
     expected = deepcopy(frames)
     assert [frame async for frame in adapter(broker).strip_stream(handle(), iterate(frames))] == expected
     assert broker.calls == []
+
+
+def test_unknown_response_diagnostic_is_private():
+    for refusal in (refuse("private-data"), refuse(detail="private-data")):
+        assert refusal.diagnostic == "native_capture_failed"
+        assert "private-data" not in str(refusal)
+
+
+@pytest.mark.parametrize("reason", ["refusal", "max_tokens", "model_context_window_exceeded"])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_messages_non_executing_stops_preserve_text_only(reason, streaming):
+    api = "anthropic_messages"
+    text = {"type": "text", "text": "Provider stopped."}
+    c = codec(api)
+    if streaming:
+        events = [
+            ("message_start", {"message": {"id": "message"}}),
+            ("content_block_start", {"index": 0, "content_block": text}),
+            ("content_block_stop", {"index": 0}),
+            ("message_delta", {"delta": {"stop_reason": reason}}),
+            ("message_stop", {}),
+        ]
+        for event, body in events:
+            c.frame(ProviderFrame(api, event, body))
+    else:
+        c.complete({"id": "message", "type": "message", "content": [text], "stop_reason": reason})
+    assert c.finish("0" * 64, streaming) == ()
+
+
+@pytest.mark.parametrize("reason", ["refusal", "max_tokens", "model_context_window_exceeded"])
+def test_messages_non_executing_stops_never_release_tools(reason):
+    api = "anthropic_messages"
+    body = response(api)
+    body["stop_reason"] = reason
+    with pytest.raises(NativeError):
+        codec(api).complete(body)
+
+    tool = next(block for block in body["content"] if block["type"] == "tool_use")
+    start = ProviderFrame(api, "message_start", {"message": {"id": "message"}})
+    proposed = ProviderFrame(api, "content_block_start", {"index": 0, "content_block": tool})
+    stop = ProviderFrame(api, "message_delta", {"delta": {"stop_reason": reason}})
+    for first, second in ((stop, proposed), (proposed, stop)):
+        c = codec(api)
+        c.frame(start)
+        c.frame(first)
+        with pytest.raises(NativeError):
+            c.frame(second)
+
+
+def test_unselected_stream_preserves_native_business_nomos_and_exact_wire_fragments():
+    from nemo_relay_nomos.native_codec import observed_policy
+    from nemo_relay_nomos.native_contracts import RelayPolicy
+
+    scope = RelayPolicy(
+        ("Bash",),
+        (),
+        ("Bash",),
+        True,
+        ("anthropic_messages",),
+        observed_tool_inventory=True,
+        guarded_tool_names=("Bash", "Edit", "Write"),
+    )
+    native = {
+        "name": "Deferred",
+        "description": "Native tool",
+        "defer_loading": True,
+        "input_schema": {"type": "object", "properties": {"nomos": {"type": "string"}}},
+    }
+    body = {"tools": [native]}
+    clean, offered = prepare_tools("anthropic_messages", body, scope, NativeLimits())
+    assert clean[0].definition == native and clean[0].guarded is False
+    assert offered == [native] and "required" not in offered[0]["input_schema"]
+    policy = observed_policy("anthropic_messages", body, scope)
+    decoder = ResponseCodec(handle(), "anthropic_messages", policy, NativeLimits())
+    frames = [
+        ("message_start", {"message": {"id": "message-native", "content": []}}),
+        (
+            "content_block_start",
+            {
+                "index": 0,
+                "content_block": {"type": "tool_use", "id": "tool-native", "name": "Deferred", "input": {}},
+            },
+        ),
+        (
+            "content_block_delta",
+            {"index": 0, "delta": {"type": "input_json_delta", "partial_json": '{ "nomos" : "part'}},
+        ),
+        (
+            "content_block_delta",
+            {"index": 0, "delta": {"type": "input_json_delta", "partial_json": ' two" }'}},
+        ),
+        ("content_block_stop", {"index": 0}),
+        ("message_delta", {"delta": {"stop_reason": "tool_use"}}),
+        ("message_stop", {}),
+    ]
+    original = deepcopy(frames)
+    for event, value in frames:
+        decoder.frame(ProviderFrame("anthropic_messages", event, value))
+    assert decoder.finish("a" * 64, True) == ()
+    assert frames == original
+    assert decoder.business_proposals == [("Deferred", b'{"nomos":"part two"}')]
+
+
+@pytest.mark.parametrize("default", [False, True, None])
+def test_observed_edit_projection_is_shared_and_specific_to_the_stock_default(default):
+    from nemo_relay_nomos.native_codec import project_claude_tool
+    from nemo_relay_nomos.native_contracts import RelayPolicy
+
+    api = "anthropic_messages"
+    policy = RelayPolicy(("Edit",), (), ("Edit",), True, (api,), observed_tool_inventory=True)
+    names = ["file_path", "old_string", "new_string"]
+    original = {
+        "name": "Edit",
+        "type": "custom",
+        "input_examples": [{"file_path": "example"}],
+        "input_schema": {
+            "type": "object",
+            "required": names,
+            "properties": {
+                **{name: {"type": "string"} for name in names},
+                "replace_all": {"type": "boolean", "default": default},
+            },
+        },
+    }
+    frozen = deepcopy(original)
+    definitions, tools = prepare_tools(api, {"tools": [original]}, policy, NativeLimits())
+    bind_schema_token(api, {"tools": tools}, policy, handle().turn_token)
+    assert tools == [project_claude_tool(original, handle().turn_token, True)]
+    intent = tools[0]["input_schema"]["properties"]["nomos"]
+    assert intent["properties"]["evidence"]["maxItems"] == 5
+    assert "input_examples" not in tools[0]
+    assert ("replace_all" in tools[0]["input_schema"]["required"]) == (default is False)
+    assert definitions[0].definition == original == frozen
+
+
+@pytest.mark.parametrize(
+    "value,diagnostic",
+    [
+        (None, "edit_replace_all_missing"),
+        (True, None),
+        (False, None),
+        ("false", "invalid_tool_arguments"),
+        ("duplicate", "evidence_duplicate"),
+        ("stale", "intent_turn_mismatch"),
+    ],
+)
+def test_observed_edit_capture_requires_explicit_boolean_and_distinct_citations(value, diagnostic):
+    from nemo_relay_nomos.native_contracts import RelayPolicy
+
+    api = "anthropic_messages"
+    policy = RelayPolicy(("Edit",), (), ("Edit",), True, (api,), observed_tool_inventory=True)
+    decoder = ResponseCodec(handle(), api, policy, NativeLimits(), stock_edit=True)
+    args = dict(file_path="file", old_string="old", new_string="new", nomos=arguments()["nomos"])
+    if value == "duplicate":
+        args["nomos"]["evidence"] = ["ev_" + "a" * 32] * 2
+        args["replace_all"] = False
+    elif value == "stale":
+        args["nomos"]["turn"] = "nt_" + "e" * 32
+        args["replace_all"] = False
+    elif value is not None:
+        args["replace_all"] = value
+    decoder.complete(
+        {
+            "id": "r",
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": "edit", "name": "Edit", "input": args}],
+        }
+    )
+    if diagnostic is None:
+        (captured,) = decoder.finish("a" * 64, False)
+        assert captured.business_arguments["replace_all"] is value
+    else:
+        with pytest.raises(NativeError) as error:
+            decoder.finish("a" * 64, False)
+        assert error.value.diagnostic == diagnostic
+
+
+@pytest.mark.parametrize(
+    "observed, bound, supplied",
+    [(True, True, None), (True, False, None), (False, True, None), (True, True, "nt_" + "2" * 32)],
+)
+def test_only_bound_observed_claude_can_omit_turn(observed, bound, supplied):
+    api = "anthropic_messages"
+    policy = dataclasses.replace(adapter().policy, observed_tool_inventory=observed)
+    decoder = ResponseCodec(handle(), api, policy, NativeLimits())
+    intent = arguments()["nomos"]
+    if supplied is None:
+        del intent["turn"]
+    else:
+        intent["turn"] = supplied
+    decoder.complete(response(api, {"nomos": intent}))
+    held = (("toy", b'{"value":"held"}'),)
+    if not (observed and bound and supplied is None):
+        reason = "intent_turn_mismatch" if supplied else "invalid_native_intent"
+        with pytest.raises(NativeError, match=reason):
+            decoder.finish("a" * 64, False, bind_claude_turn=bound, held=held)
+        return
+    (call,) = decoder.finish("a" * 64, False, bind_claude_turn=bound, held=held)
+    assert call.intent["turn"] == handle().turn_token
+    assert call.business_arguments == {"value": "held"}
+
+
+@pytest.mark.parametrize("count", [5, 6])
+def test_observed_claude_limits_supporting_ids_before_release(count):
+    api = "anthropic_messages"
+    policy = dataclasses.replace(adapter().policy, observed_tool_inventory=True, evidence_enabled=True)
+    decoder = ResponseCodec(handle(), api, policy, NativeLimits())
+    args = arguments()
+    ids = [f"ev_{i:032x}" for i in range(count)]
+    args["nomos"]["evidence"] = ids
+    decoder.complete(response(api, args))
+    if count == 5:
+        (captured,) = decoder.finish("a" * 64, False)
+        assert captured.intent["evidence"] == ids
+    else:
+        with pytest.raises(NativeError) as error:
+            decoder.finish("a" * 64, False)
+        assert error.value.code == "invalid_native_intent"

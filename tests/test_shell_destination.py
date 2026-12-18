@@ -20,7 +20,7 @@ from executors.openshell.enforcer import OpenShellEnforcer
 from nomos.auth.writ_factory import WritFactory
 from nomos.level_0.crypto.signing import KeyPair
 from nomos.level_0.types.writ import WritOfExecution
-from nomos.nat.functions import AuthorizeInput
+from nomos.service.schemas import AuthorizeInput
 from trusted_executor_contract import ExecutionContext, validate_agent_binding
 from trusted_executor_contract import WritOfExecution as ExecutorWrit
 

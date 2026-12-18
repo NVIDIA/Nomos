@@ -27,9 +27,9 @@ from nomos.level_0.types import AgentRole, CouncilMember, Intent
 from nomos.level_1.ledger import LedgerEntryType
 from nomos.level_3.executor import NoOpHandler
 from nomos.level_4.council import CouncilConfig, SecurityCouncil
-from nomos.nat.functions import AuthorizeInput, ProposeIntentInput
-from nomos.nat.registry import CouncilRegistry
-from nomos.nat.review_audit import build_intent_review_ledger_payload
+from nomos.service.audit import build_intent_review_ledger_payload
+from nomos.service.registry import CouncilRegistry
+from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 
 # The five review entry types Tier-1b collapses into one consolidated record.
 _REVIEW_ENTRY_TYPES = {
@@ -218,7 +218,7 @@ def test_payload_builder_carries_attestation():
 def test_duplicate_review_violation_requires_the_exact_constraint():
     from types import SimpleNamespace
 
-    from nomos.nat.functions import _is_duplicate_review_violation
+    from nomos.service.audit import _is_duplicate_review_violation
 
     class UniqueViolationError(Exception):
         sqlstate = "23505"
@@ -338,7 +338,7 @@ async def test_authorize_orchestration_carries_debate_into_record(tmp_path, monk
     # Regression for the authorize path that discarded debate_history (codex review):
     # the consolidated record for an authorize that debated must include the rounds.
     from nomos.level_4.council.workflow import WorkflowState
-    from nomos.nat.functions import DebateRound, MemberVote
+    from nomos.service.schemas import DebateRound, MemberVote
 
     registry = _registry(tmp_path, monkeypatch)
     service, request = await registry.service_for_authorize(_authorize_input())

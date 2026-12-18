@@ -13,46 +13,49 @@ see the proto for the exact list.
 
 ## MCP Tools Reference
 
-The council exposes eighteen MCP tools via NVIDIA NeMo Agent Toolkit:
+The council exposes eighteen MCP tools via `nomos.mcp_server` (Streamable-HTTP):
 authorization/status operations, explicit v1/v2 aliases for authorize and
 propose, signed-ledger reads, and first-class dynamic council management tools.
-Connect with any MCP client:
+The client authenticates each HTTP request with its account token. See
+[Per-agent HTTP authentication](#per-agent-http-authentication).
 
 ```python
-from mcp.client.streamable_http import streamablehttp_client
-from mcp import ClientSession
+import os
 
-# PROXY_TOKEN is MONITOR_MCP_PROXY_TOKEN from deploy/.env. Port 9901 is the
-# monitor's /mcp proxy, which returns 401 without the Bearer header.
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+# Supply the intent fields in review_arguments.
+AUTH_TOKEN = os.environ["NOMOS_AUTH_TOKEN"]
 async with streamablehttp_client(
-    "http://localhost:9901/mcp",
-    headers={"Authorization": f"Bearer {PROXY_TOKEN}"},
+    "http://localhost:9900/mcp",
+    headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
     timeout=240,
-    sse_read_timeout=240,  # response reads must outlast the monitor proxy
+    sse_read_timeout=240,  # response reads must outlast the upstream review
 ) as (r, w, _):
     async with ClientSession(r, w) as session:
         await session.initialize()
-        result = await session.call_tool("council_authorize", arguments={...})
+        result = await session.call_tool("council_authorize", arguments=review_arguments)
 ```
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
 | `council_authorize` | **Full authorization flow** — authenticate, evaluate, mint writ | common intent fields plus either `command` + `working_directory`, or structured `tool_call`; optional `certified_evidence` (earlier signed `ExecutionResult`s) and `evidence` (agent-asserted text, shown to reviewers as unverified; refused when `allow_uncertified_evidence` is off) |
-| `council_propose_intent` | Submit intent for evaluation (without minting writ) | `auth_token`, `agent_id`, `command`, `description`, `target_resource`, `justification` |
+| `council_propose_intent` | Submit intent for evaluation (without minting writ) | `agent_id`, `command`, `description`, `target_resource`, `justification` |
 | `council_v1_authorize` / `council_v1_propose_intent` | Explicit v1 aliases | Same as `council_authorize` / `council_propose_intent` |
 | `council_v2_authorize` / `council_v2_propose_intent` | Explicit multi-council tools | Same as above, with required `council_id` |
-| `council_check_status` | Check intent/workflow status | `intent_id`, optional `council_id` (pass the council the intent was submitted to; the default council is assumed otherwise) |
+| `council_check_status` | Check the status of the account's own intent | `intent_id`, optional `council_id` (omit to use the default Council) |
 | `council_get_public_key` | Get council's Ed25519 public key | optional `council_id` |
-| `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, `auth_token`, optional `council_id` |
-| `council_pending_approvals` | List intents awaiting approval | optional `council_id` |
-| `council_ledger_page` | Page through signed ledger entries, newest first | `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
-| `council_ledger_get` | Get one signed ledger entry by sequence | `council_id`, `sequence` |
+| `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, optional `council_id` |
+| `council_pending_approvals` | List the account's own intents awaiting approval | optional `council_id` (omit to use the default Council) |
+| `council_ledger_page` | Page through signed ledger entries, newest first | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
+| `council_ledger_get` | Get one signed ledger entry by sequence | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, `sequence` |
 | `council_list_councils` | List configured dynamic council profiles | optional `management_token` |
 | `council_show_council` | Describe one council profile | `council_id`, optional `management_token` |
 | `council_create_council` | Create a generated profile from a server-side template | `management_token`, `council_id`, optional `template` (default `strict-production`), `enabled` (default `false`) |
 | `council_put_council_profile` | Create or replace a full structured profile | `management_token`, `council_id`, `profile`, optional `enabled` |
 | `council_set_council_enabled` | Enable or disable a dynamic council | `management_token`, `council_id`, `enabled` |
-| `council_validate_catalog` | Validate the catalog and referenced profiles | optional `management_token` |
+| `council_validate_catalog` | Validate the catalog, referenced profiles, and effective screening questions for enabled Councils | `management_token` |
 
 Shell authorization accepts optional `target_host`, `target_environment`,
 `target_cluster`, `target_namespace`, `target_container`, and
@@ -90,7 +93,6 @@ must name the `council_id`:
 
 ```json
 {
-  "auth_token": "<registered-agent-token>",
   "agent_id": "app-service",
   "council_id": "council-prod",
   "description": "Send the requested Slack message",
@@ -145,12 +147,86 @@ application must also:
 The authenticated agent needs the dedicated `tool:write` scope. Existing shell
 requests and trusted-executor writs retain their current command contract.
 
-Mutating dynamic-council tools are fail-closed unless the service environment
-sets `COUNCIL_MANAGEMENT_TOKEN` or `NOMOS_COUNCIL_MANAGEMENT_TOKEN`. To require
-that token for `council_list_councils`, `council_show_council`, and
-`council_validate_catalog`, set `allow_unauthenticated_read: false` on each
-corresponding tool configuration. In PostgreSQL storage mode the mutating tools
-are refused whatever the token: manage the static catalog instead.
+A council that declares a `tools` catalog also requires `tool_name` to match a
+catalog entry exactly and `arguments` to satisfy its JSON Schema before OPA or
+review. See [Trusted council tools](../guides/trusted-council-tools.md).
+
+The Council Service requires a separate `management_token` for
+`council_validate_catalog` and dynamic catalog writes. Configure it with
+`COUNCIL_MANAGEMENT_TOKEN` or `NOMOS_COUNCIL_MANAGEMENT_TOKEN`. Catalog validation
+checks the token before loading profiles or screening question files.
+
+Listing and showing Councils also require the management token by default.
+To let an authenticated account call `council_list_councils` and
+`council_show_council` with just its bearer, set
+`COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ=true` or
+`server.allow_unauthenticated_management_read: true` in the Council catalog.
+Catalog validation still requires the management token. In PostgreSQL mode,
+validation remains available and catalog changes go through static configuration.
+
+### Per-agent HTTP authentication
+
+The Council Gateway verifies the account bearer on every Streamable HTTP
+request, including initialization, notifications, and tool calls. It asks
+the Council Service to check the credential over an internal route before
+forwarding. The Council Service also validates direct requests to its MCP
+endpoint and checks permissions for the selected tool and Council profile.
+
+```http
+Authorization: Bearer <agent-account-token>
+```
+
+Omit the account credential from MCP tool arguments. The Council Service
+uses the header identity even if a request supplies `auth_token` in its body.
+Send any separate credential a tool requires, such as `management_token`,
+in that tool's arguments. For gRPC, use authorization metadata with the same
+bearer value. The bridge also accepts the existing per-call gRPC
+`auth_token` argument and moves it to the upstream HTTP header.
+
+The native Council Service uses the same catalog for HTTP admission and tool
+dispatch. Start it with `nomos-mcp-server --config-file <catalog>` or set
+`COUNCIL_CATALOG_PATH`. The default Council's account store verifies the
+bearer. The selected Council still checks the tool's permissions. An MCP
+HTTP request always needs a valid bearer, including in a development
+deployment that permits unauthenticated calls to in-process service methods.
+
+Intent status and pending approvals require membership in the selected
+Council (the default Council if omitted). An account sees only its own
+intents. Looking up another account's intent returns the same result as
+looking up an unknown intent.
+
+A Council with `require_council_membership: false` allows nonmembers to submit
+petitions. An operator can grant the submitting account membership while an
+intent is pending so the account can poll it with its existing bearer token.
+
+```sh
+python scripts/agent_accounts.py grant-council "$AGENT_ID" "$COUNCIL_ID"
+```
+
+### Audit ledger access
+
+The Council Service requires an authenticated account with an explicit
+`ledger:read` grant and access to the requested Council. Omit `council_id`
+to use the default Council. Both ledger tools check the grant, including for
+direct calls from inside the deployment. A worker's review permissions do not
+grant audit access.
+
+For example, use these `tools/call` parameters to fetch the newest audit record.
+
+Use the reader account token in the [HTTP bearer header](#per-agent-http-authentication).
+
+```json
+{
+  "name": "council_ledger_page",
+  "arguments": {
+    "council_id": "council-prod",
+    "limit": 1
+  }
+}
+```
+
+The same request with an ordinary worker credential returns a permission error
+without ledger metadata or entries.
 
 ### Trusted Executor API
 

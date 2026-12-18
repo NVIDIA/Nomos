@@ -111,6 +111,7 @@ SUITES: dict[str, SuiteSpec] = {
             "tests/test_key_manager.py",
             "tests/test_key_rotation.py",
             "tests/test_nv_inference_backend.py",
+            "tests/test_mcp_server.py",
             "tests/test_stateless_worker.py",
             "tests/test_writ_factory.py",
         ],
@@ -139,8 +140,8 @@ SUITES: dict[str, SuiteSpec] = {
             "tests/test_opa_policy.py",
             "tests/test_grpc_mcp_client.py",
             "tests/test_grpc_proxy.py",
+            "tests/test_mcp_agent_auth.py",
             "tests/test_monitor_api.py",
-            "tests/test_monitor_proxy.py",
             "tests/test_monitor_metrics.py",
             "tests/test_monitor_ledger.py",
             "tests/test_monitor_source_attribution.py",
@@ -151,7 +152,7 @@ SUITES: dict[str, SuiteSpec] = {
         (
             "Dynamic councils",
             "CouncilRegistry",
-            "NAT/MCP",
+            "MCP server",
             "OPA",
             "gRPC proxy",
             "Monitor",
@@ -159,7 +160,7 @@ SUITES: dict[str, SuiteSpec] = {
             "Writ lifecycle",
         ),
         "In-process integration tests for routing, dynamic catalog management, "
-        "MCP/NAT adapters, OPA, monitor proxying, executor checks, and writ lifecycle.",
+        "MCP server, OPA, Monitor, executor checks, and writ lifecycle.",
     ),
     "redis": _pytest_suite(
         "redis",
@@ -172,10 +173,10 @@ SUITES: dict[str, SuiteSpec] = {
         "grpc-live",
         "Live gRPC Smoke",
         ["tests/test_grpc_live_smoke.py"],
-        ("gRPC proxy", "Monitor", "MCP"),
-        "Deployed gRPC proxy smoke tests against the running monitor/MCP service.",
+        ("gRPC proxy", "Council Service", "MCP"),
+        "Deployed gRPC proxy smoke tests against the running Council MCP service.",
         deployed=True,
-        needs_env=("NOMOS_GRPC_SMOKE_ADDR",),
+        needs_env=("NOMOS_GRPC_SMOKE_ADDR", "NOMOS_AUTH_TOKEN"),
     ),
     "mcp-live": _pytest_suite(
         "mcp-live",
@@ -184,7 +185,7 @@ SUITES: dict[str, SuiteSpec] = {
         ("MCP", "Dynamic councils", "CouncilRegistry"),
         "Deployed MCP tool discovery, catalog read APIs, and v2 routing validation.",
         deployed=True,
-        needs_env=("NOMOS_MCP_LIVE_URL",),
+        needs_env=("NOMOS_MCP_LIVE_URL", "NOMOS_AUTH_TOKEN", "NOMOS_COUNCIL_MANAGEMENT_TOKEN"),
     ),
     "mcp-live-council": _pytest_suite(
         "mcp-live-council",
@@ -202,7 +203,12 @@ SUITES: dict[str, SuiteSpec] = {
         ("MCP", "Dynamic councils", "Hot reload"),
         "Opt-in live MCP mutation and hot-reload test for a temporary disabled profile.",
         deployed=True,
-        needs_env=("NOMOS_MCP_LIVE_URL", "NOMOS_COUNCIL_MANAGEMENT_TOKEN", "NOMOS_MCP_LIVE_MUTATE"),
+        needs_env=(
+            "NOMOS_MCP_LIVE_URL",
+            "NOMOS_AUTH_TOKEN",
+            "NOMOS_COUNCIL_MANAGEMENT_TOKEN",
+            "NOMOS_MCP_LIVE_MUTATE",
+        ),
     ),
     "smoke-script": SuiteSpec(
         "smoke-script",
@@ -212,6 +218,7 @@ SUITES: dict[str, SuiteSpec] = {
         ("MCP", "Redis", "OPA", "Council", "Executor"),
         "End-to-end deployed smoke script for account setup, council calls, and executor paths.",
         deployed=True,
+        needs_env=("NOMOS_MCP_LIVE_URL",),
     ),
 }
 
@@ -243,7 +250,7 @@ COMPONENTS = (
     "Config",
     "Dynamic councils",
     "CouncilRegistry",
-    "NAT/MCP",
+    "MCP server",
     "Authentication",
     "Redis",
     "OPA",
@@ -352,8 +359,9 @@ def _load_deploy_env(env: dict[str, str]) -> None:
 
 
 def _set_default_live_env(env: dict[str, str]) -> None:
-    if _http_ok("http://127.0.0.1:9901/healthz"):
-        env.setdefault("NOMOS_MCP_LIVE_URL", "http://127.0.0.1:9901/mcp")
+    gateway = f"http://127.0.0.1:{env.get('COUNCIL_GATEWAY_PORT') or '9900'}"
+    if "NOMOS_MCP_LIVE_URL" not in env and _http_ok(f"{gateway}/healthz"):
+        env["NOMOS_MCP_LIVE_URL"] = f"{gateway}/mcp"
     if _tcp_hint_ok("127.0.0.1", 9904):
         env.setdefault("NOMOS_GRPC_SMOKE_ADDR", "127.0.0.1:9904")
 
@@ -446,12 +454,15 @@ def _run_suite(
         suite_env.setdefault("NOMOS_MCP_LIVE_MUTATE", "1")
 
     missing_env = [key for key in spec.needs_env if not suite_env.get(key)]
-    if spec.deployed and (missing_env or not _http_ok("http://127.0.0.1:9901/healthz")):
-        reason = (
-            "missing " + ", ".join(missing_env) if missing_env else "deployed stack unavailable"
+    if spec.deployed and missing_env:
+        reason = "missing " + ", ".join(missing_env)
+        if require_deployed:
+            print(f"{spec.label}: {reason}", file=sys.stderr)
+        return SuiteResult(
+            spec=spec,
+            status="failed" if require_deployed else "skipped",
+            reason=reason,
         )
-        if not require_deployed:
-            return SuiteResult(spec=spec, status="skipped", reason=reason)
 
     command = list(spec.command)
     junit_path: Path | None = None

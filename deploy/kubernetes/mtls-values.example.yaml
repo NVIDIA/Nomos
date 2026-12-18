@@ -32,6 +32,7 @@ councilGrpc:
   podSecurityContext:
     fsGroup: 10001
 councilGateway:
+  enabled: false  # Use the Council Service's direct mTLS listener.
   podSecurityContext:
     fsGroup: 10001
 executorOpenshell:

@@ -311,17 +311,22 @@ async def test_getting_started_walkthrough_reports_each_outcome(
     opened = MagicMock()
     opened.__enter__.return_value = response
     urlopen = MagicMock(return_value=opened)
+    mcp_url = "http://127.0.0.1:9900/mcp"
+    transport = MagicMock(return_value=async_context((None, None, None)))
     namespace = {
         "json": json,
         "urllib": SimpleNamespace(request=SimpleNamespace(Request=MagicMock(), urlopen=urlopen)),
-        "streamablehttp_client": lambda *args, **kwargs: async_context((None, None, None)),
+        "streamablehttp_client": transport,
         "ClientSession": lambda *args: async_context(session),
         "AUTH_TOKEN": "test-token",
-        "PROXY_TOKEN": "test-proxy",
         "AGENT_ID": "test-agent",
+        "MCP_URL": mcp_url,
     }
     exec(compile(ast.Module(body=[definition], type_ignores=[]), page, "exec"), namespace)  # noqa: S102
     await namespace["authorize_and_execute"]()
+    assert transport.call_args.args == (mcp_url,)
+    assert transport.call_args.kwargs["headers"] == {"Authorization": "Bearer test-token"}
+    assert "auth_token" not in session.call_tool.await_args.kwargs["arguments"]
     assert expected in capsys.readouterr().out
     if exec_result is None:
         urlopen.assert_not_called()

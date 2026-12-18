@@ -255,7 +255,7 @@
                 {
                   "type": "number",
                   "exclusiveMinimum": 0,
-                  "maximum": 30.0
+                  "maximum": 120.0
                 },
                 {
                   "$ref": "#/$defs/reference"
@@ -333,7 +333,7 @@
                 {
                   "type": "number",
                   "exclusiveMinimum": 0,
-                  "maximum": 10.0
+                  "maximum": 120.0
                 },
                 {
                   "$ref": "#/$defs/reference"
@@ -369,7 +369,7 @@
       "properties": {
         "mcp_url": {
           "description": "Council MCP endpoint (streamable HTTP).",
-          "default": "http://127.0.0.1:9901/mcp",
+          "default": "http://127.0.0.1:9900/mcp",
           "anyOf": [
             {
               "type": "string"
@@ -416,19 +416,7 @@
           ]
         },
         "auth_token": {
-          "description": "Nomos agent token, sent in council_authorize. Secret: supply it as a file reference rather than inline.",
-          "default": "",
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "$ref": "#/$defs/reference"
-            }
-          ]
-        },
-        "proxy_token": {
-          "description": "Bearer token for the Monitor MCP proxy, if it requires one. Secret: supply it as a file reference rather than inline.",
+          "description": "Nomos agent account token. Secret: supply it as a file reference rather than inline.",
           "default": "",
           "anyOf": [
             {
@@ -755,7 +743,7 @@
     },
     "session": {
       "type": "object",
-      "description": "This activation's evidence store. It is held in the worker's memory and lasts as long as the worker; the conversations it serves are told apart by the turn tokens in their own transcripts.",
+      "description": "This activation's evidence store. It is held in the worker's memory and lasts as long as the worker; native Agent UUIDs isolate the conversations it serves.",
       "additionalProperties": false,
       "properties": {
         "id": {
@@ -770,6 +758,65 @@
             }
           ]
         }
+      }
+    },
+    "stream_format": {
+      "description": "Streaming wire format. auto requires Relay's builtin openai_chat codec identity. Set openai_chat only when the host guarantees OpenAI chat chunks, including when its codec is exposed through callbacks. This is an operator declaration, not format detection. Chunks and terminal tool-call completion are still validated; other formats are unsupported.",
+      "default": "auto",
+      "anyOf": [
+        {
+          "enum": [
+            "auto",
+            "openai_chat"
+          ]
+        },
+        {
+          "$ref": "#/$defs/reference"
+        }
+      ]
+    },
+    "correlation": {
+      "type": "object",
+      "description": "Host compatibility assertions for native request correlation.",
+      "additionalProperties": false,
+      "properties": {
+        "allow_single_agent_root": {
+          "description": "Accept exactly one Agent-labelled root as the application Agent. Enable only when the host preserves the genuine application Agent UUID across model and tool callbacks, including replay. Propagation can also label a non-Agent parent as Agent; the worker cannot verify that provenance. Does not establish user identity or bypass Council or writ verification.",
+          "default": false,
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        }
+      },
+      "default": {
+        "allow_single_agent_root": false
+      }
+    },
+    "council_context": {
+      "type": "object",
+      "description": "Bounded user-request text included in Council context.",
+      "additionalProperties": false,
+      "properties": {
+        "include_user_request": {
+          "description": "Include the latest user request.",
+          "default": true,
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        }
+      },
+      "default": {
+        "include_user_request": true
       }
     },
     "signing_key": {
@@ -995,6 +1042,74 @@
         "max_output_chars": 65536,
         "conversation_share_percent": 25
       }
+    },
+    "runtime_context": {
+      "type": "object",
+      "description": "Disabled when omitted. Trust this application's per-call runtime resolution facts for exact guarded local tools. This does not grant human approval or bypass review. Council separately checks runtime_context:attest on the authenticated worker account.",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "description": "Exact trusted runtime-facts source identifier.",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,127}(?![\\s\\S])"
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$"
+          }
+        }
+      },
+      "required": [
+        "source",
+        "tools"
+      ]
+    },
+    "host_approval": {
+      "type": "object",
+      "description": "Disabled when omitted. Explicitly trust this host to validate human approval, principal, freshness and the exact local operation. Relay transports the assertion without authenticating it.",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "description": "Exact trusted host source identifier. Start with an ASCII letter, followed by ASCII letters, digits, underscores, periods, colons, or hyphens.",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,127}(?![\\s\\S])"
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$"
+          }
+        }
+      },
+      "required": [
+        "source",
+        "tools"
+      ]
     },
     "harnesses": {
       "type": "object",
@@ -1406,7 +1521,7 @@
                     {
                       "type": "number",
                       "exclusiveMinimum": 0,
-                      "maximum": 30.0
+                      "maximum": 120.0
                     },
                     {
                       "$ref": "#/$defs/reference"
@@ -1484,7 +1599,7 @@
                     {
                       "type": "number",
                       "exclusiveMinimum": 0,
-                      "maximum": 10.0
+                      "maximum": 120.0
                     },
                     {
                       "$ref": "#/$defs/reference"

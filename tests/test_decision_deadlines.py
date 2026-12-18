@@ -31,7 +31,8 @@ from nomos.level_1.ledger import LedgerEntry
 from nomos.level_2.quorum.vote import VoteType
 from nomos.level_4.council.workflow import IntentWorkflow, WorkflowState
 from nomos.llm.council_agent import ChairmanDecision, ChairmanPreAuthDecision, IntentEvaluation
-from nomos.nat.functions import AuthorizeInput, CouncilService
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput
 from tests.postgres_test_support import (
     ensure_migrated_and_clean,
     postgres_dsn_for_tests,
@@ -151,6 +152,50 @@ async def test_no_vote_on_an_elapsed_review_outside_the_cleanup_batch():
     assert service.council._workflows[first].state == WorkflowState.EXPIRED
     assert service.council._workflows[second].state == WorkflowState.EXPIRED
     await service.aclose_workflows()
+
+
+@pytest.mark.parametrize(
+    ("operation", "args", "approved"),
+    [
+        ("approve_intent", ("manual",), False),
+        ("deny_intent", ("manual",), False),
+        ("cast_member_vote", ("manual", VoteType.APPROVE), False),
+        ("revise_vote", ("manual", "approve"), False),
+        ("finalize_intent_review", (), False),
+        ("mint_token", (), True),
+        ("execute_intent", (), True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_refused_command_does_not_expire_the_workflow(operation, args, approved):
+    service = _service()
+    clock = _one_entry_sweeps(service)
+    council = service.council
+    try:
+        (intent_id,) = await (_approved(service, 1) if approved else _awaiting(service, 1))
+        saved = council._workflows[intent_id].to_durable_dict()
+        saved["intent"]["command"] = "/bin/echo first\n/bin/echo second"
+        workflow = IntentWorkflow.from_durable_dict(saved)
+        council._workflows[intent_id] = workflow
+        pending_votes = council._quorum_manager.get_pending_votes()
+        snapshots = []
+        council._snapshot_sink = snapshots.append
+        clock.advance(seconds=_PAST_FALLBACK_DEADLINE)
+
+        result = getattr(council, operation)(intent_id, *args)
+
+        assert workflow.to_durable_dict() == saved
+        assert council._quorum_manager.get_pending_votes() == pending_votes
+        assert snapshots == []
+        if operation == "mint_token":
+            assert result is None
+        else:
+            assert not result.success
+            assert "single line" in result.error
+        assert council.get_workflow(intent_id).state == WorkflowState.EXPIRED
+        assert len(snapshots) == 1
+    finally:
+        await service.aclose_workflows()
 
 
 @pytest.mark.asyncio
@@ -680,7 +725,7 @@ async def test_expired_review_whose_record_fails_is_recorded_on_the_next_pass(ca
     service._append_review_entry = append_after_the_outage  # type: ignore[method-assign]
     clock.advance(seconds=_PAST_FALLBACK_DEADLINE)
 
-    with caplog.at_level(logging.ERROR, logger="nomos.nat.functions"):
+    with caplog.at_level(logging.ERROR, logger="nomos.service.council_service"):
         await service._record_expired_reviews()
     assert "Expired review audit failed" in caplog.text
     assert _review_records(service) == []
@@ -873,7 +918,7 @@ async def test_expired_review_is_recorded_only_if_the_shared_store_has_no_decisi
         expected = [(decided_elsewhere.value, decision)]
 
     clock.advance(seconds=_PAST_FALLBACK_DEADLINE)
-    with caplog.at_level(logging.ERROR, logger="nomos.nat.functions"):
+    with caplog.at_level(logging.ERROR, logger="nomos.service.council_service"):
         await holder._record_expired_reviews()
     workflow = holder.council._workflows[undecided]
     await holder._workflow_runtime.flush(undecided, workflow.logical_version)
@@ -924,7 +969,7 @@ async def _denied_elsewhere_with_the_store_unreadable() -> tuple[
 async def test_expiry_record_refused_for_a_review_decided_elsewhere_is_not_retried(caplog):
     """With the store unreadable, the ledger's refusal is what ends the attempts."""
     holder, other, _undecided = await _denied_elsewhere_with_the_store_unreadable()
-    with caplog.at_level(logging.ERROR, logger="nomos.nat.functions"):
+    with caplog.at_level(logging.ERROR, logger="nomos.service.council_service"):
         await holder._record_expired_reviews()
 
     assert "Expired review audit failed" in caplog.text

@@ -4,10 +4,18 @@
 """Structured application tool-call authorization contract."""
 
 import hashlib
-import importlib.util
 import json
+import tempfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+from unittest.mock import patch
 
+import anyio
+import httpx
 import pytest
+import yaml
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 from pydantic import ValidationError
 
 from nomos.auth.permissions import PermissionScope, categorize_intent
@@ -17,28 +25,12 @@ from nomos.level_0.types import Intent, ToolCallWrit
 from nomos.level_0.types.intent import RollbackPlan
 from nomos.level_0.types.tool_call import ToolCallRequest, canonical_tool_arguments
 from nomos.llm.council_agent import _format_intent_for_review
-from nomos.nat.functions import AuthorizeInput, CouncilService
+from nomos.mcp_server.app import create_asgi_app
 from nomos.opa.client import build_intent_filter_input
-
-
-def _nat_mcp_installed():
-    """Whether nvidia-nat[mcp] is installed (find_spec locates without importing).
-
-    Only a missing nat package skips; a present-but-broken install still fails
-    at the real import in the tests.
-    """
-    module = "nat.plugins.mcp.server.tool_converter"
-    try:
-        return importlib.util.find_spec(module) is not None
-    except ModuleNotFoundError as exc:
-        if exc.name in {"nat", "nat.plugins", "nat.plugins.mcp", "nat.plugins.mcp.server", module}:
-            return False
-        raise
-
-
-needs_nat_mcp = pytest.mark.skipif(
-    not _nat_mcp_installed(), reason="nvidia-nat[mcp] not installed (the nat extra)"
-)
+from nomos.service import registry as service_registry
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput, AuthorizeOutput
+from tests.fixtures.mcp_account import MCP_ACCOUNT_HEADERS, init_test_account
 
 
 @pytest.mark.parametrize("sign", [1, -1])
@@ -147,38 +139,97 @@ def test_authorize_input_infers_v2_from_structured_tool_call():
     assert request.working_directory == ""
 
 
+@asynccontextmanager
+async def _run_asgi_lifespan(app):
+    startup_complete = anyio.Event()
+    shutdown_trigger = anyio.Event()
+    startup_error: BaseException | None = None
+
+    async def receive():
+        if not startup_complete.is_set():
+            return {"type": "lifespan.startup"}
+        await shutdown_trigger.wait()
+        return {"type": "lifespan.shutdown"}
+
+    async def send(message):
+        nonlocal startup_error
+        msg_type = message["type"]
+        if msg_type == "lifespan.startup.complete":
+            startup_complete.set()
+        elif msg_type == "lifespan.startup.failed":
+            startup_error = RuntimeError(message.get("message", "lifespan startup failed"))
+            startup_complete.set()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(app, {"type": "lifespan"}, receive, send)
+        await startup_complete.wait()
+        if startup_error is not None:
+            raise startup_error
+        try:
+            yield
+        finally:
+            shutdown_trigger.set()
+
+
 async def _authorize_through_mcp(arguments):
-    """Call council_authorize through NAT's MCP tool wrapper and return the validated input.
-
-    NAT builds the MCP tool signature from the input model's fields, with their
-    concrete defaults, so FastMCP passes every omitted optional field explicitly.
-    """
-    from contextlib import asynccontextmanager
-
-    from mcp.server.fastmcp import FastMCP
-    from nat.plugins.mcp.server.tool_converter import create_function_wrapper
-
+    """Call council_authorize through the native MCP server and return the validated input."""
     received = []
 
-    class _Runner:
-        async def result(self):
-            return "ok"
+    async def fake_authorize(self, input_data, enable_debate=False, max_debate_rounds=1):
+        received.append(input_data)
+        return AuthorizeOutput(
+            api_version=input_data.api_version,
+            council_id=input_data.council_id or "council-prod",
+            status="denied",
+        )
 
-    class _SessionManager:
-        @asynccontextmanager
-        async def run(self, payload):
-            received.append(payload)
-            yield _Runner()
-
-    mcp = FastMCP(name="test-council")
-    mcp.tool(name="council_authorize")(
-        create_function_wrapper("council_authorize", _SessionManager(), AuthorizeInput)
-    )
-    await mcp.call_tool("council_authorize", arguments)
+    service_registry._registries.clear()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        catalog_path = Path(tmp_dir) / "catalog.yaml"
+        catalog_path.write_text(
+            yaml.safe_dump(
+                {
+                    "default_council_id": "council-prod",
+                    "shared": {
+                        "require_auth": False,
+                        "require_council_membership": False,
+                        "llm_backends": {},
+                        "members": [],
+                        "opa": {"enabled": False},
+                        "council_key_path": "",
+                        "ledger_path": "",
+                        "redis": {"host": ""},
+                    },
+                    "councils": {"council-prod": {}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with (
+            patch.object(CouncilService, "authorize", fake_authorize),
+            patch.object(CouncilService, "init_stores", init_test_account),
+        ):
+            app = create_asgi_app(str(catalog_path), host="127.0.0.1", port=9901)
+            async with _run_asgi_lifespan(app):
+                transport = httpx.ASGITransport(app=app)
+                async with (
+                    httpx.AsyncClient(
+                        transport=transport,
+                        base_url="http://127.0.0.1:9901",
+                        headers=MCP_ACCOUNT_HEADERS,
+                    ) as http,
+                    streamable_http_client(
+                        "http://127.0.0.1:9901/mcp", http_client=http
+                    ) as streams,
+                    ClientSession(streams[0], streams[1]) as session,
+                ):
+                    await session.initialize()
+                    result = await session.call_tool("council_authorize", arguments)
+    if result.isError:
+        raise ValueError(result.content[0].text)
     return received[0]
 
 
-@needs_nat_mcp
 @pytest.mark.asyncio
 async def test_mcp_tool_call_without_api_version_is_v2():
     request = await _authorize_through_mcp(
@@ -188,7 +239,6 @@ async def test_mcp_tool_call_without_api_version_is_v2():
     assert request.api_version == "v2"
 
 
-@needs_nat_mcp
 @pytest.mark.asyncio
 async def test_mcp_shell_call_without_api_version_is_v1():
     request = await _authorize_through_mcp(
@@ -198,7 +248,6 @@ async def test_mcp_shell_call_without_api_version_is_v1():
     assert request.api_version == "v1"
 
 
-@needs_nat_mcp
 @pytest.mark.asyncio
 async def test_mcp_shell_accepts_deployment_context():
     request = await _authorize_through_mcp(
@@ -219,7 +268,6 @@ async def test_mcp_shell_accepts_deployment_context():
     assert request.rollback_plan.steps == ["Reapply the previous configuration"]
 
 
-@needs_nat_mcp
 @pytest.mark.asyncio
 async def test_mcp_tool_call_with_explicit_v1_is_rejected():
     with pytest.raises(Exception, match="uses api_version v2"):

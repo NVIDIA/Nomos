@@ -26,6 +26,11 @@ PAGE = {
 }
 
 
+@pytest.fixture(autouse=True)
+def ledger_account_token(monkeypatch):
+    monkeypatch.setenv("COUNCIL_SOURCE_LEDGER_AGENT_TOKEN", "fixture-council-reader")
+
+
 def rpc_response(result, *, request_id=2, sse=True):
     body = {"jsonrpc": "2.0", "id": request_id, "result": result}
     if sse:
@@ -45,16 +50,18 @@ def tool_response(payload=PAGE, *, sse=True):
 
 
 @asynccontextmanager
-async def gateway(handler):
+async def gateway(handler, *, upstream_url="https://council:9443", reject_initialize=False):
     calls = []
 
     async def transport(request):
-        assert str(request.url) == "http://council:9901/mcp"
-        assert "authorization" not in request.headers
+        assert str(request.url) == f"{upstream_url}/mcp"
+        assert request.headers["authorization"] == "Bearer fixture-council-reader"
         assert "cookie" not in request.headers
         body = json.loads(request.content)
         calls.append(body)
         if body["method"] == "initialize":
+            if reject_initialize:
+                return httpx.Response(401)
             return rpc_response({"protocolVersion": "2025-03-26"}, request_id=1)
         if body["method"] == "notifications/initialized":
             return httpx.Response(202)
@@ -63,7 +70,7 @@ async def gateway(handler):
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as upstream:
         app = create_app(
-            upstream_url="http://council:9901",
+            upstream_url=upstream_url,
             council_id=COUNCIL,
             token="test-reader",
             client=upstream,
@@ -72,6 +79,48 @@ async def gateway(handler):
             transport=httpx.ASGITransport(app), base_url="http://bridge"
         ) as client:
             yield client, calls
+
+
+def test_scoped_reader_refuses_plaintext(monkeypatch):
+    monkeypatch.setenv("COUNCIL_SOURCE_LEDGER_AGENT_TOKEN", "fixture-council-reader")
+    with pytest.raises(ValueError, match=r"COUNCIL_SOURCE_URL.*verified HTTPS"):
+        create_app(upstream_url="http://council:9901", council_id=COUNCIL, token="test-reader")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied", [False, True])
+async def test_reader_account_is_separate_from_the_bridge_token(monkeypatch, denied):
+    monkeypatch.setenv("COUNCIL_SOURCE_LEDGER_AGENT_TOKEN", "fixture-council-reader")
+
+    async def respond(request):
+        arguments = json.loads(request.content)["params"]["arguments"]
+        assert arguments == {
+            "council_id": COUNCIL,
+            "cursor": None,
+            "limit": 1,
+        }
+        return tool_response(
+            {"council_id": COUNCIL, "error": "private upstream detail"} if denied else PAGE
+        )
+
+    async with gateway(respond, upstream_url="https://council:9443") as (client, _):
+        response = await client.post(PAGE_PATH, json={"limit": 1}, headers=AUTH)
+    assert response.status_code == (502 if denied else 200)
+    if denied:
+        assert "private upstream detail" not in response.text
+        assert "fixture-council-reader" not in response.text
+    else:
+        assert response.json() == PAGE
+
+
+@pytest.mark.asyncio
+async def test_rejected_council_reader_token_stops_before_the_ledger_call():
+    async with gateway(lambda _: None, reject_initialize=True) as (client, calls):
+        response = await client.post(PAGE_PATH, json={"limit": 1}, headers=AUTH)
+
+    assert response.status_code == 502
+    assert [call["method"] for call in calls] == ["initialize"]
+    assert "fixture-council-reader" not in response.text
 
 
 @pytest.mark.asyncio
@@ -236,7 +285,7 @@ async def test_initialization_failures_never_attempt_a_tool_call(failure):
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as upstream:
         app = create_app(
-            upstream_url="http://council", council_id=COUNCIL, token="test-reader", client=upstream
+            upstream_url="https://council", council_id=COUNCIL, token="test-reader", client=upstream
         )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app), base_url="http://bridge"
@@ -245,6 +294,36 @@ async def test_initialization_failures_never_attempt_a_tool_call(failure):
             assert result.status_code == 502
             assert result.json() == {"detail": "Council ledger read failed"}
             assert calls == ["initialize"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_method", ["initialize", "notifications/initialized", "tools/call"])
+async def test_raw_tls_errors_return_a_sanitized_gateway_failure(failed_method):
+    """A late TLS alert must fail closed at any stage of the MCP read."""
+    calls = []
+
+    async def transport(request):
+        method = json.loads(request.content)["method"]
+        calls.append(method)
+        if method == failed_method:
+            raise ssl.SSLError(ssl.SSL_ERROR_SSL, "private TLS alert details")
+        if method == "initialize":
+            return rpc_response({"protocolVersion": "2025-03-26"}, request_id=1)
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as upstream:
+        app = create_app(
+            upstream_url="https://council", council_id=COUNCIL, token="test-reader", client=upstream
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://bridge"
+        ) as client:
+            result = await client.post(PAGE_PATH, json={}, headers=AUTH)
+    assert result.status_code == 502
+    assert result.json() == {"detail": "Council ledger read failed"}
+    assert result.headers["cache-control"] == "no-store"
+    methods = ["initialize", "notifications/initialized", "tools/call"]
+    assert calls == methods[: methods.index(failed_method) + 1]
 
 
 @pytest.mark.parametrize(

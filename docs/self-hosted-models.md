@@ -79,9 +79,9 @@ replacing it. Back up and remove that file if you want the generated routing
 profile. If the existing `local_council_catalog.yaml` points `council-prod`
 at a managed profile (for example, `councils/council-prod.yaml` after
 `update-from-file`), restore its default council and `council-prod` reference
-to `council.yaml` after backing it up. Remove any other fields on that catalog
-entry, because they can override the generated profile. The launcher checks this before starting
-NIM so it cannot report routing that the council does not load. Re-running the
+to `council.yaml` after backing it up. The launcher accepts `enabled: true`
+after you re-enable `council-prod`. It stops before starting NIM if the entry
+is disabled or has other fields that could override the generated profile. Re-running the
 launcher updates a profile it previously generated and
 recreates the council so new role assignments take effect. Use `--skip-build`
 after the first Nomos image build when the images have not changed.
@@ -134,16 +134,16 @@ by the generated profile path. Use the matching MCP endpoint:
 
 | Target | MCP URL | HTTP authorization |
 |---|---|---|
-| Compose service mode | `http://localhost:9900/mcp` | `Authorization: Bearer <MONITOR_MCP_PROXY_TOKEN>` |
-| Kind | `http://mcp.nomos.local/mcp` | `Authorization: Bearer <MONITOR_MCP_PROXY_TOKEN>` |
+| Compose service mode | `http://localhost:9900/mcp` | `Authorization: Bearer <NOMOS_AUTH_TOKEN>` |
+| Kind | `http://mcp.nomos.local/mcp` | `Authorization: Bearer <NOMOS_AUTH_TOKEN>` |
 
-Read `MONITOR_MCP_PROXY_TOKEN` from the private `deploy/.env`. The launcher also
-saves the demo account's `NOMOS_AGENT_ID` and `NOMOS_AUTH_TOKEN` there; supply
-that pair when calling council tools that require agent identity. For Kind,
+Read the demo account's `NOMOS_AUTH_TOKEN` and `NOMOS_AGENT_ID` from the
+private `deploy/.env`. Use the token in the HTTP header and include the agent
+ID in tool arguments that take it. For Kind,
 add `127.0.0.1 mcp.nomos.local` to `/etc/hosts` as described in the
 [Kind connection guide](../deploy/kubernetes/README.md). Continue with the
 [end-to-end agent request](getting-started.md#6-make-an-end-to-end-request), using the
-MCP URL above in place of that example's default `9901/mcp` URL. On Kind the
+MCP URL above in place of that example's default `9900/mcp` URL. On Kind the
 example also sends the Writ to `127.0.0.1:9907`, which the launcher does not
 forward; open it first using the same cluster and namespace selected for deployment:
 

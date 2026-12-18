@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -26,12 +27,12 @@ import struct
 import sys
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from . import native_contracts as c
-from .native_core import NativeCore
+from .native_core import NativeCore, SubmittedPrompt
 from .native_rpc import _decode, _encode, _marshal, _read, _record, require_native_host
 from .nomos_client import McpCouncil
 from .repository import EvidenceStore
@@ -44,6 +45,127 @@ def _refuse(code: str = "invalid_broker_protocol", *, uncertain: bool = False) -
     return c.NativeError(
         code, "unknown" if uncertain else "not_executed", "Native broker refused this operation"
     )
+
+
+@contextlib.asynccontextmanager
+async def prompt_receiver(
+    root: Path,
+    session_id: str,
+    *,
+    signer: PluginSigner,
+    agent_id: str,
+    council_id: str,
+    single_input: bool = False,
+) -> AsyncIterator[Callable[[str, str], SubmittedPrompt | None]]:
+    """Certify submissions. Only a trusted launcher with one input and closed stdin may pin it."""
+    endpoint = root / "prompt.sock"
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise _refuse("invalid_native_configuration")
+    # Freeze the predecessor at first submission. Subsequent queued messages
+    # and duplicate hooks cannot change which request preceded this one.
+    prompts: dict[str, tuple[float, SubmittedPrompt, str | None]] = {}
+    expires = c.NativeLimits().retention_seconds
+    active: set[asyncio.StreamWriter] = set()
+    closed = False
+    size = 0
+
+    def lookup(session: str, key: str) -> SubmittedPrompt | None:
+        item = prompts.get(key)
+        now = time.monotonic()
+        if closed or session != session_id or item is None or item[0] <= now:
+            return None
+        _, submitted, prior_key = item
+        if prior_key is None:
+            return submitted
+        prior = prompts[prior_key]
+        if prior[0] <= now:
+            return dataclasses.replace(submitted, earlier_omitted=True)
+        return dataclasses.replace(submitted, previous=prior[1].text, earlier_omitted=prior[2] is not None)
+
+    async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal size
+        try:
+            if len(active) >= 8 or closed:
+                return
+            active.add(writer)
+            async with asyncio.timeout(3):
+                peer = writer.get_extra_info("socket")
+                if (
+                    peer is None
+                    or struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+                    != os.getuid()
+                ):
+                    return
+                record = _keys(
+                    _decode(await reader.readuntil(b"\n"), c.NativeLimits()),
+                    ("session_id", "prompt_id", "prompt"),
+                )
+                key, prompt = record["prompt_id"], record["prompt"]
+                if (
+                    closed
+                    or record["session_id"] != session_id
+                    or type(key) is not str
+                    or not key.strip()
+                    or len(key.encode()) > 256
+                    or type(prompt) is not str
+                ):
+                    return
+                if single_input and prompts:
+                    # With one CLI input and no stdin, later UserPromptSubmit events are
+                    # harness continuations. Claude can reuse the active ID or assign a new
+                    # one. Never sign their text, infer authority from markup or extend TTL.
+                    source = next(iter(prompts))
+                    expires_at, original, _ = prompts[source]
+                    if expires_at <= time.monotonic():
+                        return
+                    if key not in prompts:
+                        if len(prompts) >= 4096:
+                            return
+                        prompts[key] = (
+                            expires_at,
+                            dataclasses.replace(original, continuation_of=source),
+                            None,
+                        )
+                elif key in prompts:
+                    existing = lookup(session_id, key)
+                    if existing is None or existing.text != prompt:
+                        return
+                else:
+                    encoded = len(prompt.encode())
+                    if len(prompts) >= 4096 or size + encoded > 8 * 1024 * 1024:
+                        return
+                    submitted = SubmittedPrompt.capture(
+                        session_id,
+                        key,
+                        prompt,
+                        signer=signer,
+                        agent_id=agent_id,
+                        council_id=council_id,
+                    )
+                    size += encoded
+                    prompts[key] = (time.monotonic() + expires, submitted, next(reversed(prompts), None))
+                writer.write(b"ok\n")
+                await writer.drain()
+        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, c.NativeError):
+            pass
+        finally:
+            active.discard(writer)
+            writer.close()
+
+    server = await asyncio.start_unix_server(receive, path=endpoint, limit=1048576, start_serving=False)
+    try:
+        endpoint.chmod(0o600)
+        async with server:
+            await server.start_serving()
+            yield lookup
+    finally:
+        closed = True
+        server.close()
+        for writer in active:
+            writer.close()
+        prompts.clear()
+        endpoint.unlink(missing_ok=True)
 
 
 def _keys(value: Any, names: tuple[str, ...]) -> dict:
@@ -138,7 +260,8 @@ async def _dispatch(
     if epoch != core.epoch:
         raise _refuse(
             "rpc_activation_mismatch",
-            uncertain=method in ("native.resolve", "call.authorize", "call.claim", "result.observe"),
+            uncertain=method
+            in ("native.resolve", "call.authorize", "call.claim", "result.observe", "batch.complete"),
         )
     if method == "session.bind":
         _keys(payload, ("activation_id", "native_session_id", "native_agent_id", "route_id"))
@@ -153,7 +276,8 @@ async def _dispatch(
         return {"closed": True}
     if method == "request.open":
         fields = ("binding", "schemas", "user_context")
-        _keys(payload, (*fields, "evidence_enabled") if "evidence_enabled" in payload else fields)
+        optional = tuple(name for name in ("evidence_enabled", "previous_tool_errors") if name in payload)
+        _keys(payload, (*fields, *optional))
         binding = _record(c.RequestBinding, payload["binding"])
         _session_scope(binding.session, activation, epoch)
         if not isinstance(payload["schemas"], list) or not isinstance(payload["user_context"], str):
@@ -165,6 +289,7 @@ async def _dispatch(
                     tuple(_record(c.ToolSchema, item) for item in payload["schemas"]),
                     payload["user_context"],
                     evidence_enabled=payload.get("evidence_enabled", False),
+                    previous_tool_errors=payload.get("previous_tool_errors"),
                 )
             )
         }
@@ -188,21 +313,34 @@ async def _dispatch(
         _keys(payload, ("binding", "native_call_id"))
         binding = _record(c.SessionBinding, payload["binding"])
         _session_scope(binding, activation, epoch)
-        return {
-            "binding": _marshal(
-                core.resolve_native(binding, payload["native_call_id"], reserved_rpc=reserved_rpc)
-            )
-        }
+        resolved = core.resolve_native(binding, payload["native_call_id"], reserved_rpc=reserved_rpc)
+        return {"binding": _marshal(resolved)}
     if method in ("call.authorize", "call.claim"):
-        _keys(payload, ("invocation",) if method == "call.authorize" else ("permit_id", "invocation"))
+        authorization = ("invocation", "prompt_id") if "prompt_id" in payload else ("invocation",)
+        _keys(payload, authorization if method == "call.authorize" else ("permit_id", "invocation"))
         invocation = _record(c.NativeInvocation, payload["invocation"])
         _session_scope(invocation.native.session, activation, epoch)
         _session_scope(invocation.call.request.session, activation, epoch)
         if method == "call.authorize":
+            if "prompt_id" in payload:
+                if not core._s.observed_tool_inventory or type(payload["prompt_id"]) is not str:
+                    raise _refuse()
+                return {
+                    "decision": _marshal(await core.authorize(invocation, prompt_id=payload["prompt_id"]))
+                }
             return {"decision": _marshal(await core.authorize(invocation))}
         if not isinstance(payload["permit_id"], str):
             raise _refuse()
         return {"claim": _marshal(core.claim(payload["permit_id"], invocation))}
+    if method == "batch.complete":
+        _keys(payload, ("binding", "calls", "deadline"))
+        binding = _record(c.SessionBinding, payload["binding"])
+        _session_scope(binding, activation, epoch)
+        deadline = payload["deadline"]
+        if type(deadline) not in (int, float) or not 0 < deadline < math.inf:
+            raise _refuse("invalid_observation_deadline", uncertain=True)
+        core.complete_claude_batch(binding, payload["calls"], deadline=deadline, reserved_rpc=reserved_rpc)
+        return {"recorded": True}
     if method == "result.observe":
         _keys(payload, ("observation", "deadline") if "deadline" in payload else ("observation",))
         deadline = payload.get("deadline")
@@ -217,13 +355,19 @@ async def _dispatch(
             )
         }
     if method == "evidence.catalog":
-        _keys(payload, ("binding", "visible_ids"))
+        catalog_fields = ("binding", "visible_ids")
+        _keys(payload, (*catalog_fields, "request") if "request" in payload else catalog_fields)
         binding = _record(c.SessionBinding, payload["binding"])
         _session_scope(binding, activation, epoch)
         if not isinstance(payload["visible_ids"], list) or not all(
             isinstance(item, str) for item in payload["visible_ids"]
         ):
             raise _refuse()
+        if "request" in payload:
+            request = _record(c.RequestHandle, payload["request"])
+            return {
+                "entries": _marshal(core.catalog(binding, tuple(payload["visible_ids"]), request=request))
+            }
         return {"entries": _marshal(core.catalog(binding, tuple(payload["visible_ids"])))}
     raise _refuse("rpc_method_denied")
 
@@ -254,8 +398,9 @@ async def _serve(
         request_id = ""
         method = ""
         response: c.JsonObject
+        started = asyncio.get_running_loop().time()
         try:
-            async with asyncio.timeout(config.limits.rpc_seconds):
+            async with asyncio.timeout_at(started + config.limits.rpc_seconds) as timeout:
                 peer = writer.get_extra_info("socket")
                 if peer is None:
                     raise _refuse("rpc_peer_denied")
@@ -278,7 +423,13 @@ async def _serve(
                 roles = {
                     "supervisor": ("activation.open", "session.bind", "activation.close"),
                     "relay": ("request.open", "request.cancel", "intent.capture_batch", "evidence.catalog"),
-                    "native": ("native.resolve", "call.authorize", "call.claim", "result.observe"),
+                    "native": (
+                        "native.resolve",
+                        "call.authorize",
+                        "call.claim",
+                        "result.observe",
+                        "batch.complete",
+                    ),
                 }
                 if not isinstance(role, str) or role not in roles or method not in roles[role]:
                     raise _refuse("rpc_role_denied")
@@ -316,11 +467,15 @@ async def _serve(
                         "request.cancel",
                         "native.resolve",
                         "result.observe",
+                        "batch.complete",
                     ):
                         raise
                     # Under pressure only the exact outstanding operation can use
                     # its reserve, committing the fence and state change together.
                     reserved_rpc = fence
+                # Reading and authenticating incoming RPCs always uses the short transport deadline.
+                if method == "call.authorize":
+                    timeout.reschedule(started + config.limits.rpc_timeout(method))
                 result = await _dispatch(
                     core,
                     method,
@@ -358,7 +513,9 @@ async def _serve(
                 "result": None,
                 "error": {
                     "code": exc.code,
-                    "execution_status": "unknown" if method == "result.observe" else exc.execution_status,
+                    "execution_status": "unknown"
+                    if method in ("result.observe", "batch.complete")
+                    else exc.execution_status,
                     "message": exc.message,
                 },
             }
@@ -371,7 +528,8 @@ async def _serve(
                 "error": {
                     "code": "internal_error",
                     "execution_status": "unknown"
-                    if method in ("native.resolve", "call.authorize", "call.claim", "result.observe")
+                    if method
+                    in ("native.resolve", "call.authorize", "call.claim", "result.observe", "batch.complete")
                     else "not_executed",
                     "message": "Native broker operation failed",
                 },
@@ -482,9 +640,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         raw = _json_file(_file_reference(config["council_settings_file"]))
         if (raw.get("native") or {}).get("enabled", False):
             raise _refuse("invalid_native_configuration")
-        for key in ("auth_token", "proxy_token"):
-            if key in raw.get("connection", {}):
-                _file_reference(raw["connection"][key])
+        _file_reference(raw["connection"]["auth_token"])
         _file_reference(raw["signing_key"])
         council_settings = Settings.from_config(raw, environ={})
         if (
@@ -503,7 +659,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         store = EvidenceStore((settings.agent_id, settings.council_id, instance), settings.store_limits)
         secrets = [
             council_settings.connection.auth_token,
-            council_settings.connection.proxy_token,
             seed or "",
         ]
         secrets.extend(value.decode("utf-8") for value in credentials.values())

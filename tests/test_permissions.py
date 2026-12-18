@@ -5,8 +5,14 @@
 Tests for PermissionScope and categorize_intent — Phase 1.2.
 """
 
-from nomos.auth.permissions import PermissionScope, categorize_intent
+from nomos.auth.permissions import ROLE_PERMISSIONS, PermissionScope, categorize_intent
 from nomos.level_0.types import Intent
+
+
+def test_runtime_attestation_requires_an_explicit_grant_for_every_role():
+    scope = PermissionScope.RUNTIME_CONTEXT_ATTEST.value
+    assert all(scope not in permissions for permissions in ROLE_PERMISSIONS.values())
+    assert PermissionScope.INFRA_DESTROY.value in ROLE_PERMISSIONS["admin"]
 
 
 def _intent_with_command(command: str, action_type: str = "system.info") -> Intent:

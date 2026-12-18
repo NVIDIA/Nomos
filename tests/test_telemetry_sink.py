@@ -1,15 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the Redis telemetry sink (nomos/nat/telemetry_sink.py) and the
+"""Tests for the Redis telemetry sink (nomos/service/telemetry.py) and the
 publisher fan-out (council writes stats to the Redis stream post-gateway)."""
 
 import asyncio
 import json
 
+import httpx
 import pytest
 
-from nomos.nat.telemetry_sink import RedisTelemetrySink
+from nomos.service.telemetry import RedisTelemetrySink
 
 
 class FakeRedis:
@@ -64,6 +65,45 @@ async def test_sink_xadds_payload_with_cap():
 
 
 @pytest.mark.asyncio
+async def test_pre_auth_refusals_do_not_consume_decision_admission_or_retention(monkeypatch):
+    from nomos.config.settings import CouncilSettings
+    from nomos.service.telemetry import CouncilTelemetryPublisher
+
+    publisher = CouncilTelemetryPublisher(
+        CouncilSettings(
+            telemetry={
+                "enabled": True,
+                "url": "http://unused",
+                "token": "test",
+                "http_capacity": 1,
+                "redis_capacity": 1,
+                "http_concurrency": 1,
+                "redis_concurrency": 1,
+            }
+        )
+    )
+    client = FakeRedis()
+    publisher.attach_redis(client)
+    posted = []
+
+    async def record(payload):
+        posted.append(payload)
+
+    monkeypatch.setattr(publisher, "_post", record)
+    refused = {**PAYLOAD, "intent_id": "", "error_class": "auth", "pre_auth_refusal": True}
+    publisher.publish_later(refused)
+    publisher.publish_later(refused)
+    publisher.publish_later(PAYLOAD)
+    await publisher.aclose()
+    assert publisher.dropped_by_sink == {"http": 1, "redis": 1}
+    assert posted == [refused, PAYLOAD]
+    assert len(client.calls) == 2
+    refusal, decision = client.calls
+    assert refusal["stream"] == decision["stream"] + ":preauth"
+    assert json.loads(decision["fields"]["data"]) == PAYLOAD
+
+
+@pytest.mark.asyncio
 async def test_sink_swallows_redis_errors():
     sink = RedisTelemetrySink(stream="s", maxlen=100)
     sink.attach(FakeRedis(fail=True))
@@ -84,7 +124,7 @@ async def test_disabled_sink_does_not_publish():
 async def test_publisher_fans_out_to_redis_when_http_disabled():
     """publish_later fires the redis sink even when the HTTP sink is off."""
     from nomos.config.settings import CouncilSettings
-    from nomos.nat.functions import CouncilTelemetryPublisher
+    from nomos.service.telemetry import CouncilTelemetryPublisher
 
     settings = CouncilSettings()  # telemetry.enabled defaults False (no HTTP)
     pub = CouncilTelemetryPublisher(settings)
@@ -102,11 +142,46 @@ async def test_publisher_fans_out_to_redis_when_http_disabled():
 
 
 @pytest.mark.asyncio
+async def test_publisher_keeps_dashboard_attribution_on_the_redis_lane():
+    from nomos.config.settings import CouncilSettings
+    from nomos.service.telemetry import CouncilTelemetryPublisher
+
+    publisher = CouncilTelemetryPublisher(
+        CouncilSettings(
+            telemetry={"enabled": True, "url": "https://monitor.invalid/records", "token": "test"}
+        )
+    )
+    redis = FakeRedis()
+    publisher.attach_redis(redis)
+    http_payloads = []
+
+    def record_request(request):
+        http_payloads.append(json.loads(request.content))
+        return httpx.Response(200)
+
+    publisher._http_client = httpx.AsyncClient(transport=httpx.MockTransport(record_request))
+    enriched = {
+        **PAYLOAD,
+        "agent_id": "agent-a",
+        "agent_authenticated": True,
+        "decision": {"approval_votes": 2, "missing_permissions": ["example"]},
+        "dashboard": {"agent_id": "agent-a", "source": "grpc", "approval_votes": 2},
+    }
+
+    publisher.publish_later(enriched)
+    await publisher.aclose()
+
+    assert http_payloads == [PAYLOAD]
+    assert [json.loads(call["fields"]["data"]) for call in redis.calls] == [enriched]
+    assert enriched["dashboard"]["agent_id"] == "agent-a"
+
+
+@pytest.mark.asyncio
 async def test_publisher_drops_records_when_the_sink_is_behind():
     import asyncio
 
     from nomos.config.settings import CouncilSettings
-    from nomos.nat.functions import CouncilTelemetryPublisher
+    from nomos.service.telemetry import CouncilTelemetryPublisher
 
     publisher = CouncilTelemetryPublisher(
         CouncilSettings(

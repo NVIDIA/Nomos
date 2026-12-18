@@ -11,12 +11,11 @@ import pytest
 import yaml
 from pydantic import TypeAdapter
 
-from nomos.nat.functions import AuthorizeOutput, MemberVote, ProposeIntentOutput
-
 # The production helper itself, not a copy of it. The previous version of this
 # file reimplemented the assembly, so a regression in `CouncilService.authorize`
 # left these tests green -- which is the failure mode the file exists to prevent.
-from nomos.nat.functions import build_denial_guidance as _guidance_for
+from nomos.service.council_service import build_denial_guidance as _guidance_for
+from nomos.service.schemas import AuthorizeOutput, MemberVote, ProposeIntentOutput
 
 
 def test_denial_explains_revision_without_retryable_or_changing_member_guidance():

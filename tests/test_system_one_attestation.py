@@ -840,6 +840,32 @@ def test_parse_response_rejects_a_missing_answer(fixture_catalog):
         )
 
 
+@pytest.mark.parametrize(
+    ("question_id", "answer"),
+    [
+        ("activity", {"type": "score", "score": "unknown"}),
+        ("activity", {"type": "score", "score": None}),
+        ("animal", {"type": "choice", "choice": "dog", "probabilities": {"dog": float("nan")}}),
+    ],
+)
+def test_parse_response_marks_unusable_advisory_values_incomplete(
+    fixture_catalog, question_id, answer
+):
+    config = SystemOneConfig(provider="nemotron", api_key="k")  # pragma: allowlist secret
+    payload = _synthetic_response(build_request(_make_intent(), fixture_catalog, config))
+    payload["answers"][question_id] = answer
+    vector = parse_response(
+        payload,
+        catalog=fixture_catalog,
+        requested_version="nemotron-decide",
+        latency_ms=1.0,
+        required_question_ids={"dog_present"},
+    )
+    assert vector.by_id("dog_present") is not None
+    assert vector.by_id(question_id) is None
+    assert vector._missing_advisory_questions == (question_id,)
+
+
 def test_parse_response_builds_vector():
     catalog = load_catalog(CATALOG_PATH)
     config = SystemOneConfig(catalog_path=str(CATALOG_PATH))

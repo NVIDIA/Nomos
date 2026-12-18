@@ -42,6 +42,9 @@ def project(outcome: dict, call_id: str | None, tool_name: str, original: dict |
     content = canonical(outcome).decode()
     is_error = outcome["execution_status"] != "executed"
     if original is not None:
+        if outcome.get("status") == "continuation_returned":
+            # The worker does not know whether execution ran, but can preserve the host message status.
+            is_error = original["is_error"]
         return {**original, "content": content, "is_error": is_error}
 
     # No continuation (e.g. a refusal or remote executor). The host codec can rebuild

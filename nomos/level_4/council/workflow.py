@@ -239,7 +239,9 @@ class IntentWorkflow:
 
         token = data.get("capability_token")
         return cls(
-            intent=Intent.from_dict(data["intent"]),
+            intent=Intent.model_validate(
+                data["intent"], context={"restore_durable_workflow": True}
+            ),
             state=WorkflowState(data["state"]),
             logical_version=int(data.get("logical_version", 0)),
             retire_after=_dt("retire_after"),

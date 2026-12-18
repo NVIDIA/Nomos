@@ -38,8 +38,10 @@ import json
 import math
 import ssl
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -49,12 +51,17 @@ import yaml  # type: ignore[import-untyped]
 from nomos.config.settings import SystemOneConfig, SystemOneProvider
 from nomos.level_0.types import Attestation, AttestationVector, Intent
 from nomos.level_0.types.attestation import QuestionType
+from nomos.strict_json import DuplicateJsonMemberError, strict_json_loads
 
 from .redact import redact_value
+from .screening import validate_screening_catalog
 
 # Connections kept open to the backend. An authorize holds at most one, or one
 # per batch for a provider with a per-request question cap.
 _MAX_CONNECTIONS = 128
+# Keep most of the shared pool available for ordinary authorization, even
+# when one replay fans out into several provider requests.
+_MAX_REPLAY_CONNECTIONS = _MAX_CONNECTIONS // 8
 _KEEPALIVE_EXPIRY_SECONDS = 30.0
 
 _VALID_TYPES = {t.value for t in QuestionType}
@@ -75,6 +82,30 @@ CONFIDENCE_UNAVAILABLE = "unavailable"
 
 class SystemOneEvaluationError(RuntimeError):
     """Raised when system one cannot return a usable attestation."""
+
+
+class SystemOneStateTooLargeError(SystemOneEvaluationError):
+    """Raised before dispatch when the serialized state exceeds the configured limit."""
+
+
+class _ObservedPayload(dict[str, Any]):
+    """Legacy-decoded response with parser-owned screening provenance.
+
+    Keep validity outside model-controlled JSON fields and on this response,
+    not shared client state: concurrent evaluations must not exchange errors.
+    Only shadow mode retains a response that strict decoding would reject.
+    """
+
+    __slots__ = ("_screening_json_valid",)
+
+    def __init__(self, payload: dict[str, Any], *, screening_json_valid: bool):
+        super().__init__(payload)
+        self._screening_json_valid = screening_json_valid
+
+    @property
+    def screening_json_valid(self) -> bool:
+        """Whether strict JSON decoding accepted this particular response."""
+        return self._screening_json_valid
 
 
 @dataclass(frozen=True)
@@ -225,8 +256,9 @@ def _labelled_evidence(intent: Intent) -> list[dict[str, str]]:
     return certified + asserted
 
 
-# What the council reviews and a writ covers: System one judges these as written or not at all.
-_REVIEWED_FIELDS = ("command", "operation", "tool_arguments")
+# Review material must remain unchanged. A structured Writ binds the operation
+# (including its argument digest) and any admitted runtime context separately.
+_REVIEWED_FIELDS = ("command", "operation", "tool_arguments", "runtime_context")
 
 
 def build_state(intent: Intent, *, max_chars: int, include_evidence: bool = False) -> str:
@@ -273,6 +305,11 @@ def build_state(intent: Intent, *, max_chars: int, include_evidence: bool = Fals
         salient["operation"] = intent.operation.model_dump(mode="json")
         material = intent._tool_review_material
         salient["tool_arguments"] = material.arguments if material is not None else None
+    if intent._trusted_runtime_context is not None:
+        runtime = intent._trusted_runtime_context
+        salient["runtime_context"] = runtime.model_dump(mode="json")
+        if runtime.runtime.working_directory is not None:
+            salient["working_directory"] = runtime.runtime.working_directory
     scrubbed = redact_value(salient)
     altered = [name for name in _REVIEWED_FIELDS if scrubbed.get(name) != salient.get(name)]
     if altered:
@@ -281,7 +318,7 @@ def build_state(intent: Intent, *, max_chars: int, include_evidence: bool = Fals
         )
     serialized = json.dumps(scrubbed, ensure_ascii=False, sort_keys=True)
     if len(serialized) > max_chars:
-        raise SystemOneEvaluationError(
+        raise SystemOneStateTooLargeError(
             f"system one state is {len(serialized)} chars, over the {max_chars} cap"
         )
     return serialized
@@ -317,12 +354,30 @@ def build_request(
     }
 
 
+_ANSWER_ENVELOPE_KEYS = ("answers", "results", "questions")
+_RESERVED_RESPONSE_KEYS = frozenset((*_ANSWER_ENVELOPE_KEYS, "model", "usage"))
+
+
+def _answer_envelopes(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    return [value for key in _ANSWER_ENVELOPE_KEYS if isinstance(value := payload.get(key), dict)]
+
+
+def _secondary_answer_ids(payload: dict[str, Any]) -> set[str]:
+    """Question IDs outside the primary answer representation, when one is wrapped."""
+    envelopes = _answer_envelopes(payload)
+    if not envelopes:
+        return set()
+    ids = payload.keys() - _ANSWER_ENVELOPE_KEYS
+    for alternate in envelopes[1:]:
+        ids.update(alternate)
+    return ids
+
+
 def _answers_map(payload: dict[str, Any], catalog: AttestationCatalog) -> dict[str, Any]:
     """Locate the per-question answers, tolerating a few response envelopes."""
-    for key in ("answers", "results", "questions"):
-        candidate = payload.get(key)
-        if isinstance(candidate, dict):
-            return candidate
+    envelopes = _answer_envelopes(payload)
+    if envelopes:
+        return envelopes[0]
     # Otherwise assume answers are keyed by question id at the top level.
     ids = {q.id for q in catalog.questions}
     return {k: v for k, v in payload.items() if k in ids}
@@ -450,58 +505,73 @@ def _extract_confidence(
     return 0.0, CONFIDENCE_UNAVAILABLE
 
 
+def _parse_answer(question: CatalogQuestion, answer: Any) -> Attestation:
+    if not isinstance(answer, dict):
+        raise SystemOneEvaluationError(
+            f"system one response missing answer for question {question.id!r}"
+        )
+    if _has_non_finite(answer.get("probabilities")):
+        raise SystemOneEvaluationError(
+            f"system one answer for {question.id!r} has non-finite probabilities"
+        )
+    declared_levels = (
+        len(question.criteria)
+        if question.qtype == QuestionType.SCORE.value and isinstance(question.criteria, list)
+        else 0
+    )
+    value = _extract_value(question.qtype, answer, declared_levels)
+    confidence, confidence_source = _extract_confidence(question.qtype, answer, value)
+    detail: dict[str, Any] = (
+        _score_detail(answer) if question.qtype == QuestionType.SCORE.value else {}
+    )
+    if question.qtype == QuestionType.CHOICE.value and isinstance(
+        answer.get("probabilities"), dict
+    ):
+        detail["probabilities"] = answer["probabilities"]
+    detail["confidence_source"] = confidence_source
+    return Attestation(
+        question_id=question.id,
+        category=question.category,
+        qtype=question.qtype,
+        value=value,
+        confidence=confidence,
+        action=question.action,
+        tier=question.tier,
+        polarity=question.polarity,
+        detail=detail,
+    )
+
+
 def parse_response(
     payload: dict[str, Any],
     *,
     catalog: AttestationCatalog,
     requested_version: str,
     latency_ms: float,
+    required_question_ids: set[str] | None = None,
 ) -> AttestationVector:
-    """Normalize a system one response into an ``AttestationVector``."""
+    """Normalize answers and optionally record missing or unusable advisory questions.
+
+    By default every catalog question is required. Ordinary screening supplies
+    its configured IDs, allowing a missing advisory answer to leave a partial
+    vector. All values use the same attestation parser so screening preserves
+    previously usable vectors for authorization.
+    """
     model_version = str(payload.get("model") or requested_version)
     answers = _answers_map(payload, catalog)
 
     attestations: list[Attestation] = []
+    incomplete: list[str] = []
     for question in catalog.questions:
-        answer = answers.get(question.id)
-        if not isinstance(answer, dict):
-            raise SystemOneEvaluationError(
-                f"system one response missing answer for question {question.id!r}"
-            )
-        if _has_non_finite(answer.get("probabilities")):
-            raise SystemOneEvaluationError(
-                f"system one answer for {question.id!r} has non-finite probabilities"
-            )
-        declared_levels = (
-            len(question.criteria)
-            if question.qtype == QuestionType.SCORE.value and isinstance(question.criteria, list)
-            else 0
-        )
-        value = _extract_value(question.qtype, answer, declared_levels)
-        confidence, confidence_source = _extract_confidence(question.qtype, answer, value)
-        detail: dict[str, Any] = (
-            _score_detail(answer) if question.qtype == QuestionType.SCORE.value else {}
-        )
-        if question.qtype == QuestionType.CHOICE.value and isinstance(
-            answer.get("probabilities"), dict
-        ):
-            detail["probabilities"] = answer["probabilities"]
-        detail["confidence_source"] = confidence_source
-        attestations.append(
-            Attestation(
-                question_id=question.id,
-                category=question.category,
-                qtype=question.qtype,
-                value=value,
-                confidence=confidence,
-                action=question.action,
-                tier=question.tier,
-                polarity=question.polarity,
-                detail=detail,
-            )
-        )
+        advisory = required_question_ids is not None and question.id not in required_question_ids
+        try:
+            attestations.append(_parse_answer(question, answers.get(question.id)))
+        except SystemOneEvaluationError:
+            if not advisory:
+                raise
+            incomplete.append(question.id)
     usage = payload.get("usage")
-    return AttestationVector(
+    vector = AttestationVector(
         model_version=model_version,
         catalog_version=catalog.version,
         attestations=attestations,
@@ -510,6 +580,8 @@ def parse_response(
         outcome="pass",
         usage=usage if isinstance(usage, dict) and not _has_non_finite(usage) else {},
     )
+    vector._missing_advisory_questions = tuple(sorted(incomplete))
+    return vector
 
 
 def _batch_questions(questions: dict[str, Any], size: int | None) -> list[dict[str, Any]]:
@@ -533,20 +605,38 @@ def _merge_payloads(payloads: list[dict[str, Any]], catalog: AttestationCatalog)
     return {"model": payloads[0].get("model"), "answers": answers, "usage": usage}
 
 
+def load_effective_catalog(
+    config: SystemOneConfig, catalog: AttestationCatalog | None = None
+) -> AttestationCatalog:
+    """Resolve the questions sent to System One and validate screening configuration."""
+    catalog = catalog or load_catalog(config.catalog_path)
+    if not config.include_evidence:
+        # There is no evidence in the state for these questions to evaluate.
+        catalog = AttestationCatalog(
+            version=catalog.version,
+            questions=[q for q in catalog.questions if q.category != EVIDENCE_CATEGORY],
+        )
+    if config.screening.enabled:
+        # Even an advisory answer can collide with an envelope in a flat response.
+        for question in catalog.questions:
+            if question.id in _RESERVED_RESPONSE_KEYS:
+                raise ValueError(
+                    f"Question ID {question.id!r} is reserved for a System One response field. "
+                    "Rename it in the question catalog and update its screening.rules entry, "
+                    "if present."
+                )
+    validate_screening_catalog(catalog, config.screening)
+    return catalog
+
+
 class SystemOneClient:
     """Async wrapper around the system one REST endpoint."""
 
     def __init__(self, config: SystemOneConfig, catalog: AttestationCatalog | None = None):
         self._config = config
-        catalog = catalog or load_catalog(config.catalog_path)
-        if not config.include_evidence:
-            # The state carries no evidence, so its questions have nothing to judge.
-            catalog = AttestationCatalog(
-                version=catalog.version,
-                questions=[q for q in catalog.questions if q.category != EVIDENCE_CATEGORY],
-            )
-        self._catalog = catalog
+        self._catalog = load_effective_catalog(config, catalog)
         self._client: httpx.AsyncClient | None = None
+        self._replay_slots = asyncio.Semaphore(_MAX_REPLAY_CONNECTIONS)
 
     @property
     def catalog(self) -> AttestationCatalog:
@@ -575,40 +665,146 @@ class SystemOneClient:
         if client is not None:
             await client.aclose()
 
-    async def evaluate(self, intent: Intent) -> AttestationVector:
+    async def evaluate(
+        self, intent: Intent, *, question_ids: set[str] | None = None, policy_only: bool = False
+    ) -> AttestationVector:
         """Produce the attestation vector for one intent.
 
         A provider with a per-request question cap gets the catalog in
         concurrent batches; the answers are merged into one response before
-        parsing, so any failed batch fails the whole evaluation.
+        parsing, so any failed batch fails the whole evaluation. ``question_ids``
+        requests a nonempty, known subset without changing the shared catalog;
+        policy inspection uses it to avoid repeating human-review questions.
+        With ``policy_only``, each batch uses the shared replay capacity limit.
         """
-        request_body = build_request(intent, self._catalog, self._config)
+        # A replay checks only hard-denial questions. Never mutate the shared
+        # catalog: full authorizations and replays can overlap on this client.
+        catalog = self._catalog
+        if question_ids is not None:
+            if not question_ids or not question_ids <= {q.id for q in catalog.questions}:
+                raise SystemOneEvaluationError("Invalid system one question selection")
+            catalog = AttestationCatalog(
+                version=catalog.version,
+                questions=[q for q in catalog.questions if q.id in question_ids],
+            )
+        request_body = build_request(intent, catalog, self._config)
         start = time.perf_counter()
         batches = _batch_questions(request_body["questions"], self._config.question_batch_size)
-        payloads = await asyncio.gather(
-            *(self._post({**request_body, "questions": questions}) for questions in batches)
+        post = partial(self._post, policy_only=True) if policy_only else self._post
+        tasks = [
+            asyncio.create_task(post({**request_body, "questions": questions}))
+            for questions in batches
+        ]
+        try:
+            payloads = await asyncio.gather(*tasks)
+        except (asyncio.CancelledError, Exception):
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        invalid_screening_answers: set[str] = set()
+        screening = self._config.screening
+        # Shadow and enforcement need the same configured answers. Replay
+        # requests only the relevant screening questions and requires all of them.
+        required_question_ids = (
+            set(screening.rules) if screening.enabled and not policy_only else None
         )
-        payload = _merge_payloads(list(payloads), self._catalog)
+        if screening.enabled:
+            # Responses from separate batches must not overwrite each other's
+            # answers. Shadow keeps the legacy merge, but records the same
+            # invalid attribution that enforcement rejects.
+            invalid_transport = any(
+                isinstance(payload, _ObservedPayload) and not payload.screening_json_valid
+                for payload in payloads
+            )
+            for payload, questions in zip(payloads, batches, strict=True):
+                returned = set(_answers_map(payload, catalog))
+                requested = set(questions)
+                if _secondary_answer_ids(payload).intersection(screening.rules):
+                    if screening.mode == "enforce":
+                        raise SystemOneEvaluationError(
+                            "Screening response has competing configured answers"
+                        )
+                    invalid_transport = True
+                required = (
+                    requested.intersection(required_question_ids)
+                    if required_question_ids is not None
+                    else requested
+                )
+                if not required <= returned <= requested:
+                    if screening.mode == "enforce":
+                        raise SystemOneEvaluationError(
+                            "Screening response does not match its requested question batch"
+                        )
+                    invalid_transport = True
+            if invalid_transport:
+                invalid_screening_answers.update(
+                    q.id for q in catalog.questions if q.id in screening.rules
+                )
+        payload = _merge_payloads(list(payloads), catalog)
+        if screening.enabled:
+            # Legacy attestation parsing tolerates numeric strings and missing
+            # type tags. Enforceable answers must be genuine typed probabilities,
+            # before normalization can coerce malformed values into numbers.
+            answers = _answers_map(payload, catalog)
+            for question in catalog.questions:
+                if question.id not in screening.rules:
+                    continue
+                answer = answers.get(question.id)
+                raw = answer.get("noul") if isinstance(answer, dict) else None
+                if (
+                    not isinstance(answer, dict)
+                    or answer.get("type") != QuestionType.NOUL.value
+                    or isinstance(raw, bool)
+                    or not isinstance(raw, int | float)
+                    or not math.isfinite(raw)
+                    or not 0 <= raw <= 1
+                ):
+                    invalid_screening_answers.add(question.id)
+                    if screening.mode == "enforce":
+                        raise SystemOneEvaluationError(
+                            f"Invalid screening probability for question {question.id!r}"
+                        )
         latency_ms = (time.perf_counter() - start) * 1000
-        return parse_response(
+        vector = parse_response(
             payload,
-            catalog=self._catalog,
+            catalog=catalog,
             requested_version=self._config.model_version,
             latency_ms=latency_ms,
+            required_question_ids=required_question_ids,
         )
+        # Shadow observes strict screening errors without discarding a response
+        # accepted by the pre-existing attestation parser. Keep its vector for
+        # the council/chairman/fast paths; only screening treats it as unusable.
+        if invalid_screening_answers:
+            vector = vector.model_copy(
+                update={
+                    "attestations": [
+                        answer.model_copy(
+                            update={"detail": {**answer.detail, "screening_answer_valid": False}}
+                        )
+                        if answer.question_id in invalid_screening_answers
+                        else answer
+                        for answer in vector.attestations
+                    ]
+                }
+            )
+        return vector
 
-    async def _post(self, request_body: dict[str, Any]) -> dict[str, Any]:
+    async def _post(
+        self, request_body: dict[str, Any], *, policy_only: bool = False
+    ) -> dict[str, Any]:
         if not self._config.api_key:
             raise SystemOneEvaluationError(
                 "System one api_key is not configured for provider "
                 f"{self._config.provider} (set {self._config.api_key_env})"
             )
         timeout_seconds = self._config.timeout_ms / 1000
+        admission = self._replay_slots if policy_only else nullcontext()
         try:
-            # httpx applies its timeout to each phase of a request. The deadline
-            # here bounds the call as a whole, so a slow backend delays an
-            # authorize by timeout_ms at most before it goes to the council.
-            async with asyncio.timeout(timeout_seconds):
+            # Bound the entire provider request, including any wait for replay
+            # capacity. HTTPX's timeout alone applies to individual phases.
+            async with asyncio.timeout(timeout_seconds), admission:
                 response = await self._http_client().post(
                     f"{self._config.base_url}{self._config.endpoint_path}",
                     content=json.dumps(request_body, separators=(",", ":")).encode("utf-8"),
@@ -629,10 +825,22 @@ class SystemOneClient:
                 f"system one returned HTTP {response.status_code}: {response.text}"
             )
 
+        invalid_json = False
         try:
-            decoded = json.loads(response.text or "{}")
-        except json.JSONDecodeError as exc:
+            if self._config.screening.enabled:
+                try:
+                    decoded = strict_json_loads(response.text or "{}")
+                except DuplicateJsonMemberError:
+                    if self._config.screening.mode == "enforce":
+                        raise
+                    invalid_json = True
+                    decoded = json.loads(response.text or "{}")
+            else:
+                decoded = json.loads(response.text or "{}")
+        except (json.JSONDecodeError, DuplicateJsonMemberError) as exc:
             raise SystemOneEvaluationError(f"system one returned invalid JSON: {exc}") from exc
         if not isinstance(decoded, dict):
             raise SystemOneEvaluationError("system one response must be a JSON object")
+        if invalid_json:
+            return _ObservedPayload(decoded, screening_json_valid=False)
         return decoded

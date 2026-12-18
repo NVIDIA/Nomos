@@ -312,7 +312,13 @@ def test_record_type_validation_and_result_contracts():
 
     assert _record(c.NativeLimits, _marshal(c.NativeLimits())).rpc_bytes == 1048576
     policy = c.RelayPolicy(("toy",), (), ("toy",), True, ("openai_responses",))
-    assert _record(c.RelayPolicy, _marshal(policy)) == policy
+    encoded_policy = _marshal(policy)
+    assert _record(c.RelayPolicy, encoded_policy) == policy
+    del encoded_policy["guarded_tool_names"]
+    assert _record(c.RelayPolicy, encoded_policy) == policy
+    assert _record(c.RelayPolicy, {**encoded_policy, "guarded_tool_names": ["Bash"]}).guarded_tool_names == (
+        "Bash",
+    )
     assert (
         _record(
             c.EvidenceEntry,
@@ -433,3 +439,21 @@ def test_unsupported_native_hosts_refuse_before_socket_use(monkeypatch, system, 
         monkeypatch.delattr(native_rpc.socket, "SO_PEERCRED", raising=False)
     with pytest.raises(NativeError, match="Linux SO_PEERCRED"):
         native_rpc.require_native_host()
+
+
+def test_only_claude_authorization_receives_deliberation_deadline():
+    from nemo_relay_nomos.native_contracts import CLAUDE_PROFILE
+
+    limits = NativeLimits.for_profile(CLAUDE_PROFILE)
+    assert limits.rpc_timeout("call.authorize") == limits.council_seconds + limits.rpc_seconds
+    for method in ("native.resolve", "call.claim", "result.observe"):
+        assert limits.rpc_timeout(method) == limits.rpc_seconds
+    assert NativeLimits.for_profile("other").rpc_timeout("call.authorize") == NativeLimits().rpc_seconds
+    with pytest.raises(NativeError):
+        BrokerClient(
+            "/unused.sock",
+            "native",
+            b"fixture",
+            Activation("a", "e", CLAUDE_PROFILE, "cooperative"),
+            dataclasses.replace(limits, council_seconds=float("inf")),
+        )

@@ -9,11 +9,13 @@ import math
 import re
 from collections.abc import Iterator
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
-from .llm_request import intent_problems, nomos_field
+from .llm_request import MAX_CITATIONS, intent_problems, nomos_field
 from .native_contracts import (
+    CLAUDE_MAX_CITATIONS,
+    RESPONSE_DIAGNOSTICS,
     Api,
     CallKey,
     CapturedCall,
@@ -28,9 +30,16 @@ from .native_contracts import (
 from .tool_call import canonical_tool_arguments
 from .wire import sha256_hex
 
+_TEXT_ONLY_STOPS = ("refusal", "max_tokens", "model_context_window_exceeded")
 
-def refuse(code: str = "unsupported_provider_response") -> NativeError:
-    return NativeError(code, "not_executed", "Native response refused before release.")
+
+def refuse(code: str = "unsupported_provider_response", *, detail: str | None = None) -> NativeError:
+    category = detail or code
+    if category not in RESPONSE_DIAGNOSTICS:
+        category = "native_capture_failed"
+    error = NativeError(code, "not_executed", f"Native response refused before release ({category}).")
+    error.diagnostic = category
+    return error
 
 
 def json_bytes(value: Any) -> bytes:
@@ -199,7 +208,17 @@ def tool_schema(
     required = array(schema.get("required", []))
     if any(type(s) is not str for s in required) or len(set(required)) != len(required):
         raise refuse("unsupported_tool_schema")
-    expected = deepcopy(nomos_field(policy.evidence_enabled))
+    if policy.guarded_tool_names is not None and name in policy.control_tools:
+        # This schema belongs entirely to the native tool, including any business
+        # input named nomos. No Nomos marker is read from or written to it.
+        return name, definition, key
+    expected = deepcopy(
+        nomos_field(
+            policy.evidence_enabled,
+            CLAUDE_MAX_CITATIONS if policy.observed_tool_inventory else MAX_CITATIONS,
+            require_turn=True,
+        )
+    )
     if augmented and "nomos" in props:
         token = obj(obj(obj(props["nomos"]).get("properties")).get("turn")).get("const")
         if (
@@ -217,9 +236,59 @@ def tool_schema(
     return name, definition, key
 
 
+def observed_policy(api: Api, body: JsonObject, policy: RelayPolicy) -> RelayPolicy:
+    """Derive the local Claude inventory from this specific Messages request."""
+    if not policy.observed_tool_inventory:
+        return policy
+    if api != "anthropic_messages":
+        raise refuse("unsupported_provider_api")
+    names = tuple(identifier(obj(tool).get("name")) for tool in array(body.get("tools", [])))
+    if len(set(names)) != len(names):
+        raise refuse("duplicate_tool_schema")
+    selected = policy.guarded_tool_names
+    guarded = names if selected is None else tuple(name for name in names if name in selected)
+    controls = tuple(name for name in names if name not in guarded)
+    return replace(policy, supported_tools=names, guarded_tools=guarded, control_tools=controls)
+
+
+def stock_claude_edit(definition: dict) -> bool:
+    """Match only the observed stock Edit contract. Never apply arbitrary schema defaults."""
+    if definition.get("name") != "Edit":
+        return False
+    schema = definition["input_schema"]
+    props = schema.get("properties", {})
+    strings = {"file_path", "old_string", "new_string"}
+    replace_all = props.get("replace_all")
+    return (
+        set(props) == strings | {"replace_all"}
+        and set(schema.get("required", [])) == strings
+        and all(isinstance(props[key], dict) and props[key].get("type") == "string" for key in strings)
+        and isinstance(replace_all, dict)
+        and replace_all.get("type") == "boolean"
+        and replace_all.get("default") is False
+    )
+
+
+def project_claude_tool(definition: dict, token: str | None, evidence_enabled: bool) -> dict:
+    """Single projection used for guarded observed offers and independent worker verification."""
+    tool = deepcopy(definition)
+    tool.pop("input_examples", None)
+    schema = tool["input_schema"]
+    required = schema.setdefault("required", [])
+    if stock_claude_edit(tool):
+        required.append("replace_all")
+    intent = deepcopy(nomos_field(evidence_enabled, CLAUDE_MAX_CITATIONS, require_turn=True))
+    if token is not None:
+        intent["properties"]["turn"]["const"] = token
+    schema.setdefault("properties", {})["nomos"] = intent
+    required.append("nomos")
+    return tool
+
+
 def prepare_tools(
     api: Api, body: JsonObject, policy: RelayPolicy, limits: NativeLimits
 ) -> tuple[tuple[ToolSchema, ...], list[dict]]:
+    policy = observed_policy(api, body, policy)
     tools = deepcopy(array(body.get("tools", [])))
     if len(json_bytes(tools)) > limits.schema_bytes:
         raise refuse("schema_size_exceeded")
@@ -230,10 +299,19 @@ def prepare_tools(
         if name in names:
             raise refuse("duplicate_tool_schema")
         names.add(name)
+        if policy.guarded_tool_names is not None and name in policy.control_tools:
+            clean.append(ToolSchema(name, deepcopy(tool), False))
+            continue
         schema = definition[key]
         schema.get("properties", {}).pop("nomos", None)
         if "nomos" in schema.get("required", []):
             schema["required"].remove("nomos")
+        if policy.observed_tool_inventory:
+            clean.append(ToolSchema(name, deepcopy(tool), True))
+            projected = project_claude_tool(tool, None, policy.evidence_enabled)
+            tool.clear()
+            tool.update(projected)
+            continue
         # Pin the original MCP function, including absence of optional schema fields.
         pinned = deepcopy({**tool, "name": name}) if qualified else None
         schema.setdefault("properties", {})
@@ -241,7 +319,7 @@ def prepare_tools(
         guarded = name in policy.guarded_tools
         clean.append(ToolSchema(name, pinned if pinned is not None else deepcopy(tool), guarded))
         if guarded:
-            schema["properties"]["nomos"] = deepcopy(nomos_field(policy.evidence_enabled))
+            schema["properties"]["nomos"] = deepcopy(nomos_field(policy.evidence_enabled, require_turn=True))
             schema["required"].append("nomos")
     if len(json_bytes(tools)) > limits.schema_bytes:
         raise refuse("schema_size_exceeded")
@@ -251,6 +329,7 @@ def prepare_tools(
 def schema_inventory(
     api: Api, body: JsonObject, policy: RelayPolicy, *, augmented: bool = False
 ) -> tuple[ToolSchema, ...]:
+    policy = observed_policy(api, body, policy)
     result = []
     names = set()
     for _, qualified, tool in _offered_tools(api, array(body.get("tools", []))):
@@ -258,19 +337,24 @@ def schema_inventory(
         if name in names:
             raise refuse("duplicate_tool_schema")
         names.add(name)
-        if not augmented and "nomos" in obj(definition[key]).get("properties", {}):
+        if (
+            not augmented
+            and (policy.guarded_tool_names is None or name in policy.guarded_tools)
+            and "nomos" in obj(definition[key]).get("properties", {})
+        ):
             raise refuse("intent_schema_collision")
         result.append(
             ToolSchema(
                 name, deepcopy({**tool, "name": name} if qualified else tool), name in policy.guarded_tools
             )
         )
-    if not any(schema.guarded for schema in result):
+    if not policy.observed_tool_inventory and not any(schema.guarded for schema in result):
         raise refuse("native_binding_unavailable")
     return tuple(result)
 
 
 def bind_schema_token(api: Api, body: JsonObject, policy: RelayPolicy, token: str) -> None:
+    policy = observed_policy(api, body, policy)
     for _, qualified, tool in _offered_tools(api, array(body.get("tools", []))):
         name, definition, key = tool_schema(api, tool, policy, qualified=qualified)
         if name in policy.guarded_tools:
@@ -298,6 +382,8 @@ class ResponseCodec:
         policy: RelayPolicy,
         limits: NativeLimits,
         response_tools: dict[str, tuple[str | None, str]] | None = None,
+        *,
+        stock_edit: bool = False,
     ):
         if api not in policy.allowed_apis:
             raise refuse("unsupported_provider_api")
@@ -305,12 +391,31 @@ class ResponseCodec:
         self.response_tools = response_tools
         self.response_id = ""
         self.calls: dict[Any, _Call] = {}
+        self.business_proposals: list[tuple[str, bytes]] = []
         self.completed = False
         self.chat_choices: set[int] = set()
         self.chat_finished: set[int] = set()
         self.blocks: dict[int, str] = {}
         self._response_positions: dict[int, str] = {}
         self.block_stopped: set[int] = set()
+        self.stop_reason: str | None = None
+        self.stock_edit = stock_edit
+
+    def _claude_terminal(self, reason: Any) -> None:
+        if reason not in (*_TEXT_ONLY_STOPS, "end_turn", "tool_use", "stop_sequence"):
+            raise refuse(
+                "provider_incomplete", detail="unsupported_stop_reason" if reason is not None else None
+            )
+        if reason in _TEXT_ONLY_STOPS and (
+            self.calls or not self.response_id or set(self.blocks) != self.block_stopped
+        ):
+            raise refuse("provider_incomplete")
+        if self.policy.observed_tool_inventory:
+            if self.stop_reason is not None or set(self.blocks) != self.block_stopped:
+                raise refuse("provider_event_conflict")
+            if bool(self.calls) != (reason == "tool_use"):
+                raise refuse("provider_incomplete")
+        self.stop_reason = reason
 
     def identity(self, value: Any) -> None:
         response_id = identifier(value)
@@ -354,11 +459,7 @@ class ResponseCodec:
             for item in array(body.get("output")):
                 self.responses_item(obj(item), False)
         else:
-            if body.get("type") != "message" or body.get("stop_reason") not in (
-                "end_turn",
-                "tool_use",
-                "stop_sequence",
-            ):
+            if body.get("type") != "message":
                 raise refuse("provider_incomplete")
             for i, item in enumerate(array(body.get("content"))):
                 item = obj(item)
@@ -368,6 +469,7 @@ class ResponseCodec:
                     call.copies.append((item, "input"))
                 elif kind not in ("text", "thinking", "redacted_thinking"):
                     raise refuse()
+            self._claude_terminal(body.get("stop_reason"))
         self.completed = True
 
     def chat_item(self, item: dict, key: Any, delta: bool) -> None:
@@ -534,10 +636,24 @@ class ResponseCodec:
             raise refuse("unsupported_provider_event")
 
     def anthropic_frame(self, event: str, body: dict) -> None:
+        if self.policy.observed_tool_inventory:
+            if not self.response_id and event not in ("message_start", "ping"):
+                raise refuse("provider_event_conflict")
+            if self.response_id and event == "message_start":
+                raise refuse("provider_event_conflict")
+            if self.stop_reason is not None and event not in ("message_stop", "message_delta", "ping"):
+                raise refuse("provider_event_conflict")
+            if body.get("stop_reason") is not None:
+                # Streaming stop reasons belong only to message_delta.delta.
+                raise refuse("provider_event_conflict")
+        elif self.stop_reason in _TEXT_ONLY_STOPS and event not in ("message_stop", "ping"):
+            raise refuse("provider_event_conflict")
         if body.get("type", event) != event:
             raise refuse("provider_event_conflict")
         if event == "message_start":
             message = obj(body.get("message"))
+            if self.policy.observed_tool_inventory and message.get("stop_reason") is not None:
+                raise refuse("provider_event_conflict")
             self.identity(message.get("id"))
             if message.get("content", []) != []:
                 raise refuse()
@@ -548,7 +664,7 @@ class ResponseCodec:
             if type(index) is not int or index < 0 or index in self.blocks:
                 raise refuse()
             if kind not in ("tool_use", "text", "thinking", "redacted_thinking"):
-                raise refuse()
+                raise refuse(detail="invalid_content_block_type")
             self.blocks[index] = kind
             if kind == "tool_use":
                 call = self.add(index, block.get("name"), block.get("id"))
@@ -570,7 +686,7 @@ class ResponseCodec:
                 "redacted_thinking": (),
             }
             if kind not in allowed[block_type]:
-                raise refuse()
+                raise refuse(detail="invalid_content_delta_type")
             if kind == "input_json_delta":
                 call = self.calls[index]
                 if not isinstance(delta.get("partial_json"), str):
@@ -584,21 +700,35 @@ class ResponseCodec:
             self.block_stopped.add(index)
         elif event == "message_delta":
             delta = obj(body.get("delta"))
-            if delta.get("stop_reason") not in (None, "end_turn", "tool_use", "stop_sequence"):
-                raise refuse("provider_incomplete")
+            stop_reason = delta.get("stop_reason")
+            if stop_reason is not None:
+                self._claude_terminal(stop_reason)
         elif event == "message_stop":
-            if set(self.blocks) != self.block_stopped:
+            if set(self.blocks) != self.block_stopped or (
+                self.policy.observed_tool_inventory and self.stop_reason is None
+            ):
                 raise refuse("provider_incomplete")
             self.completed = True
         elif event != "ping":
             raise refuse("unsupported_provider_event")
 
-    def finish(self, digest: str, streaming: bool) -> tuple[CapturedCall, ...]:
+    def finish(
+        self,
+        digest: str,
+        streaming: bool,
+        *,
+        bind_claude_turn: bool = False,
+        held: tuple[tuple[str, bytes], ...] = (),
+    ) -> tuple[CapturedCall, ...]:
+        observed = (
+            bind_claude_turn and self.api == "anthropic_messages" and self.policy.observed_tool_inventory
+        )
         if streaming and self.api == "openai_chat":
             self.completed = bool(self.chat_choices) and self.chat_choices == self.chat_finished
         if not self.completed or not self.response_id:
             raise refuse("provider_incomplete")
         captures = []
+        intent_error = None
         for call in self.calls.values():
             representations = [strict_arguments(parent.get(key)) for parent, key in call.copies]
             if call.fragments:
@@ -620,32 +750,71 @@ class ResponseCodec:
             args = representations[0]
             if call.name in self.policy.guarded_tools:
                 private = args.pop("nomos", None)
-                if intent_problems(private, evidence=self.policy.evidence_enabled):
-                    raise refuse("invalid_native_intent")
-                private = cast(JsonObject, private)
-                if private["turn"] != self.request.turn_token:
-                    raise refuse("invalid_native_intent")
-                try:
-                    canonical_tool_arguments(args)
-                except ValueError as exc:
-                    raise refuse("invalid_tool_arguments") from exc
-                captures.append(
-                    CapturedCall(
-                        CallKey(self.request.binding, self.response_id, call.alias),
-                        self.request,
-                        call.name,
-                        args,
-                        private,
-                        digest,
-                        call.alias,
+                if observed and isinstance(private, dict):
+                    # Only H2's bound continuation supplies an omitted private turn.
+                    # An explicit mismatch still fails the normal validation below.
+                    private.setdefault("turn", self.request.turn_token)
+                    if len(held) == len(self.calls) == 1 and call.name == held[0][0]:
+                        # Never merge a model-authored partial replacement. A legacy
+                        # complete reply must independently match the original bytes.
+                        if self.stock_edit and call.name == "Edit":
+                            if set(args) == {"replace_all"}:
+                                args = {**json.loads(held[0][1]), "replace_all": args["replace_all"]}
+                        elif not args:
+                            args = json.loads(held[0][1])
+                if private is None:
+                    intent_error = refuse("invalid_native_intent", detail="intent_missing")
+                elif intent_problems(
+                    private,
+                    evidence=self.policy.evidence_enabled,
+                    require_turn=True,
+                    citations=CLAUDE_MAX_CITATIONS if self.policy.observed_tool_inventory else MAX_CITATIONS,
+                ):
+                    evidence = private.get("evidence") if isinstance(private, dict) else None
+                    duplicate = (
+                        self.policy.observed_tool_inventory
+                        and isinstance(evidence, list)
+                        and all(isinstance(eid, str) for eid in evidence)
+                        and len(evidence) != len(set(evidence))
                     )
-                )
-            elif "nomos" in args:
+                    intent_error = refuse(
+                        "invalid_native_intent", detail="evidence_duplicate" if duplicate else None
+                    )
+                elif cast(JsonObject, private)["turn"] != self.request.turn_token:
+                    intent_error = refuse("invalid_native_intent", detail="intent_turn_mismatch")
+                else:
+                    captures.append(
+                        CapturedCall(
+                            CallKey(self.request.binding, self.response_id, call.alias),
+                            self.request,
+                            call.name,
+                            args,
+                            cast(JsonObject, private),
+                            digest,
+                            call.alias,
+                        )
+                    )
+            elif self.policy.guarded_tool_names is None and "nomos" in args:
                 raise refuse("unexpected_native_intent")
+            comparison_args = args
+            if self.stock_edit and call.name == "Edit":
+                if "replace_all" not in args:
+                    # Only the comparison target gains a default. Nothing can be
+                    # captured until a fresh model call explicitly supplies false.
+                    comparison_args = {**args, "replace_all": False}
+                    intent_error = refuse("invalid_native_intent", detail="edit_replace_all_missing")
+                elif type(args["replace_all"]) is not bool:
+                    raise refuse("invalid_tool_arguments")
             try:
-                canonical_tool_arguments(args)
+                business = canonical_tool_arguments(comparison_args)
             except ValueError as exc:
                 raise refuse("invalid_tool_arguments") from exc
+            if self.policy.observed_tool_inventory:
+                self.business_proposals.append((call.name, business))
+            if self.policy.guarded_tool_names is not None and call.name in self.policy.control_tools:
+                # The caller owns its complete input, including the original split
+                # across stream deltas. Its bytes are used only to compare a mixed retry.
+                continue
             cleaned = json_bytes(args).decode("utf-8")
             for i, (parent, key) in enumerate(call.fragments):
                 parent[key] = cleaned if i == 0 else ""
@@ -656,6 +825,10 @@ class ResponseCodec:
                     parent[key] = {} if call.fragments else deepcopy(args)
                 else:
                     parent[key] = "" if call.fragments else cleaned
+        # Only a structurally valid complete batch can be corrected. A malformed
+        # sibling is a protocol error even if an earlier call omitted its intent.
+        if intent_error is not None:
+            raise intent_error
         return tuple(captures)
 
 

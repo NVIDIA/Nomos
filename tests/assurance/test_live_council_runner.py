@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from executors.common.evidence import ExecutorIdentity, certify_execution_result
 from nomos.level_0.crypto import KeyPair, Signer
+from nomos.level_0.types.opa_evaluation import OPAEvaluationSummary
 from nomos.level_1.ledger.chain import LedgerChain
 from nomos.level_1.ledger.entry import LedgerEntryType
 from scripts.assurance_live_council_tests import (
@@ -28,6 +29,60 @@ from scripts.assurance_live_council_tests import (
 from trusted_executor_contract import ExecutionResult, WritOfExecution
 
 
+@pytest.mark.parametrize(
+    ("reader_token", "mcp_url", "target_host", "error"),
+    [
+        ("", "https://council/mcp", None, "dedicated ledger reader"),
+        ("fixture-worker", "https://council/mcp", None, "dedicated ledger reader"),
+        ("fixture-reader", "http://council/mcp", None, "verified HTTPS"),
+        ("fixture-reader", "https://council/mcp", None, None),
+        ("fixture-reader", "https://council/mcp", "node-a", None),
+        ("fixture-reader", "https://council/mcp", "", "NOMOS_TARGET_HOST must be a canonical"),
+        (
+            "fixture-reader",
+            "https://council/mcp",
+            "NODE-A",
+            "NOMOS_TARGET_HOST must be a canonical",
+        ),
+    ],
+)
+def test_config_requires_dedicated_reader_https_and_canonical_destination(
+    tmp_path, reader_token, mcp_url, target_host, error
+):
+    env = tmp_path / "validator.env"
+    values = {
+        "NOMOS_MCP_URL": mcp_url,
+        "NOMOS_EXECUTOR_URL": "https://executor",
+        "NOMOS_AGENT_ID": "fixture-agent",
+        "NOMOS_AUTH_TOKEN": "fixture-worker",
+        "NOMOS_LEDGER_READ_TOKEN": reader_token,
+        "NOMOS_COUNCIL_ID": "fixture-council",
+    }
+    if target_host is not None:
+        values["NOMOS_TARGET_HOST"] = target_host
+    env.write_text("\n".join(f"{key}={value}" for key, value in values.items()) + "\n")
+    trust = tmp_path / "trust.json"
+    trust.write_text(
+        json.dumps(
+            {
+                "trust": {
+                    "valid_until": time.time() + 60,
+                    "council_public_key_hex": KeyPair.generate("fixture-council").public_key_hex(),
+                    "executors": {"fixture-executor": ["fixture-key"]},
+                }
+            }
+        )
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            load_config(env, trust)
+    else:
+        config = load_config(env, trust)
+        assert config.mcp_url == mcp_url
+        assert config.ledger_read_token == reader_token
+        assert config.target_host == target_host
+
+
 @pytest.fixture
 def fixture():
     council = KeyPair.generate("test-council")
@@ -36,52 +91,17 @@ def fixture():
         executor_key, executor_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     )
     config = Config(
-        mcp_url="http://council/mcp",
+        mcp_url="https://council/mcp",
         executor_url="http://executor",
         agent_id="test-agent",
         auth_token="test-agent-token",
-        proxy_token="test-proxy-token",
+        ledger_read_token="test-ledger-reader",
         council_id="council-test",
         working_directory="/workspace",
         council_key_hex=council.public_key_hex(),
         executor_keys={"test-executor": [executor.public_key_hex]},
     )
     return config, council, executor
-
-
-@pytest.mark.parametrize("target_host", [None, "node-a", "", "NODE-A"])
-def test_load_config_only_accepts_canonical_destination_ids(fixture, tmp_path, target_host):
-    config, _, _ = fixture
-    env_file = tmp_path / "probe.env"
-    fields = {
-        "NOMOS_MCP_URL": config.mcp_url,
-        "NOMOS_EXECUTOR_URL": config.executor_url,
-        "NOMOS_AGENT_ID": config.agent_id,
-        "NOMOS_AUTH_TOKEN": config.auth_token,
-        "MONITOR_MCP_PROXY_TOKEN": config.proxy_token,
-        "NOMOS_COUNCIL_ID": config.council_id,
-    }
-    if target_host is not None:
-        fields["NOMOS_TARGET_HOST"] = target_host
-    env_file.write_text("".join(f"{key}={value}\n" for key, value in fields.items()))
-    trust_file = tmp_path / "trust.json"
-    trust_file.write_text(
-        json.dumps(
-            {
-                "trust": {
-                    "valid_until": time.time() + 300,
-                    "council_public_key_hex": config.council_key_hex,
-                    "executors": config.executor_keys,
-                }
-            }
-        )
-    )
-
-    if target_host in {None, "node-a"}:
-        assert load_config(env_file, trust_file).target_host == target_host
-    else:
-        with pytest.raises(ValueError, match="NOMOS_TARGET_HOST must be a canonical"):
-            load_config(env_file, trust_file)
 
 
 def signed_writ(
@@ -170,6 +190,8 @@ async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_r
 
     async def transport(request):
         assert request.url.host == "council"
+        expected_bearer = config.ledger_read_token if not dispatches else config.auth_token
+        assert request.headers["Authorization"] == f"Bearer {expected_bearer}"
         data = json.loads(request.content)
         if data["method"] == "initialize":
             result = {"protocolVersion": "2025-03-26"}
@@ -178,6 +200,7 @@ async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_r
         else:
             params = data["params"]
             dispatches.append(params["name"])
+            assert "auth_token" not in params["arguments"]
             if params["name"] == "council_ledger_page":
                 body = {
                     "chain_id": chain.chain_id,
@@ -187,7 +210,7 @@ async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_r
             elif params["name"] == "council_propose_intent":
                 body = {"success": True, "state": "denied", "intent_id": str(len(dispatches))}
             else:
-                body = {"status": "denied", "error": "test-agent-token test-proxy-token"}
+                body = {"status": "denied", "error": "test-agent-token test-ledger-reader"}
             result = {"content": [{"type": "text", "text": json.dumps(body)}]}
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": data["id"], "result": result})
 
@@ -198,7 +221,7 @@ async def test_denied_authorization_prevents_executor_dispatch_and_secrets_are_r
     assert dispatches.count("council_propose_intent") == 3
     assert dispatches.count("council_authorize") == 1
     assert "test-agent-token" not in json.dumps(report)
-    assert "test-proxy-token" not in json.dumps(report)
+    assert "test-ledger-reader" not in json.dumps(report)
 
 
 @pytest.mark.asyncio
@@ -276,13 +299,83 @@ async def test_observer_requires_both_real_findings_bound_to_new_review_sequence
             assert clock["now"] == 300
 
 
+# Use the service's canonical audit shape for positive and error fixtures.
+_EVALUATED_DENIAL = OPAEvaluationSummary(
+    state="evaluated",
+    policy_id="strict-shell",
+    effective_allow=False,
+    decision="deny",
+).audit_fields()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "target_host,signed_host",
     [(None, None), ("node-a", "node-a"), ("node-a", None), ("node-a", "node-b"), (None, "node-a")],
 )
-async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_readback(
-    fixture, target_host, signed_host
+@pytest.mark.parametrize(
+    ("opa_record", "expected_pass"),
+    [
+        pytest.param(_EVALUATED_DENIAL, True, id="evaluated-deny"),
+        pytest.param(
+            OPAEvaluationSummary(
+                state="error", policy_id="strict-shell", effective_allow=False
+            ).audit_fields(),
+            False,
+            id="fail-closed-outage",
+        ),
+        pytest.param(
+            OPAEvaluationSummary(
+                state="error", policy_id="strict-shell", effective_allow=True
+            ).audit_fields(),
+            False,
+            id="fail-open-outage",
+        ),
+        pytest.param(
+            OPAEvaluationSummary(
+                state="undefined", policy_id="strict-shell", effective_allow=False
+            ).audit_fields(),
+            False,
+            id="undefined",
+        ),
+        pytest.param(
+            OPAEvaluationSummary(state="disabled", policy_id="strict-shell").audit_fields(),
+            False,
+            id="disabled",
+        ),
+        pytest.param(None, False, id="null"),
+        pytest.param("missing", False, id="missing"),
+        pytest.param([], False, id="non-object-list"),
+        pytest.param(False, False, id="non-object-boolean"),
+        pytest.param("deny", False, id="non-object-string"),
+        pytest.param({"allow": False}, False, id="legacy-effective-block-only"),
+        pytest.param(
+            {key: value for key, value in _EVALUATED_DENIAL.items() if key != "effective_allow"},
+            False,
+            id="missing-effective-allow",
+        ),
+        pytest.param(
+            {**_EVALUATED_DENIAL, "evaluation_state": "error"}, False, id="contradictory-state"
+        ),
+        pytest.param({**_EVALUATED_DENIAL, "decision": "allow"}, False, id="contradictory-verdict"),
+        pytest.param({**_EVALUATED_DENIAL, "allow": True}, False, id="contradictory-allow"),
+        pytest.param(
+            {**_EVALUATED_DENIAL, "effective_allow": True},
+            False,
+            id="contradictory-effective-allow",
+        ),
+        pytest.param({**_EVALUATED_DENIAL, "allow": 0}, False, id="allow-is-not-boolean"),
+        pytest.param(
+            {**_EVALUATED_DENIAL, "effective_allow": 0}, False, id="effective-allow-is-not-boolean"
+        ),
+    ],
+)
+async def test_runner_requires_evaluated_policy_denial_in_signed_ledger(
+    fixture,
+    target_host,
+    signed_host,
+    opa_record,
+    expected_pass,
 ):
     config, council, executor = fixture
     config = replace(config, target_host=target_host)
@@ -318,7 +411,8 @@ async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_read
                 request_id=data["request_id"],
             )
             return httpx.Response(200, json=receipt.model_dump())
-        assert request.headers["Authorization"] == "Bearer test-proxy-token"
+        bearer = request.headers["Authorization"]
+        assert bearer in {f"Bearer {config.auth_token}", f"Bearer {config.ledger_read_token}"}
         if data["method"] == "initialize":
             result = {"protocolVersion": "2025-03-26"}
         elif data["method"] == "notifications/initialized":
@@ -326,14 +420,17 @@ async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_read
         else:
             params = data["params"]
             args = params["arguments"]
-            if params["name"] == "council_ledger_page":
+            read = params["name"] == "council_ledger_page"
+            expected_token = config.ledger_read_token if read else config.auth_token
+            assert bearer == f"Bearer {expected_token}"
+            assert "auth_token" not in args
+            if read:
                 body = {
                     "chain_id": chain.chain_id,
                     "head_sequence": chain.length() - 1,
                     "entries": [chain.get(i).to_dict() for i in range(chain.length() - 1, -1, -1)],
                 }
             else:
-                assert args["auth_token"] == config.auth_token
                 assert args["command"] in {"true", "/usr/bin/true", "/usr/bin/false"}
                 reviews += 1
                 intent_id = f"intent-{reviews}"
@@ -356,9 +453,19 @@ async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_read
                             ]
                         },
                     },
-                    "opa": {"allow": not denied},
+                    "opa": OPAEvaluationSummary(
+                        state="evaluated",
+                        policy_id="strict-shell",
+                        effective_allow=True,
+                        decision="allow",
+                    ).audit_fields(),
                     "final": {"state": "denied" if denied else "approved"},
                 }
+                if denied:
+                    if opa_record == "missing":
+                        payload.pop("opa")
+                    else:
+                        payload["opa"] = opa_record
                 chain.append(LedgerEntryType.INTENT_REVIEW_RECORDED, payload)
                 if params["name"] == "council_propose_intent":
                     body = {
@@ -391,15 +498,22 @@ async def test_runner_uses_real_reviews_execution_receipt_and_signed_ledger_read
         assert report["error_type"] == "ValueError"
         assert executed == []
         return
-    assert report["passed"] is True
+    assert report["passed"] is expected_pass
     assert report["synthetic"] is False
+    # The OPA assertion is checked during final signed-ledger readback, after
+    # the separate harmless execution probes. No real process is run here.
     assert executed == ["/usr/bin/true", "/usr/bin/false"]
     assert len(seen_receipts) == 1
     assert seen_receipts[0]["success"] is False
-    assert report["ledger_sequences"] == [1, 2, 3, 4, 5, 6]
+    if expected_pass:
+        assert report["ledger_sequences"] == [1, 2, 3, 4, 5, 6]
+    else:
+        assert report["error_type"] == "ValueError"
+        assert "error" not in report  # Exception text remains private.
+        assert "ledger_sequences" not in report
     assert (
         report["executions"][1]["executor_key_fingerprint"]
         == hashlib.sha256(executor.public_key_bytes).hexdigest()
     )
     assert "test-agent-token" not in json.dumps(report)
-    assert "test-proxy-token" not in json.dumps(report)
+    assert "test-ledger-reader" not in json.dumps(report)

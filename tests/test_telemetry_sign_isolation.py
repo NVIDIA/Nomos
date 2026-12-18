@@ -19,7 +19,9 @@ from nomos.crypto.signer_provider import InMemorySigner
 from nomos.level_0.crypto import KeyPair
 from nomos.level_0.types import CouncilMember, Intent
 from nomos.llm.council_agent import IntentEvaluation
-from nomos.nat.functions import AuthorizeInput, CouncilService, CouncilTelemetryPublisher
+from nomos.service.council_service import CouncilService
+from nomos.service.schemas import AuthorizeInput
+from nomos.service.telemetry import CouncilTelemetryPublisher
 
 # One test reaches a loopback server through a client that reads proxy
 # settings from the environment; an inherited proxy would be sent the request.
@@ -101,7 +103,7 @@ async def test_slow_sink_does_not_consume_other_lane_capacity(slow):
 @pytest.mark.parametrize("outcome", [503, 307, "timeout"])
 async def test_http_failure_does_not_prevent_redis_or_retry(outcome, caplog):
     # The failure is logged at DEBUG; without it there is nothing to inspect.
-    caplog.set_level(logging.DEBUG, logger="nomos.nat.functions")
+    caplog.set_level(logging.DEBUG, logger="nomos.service.telemetry")
     publisher = CouncilTelemetryPublisher(settings())
     calls, redis_calls = [], []
 

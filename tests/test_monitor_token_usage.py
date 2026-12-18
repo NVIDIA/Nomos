@@ -22,7 +22,7 @@ from nomos.llm.council_agent import (
     _complete_with_retry,
     _RetryExhaustedError,
 )
-from nomos.nat.functions import CouncilService
+from nomos.service.council_service import CouncilService
 
 
 def _actor(member_id, *, role="council_member", tokens=(None, None), provider="nim"):
@@ -305,6 +305,8 @@ class _FakeStream:
 
     async def xrevrange(self, stream, count=None):
         self.reads += 1
+        if stream.endswith(":preauth"):
+            return []
         return list(reversed(self.entries))[:count]
 
 
@@ -321,7 +323,7 @@ async def test_replay_is_shared_within_the_ttl():
     first = await reader.registry()
     assert await reader.registry() is first
     await reader.snapshot()
-    assert stream.reads == 1
+    assert stream.reads == 2  # one read per stream, shared by all callers
 
 
 @pytest.mark.asyncio

@@ -19,9 +19,8 @@ never runs the action itself; your adapter carries the decision between services
 
 | Value | Used for |
 |---|---|
-| `NOMOS_COUNCIL_URL` | MCP endpoint, for example `http://127.0.0.1:9901/mcp` on a local stack |
-| `MONITOR_MCP_PROXY_TOKEN` | HTTP `Authorization: Bearer` header on every MCP request |
-| `NOMOS_AGENT_ID`, `NOMOS_AUTH_TOKEN` | The agent's identity, sent inside each tool call's arguments |
+| `NOMOS_COUNCIL_URL` | MCP endpoint, for example `http://127.0.0.1:9900/mcp` on a local stack |
+| `NOMOS_AGENT_ID`, `NOMOS_AUTH_TOKEN` | The agent's ID and account token. Send the token in the HTTP bearer header |
 | `NOMOS_COUNCIL_ID` | The council to petition (the shipped default is `council-prod`) |
 | `NOMOS_EXECUTOR_URL` | The executor that will run approved commands, for example `http://127.0.0.1:9907` |
 
@@ -30,8 +29,8 @@ the council. On a local stack the operator creates one with
 `./scripts/agent_accounts.sh create my-agent --role readonly --council council-prod`
 (Compose) or `deploy/kubernetes/scripts/kind-register-agent.sh my-agent council-prod`
 (Kind); see [Getting started](getting-started.md#5-manage-agent-accounts).
-There are two separate credentials: the proxy token authenticates the
-connection, and the agent token identifies the agent inside each request.
+See
+[how the Council Gateway verifies agent tokens](reference/mcp-api.md#per-agent-http-authentication).
 
 ## The five steps
 
@@ -59,8 +58,10 @@ connection, and the agent token identifies the agent inside each request.
 5. **Attach evidence.** Keep the whole returned `ExecutionResult`. When a later
    action relies on that output, send it in `certified_evidence`. The council
    verifies the executor signature against a registered executor key, the output
-   hashes, and the agent and council IDs, and shows it to reviewers as certified
-   rather than as the agent's claim.
+   hashes, the agent and council IDs, and that the result belongs to a Writ this
+   council issued, and shows it to reviewers as certified rather than as the
+   agent's claim. A signed refusal (for example `tool_whitelist`) is citable too:
+   it certifies that the executor did not run the command.
 
 ## A minimal Python adapter
 
@@ -75,14 +76,15 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
+
 async def nomos_action_adapter(session, action, receipts=()):  # 1. Intercept
-    reply = await session.call_tool("council_authorize", arguments={  # 2. Authorize
+    arguments = {
         **action,
         "agent_id": os.environ["NOMOS_AGENT_ID"],
-        "auth_token": os.environ["NOMOS_AUTH_TOKEN"],
         "council_id": os.environ["NOMOS_COUNCIL_ID"],
         "certified_evidence": list(receipts),  # 5. Receipts from earlier actions
-    })
+    }
+    reply = await session.call_tool("council_authorize", arguments=arguments)  # 2. Authorize
     if reply.isError:
         raise RuntimeError(reply.content)
     decision = json.loads(reply.content[0].text)
@@ -99,11 +101,12 @@ async def nomos_action_adapter(session, action, receipts=()):  # 1. Intercept
     return result  # caller checks success and verification_stage; failures may change state
 
 async def main():
+    bearer = os.environ["NOMOS_AUTH_TOKEN"]
     async with streamablehttp_client(
         os.environ["NOMOS_COUNCIL_URL"],
-        headers={"Authorization": "Bearer " + os.environ["MONITOR_MCP_PROXY_TOKEN"]},
+        headers={"Authorization": f"Bearer {bearer}"},
         timeout=240,
-        sse_read_timeout=240,  # response reads must outlast the monitor proxy
+        sse_read_timeout=240,  # allow time for the Council Service to complete the review
     ) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -132,7 +135,7 @@ asyncio.run(main())
 over MCP exposes the review tools, not execution. Give the agent one command it
 may run, a wrapper script that performs steps 2 to 4, and deny direct shell
 access in the IDE's settings. The wrapper lives in your project, not in Nomos,
-and needs both credentials (proxy token and agent token) and the executor URL.
+and needs the agent account token and the executor URL.
 The IDE's allowlist must match the whole
 invocation: allow the wrapper alone and reject anything appended to it (`|`,
 `>`, `&&`, `;`), or configure the IDE to call the wrapper without a shell.
@@ -154,6 +157,13 @@ reference implementation in [`executors/docker/`](../executors/docker/), and the
 browser guide [Agent integration and custom executors](guides/03-agent-integration.html).
 For the council to accept its receipts as certified evidence, the operator
 registers its public key (`scripts/agent_accounts.py trusted-executor`).
+
+Preserve the Council’s Writ store when upgrading. A receipt is citable only if
+the Council can match it to the issued Writ record. For a missing record,
+restore the original record from a trusted backup. If it was never stored,
+collect fresh evidence through a newly authorized action when it is safe to
+repeat the work. The Council returns a retryable error and withholds the Writ
+if its configured store fails to save a new issuance.
 
 **Several councils.** Pass `council_id` to choose one; the
 [multi-council explorer](interactive/multi-council.html) shows routing and

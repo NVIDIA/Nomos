@@ -13,7 +13,7 @@ import json
 from copy import deepcopy
 
 import pytest
-from support import INTENT, TOOL, TURN, Context, Council, Executor, Next, base_config, call, cite, history
+from support import INTENT, TOOL, Context, Council, Executor, Next, base_config, call, cite, history, prepare
 
 from nemo_relay_nomos import NomosPlugin
 
@@ -54,7 +54,7 @@ def setup():
         plugin.close()
 
 
-def capture(plugin, messages, *, api=None, raw_messages=None):
+def capture(plugin, messages, *, api=None, raw_messages=None, agent=None):
     request = {
         "content": {
             "messages": (messages if raw_messages is None else raw_messages),
@@ -71,14 +71,8 @@ def capture(plugin, messages, *, api=None, raw_messages=None):
             "api_specific": {"api": api},
         }
     )
-    out = plugin.h1("model", request, annotated)
-    if api == "anthropic_messages":
-        value = out.annotated_request["instructions"]
-        text = value if isinstance(value, str) else value[-1]["text"]
-    else:
-        container = out.request["content"] if api is None else out.annotated_request
-        text = container["messages"][-1]["content"]
-    return TURN.findall(text)[-1], out
+    out = prepare(plugin, "model", request, annotated, agent=agent)
+    return out.origin, out
 
 
 def observed(fields):
@@ -198,7 +192,7 @@ async def test_serialized_budget_retains_longest_unicode_prefix(setup):
     assert len(json.dumps(longer, separators=(",", ":"), ensure_ascii=True, allow_nan=False)) > 4000
 
 
-async def test_concurrent_conversations_and_stale_turns(setup):
+async def test_concurrent_conversations_preserve_each_origin(setup):
     p, council, *_ = setup(tool_definitions="off")
     alice, _ = capture(p, [{"role": "user", "content": "ALICE"}])
     bob, _ = capture(p, [{"role": "user", "content": "BOB"}])
@@ -208,20 +202,17 @@ async def test_concurrent_conversations_and_stale_turns(setup):
     by_token = {observed(fields)[1]["turn_token"]: observed(fields)[1] for fields in council.calls}
     assert by_token[alice]["text"] == "ALICE" and by_token[bob]["text"] == "BOB"
     assert by_token[alice]["conversation_id"] != by_token[bob]["conversation_id"]
-    fresh, _ = capture(
-        p, [{"role": "assistant", "content": f"used {alice}"}, {"role": "user", "content": "NEW ALICE"}]
-    )
+    fresh, _ = capture(p, [{"role": "user", "content": "NEW ALICE"}], agent=alice.snapshot.conversation)
     assert p.store.turn(fresh).conversation == p.store.turn(alice).conversation
-    before = len(council.calls)
-    result = await p.h3(call(turn=alice, call_id="stale"), Next())
-    assert result.result["status"] != "executed" and len(council.calls) == before
+    await p.h3(call(turn=alice, call_id="still-bound"), Next())
+    assert observed(council.calls[-1])[1]["text"] == "ALICE"
     await p.h3(call(turn=bob, call_id="bob-current"), Next())
     assert observed(council.calls[-1])[1]["text"] == "BOB"
     await p.h3(call(turn=fresh, call_id="alice-current"), Next())
     assert observed(council.calls[-1])[1]["text"] == "NEW ALICE"
 
 
-async def test_omission_metadata_roundtrip_and_old_open_turn_default(setup):
+async def test_omission_metadata_roundtrip_and_optional_default(setup):
     p, *_ = setup()
     token, _ = capture(
         p, [{"role": "user", "content": [{"type": "text", "text": "safe"}, {"type": "image"}]}]
@@ -229,9 +220,11 @@ async def test_omission_metadata_roundtrip_and_old_open_turn_default(setup):
     assert p.store.turn(token).user_request_omissions == ("non_text_content",)
     restored = p.store.turn(token)
     assert restored.user_request == "safe" and isinstance(restored.user_request_omissions, tuple)
-    legacy = p.store.open_turn([], "legacy")
+    legacy = p.store.open_native_turn("fixture-agent", "omissions omitted")
     assert legacy.user_request_omissions == () and not legacy.user_request_truncated
-    explicit = p.store.open_turn([], "partial", user_request_omissions=("non_text_content",))
+    explicit = p.store.open_native_turn(
+        "fixture-agent", "partial", user_request_omissions=("non_text_content",)
+    )
     assert p.store.turn(explicit.token).user_request_omissions == ("non_text_content",)
 
 
