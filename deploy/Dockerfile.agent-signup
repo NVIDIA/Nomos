@@ -42,6 +42,9 @@ RUN chmod -R a+rX ./nomos ./nomos_runtime ./agent_signup && \
     chown signup:signup /app/certs
 USER signup
 
+# The PostgreSQL-backed startup path imports this module during lifespan.
+RUN python -c 'from nomos.store.postgres_store import PostgresStore'
+
 EXPOSE 9905
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
