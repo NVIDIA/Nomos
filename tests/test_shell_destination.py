@@ -25,6 +25,43 @@ from trusted_executor_contract import ExecutionContext, validate_agent_binding
 from trusted_executor_contract import WritOfExecution as ExecutorWrit
 
 
+@pytest.mark.parametrize(
+    ("binding", "expected"),
+    [
+        pytest.param(
+            {},
+            b'{"chairman_risk_level":"medium","command":"echo hello","council_id":"",'
+            b'"expires_at":2.0,"intent_hash":"h","issued_at":1.0,"ledger_entry_hash":"",'
+            b'"max_executions":1,"nonce":"n","packaged_files":[],"target_agent_id":"a",'
+            b'"threshold_used":"unanimous","working_directory":"","writ_id":"w"}',
+            id="legacy",
+        ),
+        pytest.param(
+            {"target_host": "node-a", "writ_version": 3},
+            b'{"chairman_risk_level":"medium","command":"echo hello","council_id":"",'
+            b'"expires_at":2.0,"intent_hash":"h","issued_at":1.0,"ledger_entry_hash":"",'
+            b'"max_executions":1,"nonce":"n","packaged_files":[],"target_agent_id":"a",'
+            b'"target_host":"node-a","threshold_used":"unanimous","working_directory":"",'
+            b'"writ_id":"w","writ_version":3}',
+            id="v3",
+        ),
+    ],
+)
+def test_shell_writ_canonical_bytes(binding, expected):
+    writ = WritOfExecution(
+        writ_id="w",
+        intent_hash="h",
+        command="echo hello",
+        target_agent_id="a",
+        issued_at=1.0,
+        expires_at=2.0,
+        nonce="n",
+        **binding,
+    )
+    assert writ.canonical_bytes() == expected
+    assert ExecutorWrit.model_validate_json(writ.model_dump_json()).canonical_bytes() == expected
+
+
 @pytest.mark.parametrize("host", ["NODE-A", "node-a\n", " node-a", "https://node-a", "-node-a"])
 def test_authorization_rejects_noncanonical_destination(host):
     with pytest.raises(ValidationError, match="canonical shell destination ID"):

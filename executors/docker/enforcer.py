@@ -30,11 +30,11 @@ import subprocess
 import time
 
 from nomos_runtime.shell_line import control_tokens, shell_line_problem
-from trusted_executor_contract.models import (
+from nomos_runtime.shell_writ import (
     SHELL_DESTINATION_WRIT_VERSION,
-    build_destination_parse_error,
     is_shell_destination_id,
 )
+from trusted_executor_contract.models import build_destination_parse_error
 
 from .config import ExecutorConfig
 from .models import ExecutionContext, ExecutionResult, WritOfExecution

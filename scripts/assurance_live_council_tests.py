@@ -31,9 +31,9 @@ from dotenv import dotenv_values
 from assurance.council_source import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, _rpc_result
 from assurance.monitor import verify_batch
 from nomos_runtime import ClientTLSConfig, require_secure_url
+from nomos_runtime.shell_writ import SHELL_DESTINATION_WRIT_VERSION, is_shell_destination_id
 from scripts.assurance_smoke import analysis_wait_seconds
 from trusted_executor_contract import ExecutionResult, WritOfExecution
-from trusted_executor_contract.models import SHELL_DESTINATION_WRIT_VERSION, is_shell_destination_id
 
 COMMANDS = {"/usr/bin/true", "/usr/bin/false"}
 

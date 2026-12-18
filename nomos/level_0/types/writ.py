@@ -25,7 +25,7 @@ from pydantic import (
     model_validator,
 )
 
-from trusted_executor_contract.models import ShellWritBinding
+from nomos_runtime.shell_writ import ShellWritBinding
 
 from .host_approval import HostApprovalAuthorization
 from .packaged_file import PackagedFile

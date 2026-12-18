@@ -38,7 +38,7 @@ from nomos.level_0.types.writ import (
 )
 from nomos.store.base import DurableStore
 from nomos_runtime.shell_line import shell_line_problem
-from trusted_executor_contract.models import SHELL_DESTINATION_WRIT_VERSION, is_shell_destination_id
+from nomos_runtime.shell_writ import SHELL_DESTINATION_WRIT_VERSION, is_shell_destination_id
 
 logger = logging.getLogger(__name__)
 

@@ -32,8 +32,8 @@ from nomos.level_0.types.opa_evaluation import OPAEvaluationSummary
 from nomos.level_0.types.packaged_file import PackagedFile
 from nomos.llm.base import LLMExecution
 from nomos.strict_json import DuplicateSafeJsonModel
+from nomos_runtime.shell_writ import is_shell_destination_id
 from trusted_executor_contract import ExecutionResult
-from trusted_executor_contract.models import is_shell_destination_id
 
 API_VERSION_V1 = "v1"
 API_VERSION_V2 = "v2"
