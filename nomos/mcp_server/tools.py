@@ -11,13 +11,14 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 from mcp import types
 from mcp.server.lowlevel import Server
 from pydantic import BaseModel, ValidationError
 
 from nomos.mcp_server.security import redact_validation_error, workflow_max_concurrency
-from nomos.service.management import CatalogManagementService
+from nomos.service.management import CatalogManagementService, authorize_management_call
 from nomos.service.registry import CouncilRegistry, get_registry
 from nomos.service.schemas import (
     API_VERSION_V2,
@@ -27,6 +28,8 @@ from nomos.service.schemas import (
     CouncilCreateInput,
     CouncilListInput,
     CouncilPutProfileInput,
+    CouncilRuntimeReadinessInput,
+    CouncilRuntimeReadinessOutput,
     CouncilSetEnabledInput,
     CouncilShowInput,
     IntentStatusInput,
@@ -106,6 +109,9 @@ async def _handle_propose(
             council_id=input_data.council_id,
             success=False,
             error=str(exc),
+            error_code="invalid_request",
+            request_id=uuid4().hex,
+            correlation_id=input_data.correlation_id,
         ).model_dump_json()
     result = await service.propose_intent(
         normalized,
@@ -135,6 +141,9 @@ async def _handle_authorize(
             council_id=input_data.council_id,
             status="error",
             error=str(exc),
+            error_code="invalid_request",
+            request_id=uuid4().hex,
+            correlation_id=input_data.correlation_id,
         ).model_dump_json()
     result = await service.authorize(
         normalized,
@@ -266,6 +275,38 @@ def _make_management_handler(method_name: str) -> ToolHandler:
     return _handle_management
 
 
+async def _handle_runtime_readiness(
+    ctx: _ToolContext,
+    input_data: CouncilRuntimeReadinessInput,
+    spec: ToolSpec,
+    registry: CouncilRegistry | None,
+) -> str:
+    error = authorize_management_call(
+        input_data.management_token,
+        mutating=False,
+        allow_unauthenticated_read=ctx.allow_unauthenticated_read,
+    )
+    if error:
+        return CouncilRuntimeReadinessOutput(
+            success=False, council_id=input_data.council_id, error=error
+        ).model_dump_json()
+    registry = await get_registry(ctx.config_file, on_authorize_output=ctx.on_authorize_output)
+    async with registry.request_scope():
+        try:
+            service = await registry.get(input_data.council_id)
+        except ValueError:
+            return CouncilRuntimeReadinessOutput(
+                success=False,
+                council_id=input_data.council_id,
+                error="Selected Council is unavailable",
+            ).model_dump_json()
+        return CouncilRuntimeReadinessOutput(
+            success=True,
+            council_id=service.council_id,
+            loaded_runtime_identity=service.loaded_runtime_identity,
+        ).model_dump_json()
+
+
 TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="council_propose_intent",
@@ -329,6 +370,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         description="Show one dynamic council profile known to this MCP service.",
         input_model=CouncilShowInput,
         handler=_make_management_handler("show_council"),
+        uses_runtime=False,
+    ),
+    ToolSpec(
+        name="council_runtime_readiness",
+        description="Select a Council and report the source and configuration it loaded.",
+        input_model=CouncilRuntimeReadinessInput,
+        handler=_handle_runtime_readiness,
         uses_runtime=False,
     ),
     ToolSpec(

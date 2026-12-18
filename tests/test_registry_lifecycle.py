@@ -337,9 +337,9 @@ async def test_nested_and_inherited_closed_scopes_do_not_lose_leases(registry):
 
 @pytest.mark.asyncio
 async def test_every_registered_tool_exposes_metadata_and_dispatch_handler(tmp_path):
-    assert len(mcp_tools.TOOL_SPECS) == 18
+    assert len(mcp_tools.TOOL_SPECS) == 19
     metadata = mcp_tools.list_tool_metadata()
-    assert len(metadata) == 18
+    assert len(metadata) == len(mcp_tools.TOOL_SPECS)
     assert all(spec.name.startswith("council_") for spec in mcp_tools.TOOL_SPECS)
     assert all(spec.is_workflow for spec in mcp_tools.TOOL_SPECS)
 

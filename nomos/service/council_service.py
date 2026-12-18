@@ -16,6 +16,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
+from uuid import uuid4
 
 import anyio
 from pydantic import BaseModel, ValidationError
@@ -106,11 +107,13 @@ from nomos.service.audit import (
 )
 from nomos.service.errors import DEPENDENCY_TRANSPORT_ERRORS, DependencyUnavailableError
 from nomos.service.evidence import (
+    EvidenceStoreUnavailable,
     render_certified_evidence,
     validate_certified_evidence_result,
     validate_evidence_payload_matches_result,
     verify_certified_evidence_batch,
 )
+from nomos.service.runtime_identity import runtime_identity
 from nomos.service.schemas import (
     API_VERSION_V2,
     SUPPORTED_API_VERSIONS,
@@ -257,7 +260,7 @@ def _decision_telemetry(method: _DecisionMethod) -> _DecisionMethod:
         *args: Any,
         **kwargs: Any,
     ) -> AuthorizeOutput | ProposeIntentOutput:
-        scope: dict[str, Any] = {}
+        scope: dict[str, Any] = {"request_id": uuid4().hex}
         token = _DECISION_TELEMETRY_SCOPE.set(scope)
         result = None
         try:
@@ -449,6 +452,7 @@ class CouncilService:
         if settings.llm_fallbacks:
             validate_council_deployment_preflight(settings)
         self._settings = settings
+        self.loaded_runtime_identity = runtime_identity(settings)
         # A held service keeps one operator revision even after registry reload.
         self._tools = deepcopy(settings.tools)
         self._tool_catalog_resolver = AsyncToolCatalogResolver()
@@ -992,6 +996,8 @@ class CouncilService:
                 f"Agent {identity.agent_id!r} is not a member of council {self.council_id!r}",
             )
 
+        if scope is not None and identity is not None:
+            scope["authenticated_council_request"] = True
         return identity, None
 
     async def _resolve_pre_intent_agent(
@@ -2976,9 +2982,15 @@ class CouncilService:
         enable_debate: bool = False,
         max_debate_rounds: int = 1,
     ) -> ProposeIntentOutput:
-        return await self._run_workflow_request(
+        result = await self._run_workflow_request(
             self._propose_intent(input_data, enable_debate, max_debate_rounds), "propose"
         )
+        scope = _DECISION_TELEMETRY_SCOPE.get() or {}
+        result.request_id = scope.get("request_id")
+        result.correlation_id = input_data.correlation_id
+        if scope.get("authenticated_council_request"):
+            result.loaded_runtime_identity = self.loaded_runtime_identity
+        return result
 
     @_decision_telemetry
     async def authorize(
@@ -3008,6 +3020,11 @@ class CouncilService:
                 chairman=result.chairman,
                 code_review=result.code_review,
             )
+        scope = _DECISION_TELEMETRY_SCOPE.get() or {}
+        result.request_id = scope.get("request_id")
+        result.correlation_id = input_data.correlation_id
+        if scope.get("authenticated_council_request"):
+            result.loaded_runtime_identity = self.loaded_runtime_identity
         if self._on_authorize_output is not None:
             try:
                 self._on_authorize_output(result.model_copy(deep=True))
@@ -3163,6 +3180,12 @@ class CouncilService:
                 council_id=effective_council_id,
                 success=False,
                 error=evidence_error,
+                error_code=(
+                    "trust_store_unavailable"
+                    if isinstance(evidence_error, EvidenceStoreUnavailable)
+                    else "invalid_evidence"
+                ),
+                retryable=isinstance(evidence_error, EvidenceStoreUnavailable),
             )
 
         stage_start = time.perf_counter()
@@ -4664,6 +4687,12 @@ class CouncilService:
                 council_id=effective_council_id,
                 status="error",
                 error=evidence_error,
+                error_code=(
+                    "trust_store_unavailable"
+                    if isinstance(evidence_error, EvidenceStoreUnavailable)
+                    else "invalid_evidence"
+                ),
+                retryable=isinstance(evidence_error, EvidenceStoreUnavailable),
             )
 
         stage_start = time.perf_counter()

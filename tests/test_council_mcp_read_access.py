@@ -98,6 +98,30 @@ def _pending(agent_id):
 
 
 @pytest.mark.asyncio
+async def test_catalog_read_and_runtime_readiness_are_separate(registered_reads, monkeypatch):
+    service, call = registered_reads
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", "false")
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", "fixture-management-token")
+    query = {"council_id": COUNCIL_ID, "management_token": "fixture-management-token"}
+
+    catalog = json.loads(await call("council_show_council", query))
+    assert catalog["success"] and catalog["council"] is not None
+    assert "loaded_runtime_identity" not in catalog
+    mcp_tools.get_registry.assert_not_awaited()
+
+    refused = json.loads(await call("council_runtime_readiness", {"council_id": COUNCIL_ID}))
+    assert refused["success"] is False
+    assert refused["loaded_runtime_identity"] is None
+    mcp_tools.get_registry.assert_not_awaited()
+
+    ready = json.loads(await call("council_runtime_readiness", query))
+    assert ready["success"] is True
+    assert ready["loaded_runtime_identity"] == service.loaded_runtime_identity.model_dump()
+    assert "council" not in ready
+    mcp_tools.get_registry.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("token", [None, "unrecognized-agent", OUTSIDER_TOKEN])
 @pytest.mark.parametrize("operation", ["status", "pending"])
 async def test_registered_scoped_reads_require_authentication_and_membership(

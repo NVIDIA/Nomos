@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar, Literal, TypeVar
+from typing import Annotated, Any, ClassVar, Literal, TypeVar
 
 from pydantic import (
     BaseModel,
@@ -31,6 +31,7 @@ from nomos.level_0.types.intent import (
 from nomos.level_0.types.opa_evaluation import OPAEvaluationSummary
 from nomos.level_0.types.packaged_file import PackagedFile
 from nomos.llm.base import LLMExecution
+from nomos.service.runtime_identity import RuntimeIdentity
 from nomos.strict_json import DuplicateSafeJsonModel
 from trusted_executor_contract import ExecutionResult
 
@@ -41,11 +42,22 @@ SUPPORTED_API_VERSIONS = {API_VERSION_V1, API_VERSION_V2}
 DEFAULT_MCP_MAX_REQUEST_BYTES = 16 * 1024 * 1024
 DEFAULT_MCP_BODY_TIMEOUT_S = 30.0
 
+CorrelationId = Annotated[
+    str,
+    Field(
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9._:-]+$",
+        description="Opaque client identifier echoed for request correlation.",
+    ),
+]
+
 
 class ProposeIntentInput(BaseModel):
     """Input schema for proposing an intent to the council."""
 
     api_version: str = Field(default=API_VERSION_V1, description="Council API version")
+    correlation_id: CorrelationId | None = None
     auth_token: str = Field(
         default="", description="Agent authentication token (required when Redis is configured)"
     )
@@ -147,6 +159,9 @@ class DebateRound(BaseModel):
 class _LoadSheddingOutput(BaseModel):
     """Keep the Python default while publishing only an affirmative retry hint."""
 
+    request_id: str | None = Field(default=None, description="Server-owned request identifier")
+    correlation_id: CorrelationId | None = None
+    loaded_runtime_identity: RuntimeIdentity | None = None
     retryable: bool = Field(
         default=False,
         description=(
@@ -166,6 +181,12 @@ class _LoadSheddingOutput(BaseModel):
             data.pop("retryable", None)
         if self.error_code is None:
             data.pop("error_code", None)
+        if self.request_id is None:
+            data.pop("request_id", None)
+        if self.correlation_id is None:
+            data.pop("correlation_id", None)
+        if self.loaded_runtime_identity is None:
+            data.pop("loaded_runtime_identity", None)
         return data
 
 
@@ -299,6 +320,7 @@ class PublicKeyOutput(BaseModel):
 class AuthorizeInput(DuplicateSafeJsonModel):
     """Input for council_authorize: authenticate -> evaluate -> mint writ."""
 
+    correlation_id: CorrelationId | None = None
     model_config: ClassVar[ConfigDict] = {
         "json_schema_extra": {
             "oneOf": [
@@ -587,6 +609,24 @@ class CouncilShowInput(BaseModel):
     management_token: str = Field(
         default="", description="Optional management token for deployments that require read auth"
     )
+
+
+class CouncilRuntimeReadinessInput(BaseModel):
+    """Input for checking the loaded identity of a selected Council."""
+
+    council_id: str = Field(..., min_length=1)
+    management_token: str = Field(
+        default="", description="Optional management token for deployments that require read auth"
+    )
+
+
+class CouncilRuntimeReadinessOutput(BaseModel):
+    """Readiness of the Council selected by the runtime registry."""
+
+    success: bool
+    council_id: str
+    loaded_runtime_identity: RuntimeIdentity | None = None
+    error: str = ""
 
 
 class CouncilCreateInput(BaseModel):

@@ -326,12 +326,23 @@ async def test_policy_only_allow_is_not_an_execution_authorization(tmp_path, mon
 
     monkeypatch.setattr(service, "_run_code_review", unexpected)
     monkeypatch.setattr(service, "_run_pre_council_filter", unexpected)
-    result = await service.authorize(_request(policy_only=True))
-    assert result.status == "policy_allowed"
-    assert "policy_decision" not in result.model_dump()
-    assert result.writ is None
-    assert service.council.get_workflow(result.decision_id) is None
-    assert service.council.ledger.query_by_type(LedgerEntryType.WRIT_ISSUANCE_RECORDED) == []
+    try:
+        request = _request(policy_only=True, correlation_id="dispatch-test")
+        result = await service.authorize(request)
+        early = await service.authorize(request.model_copy(update={"auth_token": ""}))
+        assert result.status == "policy_allowed"
+        assert early.status == "error"
+        assert result.request_id and early.request_id and result.request_id != early.request_id
+        assert result.correlation_id == early.correlation_id == "dispatch-test"
+        assert early.loaded_runtime_identity is None
+        assert result.loaded_runtime_identity == service.loaded_runtime_identity
+        assert "correlation_id" not in service._opa_client.calls[0]["request"]
+        assert "policy_decision" not in result.model_dump()
+        assert result.writ is None
+        assert service.council.get_workflow(result.decision_id) is None
+        assert service.council.ledger.query_by_type(LedgerEntryType.WRIT_ISSUANCE_RECORDED) == []
+    finally:
+        await service.aclose()
 
 
 @pytest.mark.asyncio

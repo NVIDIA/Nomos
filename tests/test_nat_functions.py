@@ -2977,6 +2977,37 @@ class TestCertifiedEvidenceStages:
     """Which signed outcomes a council accepts, and how they bind to its writs."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("store", "code", "retryable"),
+        [
+            (None, "trust_store_unavailable", True),
+            ("unregistered", "invalid_evidence", False),
+        ],
+    )
+    async def test_authorize_distinguishes_unavailable_trust_from_invalid_evidence(
+        self, store, code, retryable
+    ):
+        service = CouncilService(_make_settings_no_backends())
+        service._redis_store = StubRedisStore() if store else None
+        try:
+            result = await service.authorize(
+                AuthorizeInput(
+                    agent_id="agent-1",
+                    command="echo followup",
+                    working_directory="/workspace",
+                    description="Cites certified evidence",
+                    certified_evidence=[_certified_execution_result()],
+                )
+            )
+            assert result.status == "error"
+            assert result.error_code == code
+            assert result.retryable is retryable
+            assert result.writ is None
+        finally:
+            service._redis_store = None
+            await service.aclose()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("stage", ["tool_whitelist", "nonce", "execution", "timeout"])
     async def test_signed_outcome_of_a_minted_writ_is_accepted(self, stage):
         # NeMo Relay cites signed refusals and failed runs (findings.md: "approved
