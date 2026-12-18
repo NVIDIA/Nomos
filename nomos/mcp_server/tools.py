@@ -19,11 +19,7 @@ from pydantic import BaseModel, ValidationError
 
 from nomos.mcp_server.security import redact_validation_error, workflow_max_concurrency
 from nomos.service.errors import DependencyUnavailableError
-from nomos.service.management import (
-    CatalogManagementService,
-    authorize_management_call,
-    resolve_allow_unauthenticated_read,
-)
+from nomos.service.management import CatalogManagementService, authorize_management_call
 from nomos.service.registry import CouncilRegistry, get_registry
 from nomos.service.schemas import (
     API_VERSION_V2,
@@ -286,22 +282,19 @@ async def _handle_runtime_readiness(
     spec: ToolSpec,
     registry: CouncilRegistry | None,
 ) -> str:
-    # Open catalog reads permit observation, not repeated store initialization.
-    token_error = authorize_management_call(
+    error = authorize_management_call(
         input_data.management_token,
         mutating=False,
-        allow_unauthenticated_read=False,
+        allow_unauthenticated_read=ctx.allow_unauthenticated_read,
     )
-    if token_error and not resolve_allow_unauthenticated_read(ctx.allow_unauthenticated_read):
+    if error:
         return CouncilRuntimeReadinessOutput(
-            success=False, council_id=input_data.council_id, error=token_error
+            success=False, council_id=input_data.council_id, error=error
         ).model_dump_json()
     registry = await get_registry(ctx.config_file, on_authorize_output=ctx.on_authorize_output)
     async with registry.request_scope():
         try:
-            service = await registry.get(
-                input_data.council_id, purpose="readiness" if token_error else "managed_readiness"
-            )
+            service = await registry.get(input_data.council_id, for_readiness=True)
         except (ValueError, DependencyUnavailableError):
             return CouncilRuntimeReadinessOutput(
                 success=False,

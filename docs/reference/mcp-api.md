@@ -158,16 +158,13 @@ on authenticated authorization responses to detect runtime drift.
 
 Readiness can initialize the selected Council.
 If the Council or HTTP transport requires authentication and initialization
-leaves the authenticator unavailable, readiness fails. Each registry waits
-one second before retrying Redis on the next readiness check with a valid
-management token, HTTP admission, or review request for that Council.
-When catalog reads are open, callers without the management token can check
-readiness but cannot trigger a retry. The Council stays loaded
-and PostgreSQL workflow maintenance continues during the outage. The
-executor bootstrap endpoint can read an already loaded verification key
-without waiting for Redis. MCP requests still require HTTP admission, which
-returns HTTP 503 if the default Council's authenticator is unavailable.
-The next attempt after the window still requires a valid bearer.
+leaves the authenticator unavailable, readiness fails. The loaded Council
+retries Redis in the background after one second, doubling the delay
+after each failure up to 30 seconds. Requests do not trigger retries or
+wait for them. PostgreSQL workflow maintenance continues during the outage,
+and the executor bootstrap endpoint can read an already loaded verification
+key. MCP HTTP admission returns 503 until the default Council's authenticator
+is available and still requires a valid bearer after recovery.
 
 In a multi-Council catalog, only the default Council publishes its local
 verification key to `COUNCIL_PUBLIC_KEY_EXPORT_PATH`. This matches the

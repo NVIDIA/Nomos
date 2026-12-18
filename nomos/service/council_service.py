@@ -11,7 +11,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -158,6 +158,8 @@ from nomos.system_one.screening import (
 from trusted_executor_contract import ExecutionEvidence, ExecutionResult
 
 logger = logging.getLogger(__name__)
+_AUTH_RETRY_SECONDS = 1.0
+_MAX_AUTH_RETRY_SECONDS = 30.0
 
 
 # The MCP transport binds this after verifying the HTTP credential.
@@ -484,6 +486,7 @@ class CouncilService:
         self._redis_store: RedisStore | None = None
         self._durable_store: DurableStore | None = None
         self._authenticator: AgentAuthenticator | None = None
+        self._auth_recovery: asyncio.Task[None] | None = None
         self._opa_client: OPAHttpClient | None = (
             OPAHttpClient(settings.opa) if settings.opa.enabled else None
         )
@@ -595,6 +598,9 @@ class CouncilService:
                 errors.append(failure)
                 return False
 
+        if self._auth_recovery is not None:
+            self._auth_recovery.cancel()
+            await asyncio.gather(self._auth_recovery, return_exceptions=True)
         if self._loop_lag_task is not None:
             self._loop_lag_task.cancel()
             await asyncio.gather(self._loop_lag_task, return_exceptions=True)
@@ -921,11 +927,22 @@ class CouncilService:
         if self._shell_parser is not None:
             await self._shell_parser.start()
 
-    async def retry_authentication(self) -> None:
-        """Retry only Redis under the registry lock, keeping durable maintenance live."""
-        if self._redis_store is None:
-            self._redis_store = await self._connect_redis()
-            self._activate_stores()
+    def start_auth_recovery(self) -> None:
+        """Recover an unavailable startup store independently of incoming requests."""
+        if self._redis_store is None and self._auth_recovery is None and self._close_task is None:
+            # Never retain the initiating request's bearer or registry leases.
+            self._auth_recovery = asyncio.create_task(self._recover_redis(), context=Context())
+
+    async def _recover_redis(self) -> None:
+        delay = _AUTH_RETRY_SECONDS
+        while self._close_task is None:
+            await asyncio.sleep(delay)
+            redis = await self._connect_redis()
+            if redis is not None:
+                self._redis_store = redis
+                self._activate_stores()
+                return
+            delay = min(2 * delay, _MAX_AUTH_RETRY_SECONDS)
 
     def _activate_stores(self) -> None:
         if self._settings.storage.mode == "redis":

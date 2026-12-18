@@ -40,6 +40,7 @@ from nomos.mcp_server.security import (
     install_credential_redaction,
 )
 from nomos.mcp_server.tools import register_server_handlers
+from nomos.service.errors import DependencyUnavailableError
 from nomos.service.management import resolve_allow_unauthenticated_read
 from nomos.service.registry import get_registry
 from nomos.service.telemetry import request_source
@@ -222,6 +223,8 @@ def create_asgi_app(
             )
             async with registry.request_scope():
                 service = await registry.get_transport_auth_service()
+                if not service.auth_available:
+                    raise DependencyUnavailableError("Authentication")
                 return await service.authenticate_agent(token) is not None
 
         async def gateway_auth(request: Request) -> Response:

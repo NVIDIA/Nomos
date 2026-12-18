@@ -21,7 +21,6 @@ from nomos.mcp_server import app as mcp_app
 from nomos.mcp_server import tools as mcp_tools
 from nomos.service import management as service_management
 from nomos.service.council_service import CouncilService
-from nomos.service.errors import DependencyUnavailableError
 from nomos.service.registry import CouncilRegistry
 from nomos.service.schemas import AuthorizeInput, ProposeIntentInput
 from tests.test_council_registry import _write_catalog
@@ -467,34 +466,6 @@ async def test_child_scope_owns_lease_after_parent_scope_exits(registry):
     await task
     await closing
     assert service.closed.is_set()
-
-
-@pytest.mark.asyncio
-async def test_reload_during_auth_retry_drains_old_service_and_reselects(registry, monkeypatch):
-    async def retry(self):
-        self.active = True
-        self.entered.set()
-        await self.release.wait()
-        self.active = False
-
-    monkeypatch.setattr(FakeService, "retry_authentication", retry, raising=False)
-    old = await registry.get()
-    old.auth_available = False
-    monkeypatch.setattr("nomos.service.registry.monotonic", lambda: 100.0)
-    with pytest.raises(DependencyUnavailableError):
-        await registry.get_transport_auth_service()
-    monkeypatch.setattr("nomos.service.registry.monotonic", lambda: 110.0)
-    selection = asyncio.create_task(registry.get_transport_auth_service())
-    await asyncio.wait_for(old.entered.wait(), timeout=2)
-    _change(registry)
-    assert await registry.reload_if_changed()
-    assert not old.closed.is_set()
-    old.release.set()
-    current = await selection
-    assert current is not old and current.auth_available
-    await asyncio.wait_for(old.closed.wait(), timeout=2)
-    assert not registry._auth_retry_at
-    await registry.aclose()
 
 
 @pytest.mark.asyncio

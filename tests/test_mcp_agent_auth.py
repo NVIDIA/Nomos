@@ -233,8 +233,6 @@ async def test_http_auth_retries_default_council_initialization_after_outage(
 
     catalog = str(_write_catalog(tmp_path, default_key_path=str(tmp_path / "a")))
     monkeypatch.setattr(service_registry, "_registries", {})
-    clock = Mock(return_value=100.0)
-    monkeypatch.setattr(service_registry, "monotonic", clock)
     offline = Mock(spec=RedisStore)
     offline.health_check.return_value = False
     recovered = Mock(spec=RedisStore)
@@ -265,41 +263,43 @@ async def test_http_auth_retries_default_council_initialization_after_outage(
         async with registry.request_scope():
             # Exercise both cold admission and a service leased by another operation.
             original = await registry.get() if cached else None
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def slow_connect():
+                assert not request_agent_token.get()
+                started.set()
+                await release.wait()
+
+            recovered.connect.side_effect = slow_connect
             rejected = await client.post("/mcp", json=request)
             assert rejected.status_code == 503
             assert rejected.content == b""
             offline.health_check.assert_awaited_once()
-            clock.return_value += service_registry._AUTH_RETRY_SECONDS / 2
             for _ in range(3):
                 blocked = await client.post(
                     "/mcp", json=request, headers={"Authorization": "Bearer wrong-account"}
                 )
                 assert blocked.status_code == 503
             assert stores.call_count == 1
-            clock.return_value += service_registry._AUTH_RETRY_SECONDS / 2
             bootstrap = await client.get("/internal/council-public-key")
             assert bootstrap.status_code == 200 and bootstrap.json()["public_key_hex"]
             assert stores.call_count == 1
 
-            started, release = asyncio.Event(), asyncio.Event()
-
-            async def slow_connect():
-                started.set()
-                await release.wait()
-
-            recovered.connect.side_effect = slow_connect
-            retry = asyncio.create_task(
-                client.post("/mcp", json=request, headers={"Authorization": "Bearer wrong-account"})
-            )
             try:
-                await asyncio.wait_for(started.wait(), timeout=2)
+                await asyncio.wait_for(started.wait(), timeout=5)
+                still_down = await asyncio.wait_for(client.post("/mcp", json=request), timeout=2)
+                assert still_down.status_code == 503
                 during_retry = await asyncio.wait_for(
                     client.get("/internal/council-public-key"), timeout=2
                 )
                 assert during_retry.json() == bootstrap.json()
             finally:
                 release.set()
-                denied = await retry
+            service = await registry.get()
+            await asyncio.wait_for(service._auth_recovery, timeout=5)
+            denied = await client.post(
+                "/mcp", json=request, headers={"Authorization": "Bearer wrong-account"}
+            )
             assert denied.status_code == 401
             recovered.health_check.assert_awaited_once()
             admitted = await client.post("/mcp", json=request)

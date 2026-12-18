@@ -13,8 +13,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from time import monotonic
-from typing import Any, Literal
+from typing import Any
 
 import anyio
 import yaml  # type: ignore[import-untyped]
@@ -36,7 +35,6 @@ from nomos.service.schemas import (
 
 logger = logging.getLogger(__name__)
 _default_load_council_catalog = load_council_catalog
-_AUTH_RETRY_SECONDS = 1.0
 
 StatEntry = tuple[str, str, bool, tuple[int, int, int, int, int] | None]
 StatSignature = tuple[StatEntry, ...]
@@ -261,7 +259,6 @@ class CouncilRegistry:
             self._ref_paths = refs
             self._fingerprint = fp
         self._services: dict[str, CouncilService] = {}
-        self._auth_retry_at: dict[str, float] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._reload_lock = asyncio.Lock()
         self._generation = 0
@@ -451,7 +448,6 @@ class CouncilRegistry:
             for service in list(self._services.values()):
                 self._retire(service)
             self._services.clear()
-            self._auth_retry_at.clear()
             self._locks.clear()
             return True
 
@@ -473,20 +469,22 @@ class CouncilRegistry:
             ],
         }
 
-    async def get(
-        self,
-        council_id: str = "",
-        *,
-        purpose: Literal["read", "readiness", "managed_readiness"] = "read",
-    ) -> CouncilService:
+    async def get(self, council_id: str = "", *, for_readiness: bool = False) -> CouncilService:
         """Select a current service; request_scope supplies its operation lifetime."""
         await self.reload_if_changed()
-        return await self._get_current(council_id, purpose=purpose)
+        service = await self._get_current(council_id)
+        if (
+            for_readiness
+            and (service.auth_required or request_agent_token.get())
+            and not service.auth_available
+        ):
+            raise DependencyUnavailableError("Authentication")
+        return service
 
     async def get_transport_auth_service(self) -> CouncilService:
         """Use the default profile's account store even when its review tools are disabled."""
         await self.reload_if_changed()
-        return await self._get_current("", purpose="transport")
+        return await self._get_current("", for_transport_auth=True)
 
     def set_authorize_observer(
         self,
@@ -502,37 +500,8 @@ class CouncilRegistry:
         if observer is not None:
             observer(output)
 
-    async def _retry_authentication(self, selected: str, service: CouncilService) -> None:
-        """Retry Redis under the selection lock without retiring a live Council."""
-        # Admission runs before bearer verification. Limit attempts even when
-        # multiple requests are already waiting on the same lock.
-        now = monotonic()
-        if now < self._auth_retry_at.setdefault(selected, now + _AUTH_RETRY_SECONDS):
-            return
-        # Reload or shutdown can retire the service while Redis is connecting.
-        lease = _RequestScope()
-        lease.acquire(self, service)
-        try:
-            await service.retry_authentication()
-        finally:
-            lease.release()
-            if self._services.get(selected) is service:
-                if service.auth_available:
-                    self._auth_retry_at.pop(selected, None)
-                else:
-                    self._auth_retry_at[selected] = monotonic() + _AUTH_RETRY_SECONDS
-
-    def _lease(self, service: CouncilService) -> CouncilService:
-        scope = _request_scope.get()
-        if scope is not None:
-            scope.acquire(self, service)
-        return service
-
     async def _get_current(
-        self,
-        council_id: str,
-        *,
-        purpose: Literal["read", "readiness", "managed_readiness", "transport", "review"],
+        self, council_id: str, *, for_transport_auth: bool = False
     ) -> CouncilService:
         """Select after the caller's reload check, rechecking generations on awaits."""
         while True:
@@ -541,22 +510,13 @@ class CouncilRegistry:
             generation = self._generation
             selected = (
                 self.default_council_id
-                if purpose == "transport"
+                if for_transport_auth
                 else self.resolve_council_id(council_id)
             )
-            # Loaded reads (including the executor bootstrap key) neither start
-            # nor wait for a Redis retry. Selection and leasing have no await.
-            if purpose == "read" and selected in self._services:
-                return self._lease(self._services[selected])
             lock = self._locks.setdefault(selected, asyncio.Lock())
             async with lock:
                 if generation != self._generation:
                     continue
-                settings = self._catalog.get(selected)
-                needs_auth = purpose == "transport" or (
-                    purpose in ("readiness", "managed_readiness")
-                    and (settings.require_auth or bool(request_agent_token.get()))
-                )
                 service = self._services.get(selected)
                 if service is None:
                     service_kwargs: dict[str, Any] = {"limiter_pool": self._limiter_pool}
@@ -566,7 +526,7 @@ class CouncilRegistry:
                         service_kwargs["export_public_key"] = False
                     if self._on_authorize_output is not None:
                         service_kwargs["on_authorize_output"] = self._dispatch_authorize_output
-                    service = CouncilService(settings, **service_kwargs)
+                    service = CouncilService(self._catalog.get(selected), **service_kwargs)
                     self._initializing.add(service)
                     try:
                         await service.init_redis()
@@ -583,16 +543,11 @@ class CouncilRegistry:
                         continue
                     self._services[selected] = service
                     if not service.auth_available:
-                        self._auth_retry_at[selected] = monotonic() + _AUTH_RETRY_SECONDS
-                if (purpose == "review" or needs_auth) and not service.auth_available:
-                    if purpose == "readiness":
-                        raise DependencyUnavailableError("Authentication")
-                    await self._retry_authentication(selected, service)
-                    if self._closed or generation != self._generation:
-                        continue
-                    if needs_auth and not service.auth_available:
-                        raise DependencyUnavailableError("Authentication")
-                return self._lease(service)
+                        service.start_auth_recovery()
+                scope = _request_scope.get()
+                if scope is not None:
+                    scope.acquire(self, service)
+                return service
 
     async def service_for_propose(
         self,
@@ -610,7 +565,7 @@ class CouncilRegistry:
         normalized = input_data.model_copy(
             update={"council_id": selected, "api_version": api_version}
         )
-        return await self._get_current(selected, purpose="review"), normalized
+        return await self._get_current(selected), normalized
 
     async def service_for_authorize(
         self,
@@ -628,7 +583,7 @@ class CouncilRegistry:
         normalized = input_data.model_copy(
             update={"council_id": selected, "api_version": api_version}
         )
-        return await self._get_current(selected, purpose="review"), normalized
+        return await self._get_current(selected), normalized
 
 
 _registries: dict[Path, CouncilRegistry] = {}
