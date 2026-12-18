@@ -44,6 +44,7 @@ from nomos_runtime import (
 from nomos_runtime.redis_client import RedisConnectionConfig, create_redis_client
 
 logger = logging.getLogger(__name__)
+SIGNUP_ROLLBACK_ATTEMPTS = 3
 
 
 def _log_signup_failure(what: str, agent_id: str, exc: BaseException) -> None:
@@ -61,26 +62,32 @@ async def _rollback_redis_account(
 ) -> None:
     """Undo a just-created Redis account whose token will never be returned.
 
-    Delete the account only while this signup's token hash still owns it.
+    Recheck ownership and memberships after contention before deleting anything.
     """
     try:
         key = account_key(settings.redis_prefix, agent_id)
         memberships_key = account_councils_key(settings.redis_prefix, agent_id)
-        async with client.pipeline() as pipe:
-            await pipe.watch(key, memberships_key)
-            if await pipe.hget(key, "token_hash") != token_hash:
+        for attempt in range(SIGNUP_ROLLBACK_ATTEMPTS):
+            try:
+                async with client.pipeline() as pipe:
+                    await pipe.watch(key, memberships_key)
+                    if await pipe.hget(key, "token_hash") != token_hash:
+                        return
+                    memberships = await pipe.smembers(memberships_key)
+                    pipe.multi()
+                    pipe.delete(
+                        token_index_key(settings.redis_prefix, token_hash),
+                        key,
+                        perms_key(settings.redis_prefix, agent_id),
+                        memberships_key,
+                    )
+                    for council_id in memberships:
+                        pipe.srem(council_agents_key(settings.redis_prefix, council_id), agent_id)
+                    await pipe.execute()
                 return
-            memberships = await pipe.smembers(memberships_key)
-            pipe.multi()
-            pipe.delete(
-                token_index_key(settings.redis_prefix, token_hash),
-                key,
-                perms_key(settings.redis_prefix, agent_id),
-                memberships_key,
-            )
-            for council_id in memberships:
-                pipe.srem(council_agents_key(settings.redis_prefix, council_id), agent_id)
-            await pipe.execute()
+            except WatchError:
+                if attempt == SIGNUP_ROLLBACK_ATTEMPTS - 1:
+                    raise
     except Exception as exc:  # pragma: no cover - best effort
         _log_signup_failure(
             "ORPHANED ACCOUNT: rollback after a failed signup did not complete; "
@@ -786,12 +793,16 @@ async def create_agent_account(
         memberships_key = account_councils_key(settings.redis_prefix, request.agent_id)
         try:
             async with client.pipeline() as pipe:
-                await pipe.watch(key)
+                await pipe.watch(key, memberships_key)
                 if await pipe.exists(key):
                     raise _signup_account_conflict()
+                old_memberships = await pipe.smembers(memberships_key)
                 pipe.multi()
-                # An incomplete older write may have left orphaned sets. Start with
-                # this request's exact grants before making its token reachable.
+                # Replace any orphaned grants and their roster entries together.
+                for old_council in old_memberships - {council_id}:
+                    pipe.srem(
+                        council_agents_key(settings.redis_prefix, old_council), request.agent_id
+                    )
                 pipe.delete(permission_key, memberships_key)
                 pipe.hset(key, mapping=account)
                 if permissions:

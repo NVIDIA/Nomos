@@ -487,6 +487,29 @@ def test_signup_page_renders_council_choices_and_plugin_commands(
     assert "--backend ${data.council_endpoint}" in response.text
 
 
+def test_signup_reconciles_orphaned_council_roster(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent_id = "new-reader"
+    prefix = "nomos:"
+    memberships_key = server.account_councils_key(prefix, agent_id)
+    old_roster = server.council_agents_key(prefix, "council-old")
+    permission_key = server.perms_key(prefix, agent_id)
+    store = {
+        memberships_key: {"council-old"},
+        old_roster: {agent_id, "other-agent"},
+        permission_key: {"shell:write"},
+    }
+    monkeypatch.setattr(server, "redis_client", lambda _settings: FakeRedis(store))
+    response = TestClient(server.create_app(make_settings())).post(
+        "/api/agents", json={"agent_id": agent_id, "role": "readonly"}, headers=admin_auth()
+    )
+
+    assert response.status_code == 201
+    assert store[memberships_key] == {"council-prod"}
+    assert store[old_roster] == {"other-agent"}
+    assert store[permission_key] == {"shell:read", "file:read"}
+    assert store[server.council_agents_key(prefix, "council-prod")] == {agent_id}
+
+
 def test_signup_http_endpoint_rejects_disallowed_council(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1127,6 +1150,61 @@ async def test_trusted_executor_failure_rolls_the_account_back(
     assert not leftover, f"account survived a failed signup: {leftover}"
     for council_id in ("council-prod", "council-extra"):
         assert "alice-agent" not in store[server.council_agents_key("nomos:", council_id)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_redis_rollback_rereads_ownership_after_watch_error(replaced: bool) -> None:
+    settings = make_settings()
+    prefix = settings.redis_prefix
+    agent_id = "pending-account"
+    account = server.account_key(prefix, agent_id)
+    memberships = server.account_councils_key(prefix, agent_id)
+    original_index = server.token_index_key(prefix, "original-token-hash")
+    new_index = server.token_index_key(prefix, "replacement-token-hash")
+    original_roster = server.council_agents_key(prefix, "council-prod")
+    extra_roster = server.council_agents_key(prefix, "council-extra")
+    state: dict[str, Any] = {
+        account: {"token_hash": "original-token-hash"},
+        memberships: {"council-prod"},
+        original_index: agent_id,
+        original_roster: {agent_id},
+    }
+    attempts = 0
+
+    class ContendedPipeline(FakePipeline):
+        async def execute(self) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                # Cause WATCH to abort after rollback read the account and memberships.
+                state[memberships].add("council-extra")
+                state[extra_roster] = {agent_id}
+                if replaced:
+                    state[account] = {"token_hash": "replacement-token-hash"}
+                    del state[original_index]
+                    state[new_index] = agent_id
+            await super().execute()
+
+    class ContendedRedis(FakeRedis):
+        def pipeline(self) -> FakePipeline:
+            return ContendedPipeline(self.store)
+
+    await server._rollback_redis_account(
+        ContendedRedis(state), settings, agent_id, "original-token-hash"
+    )
+
+    if replaced:
+        assert attempts == 1
+        assert state[account]["token_hash"] == "replacement-token-hash"
+        assert state[new_index] == agent_id
+        assert state[memberships] == {"council-prod", "council-extra"}
+        assert state[extra_roster] == {agent_id}
+    else:
+        assert attempts == 2
+        assert not {account, memberships, original_index} & state.keys()
+        assert not state[original_roster]
+        assert not state[extra_roster]
 
 
 @pytest.mark.asyncio
