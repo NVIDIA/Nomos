@@ -249,6 +249,14 @@ async def test_http_auth_retries_default_council_initialization_after_outage(
     stores = Mock(side_effect=[offline, recovered])
     monkeypatch.setattr("nomos.service.council_service.RedisStore", stores)
     monkeypatch.setattr(CouncilService, "start_workflow_maintenance", Mock())
+    retry_allowed = asyncio.Event()
+    recover = CouncilService._recover_redis
+
+    async def gated_recovery(self):
+        await retry_allowed.wait()
+        await recover(self)
+
+    monkeypatch.setattr(CouncilService, "_recover_redis", gated_recovery)
     app = create_asgi_app(catalog)
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
     async with (
@@ -285,6 +293,7 @@ async def test_http_auth_retries_default_council_initialization_after_outage(
             assert bootstrap.status_code == 200 and bootstrap.json()["public_key_hex"]
             assert stores.call_count == 1
 
+            retry_allowed.set()
             try:
                 await asyncio.wait_for(started.wait(), timeout=5)
                 still_down = await asyncio.wait_for(client.post("/mcp", json=request), timeout=2)
