@@ -869,7 +869,7 @@ async def test_bound_request_is_issued_and_consumed_only_once(tmp_path, monkeypa
 
         async def screen(intent, *, policy_only):
             outcome = "continue" if policy_only else "requires_human_approval"
-            return intent, None, ScreeningResult(outcome, "enforce")
+            return intent, ScreeningResult(outcome, "enforce")
 
         monkeypatch.setattr(svc, "_run_system_one_screening", screen)
 

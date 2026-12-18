@@ -5,6 +5,17 @@ SPDX-License-Identifier: Apache-2.0
 
 # `nemo_relay_nomos`: physical design
 
+The ordinary authorization path below uses Council and native request
+correlation. An optional, default-off
+[host-verified human-approval prototype](docs/host-human-approval.md) instead
+accepts an explicitly trusted host assertion for exact local operations. It
+requires a verified Council-signed Writ before downstream middleware. Council
+authenticates the attesting account, requires `host_approval:attest` and rechecks
+current policy. The execution-context transport comes from Relay #1826; the
+matching core and worker versions are required. When runtime facts are supplied,
+the Writ signs the full normalized context and the worker must compare it with
+the context held for execution before nonce consumption or dispatch.
+
 The contract the implementation and the QA suite are both held to. **must**, **never** and **always** mark a
 promise, and every promise has a test. Code: [`nemo_relay_nomos/`](nemo_relay_nomos/).
 
@@ -112,12 +123,22 @@ Captured data at every step: [How data moves through one call](docs/architecture
 
 ## The evidence store
 
-One SQLite `:memory:` database lives inside the worker for that process's lifetime. Relay can replace a dead
-worker within the same activation. The replacement starts empty, and older evidence IDs read `evidence_not_found`.
-Records are kept only
-with a [`signing_key`](#the-plugins-signing-key). Every table except `writ_claims` and `tool_lists` is per
-[conversation](#conversations-sharing-one-worker); a tool list is stored once and charged to each conversation whose
-turns keep it.
+One SQLite `:memory:` database lives inside each worker process. Relay 1.0 can replace a dead worker
+within the same activation. The replacement starts with an empty store. Old model proposals lose their
+request bindings, and older evidence IDs read `evidence_not_found`. Fresh model proposals can be
+reviewed normally when the replacement is ready.
+
+The worker loses its local journal and nonce claims on restart. The Council Service keeps its
+durable host-approval claims in shared storage, so the same approval cannot get a second Writ.
+If Council reports that an approval was consumed, the worker returns
+`host_approval_replayed` without dispatching. This attempt is `not_executed`.
+The original outcome is `unknown` unless known from the local journal. When
+Council provides a usable audit reference, the worker preserves it as
+`prior_decision_id` for reconciliation.
+
+Records are kept only with a [`signing_key`](#the-plugins-signing-key). Every table except
+`writ_claims` and `tool_lists` is per [conversation](#conversations-sharing-one-worker).
+A tool list is stored once and charged to each conversation whose turns keep it.
 
 | Table | Columns | Written by | Read by |
 |---|---|---|---|
@@ -125,7 +146,7 @@ turns keep it.
 | `turns` | `token` (`rq_…`, internal only), `conversation`, `citable` (JSON list of conversation ids), `user_request` (≤ 800 chars), `user_request_truncated`, `created`, `expires`, `tools_sha256` (NULL unless `tool_definitions` is on), `tools_kept` | `open_native_turn` | `turn` (H3) |
 | `tool_lists` | `sha256` (of `tools`), `tools` (the request's canonical `tools` array): one row per distinct list, kept only within `max_citation_bytes` and the storage quota, removed when no live turn keeps it | `open_native_turn` | `tool_list` (H3), `_check_quota` |
 | `records` | `seq` (catalog order), `id` (`ev_…`), `conversation` (NULL for a refusal before the call named a live turn), `kind`, `status` (= `evidence_status`), `created`, `expires` (`created + retention_seconds`), `record` (canonical JSON), `digest` (SHA-256 of `record`), `citation` | `put` (refusals before the journal), `finish` (every other outcome), `mark_citations` | `get` (citations), `catalog` (H2) |
-| `calls` | `conversation` and `id` (= `tool_call_id`) together are the key, `request_hash` (SHA-256 of tool + all args), `state`, `outcome` (the returned response), `digest`, `created` | `begin`, `dispatch`, `finish` | `begin` (replay, conflict, blocked) |
+| `calls` | `conversation` and `id` (= `tool_call_id`) together are the key, `request_hash` (SHA-256 of the tool, arguments and validated runtime context when supplied), `state`, `outcome` (the returned response), `digest`, `created` | `begin`, `dispatch`, `finish` | `completed_outcome` and `begin` |
 | `native_calls` | `(conversation, id)` primary key, internal snapshot `token`, proposed `name`, `ambiguous` | `bind_native_calls` | `native_turn` |
 | `writ_claims` | `nonce`, `writ_id`, `claimed` | `claim_writ` | `claim_writ` |
 
@@ -177,10 +198,11 @@ is full. Nonempty binding publication enforces its own global/per-Agent count ca
 budgets, retaining reservations for already in-flight results. It does not apply evidence/journal admission
 count limits or reserve a future guarded result. H3 still checks those admission limits before asking Council.
 
-A delayed callback must preserve the original Agent UUID and provider call ID. Expired bindings leave a
-quota-accounted ID hash in the worker process, so another request cannot take over the same pair.
-The host must discard pending callbacks or renew the Agent identity when the worker process is replaced. Separate Agent lifetimes do not automatically
-share evidence, even for the same human or chat. Static `tool_call.subject` retains its single-subject assumption.
+An ordinary retry of a model proposal needs its original Agent UUID, tool-call ID, and live request binding.
+A new Agent or a replacement worker refuses an old proposal whose binding it cannot recover.
+The separate host-approval path uses the host's verified approval assertion and the Council Service's
+durable claim. Separate Agent lifetimes keep separate evidence, even for the same human or chat.
+Static `tool_call.subject` retains its single-subject assumption.
 
 The model intent schema contains four required business fields, optional evidence with a signing key, and no
 `turn`. Extra fields are refused. No legacy model-turn mode, token-copy note, transcript-token merge or token
@@ -811,6 +833,11 @@ answer's structured parts, never the Council's free text:
   because it says what would change the answer, and it is the only free text carried.
 
 ## Change history
+
+- Relay 1.0 source migration (2026-11-19): pin the runtime/SDK source revision,
+  declare `nvidia.nemo.relay.worker.v1`, and require a matching source-built CLI
+  for managed-worker tests. Keep the feature draft until published-package
+  clean installation passes; see `docs/relay-1-source-testing.md`.
 
 - Native execution correlation (2026-11-09): remove model-carried turn tokens, transcript attribution and
   supersession; bind completed provider IDs to immutable request snapshots using native Agent UUIDs. Require

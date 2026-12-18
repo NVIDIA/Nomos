@@ -44,10 +44,10 @@ async with streamablehttp_client(
 | `council_propose_intent` | Submit intent for evaluation (without minting writ) | `agent_id`, `command`, `description`, `target_resource`, `justification` |
 | `council_v1_authorize` / `council_v1_propose_intent` | Explicit v1 aliases | Same as `council_authorize` / `council_propose_intent` |
 | `council_v2_authorize` / `council_v2_propose_intent` | Explicit multi-council tools | Same as above, with required `council_id` |
-| `council_check_status` | Check intent status in a Council the account can access | `intent_id`, optional `council_id` (omit to use the default Council) |
+| `council_check_status` | Check the status of the account's own intent | `intent_id`, optional `council_id` (omit to use the default Council) |
 | `council_get_public_key` | Get council's Ed25519 public key | optional `council_id` |
 | `council_check_writ_status` | Check one of the caller's own writs (valid/expired/used) | `writ_id`, optional `council_id` |
-| `council_pending_approvals` | List intents awaiting approval in a Council the account can access | optional `council_id` (omit to use the default Council) |
+| `council_pending_approvals` | List the account's own intents awaiting approval | optional `council_id` (omit to use the default Council) |
 | `council_ledger_page` | Page through signed ledger entries, newest first | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, optional `cursor` (highest sequence to include), `limit` (1–200, default 50) |
 | `council_ledger_get` | Get one signed ledger entry by sequence | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, `sequence` |
 | `council_list_councils` | List configured dynamic council profiles | optional `management_token` |
@@ -68,8 +68,22 @@ as requester assertions. OPA receives the target fields and a
 `has_rollback_plan` flag. The flag is true whenever the requester supplies a
 plan object, including one with `strategy: none`. Rollback feasibility remains
 unverified. These fields follow normal Intent and audit retention, so keep
-secrets out of the values. Executor routing and signed writs retain their
-existing contracts. Structured tool calls cannot carry these shell fields.
+secrets out of the values. Structured tool calls cannot carry these shell fields.
+
+For a host-bound shell authorization, submit the exact deployment ID in
+`target_host`. An ID is 1–255 lowercase ASCII characters and starts and ends
+with a letter or digit. Interior characters may also include `.`, `_`, and
+`-`. Council validates the ID before review and uses that exact value for OPA,
+the intent digest, and the signed Writ. IDs are opaque and case-sensitive.
+Council performs no DNS lookup, alias expansion, or normalization.
+
+A host-bound shell Writ includes the integer `writ_version: 3` and the approved
+`target_host` in its signed JSON. This applies to full Council review and both
+fast paths. A request that omits `target_host` or supplies an empty string
+receives an unversioned shell Writ, with the same signature and digest format
+as earlier releases. `target_environment`, cluster fields, and rollback data
+remain review context. See the [executor placement guide](../guides/02-executor-placement.html#shell-host-binding)
+for deployment identity and rollout settings.
 
 Application-owned tools use a structured request instead of pretending the
 tool call is a shell command. Nomos validates and snapshots `arguments`, derives
@@ -176,11 +190,18 @@ bearer. The selected Council still checks the tool's permissions. An MCP
 HTTP request always needs a valid bearer, including in a development
 deployment that permits unauthenticated calls to in-process service methods.
 
-The Council Service checks the account's membership in the selected Council
-before returning its pending approvals. If `council_id` is omitted, the check
-applies to the default Council. This read requires membership even in
-development configurations that make authentication or membership optional
-for intent submission.
+Intent status and pending approvals require membership in the selected
+Council (the default Council if omitted). An account sees only its own
+intents. Looking up another account's intent returns the same result as
+looking up an unknown intent.
+
+A Council with `require_council_membership: false` allows nonmembers to submit
+petitions. An operator can grant the submitting account membership while an
+intent is pending so the account can poll it with its existing bearer token.
+
+```sh
+python scripts/agent_accounts.py grant-council "$AGENT_ID" "$COUNCIL_ID"
+```
 
 ### Audit ledger access
 

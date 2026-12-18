@@ -59,6 +59,17 @@ What the model sees and what only the host sees (E12):
 | an approval | the result: `stdout`/`stderr`/`exit_code` or the local tool's output, `decision_id` | what was submitted (command or operation, the certified citations), the Council's status, `decision_id` and votes |
 | a denial or Council error | the Council's whole response under `council` (bounded, writ removed: reason, guidance, missing permissions, votes, retryable) and a readable `message` | the same Council status and votes |
 
+The sequence below describes the ordinary Council path. The default-off
+[host-verified human-approval path](../host-human-approval.md) branches before
+model-intent/native-origin checks: it validates an exact-operation host assertion,
+journals its approval ID, and asks Council to recheck policy and issue a signed
+Writ with a host-approval authorization basis. The worker must verify that grant
+before continuing through Relay. Council does not fabricate member votes.
+Hard policy denials remain blocked even after human approval. Explicit
+policy-required human review can use the application's existing approval flow;
+outages and bare inspection responses cannot authorize execution.
+Invalid supplied assertions never fall back to normal review.
+
 ## E1 · The call arrives · C1, C3
 
 The agent calls `tools.execute`; Relay opens a tool scope, and subscribers (the dashboard) see the start event:
@@ -82,10 +93,26 @@ An unguarded tool passes straight through (`next(args)`, nothing stored). A guar
 
 Every refusal is listed in [every outcome](04-outcomes.md).
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 437–482](../../nemo_relay_nomos/plugin.py#L437-L482)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 447–516](../../nemo_relay_nomos/plugin.py#L447-L516)
 
 ```python
 arguments = json.loads(canonical({k: v for k, v in args.items() if k != "nomos"}))
+try:
+    context = ctx.execution_context
+except AttributeError:
+    context = None
+try:
+    runtime = runtime_context(ctx, arguments, s)
+except RuntimeContextError as exc:
+    return response(
+        str(exc),
+        message="The host runtime context is untrusted, malformed, or does not match this call.",
+    ), None
+try:
+    if host_approval_requested(context):
+        return await self._host_approved(ctx, next_, trace, arguments, context, runtime)
+except HostApprovalError as exc:
+    return response(str(exc), message="The host approval context is malformed or unsupported."), None
 problems = intent_problems(
     args.get("nomos"),
     evidence=self.evidence,
@@ -105,7 +132,15 @@ if not isinstance(call_id, str) or not 1 <= len(call_id) <= 256:
     ), None
 if agent in self._busy:
     return response("session_busy", message="Serialize tool calls; this call was not run."), None
-request_hash = sha256_hex(canonical({"tool": ctx.tool_name, "args": args}))
+request_hash = sha256_hex(
+    canonical(
+        {
+            "tool": ctx.tool_name,
+            "args": args,
+            **({"runtime_context": runtime} if runtime is not None else {}),
+        }
+    )
+)
 previous = store.recover_outcome(agent, call_id, request_hash)
 if previous is not None:
     trace["conversation"] = agent
@@ -128,12 +163,12 @@ if turn is None:
 trace["conversation"] = agent
 self._busy.add(agent)
 try:
-    return await self._in_conversation(ctx, next_, trace, turn, arguments, request_hash)
+    return await self._in_conversation(ctx, next_, trace, turn, arguments, request_hash, runtime)
 finally:
     self._busy.discard(agent)
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 489–510](../../nemo_relay_nomos/plugin.py#L489-L510)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 699–720](../../nemo_relay_nomos/plugin.py#L699-L720)
 
 ```python
 call_id = ctx.tool_call_id
@@ -177,7 +212,7 @@ The row at the end of the run (at this moment it is still `authorizing`):
 |---|---|---|---|---|---|
 | `cv_40b6cc3fb5be4075af2df…` | `call_9c3f91f102` | `23c8f73be4c3d66a735fd0d7…` | `complete` | `602` | `2026-10-13 19:01:52.96Z` |
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 332–353](../../nemo_relay_nomos/repository.py#L332-L353)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.begin` · lines 346–367](../../nemo_relay_nomos/repository.py#L346-L367)
 
 ```python
 def begin(self, conversation: str, call_id: str, request_hash: str) -> dict | None:
@@ -244,7 +279,7 @@ request: …`, and with a signer sends it only as a certified item (table below)
 | **observed, certified** | with [`tool_definitions`](../../DESIGN.md#observed-tool-definitions) on: the last `certified_evidence` item, the tool definitions H1 saw, signed with the plugin's registered key; without a signer, the same observation goes in `context`, labeled unsigned and cut at 4000 characters |
 | **cited, certified by the plugin** | a cited [local result](../../DESIGN.md#certified-local-results), as the `ExecutionResult` the plugin signed when the tool returned under its verified writ, or a cited [Council decision](../../DESIGN.md#certified-council-decisions), as the one it signed when the answer arrived |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 576–605](../../nemo_relay_nomos/plugin.py#L576-L605)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 788–817](../../nemo_relay_nomos/plugin.py#L788-L817)
 
 ```python
 intent = args["nomos"]
@@ -270,7 +305,7 @@ else:
     fields = {
         **common_fields,
         "api_version": "v2",
-        "tool_call": structured.authorization(),
+        "tool_call": structured.authorization(runtime),
     }
 store.mark_citations(ids, "submitted_unknown")  # a failure cannot tell us what the council consumed
 requested_at = time.time()
@@ -394,7 +429,7 @@ The approval (the writ is the Council's base64 blob, shortened):
 
 Pinned by `test_writ_for_another_command_is_refused_and_never_dispatched`.
 
-[`nemo_relay_nomos/verify.py` · `verify_writ` · lines 221–252](../../nemo_relay_nomos/verify.py#L221-L252)
+[`nemo_relay_nomos/verify.py` · `verify_writ` · lines 226–257](../../nemo_relay_nomos/verify.py#L226-L257)
 
 ```python
 def verify_writ(
@@ -443,7 +478,7 @@ from here a lost response is **unknown** and blocks the conversation rather than
 
 The handler: validate, claim, `dispatching`, dispatch.
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 72–124](../../nemo_relay_nomos/writs.py#L72-L124)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler.handle` · lines 76–131](../../nemo_relay_nomos/writs.py#L76-L131)
 
 ```python
 async def handle(self, call: WritCall, encoded_writ: str, writ: dict) -> HandlerResult:
@@ -458,6 +493,8 @@ async def handle(self, call: WritCall, encoded_writ: str, writ: dict) -> Handler
                 agent_id=conn.agent_id,
                 council_id=conn.council_id,
                 operation=call.structured.operation,
+                runtime_context=call.runtime_context,
+                host_approval=call.host_approval,
                 writ_id=call.decision_writ_id,
                 dispatch=True,
                 issued_after=call.requested_at,
@@ -495,10 +532,11 @@ async def handle(self, call: WritCall, encoded_writ: str, writ: dict) -> Handler
     # dispatches one writ twice. For nomos_http the Executor also claims it, in its own store.
     if not self.store.claim_writ(effective_writ["writ_id"], effective_writ["nonce"]):
         return self._refusal(call, "writ_replayed", "This writ was already used; nothing ran.")
-    self.store.dispatch(call.conversation, call.tool_call_id)
+    self.store.dispatch(call.conversation, call.journal_id or call.tool_call_id)
     if call.policy.executor == "nomos_http":
         return await self._nomos_http(call, encoded_writ, writ)
-    return await self._local(call, effective_writ)
+    result = await self._local(call, effective_writ)
+    return replace(result, authorization_basis=effective_writ.get("authorization_basis"))
 ```
 
 ## E9 · The Executor runs it · C5
@@ -558,7 +596,7 @@ whitelist refusal is signed too):
 }
 ```
 
-[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._nomos_http` · lines 128–156](../../nemo_relay_nomos/writs.py#L128-L156)
+[`nemo_relay_nomos/writs.py` · `DefaultWritHandler._nomos_http` · lines 135–163](../../nemo_relay_nomos/writs.py#L135-L163)
 
 ```python
     result = await self.executor.execute(encoded_writ, self.s.connection.agent_id)
@@ -608,7 +646,7 @@ except EvidenceError as exc:
 | stdout / stderr | their signed SHA-256 **and** byte counts |
 | `signed_at` | within the writ's lifetime, not in the future |
 
-[`nemo_relay_nomos/verify.py` · `verify_executor_evidence` · lines 346–389](../../nemo_relay_nomos/verify.py#L346-L389)
+[`nemo_relay_nomos/verify.py` · `verify_executor_evidence` · lines 401–444](../../nemo_relay_nomos/verify.py#L401-L444)
 
 ```python
 def verify_executor_evidence(
@@ -699,7 +737,7 @@ outcome is written.
 
 The `records` row and the journal row moving to `complete`:
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 361–372](../../nemo_relay_nomos/repository.py#L361-L372)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.finish` · lines 375–386](../../nemo_relay_nomos/repository.py#L375-L386)
 
 ```python
 def finish(self, conversation: str, call_id: str, outcome: dict, record: dict | None = None) -> None:
@@ -792,7 +830,7 @@ the conversation id:
 
 The annotation is split off the result here, so it reaches Relay but never the model:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 950–972](../../nemo_relay_nomos/plugin.py#L950-L972)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._out` · lines 1179–1201](../../nemo_relay_nomos/plugin.py#L1179-L1201)
 
 ```python
 def _out(

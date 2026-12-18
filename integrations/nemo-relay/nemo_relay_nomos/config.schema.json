@@ -255,7 +255,7 @@
                 {
                   "type": "number",
                   "exclusiveMinimum": 0,
-                  "maximum": 30.0
+                  "maximum": 120.0
                 },
                 {
                   "$ref": "#/$defs/reference"
@@ -333,7 +333,7 @@
                 {
                   "type": "number",
                   "exclusiveMinimum": 0,
-                  "maximum": 10.0
+                  "maximum": 120.0
                 },
                 {
                   "$ref": "#/$defs/reference"
@@ -1043,6 +1043,74 @@
         "conversation_share_percent": 25
       }
     },
+    "runtime_context": {
+      "type": "object",
+      "description": "Disabled when omitted. Trust this application's per-call runtime resolution facts for exact guarded local tools. This does not grant human approval or bypass review. Council separately checks runtime_context:attest on the authenticated worker account.",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "description": "Exact trusted runtime-facts source identifier.",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,127}(?![\\s\\S])"
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$"
+          }
+        }
+      },
+      "required": [
+        "source",
+        "tools"
+      ]
+    },
+    "host_approval": {
+      "type": "object",
+      "description": "Disabled when omitted. Explicitly trust this host to validate human approval, principal, freshness and the exact local operation. Relay transports the assertion without authenticating it.",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "description": "Exact trusted host source identifier. Start with an ASCII letter, followed by ASCII letters, digits, underscores, periods, colons, or hyphens.",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,127}(?![\\s\\S])"
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$"
+          }
+        }
+      },
+      "required": [
+        "source",
+        "tools"
+      ]
+    },
     "harnesses": {
       "type": "object",
       "description": "Direct serves Relay-integrated applications. A single CLI section selects that CLI. Set active when supplying multiple sections.",
@@ -1453,7 +1521,7 @@
                     {
                       "type": "number",
                       "exclusiveMinimum": 0,
-                      "maximum": 30.0
+                      "maximum": 120.0
                     },
                     {
                       "$ref": "#/$defs/reference"
@@ -1531,7 +1599,7 @@
                     {
                       "type": "number",
                       "exclusiveMinimum": 0,
-                      "maximum": 10.0
+                      "maximum": 120.0
                     },
                     {
                       "$ref": "#/$defs/reference"

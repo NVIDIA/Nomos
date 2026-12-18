@@ -47,12 +47,16 @@ class Broker:
         return {"cancelled": True}
 
 
-def setup_resolver(*, random_id=None, **limits):
+def setup_resolver(*, random_id=None, observed=False, **limits):
     clock, broker = Clock(), Broker()
     serial = count(1)
     activation = Activation("activation", "epoch", "native-claude-2.1.318-cooperative-v1", "cooperative")
     session = SessionBinding("activation", "epoch", "subject", "session", "agent")
     policy = RelayPolicy(("toy_append",), ("toy_read",), ("toy_append", "toy_read"), False, ("openai_chat",))
+    if observed:
+        policy = RelayPolicy(
+            ("initial",), (), ("initial",), False, ("anthropic_messages",), observed_tool_inventory=True
+        )
     resolver = worker._NativeBindingResolver(
         broker,
         activation=activation,
@@ -867,6 +871,10 @@ def test_worker_composes_actual_rpc_adapter_and_writes_only_registration(operato
     assert adapter.broker is factory._broker is factory._resolver._broker
     assert isinstance(adapter.broker._broker, BrokerClient)
     assert adapter.broker._broker.role == "relay"
+    expected = NativeLimits.for_profile(record["activation"]["profile"])
+    assert adapter.limits == adapter.bindings._limits == expected
+    assert adapter.limits.response_seconds == (30 if harness == "codex" else 120)
+    assert adapter.limits.council_seconds == (10 if harness == "codex" else 120)
     assert not (root / "registration.json").exists()
     assert not (root / "ready.json").exists()
     manifest = RegistrationManifest(
@@ -1794,3 +1802,339 @@ async def test_cancelled_waiter_after_open_reply_cancels_exact_handle_and_drains
         ("request.open", {"binding": asdict(handle.binding)}),
         ("request.cancel", {"request": asdict(handle), "reason": "native_binding_uncertain"}),
     ]
+
+
+async def test_tool_free_claude_attempts_require_the_live_turn_and_exact_inventory():
+    resolver, _, _ = setup_resolver(observed=True)
+    handles = []
+    for number in (1, 2):
+        binding = await resolver.resolve(scope("request", original_schemas=[]))
+        handle = RequestHandle(binding, "nt_" + f"{number:032x}", "11" * 32, "22" * 32, "33" * 32)
+        await resolver.resolve(
+            scope("request_bound", request=asdict(handle), original_schemas=[], augmented_schemas=[])
+        )
+        handles.append(handle)
+    for invalid in ({}, {"tool_free_turn": "nt_" + "f" * 32}):
+        with pytest.raises(NativeError):
+            await resolver.resolve(scope("stream", augmented_schemas=[], **invalid))
+    for handle in reversed(handles):
+        admitted = await resolver.resolve(
+            scope("stream", augmented_schemas=[], tool_free_turn=handle.turn_token)
+        )
+        assert admitted == handle.binding
+
+
+@pytest.mark.parametrize(
+    "change", [None, "old_nested", "conflicting_flag", "wrong_api", "wrong_profile", "controls"]
+)
+def test_observed_inventory_worker_requires_matching_trusted_claude_policy(operator_files, change):
+    _, record, config, settings, _ = operator_files
+    record["observed_tool_inventory"] = True
+    record["claude_strict_recovery"] = True
+    record["claude_strict_recovery_model"] = "test"
+    policy = record["relay_policy"]
+    policy.update(
+        observed_tool_inventory=True,
+        allowed_apis=["anthropic_messages"],
+        control_tools=[],
+        guarded_tools=list(policy["supported_tools"]),
+    )
+    config["guard"] = {"include": policy["guarded_tools"]}
+    if change == "old_nested":
+        del policy["observed_tool_inventory"]
+    if change == "conflicting_flag":
+        policy["observed_tool_inventory"] = False
+    if change == "wrong_api":
+        policy["allowed_apis"] = ["openai_chat"]
+    if change == "wrong_profile":
+        record["activation"]["profile"] = "native-codex-0.166-cooperative-v1"
+    if change == "controls":
+        policy["control_tools"] = [policy["guarded_tools"].pop()]
+    if change in (None, "old_nested"):
+        adapter = worker._NativeWorkerFactory().create(settings())
+        assert (
+            adapter.claude_strict_recovery_model == "test"
+            and adapter.policy.observed_tool_inventory
+            and adapter.policy.control_tools == ()
+        )
+    else:
+        with pytest.raises(NativeError):
+            worker._NativeWorkerFactory().create(settings())
+
+
+@pytest.mark.parametrize("change", [None, "unmarked", "wrong_form"])
+async def test_observed_inventory_worker_admits_promoted_local_schema_only(change):
+    resolver, _, _ = setup_resolver(observed=True)
+    name = "mcp__custom__lookup"
+    row = {
+        "tool_name": name,
+        "guarded": True,
+        "definition": {
+            "name": name,
+            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+        },
+    }
+    if change == "unmarked":
+        row["guarded"] = False
+    if change == "wrong_form":
+        row["definition"] = {"name": name, "type": "web_search_20250305"}
+    if change is None:
+        result = await resolver.resolve(scope("request", original_schemas=[row]))
+        assert result.session == resolver._session
+    else:
+        with pytest.raises(NativeError):
+            await resolver.resolve(scope("request", original_schemas=[row]))
+
+
+@pytest.mark.parametrize(
+    "harness,response_seconds,council_seconds,valid",
+    [
+        ("claude", 75, 95, True),
+        ("claude", 120, 120, True),
+        ("claude", 121, 120, False),
+        ("codex", 30, 10, True),
+        ("codex", 31, 10, False),
+        ("codex", 30, 11, False),
+    ],
+)
+def test_native_harness_explicit_budgets_match_the_profile_cap(
+    operator_files, harness, response_seconds, council_seconds, valid
+):
+    from nemo_relay_nomos.settings import SettingsError
+
+    _, record, config, settings, _ = operator_files
+    native = config.pop("native")
+    config["harnesses"] = {
+        harness: {
+            **{
+                key: native[key]
+                for key in ("broker_socket", "broker_auth", "activation_manifest", "supported_tools")
+            },
+            "mode": "cooperative",
+            "limits": {"response_seconds": response_seconds, "council_seconds": council_seconds},
+        }
+    }
+    if harness == "codex":
+        record["activation"]["profile"] = "native-codex-0.166-cooperative-v1"
+    if not valid:
+        with pytest.raises(SettingsError):
+            settings()
+        return
+    adapter = worker._NativeWorkerFactory().create(settings())
+    assert (
+        adapter.limits.response_seconds == response_seconds
+        and adapter.limits.council_seconds == council_seconds
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        "none_initial",
+        "literal_mismatch",
+        "deferred_mismatch",
+        "wildcard",
+        "nested",
+        "bad_selector",
+        "wrong_partition",
+        "exclude",
+    ],
+)
+def test_scoped_observed_worker_binds_the_complete_exact_guard_selector(operator_files, change):
+    _, record, config, settings, _ = operator_files
+    policy = record["relay_policy"]
+    names = ["deferred_tool"] if change == "none_initial" else ["toy_append", "deferred_tool"]
+    record["observed_tool_inventory"] = True
+    record["guarded_tool_names"] = list(names)
+    policy.update(
+        observed_tool_inventory=True,
+        guarded_tool_names=list(names),
+        allowed_apis=["anthropic_messages"],
+        guarded_tools=[n for n in policy["supported_tools"] if n in names],
+        control_tools=[n for n in policy["supported_tools"] if n not in names],
+    )
+    config["guard"] = {"include": list(names)}
+    if change == "literal_mismatch":
+        config["guard"]["include"] = ["toy_read"]
+    elif change == "deferred_mismatch":
+        config["guard"]["include"] = ["toy_append"]
+    elif change == "wildcard":
+        config["guard"]["include"] = ["toy_*", "deferred_tool"]
+    elif change == "nested":
+        policy["guarded_tool_names"] = list(reversed(names))
+    elif change == "bad_selector":
+        record["guarded_tool_names"] = ["*"]
+    elif change == "wrong_partition":
+        policy["guarded_tools"], policy["control_tools"] = policy["control_tools"], policy["guarded_tools"]
+    elif change == "exclude":
+        config["guard"]["exclude"] = ["another"]
+    if change is None or change == "none_initial":
+        assert worker._NativeWorkerFactory().create(settings()).policy.guarded_tool_names == tuple(names)
+    else:
+        with pytest.raises(NativeError):
+            worker._NativeWorkerFactory().create(settings())
+
+
+async def test_scoped_resolver_exactly_pins_all_native_only_schemas_and_the_system_token():
+    resolver, _, _ = setup_resolver(observed=True)
+    resolver._policy = replace(
+        resolver._policy,
+        guarded_tools=(),
+        control_tools=("initial",),
+        guarded_tool_names=("Bash", "Edit", "Write"),
+    )
+    native = [
+        {
+            "guarded": False,
+            "tool_name": "Future",
+            "definition": {"name": "Future", "input_schema": {"type": "object"}, "defer_loading": True},
+        }
+    ]
+    binding = await resolver.resolve(scope("request", original_schemas=native))
+    handle = RequestHandle(binding, "nt_" + "1" * 32, "11" * 32, "22" * 32, "33" * 32)
+    await resolver.resolve(
+        scope("request_bound", request=asdict(handle), original_schemas=native, augmented_schemas=native)
+    )
+    for wrong in (
+        scope("stream", augmented_schemas=native),
+        scope("stream", augmented_schemas=native, tool_free_turn="nt_" + "2" * 32),
+        scope("stream", augmented_schemas=[{**native[0], "guarded": True}]),
+        scope(
+            "stream",
+            augmented_schemas=[
+                {**native[0], "definition": {**native[0]["definition"], "defer_loading": False}}
+            ],
+            tool_free_turn=handle.turn_token,
+        ),
+    ):
+        with pytest.raises(NativeError):
+            await resolver.resolve(wrong)
+    assert (
+        await resolver.resolve(scope("stream", augmented_schemas=native, tool_free_turn=handle.turn_token))
+        == binding
+    )
+
+
+async def test_confirmed_refusals_release_slots_and_bytes_but_keep_ids_spent():
+    resolver, _, broker = setup_resolver(observed=True)
+    row = {
+        "tool_name": "local",
+        "guarded": True,
+        "definition": {
+            "name": "local",
+            "input_schema": {"type": "object", "properties": {}},
+            "description": "x" * 48000,
+        },
+    }
+    for _ in range(80):
+        binding = await resolver.resolve(scope("request", original_schemas=[row]))
+        await resolver.abort_unbound(binding)
+        await resolver.abort_unbound(binding)
+        assert resolver._bytes == 0
+    assert resolver._admissions == 80 and len(resolver._ids) == 160
+    assert not broker.calls
+    assert await resolver.resolve(scope("request", original_schemas=[row])) != binding
+
+
+@pytest.mark.parametrize("overflow", [400, 0])
+async def test_observed_h1_projection_overflow_never_strands_a_provisional_slot(overflow):
+    import dataclasses
+    import time
+
+    import test_native_relay as relay
+
+    from nemo_relay_nomos.native_codec import json_bytes, prepare_tools
+
+    resolver, _, _ = setup_resolver(observed=True)
+
+    class OpeningBroker(relay.Broker):
+        async def call(self, method, payload):
+            if method == "request.open":
+                self.calls.append((method, {}))
+                return {"request": {**dataclasses.asdict(relay.handle()), "binding": payload["binding"]}}
+            return await super().call(method, payload)
+
+    broker = OpeningBroker()
+    adapter = relay.NativeRelayAdapter(
+        broker, resolver, NativeLimits(), resolver._policy, time.monotonic, profile=relay.CLAUDE_PROFILE
+    )
+    context = relay.RealisticRegistration()
+    relay.register_native_relay(context, adapter)
+    codec = relay.ExecutionCodec()
+    tool = {"name": "Read", "input_schema": {"type": "object", "properties": {}}, "description": "z"}
+    _, prepared = prepare_tools(relay.API, {"tools": [tool]}, resolver._policy, NativeLimits())
+    tool["description"] = "z" * (NativeLimits().schema_bytes + 1 - len(json_bytes(prepared)) + overflow)
+    request = {
+        "headers": {"anthropic-version": "2023-06-01"},
+        "content": {
+            "model": "test",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "Say hi"}],
+            "tools": [tool],
+        },
+    }
+    hook = context.hooks["native-intent-h1"][0]
+    for _ in range(5):
+        with pytest.raises(NativeError):
+            await hook("test", request, await codec.decode(request))
+        assert resolver._bytes == 0 and not adapter._closed
+    assert [name for name, _ in broker.calls] == ([] if overflow else ["request.open", "request.cancel"] * 5)
+    tool["description"] = "ordinary"
+    await hook("test", request, await codec.decode(request))
+
+
+async def test_claude_child_headers_survive_reversed_relay_execution():
+    import test_native_relay as relay
+
+    resolver, _, _ = setup_resolver(observed=True)
+    resolver._session = replace(resolver._session, native_agent_id="root")
+
+    class OpeningBroker(relay.Broker):
+        async def call(self, method, payload):
+            if method == "request.open":
+                self.calls.append((method, payload))
+                return {
+                    "request": {
+                        **asdict(relay.handle()),
+                        "turn_token": "nt_" + f"{len(self.calls):032x}",
+                        "binding": payload["binding"],
+                    }
+                }
+            return await super().call(method, payload)
+
+    broker = OpeningBroker()
+    adapter = relay.NativeRelayAdapter(
+        broker, resolver, NativeLimits(), resolver._policy, lambda: 0.0, profile=relay.CLAUDE_PROFILE
+    )
+    context = relay.RealisticRegistration()
+    relay.register_native_relay(context, adapter)
+    codec = relay.ExecutionCodec()
+    hook = context.hooks["native-intent-h1"][0]
+
+    async def send(headers):
+        request = {
+            "headers": headers,
+            "content": {
+                "model": "test",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        }
+        await hook("test", request, await codec.decode(request))
+
+    for session, actor in (("wrong", "a1"), ("session", "root"), ("session", ""), (None, "a1")):
+        with pytest.raises(NativeError):
+            await send({"x-claude-code-session-id": session, "x-claude-code-agent-id": actor})
+    assert not broker.calls
+    for actor in ("a1", "a2", "root"):
+        headers = {"x-claude-code-session-id": "session"}
+        if actor != "root":
+            headers["x-claude-code-agent-id"] = actor
+        await send(headers)
+    for handle, actor in zip(reversed(list(adapter._requests.values())), ("root", "a2", "a1"), strict=True):
+        binding = await resolver.resolve(
+            scope("stream", augmented_schemas=[], tool_free_turn=handle.turn_token)
+        )
+        assert binding.session.native_agent_id == actor
+        assert await resolver.resolve(scope("finished", request=asdict(handle))) == binding

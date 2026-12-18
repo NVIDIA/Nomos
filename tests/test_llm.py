@@ -13,7 +13,7 @@ from nomos.config.settings import (
     CouncilMemberConfig,
     LLMBackendConfig,
 )
-from nomos.level_0.types import Intent, PackagedFile
+from nomos.level_0.types import Attestation, AttestationVector, Intent, PackagedFile
 from nomos.llm.base import LLMBackend, LLMMessage, LLMResponse, LLMRole
 from nomos.llm.council_agent import (
     ChairmanAgent,
@@ -436,6 +436,45 @@ class TestCouncilMemberAgent:
         result = await deny_agent.evaluate_intent(test_intent)
         assert result.decision == "deny"
         assert "Too risky" in result.reasoning
+
+    @pytest.mark.asyncio
+    async def test_partial_attestation_reaches_voting_members_only(
+        self, approve_agent, test_intent
+    ):
+        vector = AttestationVector(
+            model_version="decision-model",
+            catalog_version="screening-test",
+            attestations=[
+                Attestation(
+                    question_id="package_installation",
+                    category="software",
+                    qtype="noul",
+                    value=0.1,
+                    confidence=0.8,
+                ),
+            ],
+        )
+        vector._missing_advisory_questions = ("file_removal",)
+        test_intent.metadata["attestation"] = vector.to_dict()
+        await approve_agent.evaluate_intent(test_intent)
+        assert "Pre-Council Attestations" not in approve_agent._backend.last_messages[-1].content
+
+        test_intent._partial_attestation = vector
+        await approve_agent.evaluate_intent(test_intent)
+        initial = approve_agent._backend.last_messages[-1].content
+        await approve_agent.debate_evaluate(test_intent, "Review the other members' votes.")
+        debate = approve_agent._backend.last_messages[-1].content
+        for prompt in (initial, debate):
+            assert "Pre-Council Attestations" in prompt
+            assert "package_installation [" in prompt
+            assert 'Unavailable question IDs: ["file_removal"]' in prompt
+            assert "  - file_removal [" not in prompt
+
+        backend = MockLLMBackend(
+            '{"threshold":"unanimous","risk_level":"high","reasoning":"Review the operation."}'
+        )
+        await ChairmanAgent(backend=backend).decide_threshold(test_intent)
+        assert "Pre-Council Attestations" not in backend.last_messages[-1].content
 
     def test_agent_properties(self, approve_agent):
         assert approve_agent.member_id == "test-approver"

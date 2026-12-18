@@ -405,6 +405,17 @@ class SecurityCouncil:
             self.expire_workflow(workflow)
         return workflow
 
+    def _workflow_for_action(self, intent_id: str) -> tuple[IntentWorkflow | None, str]:
+        """Read the target command before maintenance can change its recorded state."""
+        workflow = self._workflows.get(intent_id)
+        if workflow is not None:
+            problem = workflow.intent.shell_command_problem()
+            if problem:
+                return workflow, problem
+
+        self._prune_terminal_workflows()
+        return self._local_workflow(intent_id), ""
+
     def _expire_elapsed_workflows(self) -> None:
         """Apply every local decision deadline, for listings of current state."""
         if self._config.loop_owned_workflows:
@@ -542,6 +553,10 @@ class SecurityCouncil:
         agent_role: AgentRole | None = None,
     ) -> PreflightResult:
         """Evaluate policy and reserve capacity without mutating workflow or ledger state."""
+        problem = intent.shell_command_problem()
+        if problem:
+            return PreflightResult(success=False, error=problem)
+
         self._prune_terminal_workflows()
         self._reap_expired_preflights()
 
@@ -601,6 +616,10 @@ class SecurityCouncil:
         Returns immediately with the initial evaluation result.
         For intents requiring approval, the workflow enters AWAITING_APPROVAL.
         """
+        problem = intent.shell_command_problem()
+        if problem:
+            return SubmitResult(success=False, error=problem)
+
         # Drop bookkeeping for long-finished workflows so the in-memory map
         # stays bounded for a long-lived council; their outcome remains in the
         # ledger and persistent store.
@@ -748,18 +767,6 @@ class SecurityCouncil:
         reason: str = "",
     ) -> SubmitResult:
         """Cast an approval vote for an intent."""
-        self._prune_terminal_workflows()
-        workflow = self._local_workflow(intent_id)
-        if workflow is None:
-            return SubmitResult(success=False, error="Intent not found")
-
-        if workflow.state != WorkflowState.AWAITING_APPROVAL:
-            return SubmitResult(
-                success=False,
-                workflow=workflow,
-                error=f"Intent is not awaiting approval (state: {workflow.state.value})",
-            )
-
         return self.cast_member_vote(intent_id, approver_id, VoteType.APPROVE, reason=reason)
 
     def deny_intent(
@@ -769,18 +776,6 @@ class SecurityCouncil:
         reason: str = "",
     ) -> SubmitResult:
         """Cast a denial vote for an intent."""
-        self._prune_terminal_workflows()
-        workflow = self._local_workflow(intent_id)
-        if workflow is None:
-            return SubmitResult(success=False, error="Intent not found")
-
-        if workflow.state != WorkflowState.AWAITING_APPROVAL:
-            return SubmitResult(
-                success=False,
-                workflow=workflow,
-                error=f"Intent is not awaiting approval (state: {workflow.state.value})",
-            )
-
         return self.cast_member_vote(intent_id, denier_id, VoteType.DENY, reason=reason)
 
     def cast_member_vote(
@@ -793,10 +788,12 @@ class SecurityCouncil:
         finalize: bool = True,
     ) -> SubmitResult:
         """Record a council member vote and optionally finalize the review."""
-        self._prune_terminal_workflows()
-        workflow = self._local_workflow(intent_id)
+        workflow, problem = self._workflow_for_action(intent_id)
         if workflow is None:
             return SubmitResult(success=False, error="Intent not found")
+
+        if problem:
+            return SubmitResult(success=False, workflow=workflow, error=problem)
 
         if workflow.state != WorkflowState.AWAITING_APPROVAL:
             return SubmitResult(
@@ -836,10 +833,12 @@ class SecurityCouncil:
         who already voted to change their position and records the change
         as a ``DEBATE_VOTE`` ledger entry.
         """
-        self._prune_terminal_workflows()
-        workflow = self._local_workflow(intent_id)
+        workflow, problem = self._workflow_for_action(intent_id)
         if workflow is None:
             return SubmitResult(success=False, error="Intent not found")
+
+        if problem:
+            return SubmitResult(success=False, workflow=workflow, error=problem)
 
         if workflow.state != WorkflowState.AWAITING_APPROVAL:
             return SubmitResult(
@@ -875,10 +874,12 @@ class SecurityCouncil:
         partial_voters: set[str] | None = None,
     ) -> SubmitResult:
         """Finalize a batched council review round and sync workflow state."""
-        self._prune_terminal_workflows()
-        workflow = self._local_workflow(intent_id)
+        workflow, problem = self._workflow_for_action(intent_id)
         if workflow is None:
             return SubmitResult(success=False, error="Intent not found")
+
+        if problem:
+            return SubmitResult(success=False, workflow=workflow, error=problem)
 
         if workflow.state != WorkflowState.AWAITING_APPROVAL:
             return SubmitResult(success=True, workflow=workflow)
@@ -937,9 +938,8 @@ class SecurityCouncil:
 
         The token authorizes execution of the action described in the intent.
         """
-        self._prune_terminal_workflows()
-        workflow = self._local_workflow(intent_id)
-        if workflow is None:
+        workflow, problem = self._workflow_for_action(intent_id)
+        if workflow is None or problem:
             return None
 
         if workflow.state != WorkflowState.APPROVED:
@@ -978,10 +978,12 @@ class SecurityCouncil:
 
         This is the complete flow: execute -> verify -> complete/rollback.
         """
-        self._prune_terminal_workflows()
-        workflow = self._local_workflow(intent_id)
+        workflow, problem = self._workflow_for_action(intent_id)
         if workflow is None:
             return ExecuteResult(success=False, error="Intent not found")
+
+        if problem:
+            return ExecuteResult(success=False, workflow=workflow, error=problem)
 
         if workflow.state == WorkflowState.APPROVED:
             token = self.mint_token(intent_id)

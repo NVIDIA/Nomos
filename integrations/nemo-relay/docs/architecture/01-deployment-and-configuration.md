@@ -16,6 +16,11 @@ Direct mode uses the three components below. The experimental Claude Code and Co
 | a `nomos.council` entry in **`plugins.toml`**: Council and Executor, agent identity, guarded tools, trusted keys, optional signing key | read at every start (C3) |
 | **secret files**, owner-only; `plugins.toml` only points at them | read at worker start only (validate, then register), never per call (C7) |
 
+[Host-verified human approval](../host-human-approval.md) remains off by default.
+It uses the published Relay 1.0 runtime and worker SDK and requires a verified
+HTTPS connection to the Council. See [Relay 1.0 testing](../relay-1-source-testing.md)
+for installation and test commands.
+
 ## Startup, event by event
 
 ```mermaid
@@ -81,7 +86,7 @@ manifest_root = "."
 artifact = "nemo_relay_nomos/worker.py"
 
 [integrity]
-sha256 = "sha256:9a9bbed5732b15dac649bac8a9d1a13d4394674fd05ad9b0197cf433bfa87a44"
+sha256 = "sha256:26cff1033f2222bfdfede6a4e79ec5d3f96459e9e554f7dd8b7bb38301e45390"
 
 [load]
 runtime = "python"
@@ -241,9 +246,12 @@ pinned. Details: [`README.md`](../../README.md#operator-configuration).
 
 ### E4 · Registration · C6, C3
 
-`register()` validates again, opens an empty SQLite `:memory:` store, loads `signing_key` if configured (never
-generates one: no key, no evidence), and registers the hooks. Relay 1.0 can replace a dead worker in the same activation. The replacement starts empty.
-The host must discard callbacks from the old worker or renew the Agent identity.
+`register()` validates the configuration again, opens an empty SQLite `:memory:` store, loads `signing_key` if
+configured, and registers the hooks. Relay 1.0 can replace a dead worker in the same activation. The
+replacement opens a new store and rejects proposals whose bindings were held by the previous process.
+The host must discard pending callbacks from the previous process or renew the Agent UUID before
+submitting proposals to a replacement. Fresh proposals can be reviewed after it registers.
+See [storage and recovery](07-storage-and-recovery.md).
 
 | Hook | Relay API | Priority | Why |
 |---|---|---|---|
@@ -251,7 +259,7 @@ The host must discard callbacks from the old worker or renew the Agent identity.
 | `correlate-stream` (H2) | LLM stream execution intercept | 10 | captures the request and binds tool-call IDs after successful stream completion |
 | `authorize-execution` | tool execution intercept | 90 | before Relay caches and guardrails: a cache hit must not skip Council review |
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 217–256](../../nemo_relay_nomos/plugin.py#L217-L256)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 222–266](../../nemo_relay_nomos/plugin.py#L222-L266)
 
 ```python
 def register(self, context: Any, plugin_config: dict) -> None:
@@ -260,6 +268,11 @@ def register(self, context: Any, plugin_config: dict) -> None:
     if problems:
         raise ValueError(f"{problems[0].field}: {problems[0].message}")
     s = self.settings = Settings.from_config(plugin_config, environ=self.environ)
+    if (s.host_approval.source is not None or s.runtime_context.source is not None) and not hasattr(
+        ToolExecutionContext, "execution_context"
+    ):
+        feature = "host_approval" if s.host_approval.source is not None else "runtime_context"
+        raise ValueError(f"{feature} requires the Relay 1.0 SDK with tool execution context support")
     if s.native.enabled:
         if self._native_adapter_factory is None:
             raise ValueError("native adapter factory is required for dedicated native worker")

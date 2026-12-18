@@ -23,6 +23,7 @@ from nomos.llm.council_agent import IntentEvaluation
 from nomos.service.council_service import CouncilService
 from nomos.service.schemas import AuthorizeInput
 from nomos.system_one.router import FastPathResult
+from tests.opa_test_support import make_fast_path_attestation
 
 
 def _runtime():
@@ -257,12 +258,11 @@ async def test_each_authorization_route_signs_the_admitted_runtime(tmp_path, mon
         CouncilMember(member_id="member", display_name="Member", public_key_hex="", weight=1)
     )
     if route != "council":
-
-        async def return_model_stage(intent):
-            # Exercise real authorization routing and minting without a model call.
-            return intent, object()
-
-        monkeypatch.setattr(service, "_run_pre_council_filter", return_model_stage)
+        service._system_one_client = SimpleNamespace(
+            evaluate=AsyncMock(
+                return_value=make_fast_path_attestation(read_only=route == "read_only_fast_path")
+            )
+        )
         monkeypatch.setattr(
             service,
             "_evaluate_fast_path",

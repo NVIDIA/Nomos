@@ -37,6 +37,8 @@ from nomos.level_0.types.writ import (
     WritOfExecution,
 )
 from nomos.store.base import DurableStore
+from nomos_runtime.shell_line import shell_line_problem
+from nomos_runtime.shell_writ import SHELL_DESTINATION_WRIT_VERSION, is_shell_destination_id
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,10 @@ logger = logging.getLogger(__name__)
 class WritSigningExpiredError(RuntimeError):
     """The writ's validity window, or the approval behind it, closed before the
     writ could be returned; none was issued."""
+
+
+class WritPersistenceError(RuntimeError):
+    """A configured store did not confirm the write. The Writ was withheld."""
 
 
 class WritIssuanceAuditError(RuntimeError):
@@ -117,6 +123,8 @@ def _compute_intent_hash(intent: Intent) -> str:
     }
     if intent.operation is not None:
         data["operation"] = intent.operation.model_dump(mode="json")
+    elif intent.target_host:
+        data["target_host"] = intent.target_host
     result = hasher.hash_json(data)
     return result.hex_digest
 
@@ -224,10 +232,22 @@ class WritFactory:
 
         writ: AuthorizationWrit
         if operation is None:
+            target_host = intent.target_host or None
+            if target_host is not None and not is_shell_destination_id(target_host):
+                raise ValueError("target_host must be a canonical shell destination ID")
+            version_fields: dict[str, Any] = (
+                {"writ_version": SHELL_DESTINATION_WRIT_VERSION} if target_host else {}
+            )
+            # Command Writs carry shell text regardless of the intent's review type.
+            command = intent.command or ""
+            problem = shell_line_problem(command)
+            if problem:
+                raise ValueError(problem)
             writ = WritOfExecution(
+                target_host=target_host,
                 writ_id=_generate_writ_id(),
                 intent_hash=_compute_intent_hash(intent),
-                command=intent.command or "",
+                command=command,
                 working_directory=working_directory or intent.working_directory or "",
                 target_agent_id=target_agent_id,
                 packaged_files=intent.packaged_files,
@@ -240,6 +260,7 @@ class WritFactory:
                 member_votes=member_votes,
                 chairman_risk_level=risk,
                 ledger_entry_hash=ledger_entry_hash,
+                **version_fields,
             )
             bytes_to_sign = writ.canonical_bytes()
         else:
@@ -347,6 +368,7 @@ class WritFactory:
         self._check_validity(now + ttl, still_approved, "while waiting for its signature")
         signed_writ = writ.with_signature(signature.signature_bytes.hex())
 
+        # A configured durable store must record the exact Writ before release.
         if self._store is not None:
             try:
                 stored_writ = (
@@ -360,6 +382,12 @@ class WritFactory:
                 event["stage"] = "store_writ"
                 event["writ_storage"] = "uncertain"
                 await self._store.store_writ(signed_writ.writ_id, stored_writ)
+            except Exception as exc:
+                logger.warning("Failed to store writ in durable storage: %s", type(exc).__name__)
+                raise WritPersistenceError("Writ could not be stored. No writ issued.") from exc
+
+            try:
+                # The secondary intent index is separate from the stored Writ.
                 event["writ_storage"] = "acknowledged"
                 event["stage"] = "link_intent"
                 event["intent_link"] = "uncertain"
@@ -381,7 +409,7 @@ class WritFactory:
                     "Writ %s minted and stored for intent %s", signed_writ.writ_id, intent.intent_id
                 )
             except Exception as e:
-                logger.warning("Failed to store writ in durable storage: %s", type(e).__name__)
+                logger.warning("Failed to index the approved intent: %s", type(e).__name__)
                 if require_persistence:
                     # Delegated grants require a durable authorization record.
                     # Keep consumption claimed; a partial write is not retried.
@@ -452,7 +480,9 @@ class WritFactory:
         json_bytes = base64.b64decode(blob, validate=True)
         raw = json.loads(json_bytes)
         if isinstance(raw, dict) and "writ_version" in raw:
-            return ToolCallWrit.model_validate(raw)
+            version = raw["writ_version"]
+            if type(version) is not int or version != SHELL_DESTINATION_WRIT_VERSION:
+                return ToolCallWrit.model_validate(raw)
         return WritOfExecution.model_validate(raw)
 
     @staticmethod

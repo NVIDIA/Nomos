@@ -15,7 +15,9 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
+
+from nomos_runtime.shell_line import shell_line_problem
 
 from .attestation import AttestationVector
 from .opa_evaluation import OPAEvaluationSummary
@@ -185,9 +187,11 @@ class Intent(BaseModel):
     _opa_shell_parser_failure: Literal["limit_exceeded", "unavailable"] | None = PrivateAttr(
         default=None
     )
-    # Set only by the council service from its own system one call. The chairman and the
-    # read-only fast path read it here, never from agent-reachable fields.
+    # Complete System One evidence, supplied by the Council Service for the
+    # chairman, fast paths and reviewers.
     _attestation: AttestationVector | None = PrivateAttr(default=None)
+    # The Council Service supplies partial evidence only to voting members.
+    _partial_attestation: AttestationVector | None = PrivateAttr(default=None)
 
     intent_id: str = Field(..., min_length=1, description="Unique identifier for this intent")
     agent_id: str = Field(
@@ -310,6 +314,20 @@ class Intent(BaseModel):
             if re.search(pattern, v):
                 raise ValueError(f"Command contains dangerous pattern: {pattern}")
         return v
+
+    def shell_command_problem(self) -> str:
+        """Return a shell syntax error for shell intents only."""
+        if self.command_type != CommandType.SHELL:
+            return ""
+        return shell_line_problem(self.command)
+
+    @model_validator(mode="after")
+    def validate_shell_command(self, info: ValidationInfo) -> "Intent":
+        if not (info.context or {}).get("restore_durable_workflow"):
+            problem = self.shell_command_problem()
+            if problem:
+                raise ValueError(problem)
+        return self
 
     @field_validator("target_namespace")
     @classmethod

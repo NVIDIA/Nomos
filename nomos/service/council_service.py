@@ -4,6 +4,7 @@
 """Transport-neutral Nomos council service."""
 
 import asyncio
+import functools
 import logging
 import os
 import time
@@ -12,12 +13,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 
 import anyio
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from nomos.auth.authenticator import AgentAuthenticator, AgentIdentity
 from nomos.auth.permissions import PermissionScope, categorize_intent
@@ -25,7 +26,12 @@ from nomos.auth.signing_executor import (
     SigningCapacityError,
     WritSigningExecutor,
 )
-from nomos.auth.writ_factory import WritFactory, WritIssuanceEvent, WritSigningExpiredError
+from nomos.auth.writ_factory import (
+    WritFactory,
+    WritIssuanceEvent,
+    WritPersistenceError,
+    WritSigningExpiredError,
+)
 from nomos.config.settings import (
     CouncilSettings,
     LLMBackendConfig,
@@ -92,6 +98,7 @@ from nomos.opa import (
     build_intent_filter_input,
 )
 from nomos.opa.client import describe_opa_evaluation
+from nomos.opa.shell_analysis import ShellAnalysis, add_timeout_command_facts
 from nomos.opa.shell_parser import ShellParser
 from nomos.service.audit import (
     _is_duplicate_review_violation,
@@ -203,19 +210,6 @@ _workflow_request: ContextVar[dict[str, Intent] | None] = ContextVar(
 )
 
 
-@dataclass
-class _ReviewTelemetry:
-    """Dashboard fields collected for one review and sent with its existing timing record."""
-
-    agent_id: str = ""
-    records: list[dict[str, Any]] = field(default_factory=list)
-
-
-_review_telemetry: ContextVar[_ReviewTelemetry | None] = ContextVar(
-    "review_telemetry", default=None
-)
-
-
 def _elapsed_ms(start: float) -> float:
     return (time.perf_counter() - start) * 1000
 
@@ -241,6 +235,148 @@ def _stage(
 
 
 # ── Council Service (holds state, used by NAT functions) ────────────────
+
+
+_TELEMETRY_LABEL_MAX = 96
+_DecisionMethod = TypeVar(
+    "_DecisionMethod", bound=Callable[..., Awaitable[AuthorizeOutput | ProposeIntentOutput]]
+)
+
+# Holds the telemetry record of the request in flight, so the facts of the reply
+# (who asked, how the council voted, why it refused) are published with its timing.
+_DECISION_TELEMETRY_SCOPE: ContextVar[dict[str, Any] | None] = ContextVar(
+    "council_telemetry_scope", default=None
+)
+
+
+def _decision_telemetry(method: _DecisionMethod) -> _DecisionMethod:
+    """Publish one telemetry record per request, completed from its reply."""
+
+    @functools.wraps(method)
+    async def wrapper(
+        self: "CouncilService",
+        input_data: AuthorizeInput | ProposeIntentInput,
+        *args: Any,
+        **kwargs: Any,
+    ) -> AuthorizeOutput | ProposeIntentOutput:
+        scope: dict[str, Any] = {}
+        token = _DECISION_TELEMETRY_SCOPE.set(scope)
+        result = None
+        try:
+            result = await method(self, input_data, *args, **kwargs)
+            return result
+        except Exception:
+            try:
+                payload = scope.get("payload")
+                if payload is None:
+                    self._publish_latency(
+                        tool=f"council_{method.__name__}",
+                        intent_id="",
+                        outcome="error",
+                        stages={},
+                        actors=[],
+                        error_class="upstream",
+                    )
+                else:
+                    payload["outcome"] = "error"
+                    payload["error_class"] = "upstream"
+            except Exception:  # telemetry must never replace the original exception
+                logger.debug("council telemetry error record skipped", exc_info=True)
+            raise
+        finally:
+            _DECISION_TELEMETRY_SCOPE.reset(token)
+            payload = scope.get("payload")
+            if payload is not None:
+                try:
+                    _complete_telemetry(payload, scope, input_data, result)
+                except Exception:  # telemetry must never fail a decision
+                    logger.debug("council telemetry facts skipped", exc_info=True)
+                if (self.auth_required or request_agent_token.get()) and not scope.get("agent_id"):
+                    payload["pre_auth_refusal"] = True
+                self._telemetry.publish_later(payload)
+
+    # The wrapper forwards the original arguments and returns the method's result unchanged.
+    return cast(_DecisionMethod, wrapper)
+
+
+class _DecisionTelemetry(BaseModel):
+    """Decision facts published across the council-to-monitor boundary."""
+
+    risk_level: str
+    threshold: str
+    approval_votes: int
+    denial_votes: int
+    abstain_votes: int
+    changed_votes: int
+    debate_rounds: int
+    code_review: str
+    missing_permissions: list[str]
+    guidance_count: int
+    writ_id: str
+
+
+def _complete_telemetry(
+    payload: dict[str, Any],
+    scope: dict[str, Any],
+    input_data: AuthorizeInput | ProposeIntentInput,
+    result: AuthorizeOutput | ProposeIntentOutput | None,
+) -> None:
+    authenticated = scope.get("agent_id")
+    agent_id = authenticated or input_data.agent_id or ""
+    payload["agent_id"] = str(agent_id)[:_TELEMETRY_LABEL_MAX]
+    payload["agent_authenticated"] = bool(authenticated)
+    # Keep the bounded dashboard summary for readers deployed before decision facts.
+    dashboard: dict[str, Any] = {"source": request_source.get()}
+    if authenticated:
+        dashboard["agent_id"] = payload["agent_id"]
+    payload["dashboard"] = dashboard
+    if result is None:
+        return
+    # The public wrapper can withhold an approved writ if it expires
+    # while the final workflow snapshots are flushed.
+    if isinstance(result, AuthorizeOutput) and result.status == "error":
+        payload["outcome"] = "error"
+    votes = {"approve": 0, "deny": 0, "abstain": 0}
+    changed = 0
+    for vote in result.council_members:
+        decision = vote.decision.lower()
+        votes[decision if decision in ("approve", "deny") else "abstain"] += 1
+        changed += bool(vote.changed_vote)
+    missing = list(getattr(result, "missing_permissions", []))
+    payload["decision"] = _DecisionTelemetry(
+        risk_level=result.chairman.risk_level if result.chairman else "",
+        threshold=result.chairman.threshold if result.chairman else "",
+        approval_votes=votes["approve"],
+        denial_votes=votes["deny"],
+        abstain_votes=votes["abstain"],
+        changed_votes=changed,
+        debate_rounds=result.debate_rounds,
+        code_review=result.code_review.decision.lower() if result.code_review else "",
+        missing_permissions=missing,
+        guidance_count=len(getattr(result, "guidance", [])),
+        writ_id=getattr(result, "writ_id", ""),
+    ).model_dump()
+    facts = payload["decision"]
+    if facts["risk_level"] in {"low", "medium", "high", "critical"}:
+        dashboard["risk_level"] = facts["risk_level"]
+    if facts["threshold"] in {"quorum", "unanimous"}:
+        dashboard["threshold"] = facts["threshold"]
+    for key in (
+        "approval_votes",
+        "denial_votes",
+        "abstain_votes",
+        "changed_votes",
+        "debate_rounds",
+    ):
+        dashboard[key] = facts[key]
+    if not payload["error_class"]:
+        outcome = payload["outcome"]
+        if missing:
+            payload["error_class"] = "permission"
+        elif outcome == "denied":
+            payload["error_class"] = "council"
+        elif outcome == "error":
+            payload["error_class"] = "upstream"
 
 
 def build_denial_guidance(votes: list[MemberVote]) -> list[str]:
@@ -839,6 +975,9 @@ class CouncilService:
             return None, "Authentication service unavailable (fail-closed: require_auth is enabled)"
 
         identity = await self._authenticate(auth_token)
+        scope = _DECISION_TELEMETRY_SCOPE.get()
+        if scope is not None and identity is not None:
+            scope["agent_id"] = identity.agent_id
         if authenticated_transport and identity is None:
             return None, "Authentication failed for this Council"
         if self.auth_required and identity is None:
@@ -867,7 +1006,7 @@ class CouncilService:
         failures and keep their existing behaviour.
         """
         try:
-            identity, error = await self._resolve_request_agent(requested_agent_id, auth_token)
+            return await self._resolve_request_agent(requested_agent_id, auth_token)
         except DEPENDENCY_TRANSPORT_ERRORS as exc:
             # Driver messages can carry DSNs or hosts; log the class only.
             logger.warning(
@@ -875,10 +1014,6 @@ class CouncilService:
                 type(exc).__name__,
             )
             raise DependencyUnavailableError("Authentication") from exc
-        telemetry = _review_telemetry.get()
-        if telemetry is not None and identity is not None and error is None:
-            telemetry.agent_id = identity.agent_id[:96]
-        return identity, error
 
     def _trusted_runtime_context(
         self, request: AuthorizeInput, identity: AgentIdentity | None
@@ -956,8 +1091,7 @@ class CouncilService:
         )
         analysis = input_doc["intent"].get("shell_analysis")
         if isinstance(analysis, dict):
-            intent._opa_shell_analysis_complete = analysis.get("fully_parsed") is True
-            if not intent._opa_shell_analysis_complete and self._shell_parser is not None:
+            if analysis.get("fully_parsed") is not True and self._shell_parser is not None:
                 material = intent._tool_review_material
                 assert material is not None
                 key = self._settings.opa.shell_command_arguments[material.tool_name]
@@ -992,6 +1126,8 @@ class CouncilService:
                     for fact in result.commands:
                         if fact not in commands:
                             commands.append(fact)
+            add_timeout_command_facts(cast(ShellAnalysis, analysis))
+            intent._opa_shell_analysis_complete = analysis["fully_parsed"]
         try:
             return await self._opa_client.evaluate(input_doc)
         except OPAEvaluationError:
@@ -1229,8 +1365,7 @@ class CouncilService:
             attestation["missing_advisory_questions"] = list(vector._missing_advisory_questions)
         metadata["attestation"] = attestation
         annotated = intent.model_copy(update={"metadata": metadata})
-        # Partial answers can inform screening and appear in the audit. Require
-        # a complete vector before using it for fast paths or Council deliberation.
+        # The chairman and fast paths consume only complete vectors.
         annotated._attestation = None if vector._missing_advisory_questions else vector
         return annotated
 
@@ -1267,17 +1402,20 @@ class CouncilService:
                 "system one attestation skipped for %s (%s)", intent.intent_id, type(exc).__name__
             )
             return intent, None
-        return self._intent_with_attestation(intent, vector), vector
+        annotated = self._intent_with_attestation(intent, vector)
+        if not self._settings.system_one.screening.enabled and vector._missing_advisory_questions:
+            annotated._partial_attestation = vector
+        return annotated, vector
 
     async def _run_system_one_screening(
         self, intent: Intent, *, policy_only: bool = False
-    ) -> tuple[Intent, AttestationVector | None, ScreeningResult]:
+    ) -> tuple[Intent, ScreeningResult]:
         """Screen an operation, selecting only effective deny rules on replay.
 
         A host approval satisfies human-review rules, not hard denials. Replay
         therefore asks a request-local subset without an original conversation
-        snapshot. Ordinary authorization shares a complete vector with the
-        Council and fast paths. Partial answers are usable for screening only.
+        snapshot. Ordinary authorization shares complete answers with all
+        existing consumers and validated partial evidence with voting members.
         A screening error never becomes a human approval request.
         """
         config = self._settings.system_one.screening
@@ -1316,7 +1454,15 @@ class CouncilService:
                 ),
             },
         }
-        return intent.model_copy(update={"metadata": metadata}), intent._attestation, result
+        annotated = intent.model_copy(update={"metadata": metadata})
+        if (
+            not policy_only
+            and result.decision != "error"
+            and vector is not None
+            and vector._missing_advisory_questions
+        ):
+            annotated._partial_attestation = vector
+        return annotated, result
 
     async def _record_screening_outcome(
         self,
@@ -1529,7 +1675,7 @@ class CouncilService:
                 chairman_risk_level=risk_level,
                 working_directory=input_data.working_directory,
             )
-        except (SigningCapacityError, WritSigningExpiredError) as exc:
+        except (SigningCapacityError, WritPersistenceError, WritSigningExpiredError) as exc:
             _stage(stages, tool, "mint_writ", stage_start, intent_id=intent.intent_id)
             _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
             self._publish_latency(
@@ -1542,7 +1688,7 @@ class CouncilService:
                 status="error",
                 decision_id=intent.intent_id,
                 error=str(exc),
-                retryable=isinstance(exc, SigningCapacityError),
+                retryable=isinstance(exc, (SigningCapacityError, WritPersistenceError)),
                 chairman=chairman_info,
             )
         writ_blob = WritFactory.serialize_writ(writ)
@@ -1603,13 +1749,9 @@ class CouncilService:
         owned: dict[str, Intent] = {}
         token = _workflow_request.set(owned)
         self.start_workflow_maintenance()
-        review = _ReviewTelemetry()
-        review_token = _review_telemetry.set(review)
         interrupted = False
-        result: _TaskResultT | None = None
         try:
-            result = await call
-            return result
+            return await call
         except BaseException:
             interrupted = True
             raise
@@ -1662,12 +1804,8 @@ class CouncilService:
                 self._council.maintain_local_workflows()
 
             try:
-                try:
-                    self._publish_review_telemetry(review, result)
-                finally:
-                    await drain(asyncio.create_task(finish()))
+                await drain(asyncio.create_task(finish()))
             finally:
-                _review_telemetry.reset(review_token)
                 _workflow_request.reset(token)
 
     async def _maintain_workflows(self) -> None:
@@ -2610,22 +2748,22 @@ class CouncilService:
         stage_intervals: list[dict[str, Any]] | None = None,
         timing_model: str | None = None,
         include_in_model_latency: bool = True,
+        error_class: str = "",
     ) -> None:
         """Publish timing telemetry, optionally sampling model-overload latency.
 
         Policy inspections and screening-only outcomes retain their timing
         records without changing admission for Council voting.
         """
-        if not intent_id:
-            return
         total_ms = stages.get("total")
-        if total_ms is not None and include_in_model_latency:
+        if intent_id and total_ms is not None and include_in_model_latency:
             self._update_intent_latency_ewma(total_ms / 1000.0)
         payload: dict[str, Any] = {
             "tool": tool,
             "council_id": self.council_id,
             "intent_id": intent_id,
             "outcome": outcome,
+            "error_class": error_class,
             "stages": {
                 k: round(
                     v,
@@ -2640,35 +2778,11 @@ class CouncilService:
             payload["stage_intervals"] = stage_intervals
         if timing_model is not None:
             payload["timing_model"] = timing_model
-        review = _review_telemetry.get()
-        if review is None:
+        scope = _DECISION_TELEMETRY_SCOPE.get()
+        if scope is None:
             self._telemetry.publish_later(payload)
         else:
-            review.records.append(payload)
-
-    def _publish_review_telemetry(self, review: _ReviewTelemetry, result: object) -> None:
-        """Enrich existing timing records using only bounded dashboard metadata."""
-        if not review.records:
-            return
-        summary: dict[str, Any] = {"source": request_source.get()}
-        if review.agent_id:
-            summary["agent_id"] = review.agent_id
-        if isinstance(result, (AuthorizeOutput, ProposeIntentOutput)):
-            if result.chairman:
-                if result.chairman.risk_level in {"low", "medium", "high", "critical"}:
-                    summary["risk_level"] = result.chairman.risk_level
-                if result.chairman.threshold in {"quorum", "unanimous"}:
-                    summary["threshold"] = result.chairman.threshold
-            votes = result.council_members
-            summary.update(
-                approval_votes=sum(vote.decision == "approve" for vote in votes),
-                denial_votes=sum(vote.decision == "deny" for vote in votes),
-                abstain_votes=sum(vote.decision == "abstain" for vote in votes),
-                changed_votes=sum(vote.changed_vote for vote in votes),
-                debate_rounds=result.debate_rounds,
-            )
-        for record in review.records:
-            self._telemetry.publish_later({**record, "dashboard": summary})
+            scope["payload"] = payload
 
     @asynccontextmanager
     async def _record_cancelled_actor(
@@ -2868,6 +2982,7 @@ class CouncilService:
         except Exception as e:
             return PublicKeyOutput(error=str(e))
 
+    @_decision_telemetry
     async def propose_intent(
         self,
         input_data: ProposeIntentInput,
@@ -2924,6 +3039,7 @@ class CouncilService:
             )
         return result
 
+    @_decision_telemetry
     async def authorize(
         self,
         input_data: AuthorizeInput,
@@ -3007,6 +3123,14 @@ class CouncilService:
         stage_start = time.perf_counter()
         if input_data.api_version == API_VERSION_V2 and not input_data.council_id:
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="validation",
+            )
             return ProposeIntentOutput(
                 api_version=input_data.api_version,
                 council_id="",
@@ -3020,6 +3144,14 @@ class CouncilService:
         )
         if metadata_error:
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="validation",
+            )
             return ProposeIntentOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -3035,6 +3167,14 @@ class CouncilService:
         except DependencyUnavailableError as exc:
             _stage(stages, tool, "auth", stage_start)
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="upstream",
+            )
             return ProposeIntentOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -3046,6 +3186,14 @@ class CouncilService:
         _stage(stages, tool, "auth", stage_start)
         if auth_error:
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="auth",
+            )
             return ProposeIntentOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -3057,6 +3205,14 @@ class CouncilService:
         if overload is not None:
             error, _guidance = overload
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="overload",
+            )
             return ProposeIntentOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -3081,6 +3237,14 @@ class CouncilService:
         _stage(stages, tool, "evidence", stage_start)
         if evidence_error:
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="evidence",
+            )
             return ProposeIntentOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -3121,6 +3285,14 @@ class CouncilService:
         except Exception as e:
             _stage(stages, tool, "intent_build", stage_start)
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="validation",
+            )
             return ProposeIntentOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -3155,7 +3327,7 @@ class CouncilService:
         screened_opa_ask = opa_asks and screening_config.enabled
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
             stage_start = time.perf_counter()
-            intent, _, screening = await self._run_system_one_screening(intent)
+            intent, screening = await self._run_system_one_screening(intent)
             _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
             if screening.enforced_decision != "continue":
                 reason = await self._record_screening_outcome(
@@ -3199,6 +3371,7 @@ class CouncilService:
                 tool=tool,
                 intent_id=intent.intent_id,
                 outcome="denied",
+                error_class="opa",
                 stages=stages,
                 actors=actors,
                 include_in_model_latency=not screened_opa_ask,
@@ -3518,7 +3691,10 @@ class CouncilService:
             # Policy DENY is a final review outcome → one consolidated record.
             # A submission error (missing justification, max-pending) is not an
             # accepted-and-reviewed intent → no audit entry.
-            if result.workflow is not None and result.workflow.state == WorkflowState.DENIED:
+            policy_denied = (
+                result.workflow is not None and result.workflow.state == WorkflowState.DENIED
+            )
+            if policy_denied:
                 await self._record_consolidated_review(
                     intent,
                     stages=stages,
@@ -3538,7 +3714,7 @@ class CouncilService:
             self._publish_latency(
                 tool=tool,
                 intent_id=intent.intent_id,
-                outcome="error",
+                outcome="denied" if policy_denied else "error",
                 stages=stages,
                 actors=actors,
                 stage_intervals=stage_intervals or None,
@@ -3888,12 +4064,19 @@ class CouncilService:
 
         return MemberReviewRound(new_votes, len(new_votes) == len(evaluations))
 
-    async def check_intent_status_async(self, input_data: IntentStatusInput) -> IntentStatusOutput:
+    async def check_intent_status_async(
+        self, input_data: IntentStatusInput, *, agent_id: str | None = None
+    ) -> IntentStatusOutput:
+        """Read owned status, or unscoped status from the local operator CLI."""
         read_error = ""
         workflow = self._council.get_workflow(input_data.intent_id)
-        if workflow is None and self._workflow_store is not None:
+        owned = workflow is not None and (agent_id is None or workflow.intent.agent_id == agent_id)
+        if not owned and self._workflow_store is not None:
             try:
-                data = await self._workflow_runtime.read("get_workflow", input_data.intent_id)
+                scope = {} if agent_id is None else {"agent_id": agent_id}
+                data = await self._workflow_runtime.read(
+                    "get_workflow", input_data.intent_id, **scope
+                )
             except Exception:
                 data = None
                 read_error = "Workflow status temporarily unavailable"
@@ -3909,7 +4092,7 @@ class CouncilService:
                     and self._council._clock.now() >= expiry
                 ):
                     workflow.transition_to(WorkflowState.EXPIRED)
-        if workflow is None:
+        if workflow is None or (agent_id is not None and workflow.intent.agent_id != agent_id):
             return IntentStatusOutput(
                 found=False, intent_id=input_data.intent_id, error=read_error or "Intent not found"
             )
@@ -3924,43 +4107,48 @@ class CouncilService:
             ),
         )
 
-    async def _council_read_error(self, operation: str) -> str:
+    async def _resolve_council_reader(self, operation: str) -> tuple[str, str]:
         """Require an authenticated MCP account with access to this Council."""
         try:
             identity = await self.authenticate_agent(request_agent_token.get())
         except DEPENDENCY_TRANSPORT_ERRORS:
-            return f"{operation} authentication service unavailable"
-        if identity is None:
-            return f"{operation} authentication required"
+            return "", f"{operation} authentication service unavailable"
+        if identity is None or not identity.agent_id:
+            return "", f"{operation} authentication required"
         if not AgentAuthenticator.can_petition_council(identity, self.council_id):
-            return f"{operation} require access to this Council"
-        return ""
+            return "", f"{operation} require access to this Council"
+        return identity.agent_id, ""
 
     async def read_intent_status(self, input_data: IntentStatusInput) -> IntentStatusOutput:
         """Authorize an MCP status read before looking up the intent."""
-        error = await self._council_read_error("Intent status reads")
-        if error:
+        agent_id, error = await self._resolve_council_reader("Intent status reads")
+        if not agent_id:
             return IntentStatusOutput(found=False, intent_id=input_data.intent_id, error=error)
-        return await self.check_intent_status_async(input_data)
+        return await self.check_intent_status_async(input_data, agent_id=agent_id)
 
     async def read_pending_approvals(self) -> PendingApprovalsOutput:
         """Require the MCP account to belong to this Council before reading its queue."""
-        error = await self._council_read_error("Pending approvals")
-        if error:
+        agent_id, error = await self._resolve_council_reader("Pending approvals")
+        if not agent_id:
             return PendingApprovalsOutput(council_id=self.council_id, error=error)
-        return await self.get_pending_approvals_async()
+        return await self.get_pending_approvals_async(agent_id=agent_id)
 
-    async def get_pending_approvals_async(self) -> PendingApprovalsOutput:
+    async def get_pending_approvals_async(
+        self, *, agent_id: str | None = None
+    ) -> PendingApprovalsOutput:
+        """List owned pending approvals, or all approvals for the local operator CLI."""
         loaded: list[dict[str, Any]] = []
         read_error = ""
         limit = min(self._settings.max_pending_intents, 10000)
         if self._workflow_store is not None:
             try:
+                scope = {} if agent_id is None else {"agent_id": agent_id}
                 loaded = (
                     await self._workflow_runtime.read(
                         "list_workflows_by_state",
                         [WorkflowState.AWAITING_APPROVAL.value],
                         limit=limit + 1,
+                        **scope,
                     )
                     or []
                 )
@@ -3978,6 +4166,8 @@ class CouncilService:
         now = self._council._clock.now()
         intents = []
         for wf in by_id.values():
+            if agent_id is not None and wf.intent.agent_id != agent_id:
+                continue
             expiry = self._council._workflow_expiry(wf)
             if wf.state != WorkflowState.AWAITING_APPROVAL or (expiry and now >= expiry):
                 continue
@@ -4461,6 +4651,14 @@ class CouncilService:
         stage_start = time.perf_counter()
         if input_data.api_version == API_VERSION_V2 and not input_data.council_id:
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="validation",
+            )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
                 council_id="",
@@ -4474,6 +4672,14 @@ class CouncilService:
         )
         if metadata_error:
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="validation",
+            )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -4505,6 +4711,14 @@ class CouncilService:
         except DependencyUnavailableError as exc:
             _stage(stages, tool, "auth", stage_start)
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="upstream",
+            )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -4516,6 +4730,14 @@ class CouncilService:
         _stage(stages, tool, "auth", stage_start)
         if auth_error:
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="auth",
+            )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -4528,6 +4750,14 @@ class CouncilService:
         # or recording a policy review under an unverified caller-supplied ID.
         if input_data.policy_only and agent_identity is None:
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="auth",
+            )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -4539,6 +4769,14 @@ class CouncilService:
         trusted_runtime, runtime_error = self._trusted_runtime_context(input_data, agent_identity)
         if runtime_error:
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="permission",
+            )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -4553,6 +4791,14 @@ class CouncilService:
         if overload is not None:
             error, guidance = overload
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="overload",
+            )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -4580,6 +4826,14 @@ class CouncilService:
         _stage(stages, tool, "evidence", stage_start)
         if evidence_error:
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="evidence",
+            )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -4612,6 +4866,14 @@ class CouncilService:
         except Exception as e:
             _stage(stages, tool, "intent_build", stage_start)
             _stage(stages, tool, "total", total_start)
+            self._publish_latency(
+                tool=tool,
+                intent_id="",
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                error_class="validation",
+            )
             return AuthorizeOutput(
                 api_version=input_data.api_version,
                 council_id=effective_council_id,
@@ -4764,6 +5026,7 @@ class CouncilService:
                 tool=tool,
                 intent_id=intent.intent_id,
                 outcome="error",
+                error_class="opa",
                 stages=stages,
                 actors=actors,
                 include_in_model_latency=False,
@@ -4778,7 +5041,6 @@ class CouncilService:
                 error_code=inspection_error_code,
                 retryable=inspection_error_code == "shell_parser_unavailable",
             )
-        attestation_vector = None
         screening_config = self._settings.system_one.screening
         opa_asks = (
             opa_decision is not None
@@ -4788,7 +5050,7 @@ class CouncilService:
         screened_opa_ask = opa_asks and screening_config.enabled
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
             stage_start = time.perf_counter()
-            intent, attestation_vector, screening = await self._run_system_one_screening(
+            intent, screening = await self._run_system_one_screening(
                 intent, policy_only=input_data.policy_only
             )
             _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
@@ -4855,6 +5117,7 @@ class CouncilService:
                 tool=tool,
                 intent_id=intent.intent_id,
                 outcome=outcome,
+                error_class="opa" if outcome == "denied" else "",
                 stages=stages,
                 actors=actors,
                 include_in_model_latency=not (input_data.policy_only or screened_opa_ask),
@@ -4906,9 +5169,9 @@ class CouncilService:
         # chairman and the council prompt, and may fast-path a read-only intent.
         if not screening_config.enabled:
             stage_start = time.perf_counter()
-            intent, attestation_vector = await self._run_pre_council_filter(intent)
+            intent, _ = await self._run_pre_council_filter(intent)
             _stage(stages, tool, "system_one", stage_start, intent_id=intent.intent_id)
-        if attestation_vector is not None:
+        if intent._attestation is not None:
             fast_path, mutation_path = await self._evaluate_fast_path(
                 intent, opa_decision, authenticated=agent_identity is not None
             )
@@ -5665,6 +5928,16 @@ class CouncilService:
 
         workflow = self._council.get_workflow(intent.intent_id)
         if workflow is None or workflow.state != WorkflowState.APPROVED:
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome="error",
+                stages=stages,
+                actors=actors,
+                stage_intervals=stage_intervals or None,
+                timing_model=timing_model,
+            )
             return AuthorizeOutput(
                 opa_evaluation=intent._opa_evaluation,
                 api_version=input_data.api_version,
@@ -5686,7 +5959,7 @@ class CouncilService:
                 working_directory=input_data.working_directory,
                 still_approved=lambda: self._approval_still_stands(intent.intent_id),
             )
-        except (SigningCapacityError, WritSigningExpiredError) as exc:
+        except (SigningCapacityError, WritPersistenceError, WritSigningExpiredError) as exc:
             _stage(stages, tool, "mint_writ", stage_start, intent_id=intent.intent_id)
             _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
             self._publish_latency(
@@ -5705,7 +5978,7 @@ class CouncilService:
                 status="error",
                 decision_id=intent.intent_id,
                 error=str(exc),
-                retryable=isinstance(exc, SigningCapacityError),
+                retryable=isinstance(exc, (SigningCapacityError, WritPersistenceError)),
                 council_members=votes,
                 chairman=chairman_info,
                 code_review=code_review_vote,

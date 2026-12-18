@@ -578,15 +578,15 @@ async def test_concurrent_guarded_call_is_refused_as_busy(setup):
 
 
 # ── conversations sharing one worker ─────────────────────────────────────
-# Relay gives the worker no caller identity: one activation serves every conversation in the host process.
+# Native Agent scopes identify ownership; the operator still supplies authenticated user scope.
 
 
 def request(messages):
     return {"content": {"messages": messages, "tools": [TOOL]}}
 
 
-def test_relay_gives_the_tool_hook_no_caller_identity():
-    """Application-supplied execution context carries no authenticated Agent identity."""
+def test_relay_tool_context_keeps_application_data_separate_from_arguments():
+    """Pin the Relay 1.0 callback shape without treating application claims as identity."""
     from dataclasses import fields
 
     from nemo_relay_plugin import ToolExecutionContext
@@ -597,6 +597,12 @@ def test_relay_gives_the_tool_hook_no_caller_identity():
         "tool_call_id",
         "execution_context",
     }
+    arguments = {"path": "note.txt"}
+    application_context = {"data": {"example.claim": "application-supplied"}}
+    context = ToolExecutionContext("read_file", arguments, "call-1", application_context)
+    assert context.args == {"path": "note.txt"}
+    assert context.execution_context == application_context
+    assert "execution_context" not in context.args
 
 
 async def test_a_later_request_continues_its_conversation_from_its_own_transcript(setup):
@@ -1237,3 +1243,41 @@ def test_native_registration_notification_only_after_all_sdk_registrations(monke
             native_registration_callback=lambda *args: notifications.append(args),
         ).register(Failed(), base_config())
     assert len(notifications) == 1
+
+
+async def test_host_approval_schema_error_reaches_the_caller_without_the_invalid_id(setup):
+    from test_host_approval import config, context, proof
+
+    plugin, council, _, _ = setup(config=config())
+    nxt = Next()
+    result = await plugin.h3(context(assertion=proof(approval_id="ticket 42")), nxt)
+
+    assert result.result["status"] == "host_approval_invalid"
+    assert result.result["execution_status"] == "not_executed"
+    assert "host_approval.approval_id" in result.result["message"]
+    assert "ticket 42" not in result.result["message"]
+    assert not nxt.calls and not council.calls and not council.host_approval_calls
+    assert plugin.store.db.execute("SELECT count(*) FROM calls").fetchone()[0] == 0
+
+
+async def test_host_approval_needs_neither_model_intent_nor_a_native_origin(setup):
+    from test_host_approval import ARGS, config, context
+
+    plugin, council, executor, _ = setup(config=config())
+    nxt = Next(result={"success": True, "data": "project", "metadata": {"durationMs": 0}})
+    result = await plugin.h3(context(), nxt)
+    assert nxt.calls == [ARGS] and not council.calls and not executor.calls
+    assert len(council.host_approval_calls) == 1
+    assert "policy_only" not in council.host_approval_calls[0]
+    assert "host_approval" in council.host_approval_calls[0]
+    assert "runtime_context_sha256" not in council.host_approval_calls[0]["host_approval"]
+    assert council.host_approval_calls[0]["tool_call"]["arguments"] == ARGS
+    assert result.result["status"] == "continuation_returned"
+    assert result.result["execution_status"] == "unverified"
+    assert result.result["evidence_status"] == "unavailable"
+    assert result.result["authorization_source"] == "host_human_approval"
+    assert result.result["output"] == {"success": True, "data": "project", "metadata": {"durationMs": 0}}
+    assert result.annotation["tool"] == {"original": True}
+    assert result.result["writ_id"]
+    assert "council" not in result.annotation["nomos"]
+    assert plugin.store.db.execute("SELECT count(*) FROM turns").fetchone()[0] == 0

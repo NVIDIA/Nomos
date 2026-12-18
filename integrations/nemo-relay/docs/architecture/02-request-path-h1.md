@@ -16,7 +16,7 @@ The authenticated native scope snapshot identifies the application Agent. The re
 schemas and messages. `_prepare_request` captures immutable internal state, injects the four business intent fields,
 and optionally appends the evidence catalog. It never sends an internal request identifier to the model.
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._native_agent` · lines 265–275](../../nemo_relay_nomos/plugin.py#L265-L275)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._native_agent` · lines 275–285](../../nemo_relay_nomos/plugin.py#L275-L285)
 
 ```python
 async def _native_agent(self) -> str:
@@ -32,7 +32,7 @@ async def _native_agent(self) -> str:
         raise NativeContextError("Native Agent context is unavailable; nothing ran.") from exc
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._prepare_request` · lines 287–317](../../nemo_relay_nomos/plugin.py#L287-L317)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._prepare_request` · lines 297–327](../../nemo_relay_nomos/plugin.py#L297-L327)
 
 ```python
 def _prepare_request(self, agent: str, request: dict, annotated: dict) -> tuple[dict, Turn]:
@@ -74,7 +74,7 @@ Each callback retains its own snapshot while awaiting `next_.call`. A response f
 change the other's origin. The worker binds every returned provider ID under the native Agent UUID, including
 wrapper calls the host later resolves into guarded leaf tools. H3 still authorizes the actual operation.
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_unary` · lines 323–333](../../nemo_relay_nomos/plugin.py#L323-L333)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_unary` · lines 333–343](../../nemo_relay_nomos/plugin.py#L333-L343)
 
 ```python
 async def native_unary(self, model_name: str, request: Any, context: Any, next_: Any) -> Any:
@@ -90,7 +90,7 @@ async def native_unary(self, model_name: str, request: Any, context: Any, next_:
     return result
 ```
 
-[`nemo_relay_nomos/repository.py` · `EvidenceStore.bind_native_calls` · lines 172–223](../../nemo_relay_nomos/repository.py#L172-L223)
+[`nemo_relay_nomos/repository.py` · `EvidenceStore.bind_native_calls` · lines 186–237](../../nemo_relay_nomos/repository.py#L186-L237)
 
 ```python
 def bind_native_calls(self, turn: Turn, calls: list[tuple[str, str]]) -> None:
@@ -158,7 +158,7 @@ codecs need that declaration. Chunks pass through unchanged, while bounded IDs/n
 Bindings publish only after terminal tool-call completion, normal stream exhaustion and successful cleanup.
 Cancellation, malformed or incomplete proposals publish nothing.
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_stream` · lines 335–357](../../nemo_relay_nomos/plugin.py#L335-L357)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_stream` · lines 345–367](../../nemo_relay_nomos/plugin.py#L345-L367)
 
 ```python
 async def native_stream(

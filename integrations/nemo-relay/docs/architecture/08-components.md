@@ -74,7 +74,7 @@ flowchart BT
 
 ## The execution hooks
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 217–256](../../nemo_relay_nomos/plugin.py#L217-L256)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.register` · lines 222–266](../../nemo_relay_nomos/plugin.py#L222-L266)
 
 ```python
 def register(self, context: Any, plugin_config: dict) -> None:
@@ -83,6 +83,11 @@ def register(self, context: Any, plugin_config: dict) -> None:
     if problems:
         raise ValueError(f"{problems[0].field}: {problems[0].message}")
     s = self.settings = Settings.from_config(plugin_config, environ=self.environ)
+    if (s.host_approval.source is not None or s.runtime_context.source is not None) and not hasattr(
+        ToolExecutionContext, "execution_context"
+    ):
+        feature = "host_approval" if s.host_approval.source is not None else "runtime_context"
+        raise ValueError(f"{feature} requires the Relay 1.0 SDK with tool execution context support")
     if s.native.enabled:
         if self._native_adapter_factory is None:
             raise ValueError("native adapter factory is required for dedicated native worker")
@@ -119,7 +124,7 @@ def register(self, context: Any, plugin_config: dict) -> None:
     context.register_scope_sanitize_end_guardrail("export-annotation", sanitize_exported_annotation)
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_unary` · lines 323–333](../../nemo_relay_nomos/plugin.py#L323-L333)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_unary` · lines 333–343](../../nemo_relay_nomos/plugin.py#L333-L343)
 
 ```python
 async def native_unary(self, model_name: str, request: Any, context: Any, next_: Any) -> Any:
@@ -135,7 +140,7 @@ async def native_unary(self, model_name: str, request: Any, context: Any, next_:
     return result
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_stream` · lines 335–357](../../nemo_relay_nomos/plugin.py#L335-L357)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.native_stream` · lines 345–367](../../nemo_relay_nomos/plugin.py#L345-L367)
 
 ```python
 async def native_stream(
@@ -163,7 +168,7 @@ async def native_stream(
     self._bind_native(turn, calls.complete())
 ```
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin.h3` · lines 388–422](../../nemo_relay_nomos/plugin.py#L388-L422)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin.h3` · lines 398–432](../../nemo_relay_nomos/plugin.py#L398-L432)
 
 ```python
 async def h3(self, ctx: Any, next_: Any) -> ToolExecutionInterceptOutcome:
@@ -205,11 +210,11 @@ async def h3(self, ctx: Any, next_: Any) -> ToolExecutionInterceptOutcome:
 
 The guarded path, from the intent to the call's conversation:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 424–482](../../nemo_relay_nomos/plugin.py#L424-L482)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._guarded` · lines 434–516](../../nemo_relay_nomos/plugin.py#L434-L516)
 
 ```python
 async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
-    """Hold guarded arguments and resolve their native origin before authorization."""
+    """Hold guarded arguments, then select host approval or native-origin Council review."""
     s, store = self.settings, self.store
     args = ctx.args
     try:
@@ -222,6 +227,22 @@ async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
     # Canonical round-tripping creates an immutable-by-convention snapshot
     # that cannot share nested containers with Relay's mutable call object.
     arguments = json.loads(canonical({k: v for k, v in args.items() if k != "nomos"}))
+    try:
+        context = ctx.execution_context
+    except AttributeError:
+        context = None
+    try:
+        runtime = runtime_context(ctx, arguments, s)
+    except RuntimeContextError as exc:
+        return response(
+            str(exc),
+            message="The host runtime context is untrusted, malformed, or does not match this call.",
+        ), None
+    try:
+        if host_approval_requested(context):
+            return await self._host_approved(ctx, next_, trace, arguments, context, runtime)
+    except HostApprovalError as exc:
+        return response(str(exc), message="The host approval context is malformed or unsupported."), None
     problems = intent_problems(
         args.get("nomos"),
         evidence=self.evidence,
@@ -241,7 +262,15 @@ async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
         ), None
     if agent in self._busy:
         return response("session_busy", message="Serialize tool calls; this call was not run."), None
-    request_hash = sha256_hex(canonical({"tool": ctx.tool_name, "args": args}))
+    request_hash = sha256_hex(
+        canonical(
+            {
+                "tool": ctx.tool_name,
+                "args": args,
+                **({"runtime_context": runtime} if runtime is not None else {}),
+            }
+        )
+    )
     previous = store.recover_outcome(agent, call_id, request_hash)
     if previous is not None:
         trace["conversation"] = agent
@@ -264,18 +293,25 @@ async def _guarded(self, ctx: Any, next_: Any, trace: dict) -> tuple[dict, Any]:
     trace["conversation"] = agent
     self._busy.add(agent)
     try:
-        return await self._in_conversation(ctx, next_, trace, turn, arguments, request_hash)
+        return await self._in_conversation(ctx, next_, trace, turn, arguments, request_hash, runtime)
     finally:
         self._busy.discard(agent)
 ```
 
 Then, within the conversation, from the journal to the writ handler:
 
-[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 484–669](../../nemo_relay_nomos/plugin.py#L484-L669)
+[`nemo_relay_nomos/plugin.py` · `NomosPlugin._in_conversation` · lines 687–882](../../nemo_relay_nomos/plugin.py#L687-L882)
 
 ```python
 async def _in_conversation(
-    self, ctx: Any, next_: Any, trace: dict, turn: Turn, arguments: dict, request_hash: str
+    self,
+    ctx: Any,
+    next_: Any,
+    trace: dict,
+    turn: Turn,
+    arguments: dict,
+    request_hash: str,
+    runtime: dict | None = None,
 ) -> tuple[dict, Any]:
     """Apply replay, evidence and Council checks within the resolved Agent conversation."""
     s, store, args, conversation = self.settings, self.store, ctx.args, turn.conversation
@@ -363,7 +399,9 @@ async def _in_conversation(
             + (" [user request truncated to 800 characters]" if turn.user_request_truncated else "")
         )
     if store.denials(conversation) >= s.max_denials:
-        message = "Too many consecutive council denials in this conversation; nothing was submitted."
+        message = (
+            "Too many consecutive authorization denials from the Council service; nothing was submitted."
+        )
         return self._finish_refusal(ctx, arguments, "denial_cap", message, conversation), None
 
     intent = args["nomos"]
@@ -389,7 +427,7 @@ async def _in_conversation(
         fields = {
             **common_fields,
             "api_version": "v2",
-            "tool_call": structured.authorization(),
+            "tool_call": structured.authorization(runtime),
         }
     store.mark_citations(ids, "submitted_unknown")  # a failure cannot tell us what the council consumed
     requested_at = time.time()
@@ -435,6 +473,7 @@ async def _in_conversation(
         _continuation(next_),
         requested_at,
         structured,
+        runtime_context=runtime,
     )
     t0 = time.monotonic()
     result = await self.handler.handle(call, decision["writ"], writ)

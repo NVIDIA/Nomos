@@ -9,6 +9,14 @@ What changed for operators and integrators. Interface-level detail: [`DESIGN.md`
 
 ## 0.1.0 (unreleased)
 
+- **Signed authority for host-approved replay.** The worker now requests and
+  verifies a Council Writ before dispatching a host-approved operation. Council
+  requires a separately permissioned attesting account, current policy and
+  durable approval consumption. Inspection responses cannot dispatch tools.
+  Ordinary Writ verification, runtime binding and nonce checks are reused.
+  Downstream replies remain unverified for execution. No new Relay protocol or host JWT is introduced.
+  [Contract and trust boundaries](docs/host-human-approval.md).
+
 The first release, from NVIDIA/Nomos. The versions under [development history](#development-history-standalone-repository-unpublished)
 were never published.
 

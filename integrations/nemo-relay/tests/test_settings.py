@@ -304,6 +304,18 @@ def test_exact_native_exclusion_settings(tmp_path, mutation):
             Settings.from_config(cfg)
 
 
+def test_legacy_native_limits_use_selected_profile(tmp_path):
+    cfg = native_config(tmp_path)
+    cfg["native"]["limits"] = {"response_seconds": 90, "council_seconds": 60}
+    assert Settings.from_config(cfg).native.limits == cfg["native"]["limits"]
+
+    cfg["native"]["profile"] = "native-codex-0.166-cooperative-v1"
+    assert {d.field for d in diagnostics(cfg)} == {
+        "native.limits.response_seconds",
+        "native.limits.council_seconds",
+    }
+
+
 @pytest.mark.parametrize("field,value", [("proxy_token", "fixture-token"), ("auth_token_in_header", True)])
 def test_connection_rejects_previous_mcp_auth_options(field, value):
     config = base_config()
@@ -321,3 +333,57 @@ def test_direct_worker_requires_account_token(token):
         config["connection"]["auth_token"] = token
     with pytest.raises(SettingsError, match=r"connection\.auth_token.*required in direct mode"):
         Settings.from_config(config)
+
+
+def test_host_approval_and_runtime_settings_can_be_loaded_together():
+    settings = Settings.from_config(
+        base_config(
+            connection={**base_config()["connection"], "mcp_url": "https://council.example/mcp"},
+            guard={"include": ["read_file"]},
+            tools={"read_file": {"executor": "local"}},
+            host_approval={"source": "example.application", "tools": ["read_file"]},
+            runtime_context={"source": "example.application", "tools": ["read_file"]},
+        )
+    )
+    assert settings.host_approval.source == settings.runtime_context.source == "example.application"
+    assert settings.host_approval.tools == settings.runtime_context.tools == ("read_file",)
+    assert not settings.native.enabled
+
+
+@pytest.mark.parametrize("setting", ["host_approval", "runtime_context"])
+def test_native_worker_rejects_direct_application_context_settings(tmp_path, setting):
+    cfg = native_config(tmp_path)
+    cfg[setting] = {"source": "example.application", "tools": ["read_file"]}
+    with pytest.raises(SettingsError, match=rf"{setting}.*supported only in direct worker mode"):
+        Settings.from_config(cfg)
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["9app", "private.application\n", "a" * 129, {"env": "HOST_APPROVAL_SOURCE"}],
+)
+def test_invalid_configured_host_approval_source_is_rejected_at_startup(source):
+    cfg = base_config(
+        connection={**base_config()["connection"], "mcp_url": "https://council.example/mcp"},
+        guard={"include": ["read_file"]},
+        tools={"read_file": {"executor": "local"}},
+        host_approval={"source": source, "tools": ["read_file"]},
+    )
+    environ = {"HOST_APPROVAL_SOURCE": "9private.application"}
+    problems = diagnostics(cfg, environ=environ)
+    assert [problem.field for problem in problems] == ["host_approval.source"]
+    submitted_source = environ["HOST_APPROVAL_SOURCE"] if isinstance(source, dict) else source
+    assert submitted_source not in problems[0].message
+    with pytest.raises(SettingsError, match=r"host_approval\.source"):
+        Settings.from_config(cfg, environ=environ)
+
+
+@pytest.mark.parametrize("source", ["example.application\n", {"env": "RUNTIME_SOURCE"}])
+def test_runtime_source_requires_a_complete_identifier(source):
+    cfg = base_config(
+        guard={"include": ["read_file"]},
+        tools={"read_file": {"executor": "local"}},
+        runtime_context={"source": source, "tools": ["read_file"]},
+    )
+    with pytest.raises(SettingsError, match=r"runtime_context\.source"):
+        Settings.from_config(cfg, environ={"RUNTIME_SOURCE": "example.application\n"})

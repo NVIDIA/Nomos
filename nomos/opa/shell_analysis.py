@@ -49,6 +49,7 @@ _RESERVED_PREFIXES = {
 }
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 _UNSUPPORTED = re.compile(r"[$`\n\r\x00(){}<>|&;*?\[\]~]")
+_TIMEOUT_DURATION = re.compile(r"[0-9]+(?:\.[0-9]+)?[smhd]?")
 
 
 class ShellCommand(TypedDict):
@@ -65,6 +66,49 @@ class ShellAnalysis(TypedDict):
     fully_parsed: bool
     commands: list[ShellCommand]
     reason: str
+
+
+def add_timeout_command_facts(analysis: ShellAnalysis) -> None:
+    """Add the literal child of positional timeout invocations after parsing.
+
+    An unsupported timeout form preserves the known facts and prevents the
+    proposal from qualifying for an approval fast path.
+    """
+    commands = analysis["commands"]
+    known_commands: set[tuple[str, tuple[str, ...]]] | None = None
+    for command in tuple(commands):
+        if command["name"] != "timeout":
+            continue
+
+        argv = command["argv"]
+        if len(argv) < 2 or not _TIMEOUT_DURATION.fullmatch(argv[0]):
+            analysis["fully_parsed"] = False
+            analysis["reason"] = analysis["reason"] or (
+                "Timeout analysis requires a literal duration followed by an executable."
+            )
+            continue
+
+        executable = argv[1]
+        name = executable.rsplit("/", 1)[-1]
+        if not name or executable.startswith("-") or _UNSUPPORTED.search(executable):
+            analysis["fully_parsed"] = False
+            analysis["reason"] = analysis["reason"] or (
+                "Could not determine the executable launched by timeout."
+            )
+            continue
+
+        child: ShellCommand = {"executable": executable, "name": name, "argv": argv[2:]}
+        if known_commands is None:
+            known_commands = {(item["executable"], tuple(item["argv"])) for item in commands}
+        key = (executable, tuple(child["argv"]))
+        if key not in known_commands:
+            commands.append(child)
+            known_commands.add(key)
+        if name == "timeout" or is_bash_inline_invocation(name, child["argv"]):
+            analysis["fully_parsed"] = False
+            analysis["reason"] = analysis["reason"] or (
+                "A timeout child launches another command that requires separate analysis."
+            )
 
 
 class _CharacterLimitError(ValueError):

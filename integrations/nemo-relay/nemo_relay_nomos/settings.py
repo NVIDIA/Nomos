@@ -31,6 +31,7 @@ EXECUTORS = ("nomos_http", "local")
 CLAIMS = ("auto", "executor", "local_ledger", "council")
 COUNCIL_KEY_SOURCES = ("pinned", "council")
 TOOL_DEFINITIONS = ("off", "called", "all")
+RUNTIME_SOURCE_IDENTIFIER = r"[A-Za-z][A-Za-z0-9_.:-]{0,127}"
 HEX64 = "^[0-9a-f]{64}$"
 _REFERENCE = {"$ref": "#/$defs/reference"}
 
@@ -133,6 +134,30 @@ _NATIVE_LIMIT_CAPS = {
     "retention_seconds": ("integer", 3600),
 }
 
+# Native Claude holds the complete Messages response and, when needed, one
+# correction. Keep enough time inside the container forwarder's 180-second wait
+# for cancellation, stream closure, exact terminal binding and client delivery.
+CLAUDE_RESPONSE_SECONDS = 120.0
+CLAUDE_COUNCIL_SECONDS = 120.0
+
+
+def _native_limits_schema(*, claude: bool) -> dict:
+    caps = dict(_NATIVE_LIMIT_CAPS)
+    if claude:
+        caps.update(
+            response_seconds=("number", CLAUDE_RESPONSE_SECONDS),
+            council_seconds=("number", CLAUDE_COUNCIL_SECONDS),
+        )
+    return _object(
+        "Native bounds; overrides may only lower the frozen hard caps.",
+        {
+            name: _number("Upper bound for " + name + ".", None, kind, exclusiveMinimum=0, maximum=cap)
+            for name, (kind, cap) in caps.items()
+        },
+        default={},
+    )
+
+
 SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$comment": (
@@ -214,16 +239,7 @@ SCHEMA: dict[str, Any] = {
                     ),
                     "default": [],
                 },
-                "limits": _object(
-                    "Native bounds; overrides may only lower the frozen hard caps.",
-                    {
-                        name: _number(
-                            "Upper bound for " + name + ".", None, kind, exclusiveMinimum=0, maximum=cap
-                        )
-                        for name, (kind, cap) in _NATIVE_LIMIT_CAPS.items()
-                    },
-                    default={},
-                ),
+                "limits": _native_limits_schema(claude=True),
             },
             default={"enabled": False, "acknowledge_cooperative_limits": False},
         ),
@@ -448,6 +464,46 @@ SCHEMA: dict[str, Any] = {
             },
             default=dict(LIMIT_DEFAULTS),
         ),
+        "runtime_context": _object(
+            "Disabled when omitted. Trust this application's per-call runtime resolution facts for "
+            "exact guarded local tools. This does not grant human approval or bypass review. "
+            "Council separately checks runtime_context:attest on the authenticated worker account.",
+            {
+                "source": _string(
+                    "Exact trusted runtime-facts source identifier.",
+                    minLength=1,
+                    maxLength=128,
+                    pattern=rf"^{RUNTIME_SOURCE_IDENTIFIER}(?![\s\S])",
+                ),
+                "tools": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": True,
+                    "items": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$"},
+                },
+            },
+            ("source", "tools"),
+        ),
+        "host_approval": _object(
+            "Disabled when omitted. Explicitly trust this host to validate human approval, principal, freshness "
+            "and the exact local operation. Relay transports the assertion without authenticating it.",
+            {
+                "source": _string(
+                    "Exact trusted host source identifier. Start with an ASCII letter, followed by ASCII "
+                    "letters, digits, underscores, periods, colons, or hyphens.",
+                    minLength=1,
+                    maxLength=128,
+                    pattern=rf"^{RUNTIME_SOURCE_IDENTIFIER}(?![\s\S])",
+                ),
+                "tools": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": True,
+                    "items": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$"},
+                },
+            },
+            ("source", "tools"),
+        ),
     },
 }
 
@@ -473,7 +529,7 @@ def _native_harness_schema(name: str) -> dict:
             default="disabled",
         ),
         **{key: {**native[key], "default": value} for key, value in defaults.items() if key != "mode"},
-        "limits": native["limits"],
+        "limits": _native_limits_schema(claude=name == "claude"),
     }
     if name == "codex":
         properties["excluded_offers"] = native["excluded_offers"]
@@ -620,6 +676,20 @@ class Limits:
 
 
 @dataclass(frozen=True)
+class HostApprovalSettings:
+    source: str | None = None
+    tools: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RuntimeContextSettings:
+    """Operator trust in host runtime facts; independent of human approval."""
+
+    source: str | None = None
+    tools: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class NativeOptions:
     """Resolved worker configuration, separate from broker-owned NativeSettings authority."""
 
@@ -648,6 +718,8 @@ class Settings:
     tools: dict = field(default_factory=lambda: {"run_shell": ToolPolicy("nomos_http", "command")})
     default_executor: str = "local"
     tool_call: ToolCallSettings = ToolCallSettings()
+    host_approval: HostApprovalSettings = HostApprovalSettings()
+    runtime_context: RuntimeContextSettings = RuntimeContextSettings()
     writ_handler: WritHandlerSettings = WritHandlerSettings()
     max_denials: int = 3
     catalog: CatalogSettings = CatalogSettings()
@@ -825,6 +897,13 @@ def _coerce(value: Any, schema: dict) -> Any:
 def _semantic(cfg: dict) -> list[Diagnostic]:
     out: list[Diagnostic] = []
     native = cfg.get("native", {})
+    # The legacy native table covers both profiles. Its JSON schema accepts
+    # their union; validate the selected profile before constructing a worker.
+    if native.get("profile") != NATIVE_HARNESSES["claude"]:
+        for field_name in ("response_seconds", "council_seconds"):
+            cap = _NATIVE_LIMIT_CAPS[field_name][1]
+            if native.get("limits", {}).get(field_name, 0) > cap:
+                out.append(Diagnostic("native.limits." + field_name, f"must be at most {cap}"))
     auth_token = cfg.get("connection", {}).get("auth_token", "")
     try:
         exclusions = checked_excluded_offers(
@@ -865,6 +944,9 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
             )
         if cfg.get("signing_key"):
             out.append(Diagnostic("signing_key", "native worker cannot hold the broker-only signing key"))
+        for key in ("host_approval", "runtime_context"):
+            if key in cfg:
+                out.append(Diagnostic(key, "supported only in direct worker mode"))
     elif not auth_token.strip():
         out.append(Diagnostic("connection.auth_token", "a Council account token is required in direct mode"))
     tools = cfg.get("tools", DIRECT_SHELL_TOOLS)
@@ -881,8 +963,11 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
         )
         for pattern in guard.include
     )
-    needs_subject = implicit_local or any(
-        policy.get("executor", "local") == "local" for policy in tools.values()
+    needs_subject = (
+        bool(cfg.get("host_approval"))
+        or bool(cfg.get("runtime_context"))
+        or implicit_local
+        or any(policy.get("executor", "local") == "local" for policy in tools.values())
     )
     if needs_subject and not cfg.get("tool_call", {}).get("subject"):
         out.append(Diagnostic("tool_call.subject", "guarded local tools require an operator-derived subject"))
@@ -903,6 +988,16 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
             out.append(
                 Diagnostic(f"tools.{name}.executor", "claim 'executor' cannot claim a local tool's writ")
             )
+    for name in cfg.get("host_approval", {}).get("tools", []):
+        policy = tools.get(name, {"executor": cfg.get("default_executor", "local")})
+        if policy.get("executor", "local") != "local" or not guard.matches(name):
+            out.append(Diagnostic("host_approval.tools", "trusted host tools must be guarded local tools"))
+    for name in cfg.get("runtime_context", {}).get("tools", []):
+        policy = tools.get(name, {"executor": cfg.get("default_executor", "local")})
+        if policy.get("executor", "local") != "local" or not guard.matches(name):
+            out.append(
+                Diagnostic("runtime_context.tools", "trusted runtime tools must be guarded local tools")
+            )
     handler = cfg.get("writ_handler", {})
     if handler.get("claim") == "executor" and cfg.get("default_executor", "local") == "local":
         out.append(
@@ -915,6 +1010,13 @@ def _semantic(cfg: dict) -> list[Diagnostic]:
         url = urlsplit(connection.get(key, default))
         if url.scheme not in ("https", "http") or not url.hostname:
             out.append(Diagnostic(f"connection.{key}", "must be an http(s) URL with a host"))
+        elif key == "mcp_url" and cfg.get("host_approval", {}).get("tools") and url.scheme != "https":
+            out.append(
+                Diagnostic(
+                    "connection.mcp_url",
+                    "host approval requires HTTPS verification for the Council policy response",
+                )
+            )
         elif (
             url.scheme == "http"
             and url.hostname not in LOOPBACK
@@ -995,6 +1097,14 @@ def _build(cfg: dict, *, native_sources: dict | None = None) -> Settings:
         },
         default_executor=cfg.get("default_executor", "local"),
         tool_call=ToolCallSettings(**cfg.get("tool_call", {})),
+        runtime_context=RuntimeContextSettings(
+            source=cfg.get("runtime_context", {}).get("source"),
+            tools=tuple(cfg.get("runtime_context", {}).get("tools", [])),
+        ),
+        host_approval=HostApprovalSettings(
+            source=cfg.get("host_approval", {}).get("source"),
+            tools=tuple(cfg.get("host_approval", {}).get("tools", [])),
+        ),
         writ_handler=WritHandlerSettings(
             handler.get("kind", "default"),
             handler.get("claim", "auto"),

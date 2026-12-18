@@ -15,6 +15,11 @@ Direct mode uses the three components below. The experimental Claude Code and Co
 | a `nomos.council` entry in **`plugins.toml`**: Council and Executor, agent identity, guarded tools, trusted keys, optional signing key | read at every start (C3) |
 | **secret files**, owner-only; `plugins.toml` only points at them | read at worker start only (validate, then register), never per call (C7) |
 
+[Host-verified human approval](../host-human-approval.md) remains off by default.
+It uses the published Relay 1.0 runtime and worker SDK and requires a verified
+HTTPS connection to the Council. See [Relay 1.0 testing](../relay-1-source-testing.md)
+for installation and test commands.
+
 ## Startup, event by event
 
 ```mermaid
@@ -120,9 +125,12 @@ pinned. Details: [`README.md`](../../README.md#operator-configuration).
 
 ### E4 · Registration · C6, C3
 
-`register()` validates again, opens an empty SQLite `:memory:` store, loads `signing_key` if configured (never
-generates one: no key, no evidence), and registers the hooks. Relay 1.0 can replace a dead worker in the same activation. The replacement starts empty.
-The host must discard callbacks from the old worker or renew the Agent identity.
+`register()` validates the configuration again, opens an empty SQLite `:memory:` store, loads `signing_key` if
+configured, and registers the hooks. Relay 1.0 can replace a dead worker in the same activation. The
+replacement opens a new store and rejects proposals whose bindings were held by the previous process.
+The host must discard pending callbacks from the previous process or renew the Agent UUID before
+submitting proposals to a replacement. Fresh proposals can be reviewed after it registers.
+See [storage and recovery](07-storage-and-recovery.md).
 
 | Hook | Relay API | Priority | Why |
 |---|---|---|---|

@@ -9,6 +9,7 @@ import os
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from nomos_runtime import (
     ClientTLSConfig,
@@ -32,9 +33,10 @@ class OpenShellResult:
 class OpenShellClient:
     """Posts approved commands to an OpenShell-compatible HTTP backend."""
 
-    def __init__(self, endpoint: str, request_timeout: int = 30):
+    def __init__(self, endpoint: str, request_timeout: int = 30, *, direct: bool = False):
         self._endpoint = endpoint.rstrip("/")
         self._request_timeout = request_timeout
+        self._direct = direct
         self._tls = ClientTLSConfig.from_env("OPENSHELL")
         if self._endpoint:
             require_secure_url(
@@ -43,6 +45,27 @@ class OpenShellClient:
                 label="OPENSHELL_ENDPOINT",
                 strict=strict_transport_profile(os.environ.get("NOMOS_DEPLOY_PROFILE")),
             )
+
+    @property
+    def has_destination_endpoint(self) -> bool:
+        """Check that an execution endpoint names an HTTP(S) authority."""
+        try:
+            url = urlsplit(self._endpoint)
+            return (
+                url.scheme in {"http", "https"}
+                and bool(url.hostname)
+                and url.port != 0
+                and url.username is None
+                and "%" not in url.netloc
+                and "\\" not in url.netloc
+                and "?" not in self._endpoint
+                and "#" not in self._endpoint
+                and not any(
+                    ord(character) <= 32 or ord(character) == 127 for character in self._endpoint
+                )
+            )
+        except ValueError:
+            return False
 
     async def execute(
         self,
@@ -89,6 +112,7 @@ class OpenShellClient:
             with urlopen_no_redirect(
                 req,
                 timeout=min(timeout_seconds, self._request_timeout),
+                use_environment_proxy=not self._direct,
                 **self._tls.urllib_kwargs(),
             ) as resp:
                 body = json.loads(resp.read())
