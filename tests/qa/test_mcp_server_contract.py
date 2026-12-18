@@ -35,7 +35,7 @@ def _stub_council_init_stores(monkeypatch: pytest.MonkeyPatch) -> None:
 
 WILDCARD_HOST = "0.0.0.0"  # noqa: S104
 
-EXPECTED_18_TOOLS = frozenset(
+EXPECTED_TOOLS = frozenset(
     {
         "council_propose_intent",
         "council_v1_propose_intent",
@@ -51,6 +51,7 @@ EXPECTED_18_TOOLS = frozenset(
         "council_check_writ_status",
         "council_list_councils",
         "council_show_council",
+        "council_runtime_readiness",
         "council_create_council",
         "council_put_council_profile",
         "council_set_council_enabled",
@@ -298,7 +299,7 @@ def _assert_success_json_and_structured_content(result: Any) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_list_tools_returns_all_18_tools_with_output_schema(tmp_path: Path) -> None:
+async def test_list_tools_returns_all_tools_with_output_schema(tmp_path: Path) -> None:
     from nomos.mcp_server.app import create_asgi_app, create_mcp_server
 
     assert callable(create_mcp_server)
@@ -308,8 +309,8 @@ async def test_list_tools_returns_all_18_tools_with_output_schema(tmp_path: Path
     async with _open_mcp_session(app) as (session, _):
         listed = await session.list_tools()
 
-    assert len(listed.tools) == 18
-    assert {tool.name for tool in listed.tools} == EXPECTED_18_TOOLS
+    assert len(listed.tools) == len(EXPECTED_TOOLS)
+    assert {tool.name for tool in listed.tools} == EXPECTED_TOOLS
     for tool in listed.tools:
         assert isinstance(tool.description, str) and tool.description.strip()
         assert isinstance(tool.inputSchema, dict)
@@ -612,13 +613,13 @@ async def test_healthz_and_debug_tools_list_and_retired_routes(tmp_path: Path) -
             list_resp = await client.get("/debug/tools/list")
             assert list_resp.status_code == 200
             list_data = list_resp.json()
-            assert list_data["count"] == 18
+            assert list_data["count"] == len(EXPECTED_TOOLS)
             assert isinstance(list_data["server_name"], str) and list_data["server_name"]
-            assert len(list_data["tools"]) == 18
+            assert len(list_data["tools"]) == len(EXPECTED_TOOLS)
             for item in list_data["tools"]:
                 assert {"name", "description", "is_workflow"} <= set(item.keys())
                 assert "schema" not in item
-            assert {item["name"] for item in list_data["tools"]} == EXPECTED_18_TOOLS
+            assert {item["name"] for item in list_data["tools"]} == EXPECTED_TOOLS
 
             named_resp = await client.get("/debug/tools/list", params={"name": "council_authorize"})
             assert named_resp.status_code == 200

@@ -24,7 +24,8 @@ from nomos.config.settings import (
     load_council_catalog,
 )
 from nomos.llm.limiter import LimiterPool
-from nomos.service.council_service import CouncilService
+from nomos.service.council_service import CouncilService, request_agent_token
+from nomos.service.errors import DependencyUnavailableError
 from nomos.service.schemas import (
     API_VERSION_V2,
     AuthorizeInput,
@@ -468,10 +469,17 @@ class CouncilRegistry:
             ],
         }
 
-    async def get(self, council_id: str = "") -> CouncilService:
+    async def get(self, council_id: str = "", *, for_readiness: bool = False) -> CouncilService:
         """Select a current service; request_scope supplies its operation lifetime."""
         await self.reload_if_changed()
-        return await self._get_current(council_id)
+        service = await self._get_current(council_id)
+        if (
+            for_readiness
+            and (service.auth_required or request_agent_token.get())
+            and not service.auth_available
+        ):
+            raise DependencyUnavailableError("Authentication")
+        return service
 
     async def get_transport_auth_service(self) -> CouncilService:
         """Use the default profile's account store even when its review tools are disabled."""
@@ -512,6 +520,10 @@ class CouncilRegistry:
                 service = self._services.get(selected)
                 if service is None:
                     service_kwargs: dict[str, Any] = {"limiter_pool": self._limiter_pool}
+                    # The shared executor key file represents the same default
+                    # signer as the HTTP bootstrap endpoint.
+                    if selected != self.default_council_id:
+                        service_kwargs["export_public_key"] = False
                     if self._on_authorize_output is not None:
                         service_kwargs["on_authorize_output"] = self._dispatch_authorize_output
                     service = CouncilService(self._catalog.get(selected), **service_kwargs)
@@ -530,6 +542,8 @@ class CouncilRegistry:
                         self._retire(service)
                         continue
                     self._services[selected] = service
+                    if not service.auth_available:
+                        service.start_auth_recovery()
                 scope = _request_scope.get()
                 if scope is not None:
                     scope.acquire(self, service)

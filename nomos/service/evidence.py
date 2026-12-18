@@ -13,12 +13,17 @@ from typing import Any
 import anyio
 
 from nomos.level_0.types.packaged_file import PackagedFile
+from nomos.service.errors import DEPENDENCY_TRANSPORT_ERRORS
 from nomos.store.base import DurableStore
 from trusted_executor_contract import (
     UNAUTHENTICATED_VERIFICATION_STAGES,
     ExecutionEvidence,
     ExecutionResult,
 )
+
+
+class EvidenceStoreUnavailable(str):
+    """Typed, payload-safe evidence failure when the trust store cannot be read."""
 
 
 def _single_line(value: str) -> str:
@@ -84,7 +89,10 @@ async def _validate_certified_evidence_writ(
         if payload.intent_hash or payload.nonce or payload.writ_signature:
             return "Certified evidence carries writ fields without a writ_id"
         return ""
-    writ_data = await durable.get_writ(payload.writ_id)
+    try:
+        writ_data = await durable.get_writ(payload.writ_id)
+    except DEPENDENCY_TRANSPORT_ERRORS:
+        return EvidenceStoreUnavailable("Certified evidence trust store is unavailable")
     if not writ_data:
         return f"Certified evidence references a writ this council did not issue: {payload.writ_id}"
     identity_checks = (
@@ -179,10 +187,15 @@ async def validate_certified_evidence_result(
         return "Certified evidence target_agent_id does not match request agent_id"
     if not evidence.verify():
         return "Certified evidence signature verification failed"
-    durable = durable_getter()
+    try:
+        durable = durable_getter()
+        trusted = await durable.get_trusted_executor(evidence.key_fingerprint) if durable else None
+    except DEPENDENCY_TRANSPORT_ERRORS:
+        return EvidenceStoreUnavailable("Certified evidence trust store is unavailable")
     if durable is None:
-        return "Cannot verify certified evidence because Redis is unavailable"
-    trusted = await durable.get_trusted_executor(evidence.key_fingerprint)
+        return EvidenceStoreUnavailable(
+            "Cannot verify certified evidence because Redis is unavailable"
+        )
     if not trusted:
         return f"Certified evidence executor is not registered: {evidence.key_fingerprint}"
     if trusted.get("enabled") != "1":

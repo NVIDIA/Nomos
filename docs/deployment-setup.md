@@ -798,10 +798,21 @@ account lookup. Excess requests receive HTTP 429. The limit applies to both
 authenticated and unauthenticated MCP requests. Health routes are outside this
 budget. Tune the rate and burst together for the deployed Gateway and account store.
 
-The bundled executor reads the Council verification key from a mounted file
-or the Council Service's internal `GET /internal/council-public-key` endpoint
-during bootstrap. The endpoint exposes only the public key and the Council
-Gateway does not route it. For the Assurance, QA ladder, and System One
+The bundled Docker executor loads its Council verification key at startup.
+It prefers the mounted file and falls back to the Council Service's internal
+`GET /internal/council-public-key` endpoint. The endpoint and the shared
+`COUNCIL_PUBLIC_KEY_EXPORT_PATH` file represent the default Council. The
+Council Gateway does not route this endpoint.
+
+For a Council with a different signer, call `council_get_public_key` with
+its explicit `council_id`. Verify `public_key_hex` against the provisioned
+signer, decode the hex to 32 raw bytes, and mount that key in a separate
+read-only file. Set `EXECUTOR_PUBLIC_KEY_PATH` to that file and clear
+`EXECUTOR_COUNCIL_URL` to prevent fallback to the default key. Restart the
+executor after changing keys and compare the fingerprint logged at startup
+with the first 16 hex characters of the file's SHA-256 digest.
+
+For the Assurance, QA ladder, and System One
 validators, configure `NOMOS_AUTH_TOKEN` for review and
 `NOMOS_LEDGER_READ_TOKEN` for a separate audit-read session. See the
 [MCP API reference](reference/mcp-api.md#per-agent-http-authentication).
