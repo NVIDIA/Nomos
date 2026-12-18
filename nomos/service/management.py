@@ -76,7 +76,7 @@ def authorize_management_call(
             f"Council management token is not configured; set {management_token_env} "
             "or NOMOS_COUNCIL_MANAGEMENT_TOKEN"
         )
-    if not provided_token or not hmac.compare_digest(provided_token, expected):
+    if not provided_token or not hmac.compare_digest(provided_token.encode(), expected.encode()):
         return "Invalid or missing council management token"
     return ""
 

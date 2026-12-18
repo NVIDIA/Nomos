@@ -149,6 +149,7 @@ async def test_readiness_retries_auth_initialization_after_redis_recovers(
 ):
     _, call = registered_reads
     monkeypatch.setenv("COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ", "true")
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", "fixture-management-token")
     catalog = load_council_catalog(str(_write_catalog(tmp_path)))
     catalog.get("council-b").require_auth = require_auth
     catalog.get("council-b").council_key_path = str(tmp_path / "b")
@@ -177,8 +178,16 @@ async def test_readiness_retries_auth_initialization_after_redis_recovers(
         key = json.loads(await call("council_get_public_key", query, bearer=bearer))
         assert key["public_key_hex"]
         recovered.connect.assert_not_awaited()
-        ready = json.loads(await call("council_runtime_readiness", query, bearer=bearer))
+        for token in ("", "wrong-token", "wrong-✓"):
+            probe = await call(
+                "council_runtime_readiness", {**query, "management_token": token}, bearer=bearer
+            )
+            assert json.loads(probe) == failed
+            recovered.connect.assert_not_awaited()
+        managed = {**query, "management_token": "fixture-management-token"}
+        ready = json.loads(await call("council_runtime_readiness", managed, bearer=bearer))
         assert ready["success"] is True
+        assert json.loads(await call("council_runtime_readiness", query, bearer=bearer)) == ready
         async with registry.request_scope():
             service = await registry.get("council-b")
             assert service.auth_available

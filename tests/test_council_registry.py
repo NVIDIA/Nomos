@@ -65,9 +65,9 @@ async def test_readiness_keeps_executor_key_bound_to_default_council(
             assert export.read_bytes() == expected
             if require_auth:
                 with pytest.raises(DependencyUnavailableError):
-                    await registry.get("council-b", for_readiness=True)
+                    await registry.get("council-b", purpose="readiness")
             else:
-                other = await registry.get("council-b", for_readiness=True)
+                other = await registry.get("council-b", purpose="readiness")
                 assert other.get_public_key().public_key_hex != expected.hex()
             assert export.read_bytes() == expected
     finally:
@@ -101,7 +101,7 @@ async def test_readiness_retries_only_redis_and_keeps_postgres_maintenance(
     try:
         async with registry.request_scope():
             with pytest.raises(DependencyUnavailableError):
-                await registry.get("council-b", for_readiness=True)
+                await registry.get("council-b", purpose="readiness")
             service = await registry.get("council-b")
             assert "Failed to close unhealthy Redis client: RuntimeError" in caplog.text
             assert "private cleanup details" not in caplog.text
@@ -110,7 +110,7 @@ async def test_readiness_retries_only_redis_and_keeps_postgres_maintenance(
         clock.return_value += service_registry._AUTH_RETRY_SECONDS
         async with registry.request_scope():
             with pytest.raises(DependencyUnavailableError):
-                await registry.get("council-b", for_readiness=True)
+                await registry.get("council-b", purpose="managed_readiness")
             assert (await registry.get("council-b")) is service
             assert not service.auth_available
             assert not janitor.done()
@@ -129,7 +129,7 @@ async def test_readiness_retries_only_redis_and_keeps_postgres_maintenance(
             )
             assert current is service
             assert service.auth_available and service.redis_store is recovered
-            assert (await registry.get("council-b", for_readiness=True)) is service
+            assert (await registry.get("council-b", purpose="readiness")) is service
             assert service._durable_store is postgres
             assert service._workflow_janitor is janitor and not janitor.done()
             pools.assert_called_once()

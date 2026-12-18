@@ -159,8 +159,10 @@ on authenticated authorization responses to detect runtime drift.
 Readiness can initialize the selected Council.
 If the Council or HTTP transport requires authentication and initialization
 leaves the authenticator unavailable, readiness fails. Each registry waits
-one second before retrying Redis on the next authenticated readiness check,
-HTTP admission, or review request for that Council. The Council stays loaded
+one second before retrying Redis on the next readiness check with a valid
+management token, HTTP admission, or review request for that Council.
+When catalog reads are open, callers without the management token can check
+readiness but cannot trigger a retry. The Council stays loaded
 and PostgreSQL workflow maintenance continues during the outage. The
 executor bootstrap endpoint can read an already loaded verification key
 without waiting for Redis. MCP requests still require HTTP admission, which

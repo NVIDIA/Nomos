@@ -473,10 +473,15 @@ class CouncilRegistry:
             ],
         }
 
-    async def get(self, council_id: str = "", *, for_readiness: bool = False) -> CouncilService:
+    async def get(
+        self,
+        council_id: str = "",
+        *,
+        purpose: Literal["read", "readiness", "managed_readiness"] = "read",
+    ) -> CouncilService:
         """Select a current service; request_scope supplies its operation lifetime."""
         await self.reload_if_changed()
-        return await self._get_current(council_id, purpose="readiness" if for_readiness else "read")
+        return await self._get_current(council_id, purpose=purpose)
 
     async def get_transport_auth_service(self) -> CouncilService:
         """Use the default profile's account store even when its review tools are disabled."""
@@ -524,7 +529,10 @@ class CouncilRegistry:
         return service
 
     async def _get_current(
-        self, council_id: str, *, purpose: Literal["read", "readiness", "transport", "review"]
+        self,
+        council_id: str,
+        *,
+        purpose: Literal["read", "readiness", "managed_readiness", "transport", "review"],
     ) -> CouncilService:
         """Select after the caller's reload check, rechecking generations on awaits."""
         while True:
@@ -546,7 +554,7 @@ class CouncilRegistry:
                     continue
                 settings = self._catalog.get(selected)
                 needs_auth = purpose == "transport" or (
-                    purpose == "readiness"
+                    purpose in ("readiness", "managed_readiness")
                     and (settings.require_auth or bool(request_agent_token.get()))
                 )
                 service = self._services.get(selected)
@@ -574,7 +582,11 @@ class CouncilRegistry:
                         self._retire(service)
                         continue
                     self._services[selected] = service
+                    if not service.auth_available:
+                        self._auth_retry_at[selected] = monotonic() + _AUTH_RETRY_SECONDS
                 if (purpose == "review" or needs_auth) and not service.auth_available:
+                    if purpose == "readiness":
+                        raise DependencyUnavailableError("Authentication")
                     await self._retry_authentication(selected, service)
                     if self._closed or generation != self._generation:
                         continue
