@@ -25,6 +25,8 @@ from pydantic import (
     model_validator,
 )
 
+from nomos_runtime.shell_writ import ShellWritBinding
+
 from .host_approval import HostApprovalAuthorization
 from .packaged_file import PackagedFile
 from .runtime_context import ToolRuntimeContext
@@ -39,7 +41,7 @@ class VoteSummary(BaseModel):
     risk_concerns: list[str] = Field(default_factory=list)
 
 
-class WritOfExecution(BaseModel):
+class WritOfExecution(ShellWritBinding):
     """
     Cryptographically signed, single-use authorization token.
 
@@ -96,6 +98,7 @@ class WritOfExecution(BaseModel):
             The canonical JSON representation as UTF-8 bytes.
         """
         data = {
+            **self.destination_fields_for_signing(),
             "chairman_risk_level": self.chairman_risk_level,
             "command": self.command,
             "council_id": self.council_id,

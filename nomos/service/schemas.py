@@ -32,6 +32,7 @@ from nomos.level_0.types.opa_evaluation import OPAEvaluationSummary
 from nomos.level_0.types.packaged_file import PackagedFile
 from nomos.llm.base import LLMExecution
 from nomos.strict_json import DuplicateSafeJsonModel
+from nomos_runtime.shell_writ import is_shell_destination_id
 from trusted_executor_contract import ExecutionResult
 
 API_VERSION_V1 = "v1"
@@ -372,7 +373,7 @@ class AuthorizeInput(DuplicateSafeJsonModel):
     description: str = Field(default="", description="What the agent wants to do")
     target_resource: str = Field(default="", description="The resource to act upon")
     target_host: str = Field(
-        default="", max_length=255, description="Requester-declared shell host"
+        default="", max_length=255, description="Canonical deployment ID for shell execution"
     )
     target_environment: TargetEnvironment | None = Field(
         default=None, description="Requester-declared shell environment tier"
@@ -411,6 +412,13 @@ class AuthorizeInput(DuplicateSafeJsonModel):
         max_length=5,
         description="Files to review and package into the execution writ",
     )
+
+    @field_validator("target_host")
+    @classmethod
+    def validate_target_host(cls, host: str) -> str:
+        if host and not is_shell_destination_id(host):
+            raise ValueError("target_host must be a canonical shell destination ID")
+        return host
 
     @field_validator("rollback_plan")
     @classmethod

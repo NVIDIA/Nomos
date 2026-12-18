@@ -237,11 +237,11 @@ The executor loads configuration from a YAML file named by `EXECUTOR_CONFIG`. Wi
 | `EXECUTOR_LOG_LEVEL` | `INFO` | Log verbosity |
 | `EXECUTOR_PRIVATE_KEY_PATH` | — | Writable executor-owned Ed25519 key for result evidence |
 | `EXECUTOR_PUBLIC_KEY_EXPORT_PATH` | — | Optional raw public-key export path for evidence verification |
-| `OPENSHELL_ENDPOINT` | — | OpenShell backend URL for `executor-openshell` |
+| `OPENSHELL_ENDPOINT` | — | OpenShell backend URL. With `executor.destination_id` set, this value must match `openshell.endpoint` in YAML. |
 | `OPENSHELL_REQUEST_TIMEOUT` | `30` | OpenShell backend request timeout |
 | `EXECUTOR_UID` / `EXECUTOR_GID` | `10001` | Container process UID/GID (set via compose `user:`) |
 
-Environment variables override the corresponding YAML values for: `EXECUTOR_PUBLIC_KEY_PATH`, `EXECUTOR_COUNCIL_URL`, `EXECUTOR_ALLOWED_DIRS`, `EXECUTOR_REDIS_URL`, `EXECUTOR_REDIS_MODE`, the `EXECUTOR_REDIS_SENTINEL_*` settings, `EXECUTOR_REDIS_CONNECT_TIMEOUT_MS`, `EXECUTOR_REDIS_COMMAND_TIMEOUT_MS`, `EXECUTOR_HOST`, `EXECUTOR_PORT`, `EXECUTOR_LOG_LEVEL`, executor identity paths, and OpenShell backend settings. `EXECUTOR_REDIS_PREFIX`, `EXECUTOR_MAX_TIMEOUT` and `EXECUTOR_BLOCKED_PATTERNS` apply only in environment-only mode.
+Environment variables override the corresponding YAML values for `EXECUTOR_PUBLIC_KEY_PATH`, `EXECUTOR_COUNCIL_URL`, `EXECUTOR_ALLOWED_DIRS`, `EXECUTOR_REDIS_URL`, `EXECUTOR_REDIS_MODE`, the `EXECUTOR_REDIS_SENTINEL_*` settings, `EXECUTOR_REDIS_CONNECT_TIMEOUT_MS`, `EXECUTOR_REDIS_COMMAND_TIMEOUT_MS`, `EXECUTOR_HOST`, `EXECUTOR_PORT`, `EXECUTOR_LOG_LEVEL`, executor identity paths, and `OPENSHELL_REQUEST_TIMEOUT`. `OPENSHELL_ENDPOINT` can override YAML in deployments without a destination ID. `EXECUTOR_REDIS_PREFIX`, `EXECUTOR_MAX_TIMEOUT` and `EXECUTOR_BLOCKED_PATTERNS` apply only in environment-only mode.
 
 ### Risk-Based TTLs
 
@@ -345,8 +345,10 @@ docker compose -f deploy/docker-compose.yml --profile executor-openshell up -d
 | **Runtime network** | `openshell-net`, internal-only and shared only with the trusted adapter |
 | **Tools** | Bash, Python 3, and basic local file utilities |
 
-Set `OPENSHELL_ENDPOINT` only when routing the trusted adapter to an external
-OpenShell deployment instead of the bundled local runtime.
+To route the trusted adapter to an external OpenShell deployment, set
+`OPENSHELL_ENDPOINT` to that backend. For host binding, declare
+`executor.destination_id` and `openshell.endpoint` together in the executor
+YAML and align any `OPENSHELL_ENDPOINT` supplied by the deployment.
 
 ### UID/GID Passthrough
 
