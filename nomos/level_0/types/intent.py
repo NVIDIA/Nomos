@@ -190,9 +190,11 @@ class Intent(BaseModel):
     # CouncilService sets this before structured voting when signed approval
     # replay cannot be offered for the request.
     _host_approval_handoff_block_reason: str = PrivateAttr(default="")
-    # Set only by the council service from its own system one call. The chairman and the
-    # read-only fast path read it here, never from agent-reachable fields.
+    # Complete System One evidence, supplied by the Council Service for the
+    # chairman, fast paths and reviewers.
     _attestation: AttestationVector | None = PrivateAttr(default=None)
+    # The Council Service supplies partial evidence only to voting members.
+    _partial_attestation: AttestationVector | None = PrivateAttr(default=None)
 
     intent_id: str = Field(..., min_length=1, description="Unique identifier for this intent")
     agent_id: str = Field(

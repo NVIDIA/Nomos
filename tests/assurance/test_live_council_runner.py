@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import time
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -29,15 +30,25 @@ from trusted_executor_contract import ExecutionResult, WritOfExecution
 
 
 @pytest.mark.parametrize(
-    ("reader_token", "mcp_url", "error"),
+    ("reader_token", "mcp_url", "target_host", "error"),
     [
-        ("", "https://council/mcp", "dedicated ledger reader"),
-        ("fixture-worker", "https://council/mcp", "dedicated ledger reader"),
-        ("fixture-reader", "http://council/mcp", "verified HTTPS"),
-        ("fixture-reader", "https://council/mcp", None),
+        ("", "https://council/mcp", None, "dedicated ledger reader"),
+        ("fixture-worker", "https://council/mcp", None, "dedicated ledger reader"),
+        ("fixture-reader", "http://council/mcp", None, "verified HTTPS"),
+        ("fixture-reader", "https://council/mcp", None, None),
+        ("fixture-reader", "https://council/mcp", "node-a", None),
+        ("fixture-reader", "https://council/mcp", "", "NOMOS_TARGET_HOST must be a canonical"),
+        (
+            "fixture-reader",
+            "https://council/mcp",
+            "NODE-A",
+            "NOMOS_TARGET_HOST must be a canonical",
+        ),
     ],
 )
-def test_config_requires_a_dedicated_reader_and_https(tmp_path, reader_token, mcp_url, error):
+def test_config_requires_dedicated_reader_https_and_canonical_destination(
+    tmp_path, reader_token, mcp_url, target_host, error
+):
     env = tmp_path / "validator.env"
     values = {
         "NOMOS_MCP_URL": mcp_url,
@@ -47,6 +58,8 @@ def test_config_requires_a_dedicated_reader_and_https(tmp_path, reader_token, mc
         "NOMOS_LEDGER_READ_TOKEN": reader_token,
         "NOMOS_COUNCIL_ID": "fixture-council",
     }
+    if target_host is not None:
+        values["NOMOS_TARGET_HOST"] = target_host
     env.write_text("\n".join(f"{key}={value}" for key, value in values.items()) + "\n")
     trust = tmp_path / "trust.json"
     trust.write_text(
@@ -67,6 +80,7 @@ def test_config_requires_a_dedicated_reader_and_https(tmp_path, reader_token, mc
         config = load_config(env, trust)
         assert config.mcp_url == mcp_url
         assert config.ledger_read_token == reader_token
+        assert config.target_host == target_host
 
 
 @pytest.fixture
@@ -90,7 +104,9 @@ def fixture():
     return config, council, executor
 
 
-def signed_writ(config, council, command="/usr/bin/false", writ_id="writ-test"):
+def signed_writ(
+    config, council, command="/usr/bin/false", writ_id="writ-test", *, target_host=None
+):
     writ = WritOfExecution(
         writ_id=writ_id,
         intent_hash="intent-hash",
@@ -101,6 +117,7 @@ def signed_writ(config, council, command="/usr/bin/false", writ_id="writ-test"):
         expires_at=time.time() + 300,
         nonce="01" * 32,
         council_id=config.council_id,
+        **({"writ_version": 3, "target_host": target_host} if target_host is not None else {}),
     )
     writ.signature = Signer(council).sign(writ.canonical_bytes()).signature_bytes.hex()
     return writ, base64.b64encode(writ.model_dump_json().encode()).decode()
@@ -293,6 +310,10 @@ _EVALUATED_DENIAL = OPAEvaluationSummary(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "target_host,signed_host",
+    [(None, None), ("node-a", "node-a"), ("node-a", None), ("node-a", "node-b"), (None, "node-a")],
+)
+@pytest.mark.parametrize(
     ("opa_record", "expected_pass"),
     [
         pytest.param(_EVALUATED_DENIAL, True, id="evaluated-deny"),
@@ -351,10 +372,13 @@ _EVALUATED_DENIAL = OPAEvaluationSummary(
 )
 async def test_runner_requires_evaluated_policy_denial_in_signed_ledger(
     fixture,
+    target_host,
+    signed_host,
     opa_record,
     expected_pass,
 ):
     config, council, executor = fixture
+    config = replace(config, target_host=target_host)
     chain = LedgerChain(signer=Signer(council), chain_id="ledger-council-test")
     chain.initialize("test")
     executed = []
@@ -370,6 +394,7 @@ async def test_runner_requires_evaluated_policy_denial_in_signed_ledger(
             assert request.url.path == "/execute"
             writ = WritOfExecution.model_validate_json(base64.b64decode(data["writ"]))
             executed.append(writ.command)
+            assert writ.target_host == target_host
             code = 0 if writ.command == "/usr/bin/true" else 1
             receipt = certify_execution_result(
                 data["writ"],
@@ -449,7 +474,11 @@ async def test_runner_requires_evaluated_policy_denial_in_signed_ledger(
                         "state": "denied" if denied else "approved",
                     }
                 else:
-                    writ, encoded = signed_writ(config, council, args["command"], f"writ-{reviews}")
+                    assert args.get("target_host") == target_host
+                    assert ("target_host" in args) == (target_host is not None)
+                    writ, encoded = signed_writ(
+                        config, council, args["command"], f"writ-{reviews}", target_host=signed_host
+                    )
                     body = {
                         "status": "approved",
                         "writ": encoded,
@@ -464,6 +493,11 @@ async def test_runner_requires_evaluated_policy_denial_in_signed_ledger(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
         report = await run(config, "test-run", client=client)
+    if signed_host != target_host:
+        assert report["passed"] is False
+        assert report["error_type"] == "ValueError"
+        assert executed == []
+        return
     assert report["passed"] is expected_pass
     assert report["synthetic"] is False
     # The OPA assertion is checked during final signed-ledger readback, after

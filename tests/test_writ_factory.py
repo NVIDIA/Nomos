@@ -9,6 +9,7 @@ Tests minting, signing, serialization, and risk-level TTL mapping.
 
 import asyncio
 import base64
+import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -24,6 +25,7 @@ from nomos.level_0.crypto.signing import KeyPair
 from nomos.level_0.types import Intent, PackagedFile
 from nomos.level_0.types.intent import CommandType
 from nomos.level_0.types.writ import VoteSummary
+from trusted_executor_contract import WritOfExecution
 
 
 def _make_intent(command: str = "echo hello") -> Intent:
@@ -172,6 +174,34 @@ async def test_ordinary_mint_still_succeeds_if_audit_is_unavailable():
 
 
 class TestMintWrit:
+    @pytest.mark.asyncio
+    async def test_shell_destination_is_covered_by_signature_and_intent_hash(self):
+        factory, kp = _make_factory()
+        intent = _make_intent().model_copy(update={"target_host": "staging.node-1"})
+        other = intent.model_copy(update={"target_host": "staging.node-2"})
+        writ = await factory.mint_writ(intent, "agent-dev", "quorum", [], "low")
+        raw = json.loads(base64.b64decode(factory.serialize_writ(writ)))
+
+        assert raw["target_host"] == "staging.node-1"
+        assert raw["writ_version"] == 3
+        assert writ.intent_hash != _compute_intent_hash(other)
+        executor_writ = WritOfExecution.model_validate(raw)
+        assert not executor_writ.verify(kp.public_key)
+        assert executor_writ.verify(kp.public_key, supports_destination_binding=True)
+        assert not WritOfExecution.model_validate({**raw, "target_host": other.target_host}).verify(
+            kp.public_key, supports_destination_binding=True
+        )
+        raw.pop("target_host")
+        raw.pop("writ_version")
+        assert not WritOfExecution.model_validate(raw).verify(kp.public_key)
+
+    @pytest.mark.asyncio
+    async def test_factory_rejects_invalid_shell_destination(self):
+        factory, _ = _make_factory()
+        intent = _make_intent().model_copy(update={"target_host": "https://node-1"})
+        with pytest.raises(ValueError, match="canonical shell destination ID"):
+            await factory.mint_writ(intent, "agent-dev", "quorum", [], "low")
+
     @pytest.mark.asyncio
     async def test_writ_is_withheld_when_configured_storage_fails(self):
         store = AsyncMock()
@@ -415,6 +445,9 @@ class TestSerialization:
         )
 
         blob = WritFactory.serialize_writ(writ)
+        raw = json.loads(base64.b64decode(blob))
+        assert "writ_version" not in raw
+        assert "target_host" not in raw
         restored = WritFactory.deserialize_writ(blob)
 
         assert restored.writ_id == writ.writ_id

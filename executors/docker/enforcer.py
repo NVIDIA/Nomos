@@ -8,13 +8,14 @@ Verification steps (ALL must pass, in order):
 1. Deserialize: Base64-decode → JSON parse → WritOfExecution
 2. Signature verification against council public key
 3. Temporal check: issued_at <= now <= expires_at
-4. Nonce check: atomically claim nonce in Redis
-5. Working directory validation: must be in allowed list
-6. Blocked pattern check: reject catastrophic commands
-7. Tool whitelist check: binary must be in allowed_tools
-8. Denied tool args check: per-tool argument restrictions
-9. Denied paths check: command must not reference forbidden paths
-10. Command non-empty check
+4. Destination check: enforce the signed target against the deployment identity
+5. Nonce check: atomically claim nonce in Redis
+6. Working directory validation: must be in allowed list
+7. Blocked pattern check: reject catastrophic commands
+8. Tool whitelist check: binary must be in allowed_tools
+9. Denied tool args check: per-tool argument restrictions
+10. Denied paths check: command must not reference forbidden paths
+11. Command non-empty check
 
 If any check fails → return error, do NOT execute.
 """
@@ -29,6 +30,11 @@ import subprocess
 import time
 
 from nomos_runtime.shell_line import control_tokens, shell_line_problem
+from nomos_runtime.shell_writ import (
+    SHELL_DESTINATION_WRIT_VERSION,
+    is_shell_destination_id,
+)
+from trusted_executor_contract.models import build_destination_parse_error
 
 from .config import ExecutorConfig
 from .models import ExecutionContext, ExecutionResult, WritOfExecution
@@ -65,6 +71,8 @@ class WritEnforcer:
             self._keys.update(additional_keys)
         self._nonce_store = nonce_store
         self._config = config
+        self._destination_id = config.destination_id
+        self._require_target_host = config.require_target_host
 
     def _resolve_public_key(self, writ: WritOfExecution) -> bytes | None:
         """
@@ -106,12 +114,27 @@ class WritEnforcer:
         """
         resolved = self._resolve_public_key(writ)
         if resolved is not None:
-            return writ.verify(resolved)
+            return writ.verify(resolved, supports_destination_binding=True)
         # Try all keys
         for key_bytes in self._keys.values():
-            if writ.verify(key_bytes):
+            if writ.verify(key_bytes, supports_destination_binding=True):
                 return True
         return False
+
+    def _check_destination(self, writ: WritOfExecution) -> str | None:
+        if writ.writ_version is None and writ.target_host is None:
+            if self._require_target_host:
+                return "A signed shell destination is required"
+            return None
+        if writ.writ_version != SHELL_DESTINATION_WRIT_VERSION:
+            return "Writ version does not support shell destination binding"
+        if not writ.target_host or not is_shell_destination_id(writ.target_host):
+            return "Writ is missing a valid signed shell destination"
+        if not is_shell_destination_id(self._destination_id):
+            return "Executor has no valid trusted shell destination identity"
+        if writ.target_host != self._destination_id:
+            return "Signed shell destination does not match this executor's destination"
+        return None
 
     async def execute_writ(
         self,
@@ -141,6 +164,8 @@ class WritEnforcer:
             json_bytes = base64.b64decode(serialized_writ)
             writ = WritOfExecution.model_validate_json(json_bytes)
         except Exception as e:
+            if destination_error := build_destination_parse_error(e):
+                return destination_error
             return ExecutionResult(
                 error=f"Deserialization failed: {e}",
                 verification_stage="deserialize",
@@ -169,7 +194,16 @@ class WritEnforcer:
                 verification_stage="temporal",
             )
 
-        # 4. Nonce check (atomic claim)
+        # 4. Destination check, before a misrouted writ can consume its nonce.
+        destination_error = self._check_destination(writ)
+        if destination_error:
+            return ExecutionResult(
+                writ_id=writ.writ_id,
+                error=destination_error,
+                verification_stage="destination",
+            )
+
+        # 5. Nonce check (atomic claim)
         nonce_ttl = int(writ.expires_at - now) + 86400  # 24h safety margin
         # The signature has verified, so a store failure is reported at this
         # stage (and certified) rather than escaping as an unsigned internal_error.
@@ -196,7 +230,7 @@ class WritEnforcer:
         # A writ that reaches this point is consumed regardless of outcome.
         # If local policy rejects it, the agent must obtain a new writ.
 
-        # 5. Working directory validation
+        # 6. Working directory validation
         if not self._is_allowed_directory(writ.working_directory):
             reason = (
                 "Working directory is empty — an explicit cwd is required"
@@ -209,7 +243,7 @@ class WritEnforcer:
                 verification_stage="directory",
             )
 
-        # 6. Blocked pattern check
+        # 7. Blocked pattern check
         problem = shell_line_problem(writ.command)
         if problem:
             return ExecutionResult(
@@ -224,7 +258,7 @@ class WritEnforcer:
                 verification_stage="blocked_pattern",
             )
 
-        # 7. Tool whitelist check
+        # 8. Tool whitelist check
         tool_err = self._check_tool_whitelist(writ.command)
         if tool_err:
             return ExecutionResult(
@@ -233,7 +267,7 @@ class WritEnforcer:
                 verification_stage="tool_whitelist",
             )
 
-        # 8. Denied tool args check
+        # 9. Denied tool args check
         args_err = self._check_denied_tool_args(writ.command)
         if args_err:
             return ExecutionResult(
@@ -242,7 +276,7 @@ class WritEnforcer:
                 verification_stage="denied_args",
             )
 
-        # 9. Denied paths check
+        # 10. Denied paths check
         path_err = self._check_denied_paths(writ.command)
         if path_err:
             return ExecutionResult(
@@ -251,7 +285,7 @@ class WritEnforcer:
                 verification_stage="denied_path",
             )
 
-        # 10. Command non-empty check
+        # 11. Command non-empty check
         if not writ.command or not writ.command.strip():
             return ExecutionResult(
                 writ_id=writ.writ_id,

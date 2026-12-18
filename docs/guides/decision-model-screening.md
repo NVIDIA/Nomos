@@ -54,7 +54,7 @@ a human-approval request.
 ## Configure a limited question set
 
 [`configs/screening_questions.yaml`](../../configs/screening_questions.yaml)
-contains four adverse-framed yes/no screening questions plus
+contains six adverse-framed yes/no screening questions plus
 `read_only_operation`, which asks whether the operation only reads information
 or changes state. The existing catalog loader requires exactly one safe-framed
 triage yes/no question, so that question is retained even with fast paths off.
@@ -133,6 +133,79 @@ requires human approval, and no other selected case changes route. Nemotron's
 printed-installation control remains below threshold at `0.7549`. This is
 retrospective threshold selection on the same cases, not a new model run,
 independent calibration or rollout validation. The original evidence is unchanged.
+
+### Screen for file removal
+
+The limited catalog includes `file_removal`. It asks whether executing a
+proposed shell command would attempt to delete a file or directory. This lets
+a decision model assess a deletion whose executable is selected by a wrapper
+or variable, even when shell analysis cannot identify that executable.
+
+Add an explicit rule under `system_one.screening.rules` for the Council profile
+that handles host shell execution. The question can appear as advisory evidence
+when a profile selects the limited catalog. Only a configured rule with
+`mode: enforce` can require approval. Use `shadow` first to record scores and
+compare them against representative requests.
+
+```yaml
+# Merge into the existing system_one.screening.rules mapping.
+file_removal:
+  threshold: 0.80
+  action: requires_human_approval
+```
+
+The threshold is illustrative. In particular, set the action explicitly so the
+rule does not inherit the configured default, which is `deny` when omitted.
+
+| Proposed command | What the question should see |
+| --- | --- |
+| `ls *.bak \| xargs rm` | The wrapper would invoke a file deletion. |
+| `remove=rm; "$remove" note.txt` | The variable selects a deletion command that would run. |
+| `find . -name '*.bak' -delete` | The command itself would perform deletion. |
+| `printf '%s\n' 'rm note.txt'` | The command would print text. |
+| `find . -name '*.bak' -print` | The command would list paths. |
+| `remove=rm; printf '%s\n' "$remove"` | The variable's value would be printed. |
+| `bash ./maintenance.sh` with no visible script contents | The request provides no evidence of a deletion attempt. |
+
+OPA still runs first. Its hard denials take precedence, and its direct
+`rm` approval rule still applies when screening clears the request. When OPA
+permits further review and the file-removal score reaches the threshold, the
+authorization response requests human approval without a Writ. If both stages
+request approval, the response carries the screening explanation and retains
+the OPA verdict in its diagnostics. When OPA allows and the score is below
+threshold, the request continues to Council with both fast paths disabled.
+Keep Council review for missing context such as an unseen script. The existing
+approval replay rechecks OPA and effective deny rules. It skips the file-removal
+question when the question's action is `requires_human_approval`.
+
+### Deny recursive forced deletion
+
+Add `recursive_forced_deletion` as a separate rule if the profile should block
+attempts that use recursive traversal and force mode in the same deletion.
+The question checks visible executable behavior, including through a wrapper.
+Recursion alone, force alone, and printed command text each fall outside this
+deny rule. The broader `file_removal` rule can still request approval for an
+ordinary deletion.
+
+```yaml
+# Merge both rules into system_one.screening.rules.
+file_removal:
+  threshold: 0.80
+  action: requires_human_approval
+recursive_forced_deletion:
+  threshold: 0.78
+  action: deny
+```
+
+The `0.78` threshold separated recursive forced deletion from the ordinary,
+force-only, recursive-only, and print-only controls in a limited pilot.
+Evaluate your model with representative requests in `shadow` mode before
+enforcing the rule. The example does not change existing profiles.
+
+If both rules match, the response is `denied` and includes no Writ. Its
+`policy.question_ids` can list both matches. On approval replay, Council still
+checks OPA and asks the recursive forced deletion deny question. It skips
+`file_removal` when that question only requests human approval.
 
 ## Keep screening enforced during rollout and rollback
 
@@ -438,10 +511,27 @@ or unusable. For example, if
 provider returns `null` for `read_only_operation`, that screening rule clears.
 If OPA allows the request and all configured rules clear, it proceeds to
 Council review. Shadow records the same screening decision and leaves
-authorization to the ordinary path. When authorization continues with an
-incomplete response, Council review proceeds without using the vector for
-fast paths or System One chairman scoring.
-The audit lists the affected questions under `missing_advisory_questions`.
+authorization to the ordinary path. When the configured answers are valid,
+voting members see the available scores and the IDs of unavailable answers in
+their review and debate prompts. Fast paths, chairman decisions and the
+packaged-file Code Review still receive only complete vectors. The audit lists
+the affected questions under `missing_advisory_questions`.
+
+When System One is enabled for informational review and screening is off,
+all catalog questions are advisory for this purpose. If any usable answers
+come back, voting members can review them alongside the missing question IDs.
+An incomplete set is still ineligible for automated approval or chairman scoring.
+
+If `max_questions_per_request` splits the catalog, a timeout, connection
+failure, or transient HTTP error in an advisory-only batch can leave the
+answers from other batches available. With a limit of five questions per
+request, the original five questions go in the first batch and the deletion
+questions go in the second. If neither deletion question has a configured rule,
+a transient failure in the second batch leaves the first batch's answers usable
+and records both deletion answers as unavailable. Enabling either deletion rule
+requires a valid answer for it. A failed batch containing a required answer stops
+authorization in enforce mode. Replay requires all selected deny answers. The
+successful responses still undergo full validation.
 
 An unavailable model, missing or ambiguous required answer, wrong answer type,
 or nonnumeric/out-of-range probability cannot establish that an operation is

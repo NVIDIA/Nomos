@@ -248,15 +248,29 @@ async def test_fallback_reuses_restricted_subprocess(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback", ["parsed", "limit_exceeded", "timeout", "disabled"])
 @pytest.mark.parametrize(
-    ("command", "simple", "expected_name"),
+    ("command", "needs_fallback", "complete", "expected_name", "policy_decision"),
     [
-        (CONDITIONAL, False, "rm"),
-        ("rm -- fixture.txt", True, "rm"),
-        ("bash -c 'printf inline_marker'", False, "printf"),
+        (CONDITIONAL, True, False, "rm", "requires_human_approval"),
+        ("rm -- fixture.txt", False, True, "rm", "requires_human_approval"),
+        ("bash -c 'printf inline_marker'", True, False, "printf", "deny"),
+        ("timeout 5 openssl version", False, True, "openssl", "deny"),
+        ("/usr/bin/timeout 0.5s /usr/bin/openssl version", False, True, "openssl", "deny"),
+        ("timeout 5 rm -- fixture.txt", False, True, "rm", "requires_human_approval"),
+        ("if [ -n sample ]; then timeout 5 openssl version; fi", True, False, "openssl", "deny"),
+        (r"timeout 5 printf '%s\n' openssl", False, True, "printf", "allow"),
+        ("timeout --foreground 5 true", False, False, "timeout", "allow"),
+        ("timeout 5 bash -c 'echo openssl'", False, False, "bash", "allow"),
     ],
 )
 async def test_policy_receives_fallback_facts_and_timings(
-    tmp_path, monkeypatch, fallback, command, simple, expected_name
+    tmp_path,
+    monkeypatch,
+    fallback,
+    command,
+    needs_fallback,
+    complete,
+    expected_name,
+    policy_decision,
 ):
     monkeypatch.setattr(settings, "sys", SimpleNamespace(platform="linux"))
     svc = make_opa_service(tmp_path)
@@ -266,7 +280,9 @@ async def test_policy_receives_fallback_facts_and_timings(
         forward_tool_arguments=True,
         shell_command_arguments={"shell.run": "command"},
         shell_parser_fallback=fallback != "disabled",
-        denied_shell_commands=["printf"] if expected_name == "printf" else [],
+        denied_shell_commands=["openssl", "printf"]
+        if command.startswith("bash -c")
+        else ["openssl"],
     )
     svc._opa_client = RecordingOPAClient()
     got_facts = fallback in {"parsed", "limit_exceeded"}
@@ -301,20 +317,19 @@ async def test_policy_receives_fallback_facts_and_timings(
     )
     document = svc._opa_client.calls[0]
     analysis = document["intent"]["shell_analysis"]
-    attempted = not simple and fallback != "disabled"
+    attempted = needs_fallback and fallback != "disabled"
     assert parser.analyze.await_count == int(attempted)
     assert stages["shell_analysis"] >= 0
     assert ("shell_parser_fallback" in stages) is attempted
     assert (f"shell_parser_fallback_{fallback}" in stages) is attempted
     assert ("shell_parser_parse" in stages) is (attempted and got_facts)
-    assert intent._opa_shell_analysis_complete is simple
-    assert analysis["fully_parsed"] is simple
-    expected_fact = simple or got_facts
+    assert intent._opa_shell_analysis_complete is complete
+    assert analysis["fully_parsed"] is complete
+    expected_fact = not needs_fallback or (attempted and got_facts)
     assert any(item["name"] == expected_name for item in analysis["commands"]) is expected_fact
     if os.environ.get("NOMOS_TEST_OPA_BINARY"):
-        expected_outcome = {"rm": "requires_human_approval", "printf": "deny"}[expected_name]
         assert evaluate_policy_input(document)["decision"] == (
-            expected_outcome if expected_fact else "allow"
+            policy_decision if expected_fact else "allow"
         )
 
 

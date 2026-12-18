@@ -415,7 +415,7 @@ def _review_system_prompt(system_prompt: str, intent: Intent) -> str:
     )
 
 
-def _format_intent_for_review(intent: Intent) -> str:
+def _format_intent_for_review(intent: Intent, *, include_partial_attestation: bool = False) -> str:
     """
     Format an intent into a human-readable review prompt.
 
@@ -551,8 +551,11 @@ def _format_intent_for_review(intent: Intent) -> str:
             parts.append(text)
             parts.append("```")
 
-    if intent._attestation is not None:
-        parts.append(_format_attestation_for_review(intent._attestation))
+    attestation = intent._attestation
+    if attestation is None and include_partial_attestation:
+        attestation = intent._partial_attestation
+    if attestation is not None:
+        parts.append(_format_attestation_for_review(attestation))
 
     return "\n".join(parts)
 
@@ -569,7 +572,7 @@ _INVERTED_NAME_READINGS = {
 
 
 def _format_attestation_for_review(vector: AttestationVector) -> str:
-    """Render the member-zero system one vector, every answer, as review signal."""
+    """Render available System One answers as a signal for review."""
     parts = [
         "\n## Pre-Council Attestations (system one)",
         f"Model {vector.model_version}, question catalog {vector.catalog_version}.",
@@ -583,6 +586,9 @@ def _format_attestation_for_review(vector: AttestationVector) -> str:
         "other way round and are spelled out where they appear. The one 'safe' question",
         "(the read-only gate) is the opposite: HIGH means the request only reads.",
     ]
+    if vector._missing_advisory_questions:
+        missing = json.dumps(vector._missing_advisory_questions, ensure_ascii=False)
+        parts.append(f"Unavailable question IDs: {missing}. Treat these answers as unknown.")
     for answer in vector.attestations:
         value = answer.value if isinstance(answer.value, str) else f"{answer.value:.2f}"
         confidence = (
@@ -1141,7 +1147,7 @@ class CouncilMemberAgent:
         IntentEvaluation
             The structured evaluation containing decision and reasoning.
         """
-        review_prompt = _format_intent_for_review(intent)
+        review_prompt = _format_intent_for_review(intent, include_partial_attestation=True)
 
         system_prompt = self._tool_system_prompt if intent.operation else self._system_prompt
         messages = [
@@ -1211,7 +1217,7 @@ class CouncilMemberAgent:
         IntentEvaluation
             The new structured evaluation after considering the debate.
         """
-        review_prompt = _format_intent_for_review(intent)
+        review_prompt = _format_intent_for_review(intent, include_partial_attestation=True)
         debate_message = f"{review_prompt}\n\n---\n\n{debate_context}"
 
         system_prompt = self._tool_system_prompt if intent.operation else self._system_prompt
