@@ -9,14 +9,15 @@
     "version",
     "source",
     "approval_id",
+    "origin",
     "tool_name",
     "approved_arguments"
   ],
   "properties": {
     "version": {
       "type": "integer",
-      "const": 1,
-      "description": "Nomos assertion-format version. JSON numeric forms equal to integer 1 are accepted; booleans are not."
+      "const": 2,
+      "description": "Nomos host approval format. JSON numeric forms equal to 2 are accepted."
     },
     "source": {
       "type": "string",
@@ -41,7 +42,21 @@
       "type": "object",
       "description": "Exact business arguments approved by the host, compared structurally with the held call after removing only the top-level nomos review field."
     },
+    "origin": {
+      "enum": ["host_policy", "nomos_review"],
+      "description": "Whether the application or an earlier Nomos decision requested human approval."
+    },
+    "approval_request_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "not": {"pattern": "[\\u0000-\\u0020\\u007f]"},
+      "description": "Original Nomos decision ID for a request that required human approval."
+    },
     "decision": false
   },
+  "if": {"properties": {"origin": {"const": "nomos_review"}}},
+  "then": {"required": ["approval_request_id"]},
+  "else": {"properties": {"approval_request_id": false}},
   "additionalProperties": true
 }

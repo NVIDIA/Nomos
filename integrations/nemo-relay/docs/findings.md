@@ -53,6 +53,10 @@ the Council Service's format. Invalid proof fields return
 The message does not include the submitted value. Pinned by
 `test_invalid_approval_identifiers_report_the_schema_field_before_journaling`
 in [the host approval tests](../tests/test_host_approval.py).
+The v2 provenance checks use the same diagnostic for missing, malformed, or
+disallowed request IDs. A legacy proof missing `origin` reports the version
+mismatch first. Covered by `test_malformed_origin_never_reaches_council_or_continuation`
+and `test_approval_without_origin_never_reaches_council`.
 
 ## Cancelled authorization and typed continuation results
 
@@ -471,6 +475,21 @@ call. A recorded uncertain outcome keeps the Agent blocked for the worker's life
 
 **Pinned by:** `test_completed_recovery_without_live_origin` and `test_unknown_outcome_blocks_same_agent_past_retention`
 in [the native correlation suite](../tests/test_native_correlation.py).
+
+## A host approval can carry the original Nomos request
+
+For approvals requested by Nomos, the application carries the original
+`policy.decision_id` into the worker's trusted execution context. The worker
+binds the origin and reference into its replay journal and verifies both in the
+signed Writ. The worker accepts only version 2 and rejects proofs that lack
+an origin before calling the Council Service.
+
+**Pinned by** `test_version_two_approval_origin_reaches_council`,
+`test_approval_without_origin_never_reaches_council` and
+`test_worker_rejects_signed_grant_with_different_approval_provenance` in
+[the host approval tests](../tests/test_host_approval.py), and
+`test_reusing_host_approval_with_different_provenance_is_a_conflict` in
+[the plugin tests](../tests/test_plugin.py).
 
 ## A finished chat choice cannot send another delta
 

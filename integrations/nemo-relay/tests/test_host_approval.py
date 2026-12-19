@@ -55,7 +55,8 @@ def proof(arguments=None, **overrides):
     return {
         "data": {
             "host_approval": {
-                "version": 1,
+                "version": 2,
+                "origin": "host_policy",
                 "source": SOURCE,
                 "approval_id": "approval-test",
                 "tool_name": TOOL,
@@ -167,6 +168,110 @@ async def test_verified_host_approval_satisfies_explicit_human_requirement_witho
     result = await plugin.h3(context(), nxt)
     assert result.result["status"] == "continuation_returned"
     assert nxt.calls == [ARGS] and len(council.host_approval_calls) == 1 and not council.calls
+
+
+@pytest.mark.parametrize(
+    "extensions,expected",
+    [
+        ({"origin": "host_policy"}, {"version": 2, "origin": "host_policy"}),
+        (
+            {"origin": "nomos_review", "approval_request_id": "intent-original-review"},
+            {"version": 2, "origin": "nomos_review", "approval_request_id": "intent-original-review"},
+        ),
+    ],
+)
+async def test_version_two_approval_origin_reaches_council(setup, extensions, expected):
+    plugin, council, _, _ = setup(config=config())
+    nxt = Next()
+    result = await plugin.h3(context(assertion=proof(version=expected["version"], **extensions)), nxt)
+    assert result.result["status"] == "continuation_returned"
+    assert nxt.calls == [ARGS] and len(council.host_approval_calls) == 1
+    assertion = council.host_approval_calls[0]["host_approval"]
+    keys = {"version", "origin", "approval_request_id"}
+    assert {key: assertion[key] for key in keys & assertion.keys()} == expected
+
+
+@pytest.mark.parametrize(
+    "extensions,field,hint",
+    [
+        ({"version": 1}, "version", "must be 2"),
+        ({"origin": "nomos_review"}, "approval_request_id", "required for nomos_review"),
+        ({"approval_request_id": "intent-1"}, "approval_request_id", "absent for host_policy"),
+        ({"origin": "unknown"}, "origin", "host_policy or nomos_review"),
+        ({"origin": None}, "origin", "host_policy or nomos_review"),
+        ({"origin": "nomos_review", "approval_request_id": None}, "approval_request_id", "string"),
+        ({"origin": "nomos_review", "approval_request_id": ""}, "approval_request_id", "1–256 characters"),
+        (
+            {"origin": "nomos_review", "approval_request_id": "intent with space"},
+            "approval_request_id",
+            "no ASCII spaces or control characters",
+        ),
+        (
+            {"origin": "nomos_review", "approval_request_id": "intent-with-newline\n"},
+            "approval_request_id",
+            "no ASCII spaces or control characters",
+        ),
+        (
+            {"origin": "nomos_review", "approval_request_id": "x" * 257},
+            "approval_request_id",
+            "1–256 characters",
+        ),
+    ],
+)
+async def test_malformed_origin_never_reaches_council_or_continuation(setup, extensions, field, hint):
+    plugin, council, _, _ = setup(config=config())
+    nxt = Next()
+    result = await plugin.h3(context(assertion=proof(**extensions)), nxt)
+    assert result.result["status"] == "host_approval_invalid"
+    message = result.result["message"]
+    assert f"host_approval.{field}" in message and hint in message
+    value = extensions.get(field)
+    if isinstance(value, str) and value:
+        assert value not in message
+    assert (
+        not nxt.calls and not council.calls and not council.host_approval_calls and not council.policy_calls
+    )
+    assert plugin.store.db.execute("SELECT count(*) FROM calls").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("version,field", [(1, "version"), (2, "origin")])
+async def test_approval_without_origin_never_reaches_council(setup, version, field):
+    plugin, council, _, _ = setup(config=config())
+    assertion = proof(version=version)
+    del assertion["data"]["host_approval"]["origin"]
+    nxt = Next()
+    result = await plugin.h3(context(assertion=assertion), nxt)
+    assert result.result["status"] == "host_approval_invalid"
+    assert f"host_approval.{field}" in result.result["message"]
+    assert not nxt.calls and not council.calls and not council.host_approval_calls
+
+
+@pytest.mark.parametrize("variant", ["legacy_basis", "host_origin", "different_request"])
+async def test_worker_rejects_signed_grant_with_different_approval_provenance(setup, variant):
+    plugin, council, _, _ = setup(config=config())
+    authorize = council.authorize
+
+    async def mismatched_writ(**fields):
+        fields = deepcopy(fields)
+        assertion = fields["host_approval"]
+        if variant in {"legacy_basis", "host_origin"}:
+            assertion.pop("approval_request_id", None)
+            if variant == "legacy_basis":
+                assertion["version"] = 1
+                assertion.pop("origin", None)
+            else:
+                assertion["origin"] = "host_policy"
+        else:
+            assertion["approval_request_id"] = "intent-other"
+        return await authorize(**fields)
+
+    council.authorize = mismatched_writ
+    nxt = Next()
+    original = proof(version=2, origin="nomos_review", approval_request_id="intent-original")
+    result = await plugin.h3(context(assertion=original), nxt)
+    assert result.result["status"] == "writ_host_approval_mismatch"
+    assert result.result["execution_status"] == "not_executed"
+    assert not nxt.calls
 
 
 @pytest.mark.parametrize("status,denial_count", [("denied", 1), ("requires_human_approval", 0)])
@@ -307,7 +412,7 @@ async def test_host_approval_is_disabled_by_default(setup):
         {"source": "untrusted.application"},
         {"decision": "denied"},
         {"version": True},
-        {"version": 2},
+        {"version": 3},
         {"tool_name": "read_file"},
         {"approval_id": ""},
         {"approval_id": "x" * 257},
@@ -665,7 +770,7 @@ async def test_opening_an_ordinary_turn_preserves_host_replay_protection(setup):
     assert first.calls == [ARGS] and not later.calls
 
 
-@pytest.mark.parametrize("version", [1, 1.0])
+@pytest.mark.parametrize("version", [2, 2.0])
 async def test_additional_context_properties_do_not_replace_exact_approval_checks(setup, version):
     plugin, council, _, _ = setup(config=config())
     assertion = proof(version=version, **{"example.receipt": {"id": "receipt-1"}})

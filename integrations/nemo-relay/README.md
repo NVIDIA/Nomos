@@ -225,8 +225,10 @@ requests finishing out of order keep their own context; request association stay
 An application that already verified human approval can pass its exact-operation
 assertion through Relay's separate execution context. The worker validates that
 host assertion and asks Council for a **signed host-approved Writ**. Council must
-authenticate the worker account and find the additional `host_approval:attest`
-permission, recheck current policy and consume the approval ID durably. A hard
+authenticate the worker account and find its `host_approval:attest` permission,
+recheck current policy and consume the approval ID durably. The version 2 proof
+identifies the approval origin. Approvals requested by the host also require
+`host_approval:attest_host_first`. A hard
 denial or unavailable check cannot be overridden by human approval.
 
 The worker reuses normal Writ signature, exact-operation, runtime, expiry and
@@ -235,11 +237,10 @@ longer permits execution. The host still owns person authentication, saved
 record validity and final-argument checks immediately before the effect. No
 extra host JWT is required under this explicit delegated-account trust model.
 
-The feature is **disabled by default**. It requires the matching core
-host-approved authorization support and the execution-context transport from
-[NeMo Relay #1826](https://github.com/NVIDIA/NeMo-Relay/pull/1826). This branch's
-Relay 1.0 SDK/runtime pins remain unchanged; clean released-package installation
-is a separate gate. See the [host-approval contract](docs/host-human-approval.md)
+The feature is **disabled by default**. Enable it with a Council Service build
+that includes version 2 host approval from [Nomos #219](https://github.com/NVIDIA/Nomos/pull/219)
+and the execution-context transport in Relay 1.0.0. See the
+[compatibility and upgrade guide](docs/host-human-approval.md#compatibility-and-release-status)
 and [trust and signing rationale](https://github.com/NVIDIA/Nomos/blob/feat/host-approved-writ/docs/guides/host-approved-writ.md).
 
 ### Optional host-reported runtime facts

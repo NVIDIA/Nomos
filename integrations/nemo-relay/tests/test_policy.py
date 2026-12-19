@@ -46,6 +46,20 @@ def test_untrusted_feedback_containers_do_not_become_policy_instructions():
     }
 
 
+@pytest.mark.parametrize(
+    "identity,expected",
+    [
+        ("intent-exact", "intent-exact"),
+        ("intent with spaces", ""),
+        ("intent-with-newline\n", ""),
+        ("x" * 257, ""),
+    ],
+)
+def test_decision_reference_is_forwarded_exactly_or_omitted(identity, expected):
+    policy = policy_result({"status": "requires_human_approval", "decision_id": identity})
+    assert policy["decision_id"] == expected
+
+
 def test_explicit_prohibition_cannot_be_overridden_by_human_approval_hints():
     assert not permits_host_approved_replay(
         {
