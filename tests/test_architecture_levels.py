@@ -16,8 +16,10 @@ _LEGACY_NAT_PACKAGE = ".".join(("nomos", "nat"))
 _LEGACY_NAT_DIR = NOMOS_DIR / "nat"
 
 MODULE_LEVELS: dict[str, int] = {
+    # Level 4: Leaf types shared by evidence verification and service schemas
+    "nomos.service.errors": 4,
+    "nomos.service.runtime_identity": 4,
     # Level 5: Transport-neutral service contracts & pure helpers
-    "nomos.service.errors": 5,
     "nomos.service.audit": 5,
     "nomos.service.schemas": 5,
     "nomos.service.workflow_runtime": 5,

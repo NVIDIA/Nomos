@@ -13,22 +13,55 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import AsyncExitStack
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from textwrap import indent
 from typing import Any
+from uuid import uuid4
 
 import pytest
+import pytest_asyncio
 from fastapi.testclient import TestClient
+from redis.exceptions import WatchError
 
 from agent_signup import server
+from nomos.auth.authenticator import AgentAuthenticator
+from nomos.store.migrate import run_migrations
+from nomos.store.postgres_store import PostgresStore
+from nomos.store.redis_store import RedisStore
 from nomos_runtime import DeploymentPreflightError, ServerTLSConfig
 from scripts.generate_dev_mtls_pki import generate
+from tests.postgres_test_support import postgres_dsn_for_tests, postgres_unavailable_reason
+from tests.redis_test_support import redis_config_for_tests, redis_unavailable_reason
 
 
 class FakePipeline:
     def __init__(self, store: dict[str, Any]) -> None:
         self.store = store
         self.ops: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self.watched: dict[str, Any] = {}
+
+    async def __aenter__(self) -> FakePipeline:
+        return self
+
+    async def __aexit__(self, *_args: Any) -> None:
+        pass
+
+    async def watch(self, *keys: str) -> None:
+        self.watched.update({key: deepcopy(self.store.get(key)) for key in keys})
+
+    async def exists(self, key: str) -> int:
+        return int(key in self.store)
+
+    async def hget(self, key: str, field: str) -> str | None:
+        return self.store.get(key, {}).get(field)
+
+    async def smembers(self, key: str) -> set[str]:
+        return set(self.store.get(key, set()))
+
+    def multi(self) -> None:
+        pass
 
     def hset(self, key: str, *, mapping: dict[str, str]) -> FakePipeline:
         self.ops.append(("hset", (key,), {"mapping": mapping}))
@@ -55,6 +88,8 @@ class FakePipeline:
         return self
 
     async def execute(self) -> None:
+        if any(self.store.get(key) != value for key, value in self.watched.items()):
+            raise WatchError("watched key changed")
         for op, args, kwargs in self.ops:
             if op == "hset":
                 self.store.setdefault(args[0], {}).update(kwargs["mapping"])
@@ -452,6 +487,29 @@ def test_signup_page_renders_council_choices_and_plugin_commands(
     assert "--backend ${data.council_endpoint}" in response.text
 
 
+def test_signup_reconciles_orphaned_council_roster(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent_id = "new-reader"
+    prefix = "nomos:"
+    memberships_key = server.account_councils_key(prefix, agent_id)
+    old_roster = server.council_agents_key(prefix, "council-old")
+    permission_key = server.perms_key(prefix, agent_id)
+    store = {
+        memberships_key: {"council-old"},
+        old_roster: {agent_id, "other-agent"},
+        permission_key: {"shell:write"},
+    }
+    monkeypatch.setattr(server, "redis_client", lambda _settings: FakeRedis(store))
+    response = TestClient(server.create_app(make_settings())).post(
+        "/api/agents", json={"agent_id": agent_id, "role": "readonly"}, headers=admin_auth()
+    )
+
+    assert response.status_code == 201
+    assert store[memberships_key] == {"council-prod"}
+    assert store[old_roster] == {"other-agent"}
+    assert store[permission_key] == {"shell:read", "file:read"}
+    assert store[server.council_agents_key(prefix, "council-prod")] == {agent_id}
+
+
 def test_signup_http_endpoint_rejects_disallowed_council(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -749,6 +807,29 @@ class FakePostgresStore:
         self.token_index: dict[str, str] = {}
         self.trusted_executors: dict[str, dict[str, str]] = {}
 
+    async def insert_signup_account(
+        self, *, agent_id, token_hash, display_name, role, permissions, council_id
+    ) -> bool:
+        if agent_id in self.accounts:
+            return False
+        self.accounts[agent_id] = {
+            "token_hash": token_hash,
+            "display_name": display_name,
+            "enabled": "1",
+            "role": role,
+        }
+        self.permissions[agent_id] = set(permissions)
+        self.councils[agent_id] = {council_id}
+        self.token_index[token_hash] = agent_id
+        return True
+
+    async def delete_account_if_token_matches(self, agent_id: str, token_hash: str) -> None:
+        if self.accounts.get(agent_id, {}).get("token_hash") == token_hash:
+            del self.accounts[agent_id]
+            del self.permissions[agent_id]
+            del self.councils[agent_id]
+            del self.token_index[token_hash]
+
     async def get_account(self, agent_id: str) -> dict[str, str] | None:
         return self.accounts.get(agent_id)
 
@@ -773,8 +854,6 @@ class FakePostgresStore:
     async def grant_account_council(self, agent_id: str, council_id: str) -> None:
         self.councils.setdefault(agent_id, set()).add(council_id)
 
-    # The console now writes through nomos.auth.provisioning, which uses more of
-    # the DurableStore surface than the console's old inline sequence did.
     async def set_account_councils(self, agent_id: str, councils: set[str]) -> None:
         self.councils[agent_id] = set(councils)
 
@@ -815,6 +894,106 @@ def _pg_app(store: FakePostgresStore, **overrides):
         **overrides,
     )
     return server.create_app(settings, account_store=store)
+
+
+@pytest_asyncio.fixture(params=["redis", "postgres"])
+async def durable_signup(request):
+    """Exercise the real storage transaction with an isolated account ID."""
+    if reason := redis_unavailable_reason():
+        pytest.skip(reason)
+    postgres = request.param == "postgres"
+    if postgres and (reason := postgres_unavailable_reason()):
+        pytest.skip(reason)
+
+    agent_id = f"signup-race-{uuid4().hex}"
+    integrity_key = "signup-race-integrity-key"
+    config = redis_config_for_tests().model_copy(
+        update={"key_prefix": f"{agent_id}:", "account_integrity_key": integrity_key}
+    )
+    dsn = postgres_dsn_for_tests() if postgres else ""
+    settings = make_settings(
+        storage_mode=request.param,
+        database_url=dsn,
+        account_integrity_key=integrity_key,
+        allowed_councils=("council-prod", "council-dev"),
+        redis_url=f"redis://{config.host}:{config.port}/{config.db}",
+        redis_password=config.password,
+        redis_prefix=config.key_prefix,
+    )
+    async with AsyncExitStack() as stack:
+        redis_store = RedisStore(config)
+        await redis_store.connect()
+        stack.push_async_callback(redis_store.close)
+        store = redis_store
+        if postgres:
+            await asyncio.to_thread(run_migrations, dsn)
+            store = PostgresStore(dsn, account_integrity_key=integrity_key)
+            await store.connect()
+            stack.push_async_callback(store.close)
+        stack.push_async_callback(store.delete_account, agent_id)
+
+        async def create(**fields):
+            signup = server.SignupRequest(agent_id=agent_id, **fields)
+            if postgres:
+                return await server.create_agent_account_pg(store, settings, signup)
+            return await server.create_agent_account(settings, signup)
+
+        yield create, store, AgentAuthenticator(store, redis_store)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_signup_grants_only_the_winning_request(durable_signup, monkeypatch):
+    create, store, authenticator = durable_signup
+    attempted_tokens = ("first-signup-test-token", "second-signup-test-token")
+    tokens = iter(attempted_tokens)
+    monkeypatch.setattr(server.secrets, "token_hex", lambda _size: next(tokens))
+    requests = (("readonly", "council-prod"), ("developer", "council-dev"))
+
+    outcomes = await asyncio.gather(
+        *(create(role=role, council_id=council) for role, council in requests),
+        return_exceptions=True,
+    )
+
+    winners = [
+        (i, value) for i, value in enumerate(outcomes) if not isinstance(value, BaseException)
+    ]
+    assert len(winners) == 1, outcomes
+    winning_index, winner = winners[0]
+    losing_index = 1 - winning_index
+    failure = outcomes[losing_index]
+    assert isinstance(failure, server.HTTPException)
+    assert failure.status_code == 409
+    role, council = requests[winning_index]
+    assert (winner.role, winner.council_id) == (role, council)
+    identity = await authenticator.authenticate(winner.auth_token)
+    assert identity is not None
+    assert identity.permissions == set(server.permissions_for_role(role))
+    assert identity.councils == {council}
+    (loser_token,) = set(attempted_tokens) - {winner.auth_token}
+    loser_hash = server.provisioning.token_hash(loser_token)
+    assert await store.find_agent_by_token_hash(loser_hash) is None
+
+
+@pytest.mark.asyncio
+async def test_signup_rollback_preserves_replacement_account(durable_signup, monkeypatch):
+    create, store, authenticator = durable_signup
+    replacement = None
+
+    async def replace_then_fail(_store, request):
+        nonlocal replacement
+        await store.delete_account(request.agent_id)
+        replacement = await create(role="readonly", council_id="council-prod")
+        raise RuntimeError("trusted executor registration failed")
+
+    monkeypatch.setattr(server, "_resolve_and_register_te", replace_then_fail)
+    with pytest.raises(server.HTTPException) as exc:
+        await create(role="developer", council_id="council-dev", has_trusted_executor=True)
+    assert exc.value.status_code == 503
+    assert replacement is not None
+    identity = await authenticator.authenticate(replacement.auth_token)
+    assert identity is not None
+    assert identity.permissions == set(server.permissions_for_role("readonly"))
+    assert identity.councils == {"council-prod"}
 
 
 def test_pg_create_agent_writes_account_and_token_chain(monkeypatch):
@@ -945,6 +1124,9 @@ async def test_trusted_executor_failure_rolls_the_account_back(
     monkeypatch.setattr(server, "redis_client", lambda _settings: FakeRedis(store))
 
     async def boom(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+        # An operator can grant membership while executor registration is pending.
+        store[server.account_councils_key("nomos:", "alice-agent")].add("council-extra")
+        store[server.council_agents_key("nomos:", "council-extra")] = {"alice-agent"}
         raise RuntimeError("executor key registry unavailable")
 
     monkeypatch.setattr(server, "_resolve_and_register_te", boom)
@@ -966,6 +1148,63 @@ async def test_trusted_executor_failure_rolls_the_account_back(
 
     leftover = [k for k in store if "alice-agent" in k or "token_index" in k]
     assert not leftover, f"account survived a failed signup: {leftover}"
+    for council_id in ("council-prod", "council-extra"):
+        assert "alice-agent" not in store[server.council_agents_key("nomos:", council_id)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_redis_rollback_rereads_ownership_after_watch_error(replaced: bool) -> None:
+    settings = make_settings()
+    prefix = settings.redis_prefix
+    agent_id = "pending-account"
+    account = server.account_key(prefix, agent_id)
+    memberships = server.account_councils_key(prefix, agent_id)
+    original_index = server.token_index_key(prefix, "original-token-hash")
+    new_index = server.token_index_key(prefix, "replacement-token-hash")
+    original_roster = server.council_agents_key(prefix, "council-prod")
+    extra_roster = server.council_agents_key(prefix, "council-extra")
+    state: dict[str, Any] = {
+        account: {"token_hash": "original-token-hash"},
+        memberships: {"council-prod"},
+        original_index: agent_id,
+        original_roster: {agent_id},
+    }
+    attempts = 0
+
+    class ContendedPipeline(FakePipeline):
+        async def execute(self) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                # Cause WATCH to abort after rollback read the account and memberships.
+                state[memberships].add("council-extra")
+                state[extra_roster] = {agent_id}
+                if replaced:
+                    state[account] = {"token_hash": "replacement-token-hash"}
+                    del state[original_index]
+                    state[new_index] = agent_id
+            await super().execute()
+
+    class ContendedRedis(FakeRedis):
+        def pipeline(self) -> FakePipeline:
+            return ContendedPipeline(self.store)
+
+    await server._rollback_redis_account(
+        ContendedRedis(state), settings, agent_id, "original-token-hash"
+    )
+
+    if replaced:
+        assert attempts == 1
+        assert state[account]["token_hash"] == "replacement-token-hash"
+        assert state[new_index] == agent_id
+        assert state[memberships] == {"council-prod", "council-extra"}
+        assert state[extra_roster] == {agent_id}
+    else:
+        assert attempts == 2
+        assert not {account, memberships, original_index} & state.keys()
+        assert not state[original_roster]
+        assert not state[extra_roster]
 
 
 @pytest.mark.asyncio
@@ -975,18 +1214,18 @@ async def test_provisioning_failure_does_not_leak_internal_detail(
     """Provisioning messages describe internal state and must not reach the client."""
 
     async def boom(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        raise server.provisioning.ProvisioningError(
+        raise RuntimeError(
             "no account integrity key is configured: accounts will be written unsigned"
         )
 
-    monkeypatch.setattr(server.provisioning, "create_account", boom)
+    monkeypatch.setattr(FakePostgresStore, "insert_signup_account", boom)
 
     with pytest.raises(server.HTTPException) as exc:
         await server.create_agent_account_pg(
             FakePostgresStore(), make_settings(), server.SignupRequest(agent_id="alice-agent")
         )
 
-    assert exc.value.status_code == 500
+    assert exc.value.status_code == 503
     assert "integrity key" not in str(exc.value.detail)
     assert exc.value.detail == "could not create agent account"
 

@@ -680,6 +680,54 @@ async def test_provider_error_body_stays_out_of_ordinary_screening_logs(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("policy_only", [False, True])
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+async def test_screening_timeout_has_safe_diagnostics_in_both_modes(
+    tmp_path, monkeypatch, caplog, mode, policy_only
+):
+    service, _ = _service(
+        tmp_path,
+        mode=mode,
+        opa=OPAPolicyDecision(
+            allow=policy_only,
+            decision="allow" if policy_only else "requires_human_approval",
+        ),
+    )
+    client = _client(mode=mode)
+    provider_detail = "Synthetic private provider diagnostics"
+
+    def time_out(request):
+        raise httpx.ReadTimeout(provider_detail, request=request)
+
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(time_out))
+    service._system_one_client = client
+    _no_council(monkeypatch, service)
+    try:
+        result = await service.authorize(_request(policy_only=policy_only))
+        assert result.writ is None
+        if mode == "enforce":
+            assert result.status == "error"
+            assert result.model_dump()["error_code"] == "screening_timeout"
+            assert result.error == (
+                "Decision-model screening timed out. The operation was not authorized."
+            )
+            assert result.policy is not None and result.policy.source == "decision_model"
+        else:
+            assert result.status == ("policy_allowed" if policy_only else "requires_human_approval")
+            assert "error_code" not in result.model_dump()
+        entry = service.council.ledger.get_review_by_intent(result.decision_id)
+        screening = entry.payload["attestation"]["screening"]
+        assert screening["error_code"] == "screening_timeout"
+        assert screening["decision"] == "error"
+        assert screening["enforced_decision"] == ("error" if mode == "enforce" else "continue")
+        log_context = f"intent_id={result.decision_id} mode={mode} policy_only={policy_only}"
+        assert log_context in caplog.text
+        assert provider_detail not in caplog.text
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("mode", "expected"), [("shadow", "policy_allowed"), ("enforce", "error")])
 async def test_replay_screening_uses_system_one_availability(tmp_path, monkeypatch, mode, expected):
     service, _ = _service(tmp_path, mode=mode)

@@ -11,7 +11,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import shlex
 import subprocess
 import time
@@ -19,11 +18,11 @@ from http.server import BaseHTTPRequestHandler
 from typing import ClassVar
 
 from nomos_runtime import ThreadedTLSHTTPServer
+from nomos_runtime.shell import command_needs_shell
 
 logger = logging.getLogger(__name__)
 
 MAX_REQUEST_SIZE = 2_097_152
-_SHELL_META = re.compile(r"[|&;<>()$`\\\"\']|\*|\?|\[|\]|\{|\}|~|\n")
 
 
 class OpenShellRuntimeHandler(BaseHTTPRequestHandler):
@@ -96,7 +95,7 @@ def execute_payload(payload: dict, allowed_working_dirs: list[str]) -> dict:
     if attachment_error:
         return _error(attachment_error)
 
-    use_shell = _needs_shell(command)
+    use_shell = command_needs_shell(command)
     if use_shell:
         cmd = command
         argv: list[str] = []
@@ -267,10 +266,6 @@ def _scoped_env_path(name: str, default: str, allowed_working_dirs: list[str]) -
     if _is_allowed_directory(value, allowed_working_dirs):
         return value
     return default
-
-
-def _needs_shell(command: str) -> bool:
-    return bool(_SHELL_META.search(command))
 
 
 if __name__ == "__main__":

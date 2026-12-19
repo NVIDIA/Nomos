@@ -11,11 +11,12 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
+from uuid import uuid4
 
 import anyio
 from pydantic import BaseModel, ValidationError
@@ -67,6 +68,7 @@ from nomos.level_1.ledger import (
     LedgerEntryType,
 )
 from nomos.level_1.policy import DecisionType
+from nomos.level_1.policy.paths import PathNormalizationLimitError
 from nomos.level_2.quorum import VoteType
 from nomos.level_4.council import (
     CouncilConfig,
@@ -108,11 +110,13 @@ from nomos.service.audit import (
 )
 from nomos.service.errors import DEPENDENCY_TRANSPORT_ERRORS, DependencyUnavailableError
 from nomos.service.evidence import (
+    EvidenceStoreUnavailable,
     render_certified_evidence,
     validate_certified_evidence_result,
     validate_evidence_payload_matches_result,
     verify_certified_evidence_batch,
 )
+from nomos.service.runtime_identity import runtime_identity
 from nomos.service.schemas import (
     API_VERSION_V2,
     SUPPORTED_API_VERSIONS,
@@ -145,6 +149,7 @@ from nomos.system_one import (
     FastPathResult,
     SystemOneChairmanAgent,
     SystemOneClient,
+    SystemOneTimeoutError,
     evaluate_fast_path,
     evaluate_mutation_fast_path,
 )
@@ -157,6 +162,8 @@ from nomos.system_one.screening import (
 from trusted_executor_contract import ExecutionEvidence, ExecutionResult
 
 logger = logging.getLogger(__name__)
+_AUTH_RETRY_SECONDS = 1.0
+_MAX_AUTH_RETRY_SECONDS = 30.0
 
 
 # The MCP transport binds this after verifying the HTTP credential.
@@ -260,7 +267,7 @@ def _decision_telemetry(method: _DecisionMethod) -> _DecisionMethod:
         *args: Any,
         **kwargs: Any,
     ) -> AuthorizeOutput | ProposeIntentOutput:
-        scope: dict[str, Any] = {}
+        scope: dict[str, Any] = {"request_id": uuid4().hex}
         token = _DECISION_TELEMETRY_SCOPE.set(scope)
         result = None
         try:
@@ -447,11 +454,14 @@ class CouncilService:
         settings: CouncilSettings,
         limiter_pool: LimiterPool | None = None,
         on_authorize_output: Callable[[AuthorizeOutput], None] | None = None,
+        *,
+        export_public_key: bool = True,
     ):
         settings.validate_screening_readiness()
         if settings.llm_fallbacks:
             validate_council_deployment_preflight(settings)
         self._settings = settings
+        self.loaded_runtime_identity = runtime_identity(settings)
         # A held service keeps one operator revision even after registry reload.
         self._tools = deepcopy(settings.tools)
         self._tool_catalog_resolver = AsyncToolCatalogResolver()
@@ -481,6 +491,7 @@ class CouncilService:
         self._redis_store: RedisStore | None = None
         self._durable_store: DurableStore | None = None
         self._authenticator: AgentAuthenticator | None = None
+        self._auth_recovery: asyncio.Task[None] | None = None
         self._opa_client: OPAHttpClient | None = (
             OPAHttpClient(settings.opa) if settings.opa.enabled else None
         )
@@ -499,7 +510,7 @@ class CouncilService:
                 logger.warning("system one filter disabled: could not initialize (%s)", exc)
         self._telemetry = CouncilTelemetryPublisher(settings)
         self._redis_configured: bool = bool(settings.redis.host)
-        self._init_signer()
+        self._init_signer(export_public_key=export_public_key)
 
         signer = self._active_signer()
         ledger = self._build_ledger(signer)
@@ -592,6 +603,9 @@ class CouncilService:
                 errors.append(failure)
                 return False
 
+        if self._auth_recovery is not None:
+            self._auth_recovery.cancel()
+            await asyncio.gather(self._auth_recovery, return_exceptions=True)
         if self._loop_lag_task is not None:
             self._loop_lag_task.cancel()
             await asyncio.gather(self._loop_lag_task, return_exceptions=True)
@@ -817,7 +831,7 @@ class CouncilService:
         )
         logger.info("Code reviewer initialized (backend=%s)", cfg.backend)
 
-    def _init_signer(self) -> None:
+    def _init_signer(self, *, export_public_key: bool) -> None:
         """Initialize the council signer (local key files or Vault transit)."""
         signing = self._settings.signing
         if signing.provider == "vault":
@@ -833,7 +847,7 @@ class CouncilService:
                 self._key_manager = CouncilKeyManager(key_path)
                 self._key_manager.load_or_generate()
                 public_export_path = os.environ.get("COUNCIL_PUBLIC_KEY_EXPORT_PATH", "")
-                if public_export_path:
+                if export_public_key and public_export_path:
                     self._key_manager.export_public_key(public_export_path)
             except Exception as e:
                 logger.warning("Failed to initialize council key manager: %s", e)
@@ -886,6 +900,33 @@ class CouncilService:
             return "Council approval replay requires a Council signer."
         return ""
 
+    async def _connect_redis(self) -> RedisStore | None:
+        """Only publish a Redis client after it passes the health check."""
+        redis_cfg = self._settings.redis
+        redis: RedisStore | None = None
+        ready = False
+        try:
+            redis = RedisStore(redis_cfg)
+            await redis.connect()
+            if await redis.health_check():
+                logger.info("Redis connected at %s:%d", redis_cfg.host, redis_cfg.port)
+                self._telemetry.attach_redis(redis.client)
+                ready = True
+                return redis
+            logger.warning("Redis health check failed — authentication disabled")
+        except Exception as exc:
+            logger.warning("Redis not available — authentication disabled: %s", type(exc).__name__)
+        finally:
+            if redis is not None and not ready:
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await redis.close()
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to close unhealthy Redis client: %s", type(exc).__name__
+                        )
+        return None
+
     async def init_stores(self) -> None:
         """Initialize stores and the authenticator (call after __init__).
 
@@ -894,27 +935,7 @@ class CouncilService:
         durable store (accounts/writs/intents/executors) is PostgreSQL;
         in redis mode the same RedisStore fills both roles.
         """
-        redis_cfg = self._settings.redis
-        try:
-            self._redis_store = RedisStore(redis_cfg)
-            await self._redis_store.connect()
-            if await self._redis_store.health_check():
-                logger.info("Redis connected at %s:%d", redis_cfg.host, redis_cfg.port)
-                # Stats sink shares the council's redis client (fail-soft).
-                self._telemetry.attach_redis(self._redis_store.client)
-            else:
-                logger.warning("Redis health check failed — authentication disabled")
-                await self._redis_store.close()
-                self._redis_store = None
-        except BaseException as e:
-            if self._redis_store is not None:
-                await self._redis_store.close()
-                self._redis_store = None
-            self._authenticator = None
-            if not isinstance(e, Exception):
-                raise
-            logger.warning("Redis not available — authentication disabled: %s", type(e).__name__)
-
+        self._redis_store = await self._connect_redis()
         storage_cfg = self._settings.storage
         if storage_cfg.mode == "postgres":
             store = PostgresStore(
@@ -922,7 +943,7 @@ class CouncilService:
                 pool_min_size=storage_cfg.pool_min_size,
                 pool_max_size=storage_cfg.pool_max_size,
                 connect_timeout_s=storage_cfg.connect_timeout_s,
-                account_integrity_key=redis_cfg.account_integrity_key,
+                account_integrity_key=self._settings.redis.account_integrity_key,
                 host_approval_claims=storage_cfg.host_approval_claims,
             )
             if not await store.connect_with_retry():
@@ -932,9 +953,30 @@ class CouncilService:
                     "storage.mode=postgres but PostgreSQL is unreachable; refusing to start"
                 )
             self._durable_store = store
-        else:
-            self._durable_store = self._redis_store
+        self._activate_stores()
+        if self._shell_parser is not None:
+            await self._shell_parser.start()
 
+    def start_auth_recovery(self) -> None:
+        """Recover an unavailable startup store independently of incoming requests."""
+        if self._redis_store is None and self._auth_recovery is None and self._close_task is None:
+            # Never retain the initiating request's bearer or registry leases.
+            self._auth_recovery = asyncio.create_task(self._recover_redis(), context=Context())
+
+    async def _recover_redis(self) -> None:
+        delay = _AUTH_RETRY_SECONDS
+        while self._close_task is None:
+            await asyncio.sleep(delay)
+            redis = await self._connect_redis()
+            if redis is not None:
+                self._redis_store = redis
+                self._activate_stores()
+                return
+            delay = min(2 * delay, _MAX_AUTH_RETRY_SECONDS)
+
+    def _activate_stores(self) -> None:
+        if self._settings.storage.mode == "redis":
+            self._durable_store = self._redis_store
         if self._redis_store is not None and self._durable_store is not None:
             self._authenticator = AgentAuthenticator(self._durable_store, self._redis_store)
             logger.info(
@@ -945,8 +987,6 @@ class CouncilService:
             # Expire rows left by replicas that stopped, without waiting for
             # this replica's first propose/authorize.
             self.start_workflow_maintenance()
-        if self._shell_parser is not None:
-            await self._shell_parser.start()
 
     async def init_redis(self) -> None:
         """Deprecated alias for init_stores()."""
@@ -1020,6 +1060,8 @@ class CouncilService:
                 f"Agent {identity.agent_id!r} is not a member of council {self.council_id!r}",
             )
 
+        if scope is not None and identity is not None:
+            scope["authenticated_council_request"] = True
         return identity, None
 
     async def _resolve_pre_intent_agent(
@@ -1105,16 +1147,25 @@ class CouncilService:
         if self._opa_client is None:
             return None
 
-        input_doc = build_intent_filter_input(
-            intent,
-            request_type=request_type,
-            authenticated=authenticated,
-            opa_config=self._settings.opa,
-            agent_permissions=agent_permissions,
-            agent_councils=agent_councils,
-            required_permissions=required_permissions,
-            stages=stages,
-        )
+        try:
+            input_doc = build_intent_filter_input(
+                intent,
+                request_type=request_type,
+                authenticated=authenticated,
+                opa_config=self._settings.opa,
+                agent_permissions=agent_permissions,
+                agent_councils=agent_councils,
+                required_permissions=required_permissions,
+                stages=stages,
+            )
+        except PathNormalizationLimitError:
+            return OPAPolicyDecision(
+                allow=False,
+                reasons=["Intent path normalization exceeds its safety limits"],
+                guidance=["Use shorter paths or split the intent into smaller commands."],
+                metadata={"path_normalization_limit": True},
+                evaluation_state="local_validation_rejected",
+            )
         analysis = input_doc["intent"].get("shell_analysis")
         if isinstance(analysis, dict):
             if analysis.get("fully_parsed") is not True and self._shell_parser is not None:
@@ -1178,6 +1229,8 @@ class CouncilService:
 
     @staticmethod
     def _opa_denial_error(decision: OPAPolicyDecision) -> str:
+        if decision.evaluation_state == "local_validation_rejected":
+            return f"Rejected by local validation: {'; '.join(decision.reasons)}"
         if decision.evaluation_state == "error":
             return "OPA evaluation failed; blocked by fail-closed configuration."
         if decision.evaluation_state == "undefined":
@@ -1415,8 +1468,7 @@ class CouncilService:
         Generates the attestation vector and attaches it to the intent, which
         carries it into the council prompt, the system one chairman, the fast-path
         check, and the ledger. Failure returns no vector. Informational callers
-        continue to Council with unanimous/high fallback for a System One chairman;
-        enforced-screening callers treat the missing vector as an error and stop.
+        continue to Council with unanimous/high fallback for a System One chairman.
         """
         if self._system_one_client is None:
             return intent, None
@@ -1445,24 +1497,41 @@ class CouncilService:
         A screening error never becomes a human approval request.
         """
         config = self._settings.system_one.screening
-        vector = None
         selected = selected_screening_rules(config, policy_only=policy_only)
-        if selected:
-            if policy_only:
-                try:
-                    if self._system_one_client is not None:
-                        vector = await self._system_one_client.evaluate(
-                            intent, question_ids=set(selected), policy_only=True
-                        )
-                        intent = self._intent_with_attestation(intent, vector)
-                except Exception:
-                    # Record a safe failure, not a provider body or credentials.
-                    logger.warning(
-                        "Decision-model replay screening failed for %s", intent.intent_id
+        vector = None
+        try:
+            if selected and self._system_one_client is not None:
+                if policy_only:
+                    vector = await self._system_one_client.evaluate(
+                        intent, question_ids=set(selected), policy_only=True
                     )
-            else:
-                intent, vector = await self._run_pre_council_filter(intent)
-        result = evaluate_screening(vector, config, policy_only=policy_only)
+                else:
+                    vector = await self._system_one_client.evaluate(intent)
+        except SystemOneTimeoutError:
+            # Log the classified failure in both modes without provider text or input.
+            logger.warning(
+                "Decision-model screening timed out: error_code=screening_timeout "
+                "intent_id=%s mode=%s policy_only=%s",
+                intent.intent_id,
+                config.mode,
+                policy_only,
+            )
+            result = ScreeningResult(
+                "error",
+                config.mode,
+                error="Decision-model screening timed out.",
+                error_code="screening_timeout",
+            )
+        except Exception as exc:
+            # Provider errors can echo submitted intent data. Log only the error type.
+            logger.warning(
+                "system one attestation skipped for %s (%s)", intent.intent_id, type(exc).__name__
+            )
+            result = evaluate_screening(None, config, policy_only=policy_only)
+        else:
+            if vector is not None:
+                intent = self._intent_with_attestation(intent, vector)
+            result = evaluate_screening(vector, config, policy_only=policy_only)
         metadata = dict(intent.metadata)
         metadata["attestation"] = {
             **metadata.get("attestation", {}),
@@ -1501,7 +1570,9 @@ class CouncilService:
     ) -> str:
         """Commit a terminal screening outcome before exposing it to callers."""
         decision = result.enforced_decision
-        if decision == "error":
+        if result.error_code == "screening_timeout":
+            reason = "Decision-model screening timed out. The operation was not authorized."
+        elif decision == "error":
             reason = (
                 "Decision-model screening unavailable or invalid; operation was not authorized."
             )
@@ -3035,9 +3106,15 @@ class CouncilService:
         enable_debate: bool = False,
         max_debate_rounds: int = 1,
     ) -> ProposeIntentOutput:
-        return await self._run_workflow_request(
+        result = await self._run_workflow_request(
             self._propose_intent(input_data, enable_debate, max_debate_rounds), "propose"
         )
+        scope = _DECISION_TELEMETRY_SCOPE.get() or {}
+        result.request_id = scope.get("request_id")
+        result.correlation_id = input_data.correlation_id
+        if scope.get("authenticated_council_request"):
+            result.loaded_runtime_identity = self.loaded_runtime_identity
+        return result
 
     @_decision_telemetry
     async def authorize(
@@ -3067,6 +3144,11 @@ class CouncilService:
                 chairman=result.chairman,
                 code_review=result.code_review,
             )
+        scope = _DECISION_TELEMETRY_SCOPE.get() or {}
+        result.request_id = scope.get("request_id")
+        result.correlation_id = input_data.correlation_id
+        if scope.get("authenticated_council_request"):
+            result.loaded_runtime_identity = self.loaded_runtime_identity
         if self._on_authorize_output is not None:
             try:
                 self._on_authorize_output(result.model_copy(deep=True))
@@ -3222,6 +3304,12 @@ class CouncilService:
                 council_id=effective_council_id,
                 success=False,
                 error=evidence_error,
+                error_code=(
+                    "trust_store_unavailable"
+                    if isinstance(evidence_error, EvidenceStoreUnavailable)
+                    else "invalid_evidence"
+                ),
+                retryable=isinstance(evidence_error, EvidenceStoreUnavailable),
             )
 
         stage_start = time.perf_counter()
@@ -3326,6 +3414,7 @@ class CouncilService:
                     intent_id=intent.intent_id,
                     state=screening.enforced_decision,
                     error=reason,
+                    error_code=screening.error_code,
                     requires_approval=screening.enforced_decision == "requires_human_approval",
                 )
         if opa_decision is not None and not opa_decision.allow:
@@ -4714,6 +4803,12 @@ class CouncilService:
                 council_id=effective_council_id,
                 status="error",
                 error=evidence_error,
+                error_code=(
+                    "trust_store_unavailable"
+                    if isinstance(evidence_error, EvidenceStoreUnavailable)
+                    else "invalid_evidence"
+                ),
+                retryable=isinstance(evidence_error, EvidenceStoreUnavailable),
             )
 
         stage_start = time.perf_counter()
@@ -4855,7 +4950,10 @@ class CouncilService:
         inspection_error = ""
         inspection_error_code = None
         if input_data.policy_only:
-            if opa_decision is None or opa_decision.evaluation_state != "evaluated":
+            if opa_decision is None or opa_decision.evaluation_state not in {
+                "evaluated",
+                "local_validation_rejected",
+            }:
                 inspection_error = "Policy inspection requires an enabled, healthy OPA decision."
             elif intent._opa_shell_parser_failure and (
                 opa_decision.allow or opa_decision.decision == "requires_human_approval"
@@ -4942,6 +5040,7 @@ class CouncilService:
                     status=screening.enforced_decision,
                     decision_id=intent.intent_id,
                     error=reason,
+                    error_code=screening.error_code,
                     policy=PolicyFeedback(
                         source="decision_model",
                         reason=reason,

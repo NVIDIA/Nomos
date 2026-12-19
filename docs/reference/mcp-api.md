@@ -52,6 +52,7 @@ async with streamablehttp_client(
 | `council_ledger_get` | Get one signed ledger entry by sequence | See [audit ledger authentication](#audit-ledger-access), optional `council_id`, `sequence` |
 | `council_list_councils` | List configured dynamic council profiles | optional `management_token` |
 | `council_show_council` | Describe one council profile | `council_id`, optional `management_token` |
+| `council_runtime_readiness` | Select a Council and report its loaded runtime identity | `council_id`, optional `management_token` |
 | `council_create_council` | Create a generated profile from a server-side template | `management_token`, `council_id`, optional `template` (default `strict-production`), `enabled` (default `false`) |
 | `council_put_council_profile` | Create or replace a full structured profile | `management_token`, `council_id`, `profile`, optional `enabled` |
 | `council_set_council_enabled` | Enable or disable a dynamic council | `management_token`, `council_id`, `enabled` |
@@ -161,13 +162,39 @@ The Council Service requires a separate `management_token` for
 `COUNCIL_MANAGEMENT_TOKEN` or `NOMOS_COUNCIL_MANAGEMENT_TOKEN`. Catalog validation
 checks the token before loading profiles or screening question files.
 
-Listing and showing Councils also require the management token by default.
-To let an authenticated account call `council_list_councils` and
-`council_show_council` with just its bearer, set
+Listing, showing, and checking Council readiness require the management token by default.
+To let an authenticated account use these read operations with just its bearer, set
 `COUNCIL_MANAGEMENT_ALLOW_UNAUTHENTICATED_READ=true` or
 `server.allow_unauthenticated_management_read: true` in the Council catalog.
 Catalog validation still requires the management token. In PostgreSQL mode,
 validation remains available and catalog changes go through static configuration.
+
+`council_show_council` reads the configured profile. Call
+`council_runtime_readiness` to select the active Council and receive its
+`loaded_runtime_identity`. Compare the returned Council ID, first-party
+Python source digest, and configuration digest with `loaded_runtime_identity`
+on authenticated authorization responses to detect runtime drift.
+
+Readiness can initialize the selected Council.
+If the Council or HTTP transport requires authentication and initialization
+leaves the authenticator unavailable, readiness fails. The loaded Council
+retries Redis in the background after one second, doubling the delay
+after each failure up to 30 seconds. Requests do not trigger retries or
+wait for them. PostgreSQL workflow maintenance continues during the outage,
+and the executor bootstrap endpoint can read an already loaded verification
+key. MCP HTTP admission returns 503 until the default Council's authenticator
+is available and still requires a valid bearer after recovery.
+
+In a multi-Council catalog, only the default Council publishes its local
+verification key to `COUNCIL_PUBLIC_KEY_EXPORT_PATH`. This matches the
+executor bootstrap endpoint. Use `council_get_public_key` with an explicit
+`council_id` to retrieve another Council's key.
+
+The source digest covers Python files in `nomos`, `nomos_runtime`, and
+`trusted_executor_contract`. Council initialization fails if a package is
+missing or its source cannot be read. The configuration digest covers
+selected authorization settings. Pin the effective management read policy,
+Writ signer and key, and external policy contents separately.
 
 ### Per-agent HTTP authentication
 

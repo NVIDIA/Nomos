@@ -88,6 +88,10 @@ class SystemOneEvaluationError(RuntimeError):
         self.transient = transient
 
 
+class SystemOneTimeoutError(SystemOneEvaluationError):
+    """Raised when a screening request exceeds its deadline."""
+
+
 class SystemOneStateTooLargeError(SystemOneEvaluationError):
     """Raised before dispatch when the serialized state exceeds the configured limit."""
 
@@ -859,8 +863,8 @@ class SystemOneClient:
                         "Authorization": f"Bearer {self._config.api_key}",
                     },
                 )
-        except TimeoutError as exc:
-            raise SystemOneEvaluationError(
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise SystemOneTimeoutError(
                 f"system one request failed: no answer within {self._config.timeout_ms} ms",
                 transient=True,
             ) from exc

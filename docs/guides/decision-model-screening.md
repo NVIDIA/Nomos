@@ -545,8 +545,14 @@ answers attributed to the wrong batch as screening errors while preserving the
 legacy-decoded vector. An invalid screening catalog prevents that Council from
 initializing.
 
-Council warnings for failed screening omit provider error bodies. During ordinary
-authorization, the warning records the intent ID and the exception type.
+If the screening request times out, the Council Service logs `screening_timeout`
+with the intent ID, screening mode, and whether the request was a policy-only
+recheck. The audit record stores the same code in `attestation.screening.error_code`.
+In enforce mode the response includes `status: error` and
+`error_code: screening_timeout` so the application can tell the user the command
+did not run. In shadow mode the timeout stays in the logs and audit record while
+the normal authorization path continues. Warnings omit provider error bodies and
+submitted intent text.
 
 The audit record includes the screening mode, selected questions, thresholds,
 effective actions, scores when available, and screening outcome alongside the
