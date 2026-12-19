@@ -275,19 +275,37 @@ class VaultTransitSigner:
 
     def public_key_bytes(self) -> bytes:
         if self._public_key is None:
-            result = self._request_with_reauth(
-                "GET", f"v1/{self._config.vault_transit_mount}/keys/{self._key_id}", None
-            )
-            keys = result.get("data", {}).get("keys", {})
-            latest = str(result.get("data", {}).get("latest_version", "")) or (
-                max(keys, key=int) if keys else ""
-            )
+            metadata = self._key_metadata()
+            keys = metadata.get("keys", {})
+            latest = str(metadata.get("latest_version", "")) or (max(keys, key=int) if keys else "")
             entry = keys.get(latest) or {}
             public_b64 = entry.get("public_key", "")
             if not public_b64:
                 raise VaultSignerError(f"vault key {self._key_id} has no public_key")
             self._public_key = base64.b64decode(public_b64)
         return self._public_key
+
+    def ledger_public_keys(self) -> tuple[bytes, ...]:
+        """Return the retained public key versions for ledger verification.
+
+        Ledger signatures keep their stable signer ID across rotation, so
+        previously stored entries must still verify against the older keys.
+        """
+        keys = self._key_metadata().get("keys", {})
+        if not keys:
+            raise VaultSignerError(f"vault key {self._key_id} has no public key versions")
+        return tuple(
+            base64.b64decode(entry.get("public_key", ""), validate=True) for entry in keys.values()
+        )
+
+    def _key_metadata(self) -> dict:
+        result = self._request_with_reauth(
+            "GET", f"v1/{self._config.vault_transit_mount}/keys/{self._key_id}", None
+        )
+        metadata = result.get("data")
+        if not isinstance(metadata, dict):
+            raise VaultSignerError(f"vault key {self._key_id} returned invalid key metadata")
+        return metadata
 
     def fingerprint(self) -> str:
         return hashlib.sha256(self.public_key_bytes()).hexdigest()

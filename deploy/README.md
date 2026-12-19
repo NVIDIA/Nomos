@@ -138,6 +138,54 @@ steps for Kind, see
   The Gateway returns HTTP 429 when its aggregate authentication budget is exceeded.
   Monitor serves the dashboard and reads the ledger through the Council API
   (`MONITOR_LEDGER_SOURCE=api`).
+- **Ledger genesis upgrade** — run the migration runner as the schema owner to apply
+  `0006_ledger_genesis_guard.sql`, including on installations that already applied `0005`.
+  It requires a SQL `NULL` previous hash for a new genesis and preserves the existing
+  next-entry and head rules. Repeating the migration runner is safe. Historical rows
+  are left untouched: an already malformed genesis remains invalid and must be
+  investigated separately; this migration does not repair or certify stored chains.
+- **Ledger head consistency upgrade** — migration `0007_ledger_head_consistency.sql`
+  binds trigger lookups to the ledger schema, copies the hash from the stored entry
+  for a pre-existing head sequence, and requires entry insertion and head advancement
+  in the same transaction. It does not change historical entries or certify the chain.
+- **Ledger is append-only at the database** — migration `0005_ledger_append_only.sql` installs
+  triggers that reject any `UPDATE`/`DELETE` on `ledger_entries` and any `ledger_chains` head
+  change other than advancing by exactly one to a hash that exists. Triggers bind every role
+  except one that can `ALTER` the tables, so a real deployment splits roles: run migrations as
+  the owner (`COUNCIL_DATABASE_MIGRATION_URL`, or `python -m nomos.store.migrate` from a job
+  using the same `NOMOS_DEPLOY_PROFILE` and PostgreSQL TLS settings as Council) and
+  give the service (`COUNCIL_DATABASE_URL`) a runtime role with no DDL, no `TRUNCATE`, and only
+  `SELECT, INSERT` on `ledger_entries` / `SELECT, INSERT, UPDATE` on `ledger_chains` (the
+  service inserts the chain row at first boot; plus the other tables' normal DML). The local compose keeps one dev role; it exercises the triggers but does
+  not prove the split. In-process startup compares the two connections before migration.
+  They must reach the same database and resolve the same schema and Nomos relations.
+  Sketch for the runtime role:
+
+  ```sql
+  CREATE ROLE nomos_rt LOGIN PASSWORD '...';
+  GRANT USAGE ON SCHEMA public TO nomos_rt;
+  GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO nomos_rt;
+  REVOKE UPDATE, DELETE, TRUNCATE ON ledger_entries FROM nomos_rt;
+  REVOKE DELETE, TRUNCATE ON ledger_chains FROM nomos_rt;
+  ```
+- **Monitor signature verification** — `MONITOR_LEDGER_PUBLIC_KEYS` lists every council public
+  key the dashboard trusts (key-file paths or `hex:<64>`, comma-separated). An entry whose
+  signature fails against those keys is shown as broken, so after a Vault transit key
+  rotation keep the previous versions' public keys in the list alongside the current one;
+  otherwise every entry signed before the rotation reads as tampered. If the variable is set
+  but none of its entries loads, ledger reads return HTTP 503. Monitor retries key loading on
+  the next ledger read. Dashboard metrics remain available while Council exports the key.
+  For Helm, set `monitor.ledgerPublicKeys` in your values file to a list of
+  quoted `hex:` strings, each followed by 64 hexadecimal digits. Both the Kind
+  API deployment and the file-backed deployment pass the list to Monitor as
+  `MONITOR_LEDGER_PUBLIC_KEYS`. The default empty list keeps hash and link checks only.
+  Vault-backed Compose service mode defaults to
+  hash and link checks until keys are provisioned. Local-signer Compose defaults to its
+  exported key file. An explicit empty value selects hash and link checks in either mode.
+  API-mode validation allows one history walk per Monitor process. A second
+  concurrent request returns HTTP 503. The walk reports partial coverage if it
+  stops at the 15-second deadline or the 20,000-entry limit before reaching genesis.
+  Only a complete, valid chain with trusted keys can report verified signatures.
 - **agent-signup** runs the service-mode (Postgres) console. If the service is not
   healthy, verification reports it as a non-fatal soft failure.
 

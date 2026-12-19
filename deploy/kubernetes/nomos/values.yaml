@@ -667,6 +667,9 @@ monitor:
   # api            — read via the council ledger API (REQUIRED in service mode;
   #                  monitor never receives database credentials).
   ledgerSource: file
+  # Trusted Council Ed25519 public keys for either ledger source. Each list
+  # item is "hex:" followed by 64 hex digits. Keep old keys during rotation.
+  ledgerPublicKeys: []
   # Additional upstream Councils visible to users of this Monitor.
   ledgerCouncils: []
   podDisruptionBudget:

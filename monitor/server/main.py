@@ -23,7 +23,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from monitor.server.ledger import get_ledger_entry, load_ledger_page
+from monitor.server.ledger import get_ledger_entry, load_ledger_page, load_trusted_public_keys
 from monitor.server.ledger_api import (
     LedgerUnavailableError,
     get_ledger_entry_from_api,
@@ -216,6 +216,12 @@ def build_app(
         "MONITOR_UPSTREAM_HEALTH", _derive_health_url(upstream_url)
     )
     ledger_patterns = _split_env_list(os.environ.get("MONITOR_LEDGER_PATHS", "/app/ledger/*.jsonl"))
+    # Trusted council public keys (hex:<64> or key file paths). With none
+    # configured the dashboard checks hashes and links only and says so.
+    ledger_key_specs = _split_env_list(os.environ.get("MONITOR_LEDGER_PUBLIC_KEYS", ""))
+    ledger_public_keys = load_trusted_public_keys(ledger_key_specs)
+    if not ledger_key_specs:
+        logger.warning("MONITOR_LEDGER_PUBLIC_KEYS not set: ledger signatures will not be verified")
     ledger_source = os.environ.get("MONITOR_LEDGER_SOURCE", "files").strip().lower()
     if ledger_source not in {"files", "api"}:
         logger.warning("invalid MONITOR_LEDGER_SOURCE=%r; using 'files'", ledger_source)
@@ -306,6 +312,7 @@ def build_app(
     app.state.upstream_url = upstream_url
     app.state.upstream_health_url = upstream_health_url
     app.state.ledger_patterns = ledger_patterns
+    app.state.ledger_public_keys = ledger_public_keys
     app.state.ledger_source = ledger_source
     app.state.ledger_api_url = ledger_api_url
     app.state.internal_token = internal_token
@@ -367,6 +374,14 @@ def build_app(
         rows = await (await stats_registry(council_id)).recent(limit=limit)
         return {"rows": [row.to_dict() for row in rows]}
 
+    def ledger_keys() -> list[bytes]:
+        if ledger_key_specs and not ledger_public_keys:
+            # Compose can start Monitor before Council exports its key.
+            ledger_public_keys.extend(load_trusted_public_keys(ledger_key_specs))
+            if not ledger_public_keys:
+                raise HTTPException(503, "Ledger verification keys unavailable")
+        return ledger_public_keys
+
     @app.get("/api/ledger")
     async def ledger(
         limit: int = 100,
@@ -378,6 +393,7 @@ def build_app(
         validate: bool = False,
         council_id: str = "",
     ) -> dict[str, Any]:
+        keys = ledger_keys()
         if app.state.ledger_source == "api":
             if validate and ledger_validation_lock.locked():
                 raise HTTPException(
@@ -396,6 +412,7 @@ def build_app(
                     query=query,
                     integrity=integrity,
                     validate=validate,
+                    public_keys=keys,
                     council_id=council_id,
                     allowed_councils=allowed_ledger_councils,
                 )
@@ -409,16 +426,21 @@ def build_app(
             query=query,
             integrity=integrity,
             validate=validate,
+            public_keys=keys,
         )
 
     @app.get("/api/ledger/{chain_id}/{sequence}")
-    async def ledger_entry(chain_id: str, sequence: int, council_id: str = "") -> JSONResponse:
+    async def ledger_entry(
+        chain_id: str, sequence: int, content_hash: str = "", council_id: str = ""
+    ) -> JSONResponse:
+        keys = ledger_keys()
         if app.state.ledger_source == "api":
             entry = await get_ledger_entry_from_api(
                 app.state.upstream,
                 app.state.ledger_api_url,
                 chain_id=chain_id,
                 sequence=sequence,
+                public_keys=keys,
                 council_id=council_id,
                 allowed_councils=allowed_ledger_councils,
             )
@@ -427,10 +449,13 @@ def build_app(
                 chain_id=chain_id,
                 sequence=sequence,
                 patterns=app.state.ledger_patterns,
+                public_keys=keys,
                 council_id=council_id,
             )
         if entry is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
+        if content_hash and entry["content_hash"] != content_hash:
+            raise HTTPException(409, "Selected ledger entry has changed")
         return JSONResponse(entry)
 
     @app.post("/internal/council-latency")
@@ -505,6 +530,7 @@ def build_app(
         return {
             "upstream_url": app.state.upstream_url,
             "window_seconds": registry.window_seconds,
+            "ledger_public_key_count": len(app.state.ledger_public_keys),
             "stats_source": source_status()["source"],
             "ledger_source": app.state.ledger_source,
             # Only the setting in use: a file glob means nothing in API mode.

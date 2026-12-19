@@ -107,7 +107,7 @@
   }
 
   // The ledger verdict. "valid" is only ever said of a chain that was walked
-  // end to end; a fast read reports the one entry it looked at.
+  // end to end. Fast reads still surface failures on the page.
   function ledgerIntegrity(ledger) {
     const summary = ledger.summary || {};
     const chains = ledger.chains || [];
@@ -126,11 +126,10 @@
         : { text: "no break found", cls: "", detail: `${checked} of ${total} entries checked` };
     }
     return broken
-      ? { text: "head entry broken", cls: "bad", detail: broken }
-      : { text: "head entry ok", cls: "", detail: "only the newest entry was checked" };
+      ? { text: `broken at ${broken}`, cls: "bad", detail: "failure seen during the page scan" }
+      : { text: "head entry ok", cls: "", detail: "only the newest entry and scanned rows were checked" };
   }
 
-  // Signatures are counted, never verified against the council's key.
   function ledgerSigned(ledger) {
     const summary = ledger.summary || {};
     const chains = ledger.chains || [];
@@ -138,7 +137,7 @@
     if (summary.signed_entry_count != null) {
       return {
         text: `${summary.signed_entry_count}/${summary.entry_count ?? 0}`,
-        detail: "signatures present, not verified against the council key",
+        detail: summary.signatures_verified ? "all signatures verified" : "signatures counted, full set not verified",
       };
     }
     const signedHeads = chains.filter((chain) => chain.head_signed).length;

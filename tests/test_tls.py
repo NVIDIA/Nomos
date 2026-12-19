@@ -583,3 +583,19 @@ def test_uvicorn_listener_uses_shared_mutual_tls_context(
     assert context.verify_mode == ssl.CERT_REQUIRED
     with pytest.raises(ssl.SSLError):
         _handshake(_client(pki, cert=False), context, "monitor")
+
+
+def test_storage_applies_strict_tls_to_in_process_migration_dsn(monkeypatch):
+    from nomos.config.settings import StorageConfig
+
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "production")
+    secure = (
+        "host=db.example dbname=nomos sslmode=verify-full "
+        "sslrootcert=/run/ca.pem sslcert=/run/client.pem sslkey=/run/client.key"
+    )
+    owner = "host=db.example dbname=nomos user=migration-owner"
+    with pytest.raises(ValueError, match="sslmode=verify-full"):
+        StorageConfig(mode="postgres", dsn=secure, migration_dsn=owner)
+
+    StorageConfig(mode="postgres", dsn=secure, migration_dsn=secure)
+    StorageConfig(mode="postgres", dsn=secure, run_migrations_on_startup=False)
