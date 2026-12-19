@@ -1281,3 +1281,30 @@ async def test_host_approval_needs_neither_model_intent_nor_a_native_origin(setu
     assert result.result["writ_id"]
     assert "council" not in result.annotation["nomos"]
     assert plugin.store.db.execute("SELECT count(*) FROM turns").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"version": 2, "origin": "host_policy"},
+        {"version": 2, "origin": "nomos_review", "approval_request_id": "intent-other"},
+    ],
+)
+async def test_reusing_host_approval_with_different_provenance_is_a_conflict(setup, changed):
+    """The H3 replay journal rejects a new origin or decision for one host approval."""
+    from test_host_approval import ARGS, config, context, proof
+
+    plugin, council, executor, _ = setup(config=config())
+    first, second = Next(), Next()
+    original = proof(version=2, origin="nomos_review", approval_request_id="intent-original")
+    authorized = await plugin.h3(context(assertion=original), first)
+    assert authorized.result["status"] == "continuation_returned"
+    assert first.calls == [ARGS]
+    assert council.host_approval_calls[0]["host_approval"]["approval_request_id"] == "intent-original"
+
+    replay = await plugin.h3(context(assertion=proof(**changed), call_id="new-provider-call"), second)
+
+    assert replay.result["status"] == "tool_call_id_conflict"
+    assert replay.result["execution_status"] == "not_executed"
+    assert not second.calls and not council.calls and not executor.calls
+    assert len(council.host_approval_calls) == 1

@@ -80,7 +80,7 @@ async def test_actual_signed_grant_is_required_for_continuation(
         "agent",
         "Worker",
         {"tool:write"}
-        | ({"host_approval:attest"} if permitted else set())
+        | ({"host_approval:attest", "host_approval:attest_host_first"} if permitted else set())
         | ({"runtime_context:attest"} if runtime else set()),
         {"council"},
     )

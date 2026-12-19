@@ -29,7 +29,7 @@ from nemo_relay_plugin import (
     WorkerPlugin,
 )
 
-from .host_approval import HostApprovalError, approval_id, host_approval_requested, journal_arguments
+from .host_approval import HostApprovalError, host_approval_requested, journal_arguments, verify_host_approval
 from .langchain_result import project
 from .llm_request import (
     MAX_CITATIONS,
@@ -527,7 +527,7 @@ class NomosPlugin(WorkerPlugin):
         """
         s, store = self.settings, self.store
         try:
-            identity = approval_id(context, ctx.tool_name, arguments, s)
+            approval = verify_host_approval(context, ctx.tool_name, arguments, s)
             check_trust(s.trust.as_dict())
             structured = StructuredToolCall.build(ctx.tool_name, arguments, s.tool_call.subject)
             # Acquire verification material before consuming any local or Council approval claim.
@@ -543,6 +543,8 @@ class NomosPlugin(WorkerPlugin):
             status = str(exc) if str(exc) in STRUCTURED_REFUSALS else "invalid_arguments"
             return response(status, message=STRUCTURED_REFUSALS[status]), None
         s = self.settings  # Key discovery replaces the immutable settings and Writ handler.
+        identity = approval.approval_id
+        provenance = approval.provenance()
         conversation = store.host_approval_scope(s.host_approval.source, s.tool_call.subject)
         if conversation in self._busy:
             return response("session_busy", message="Serialize tool calls; this call was not run."), None
@@ -558,6 +560,7 @@ class NomosPlugin(WorkerPlugin):
                             "tool": ctx.tool_name,
                             "args": journal_arguments(structured.arguments),
                             "runtime": runtime,
+                            **provenance,
                         }
                     )
                 ),
@@ -578,12 +581,13 @@ class NomosPlugin(WorkerPlugin):
                 return out, None
             requested_at = time.time()
             assertion = {
-                "version": 1,
+                "version": 2,
                 "source": s.host_approval.source,
                 "approval_id": identity,
                 "operation": structured.operation,
                 "attested_at": requested_at,
                 "expires_at": min(requested_at + 60, s.trust.valid_until),
+                **provenance,
             }
             failure_reference = None
             try:

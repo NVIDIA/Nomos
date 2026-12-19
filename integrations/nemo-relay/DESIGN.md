@@ -16,6 +16,13 @@ matching core and worker versions are required. When runtime facts are supplied,
 the Writ signs the full normalized context and the worker must compare it with
 the context held for execution before nonce consumption or dispatch.
 
+An application's saved host approval may refer to a Nomos review that requested
+human approval. The worker must forward the exact decision ID and approval
+origin with that assertion, include those fields in replay matching, and
+verify their equality in the signed Council authorization basis. All host
+approval proofs use version 2 and name the approval origin. See
+[Carry the approval request into replay](docs/host-human-approval.md#carry-the-approval-request-into-replay).
+
 The contract the implementation and the QA suite are both held to. **must**, **never** and **always** mark a
 promise, and every promise has a test. Code: [`nemo_relay_nomos/`](nemo_relay_nomos/).
 
