@@ -26,6 +26,7 @@ from nomos.llm.council_agent import ChairmanPreAuthDecision, IntentEvaluation, R
 from nomos.opa import OPAEvaluationError, OPAPolicyDecision
 from nomos.opa.client import parse_opa_decision
 from nomos.opa.shell_parser import ShellParser, ShellParserResult
+from nomos.service.audit import _ReviewRecordedDifferentlyError
 from nomos.service.council_service import request_agent_token
 from nomos.service.errors import DependencyUnavailableError
 from nomos.service.schemas import AuthorizeInput, IntentStatusInput
@@ -371,9 +372,57 @@ async def test_conditional_vote_denied_when_signed_handoff_is_unavailable(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parser_outcome", "status", "reason"),
+    [
+        ("parsed", "requires_human_approval", ""),
+        ("limit_exceeded", "denied", "Submit a simpler operation"),
+        ("unavailable", "denied", "Retry when the parser is available"),
+    ],
+)
+async def test_council_approval_handoff_requires_usable_parser_facts(
+    tmp_path, monkeypatch, parser_outcome, status, reason
+):
+    monkeypatch.setattr(settings, "sys", SimpleNamespace(platform="linux"))
+    svc = service(tmp_path, monkeypatch, verdict="allow")
+    configure_signed_handoff(svc)
+    svc._settings.opa = OPAConfig(
+        url="https://opa.example",
+        policy_id="local-bash",
+        forward_tool_arguments=True,
+        shell_command_arguments={"shell.run": "command"},
+    )
+    svc._shell_parser = AsyncMock(spec=ShellParser)
+    facts = [{"executable": "printf", "name": "printf", "argv": ["hello"]}]
+    svc._shell_parser.analyze.return_value = ShellParserResult(
+        parser_outcome, facts if parser_outcome != "unavailable" else []
+    )
+    add_reviewer(svc, "reviewer", "requires_human_approval")
+    command = "if true; then printf hello; fi"
+    try:
+        result = await svc.authorize(
+            request(command=command).model_copy(update={"host_approval": None})
+        )
+
+        svc._shell_parser.analyze.assert_awaited_once_with(command)
+        assert result.opa_evaluation.decision == "allow"
+        assert result.status == status
+        if reason:
+            assert reason in result.error
+        assert not result.writ
+        audit = svc.council.ledger.get_review_by_intent(result.decision_id).payload
+        assert audit["quorum"]["outcome"] == "requires_human_approval"
+        assert audit["final"]["state"] == status
+        assert not svc._durable_store.claims and not svc._durable_store.writs
+    finally:
+        await svc.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("signed_ready", [True, False])
+@pytest.mark.parametrize("conflict", [False, True], ids=["stored", "conflicting-record"])
 async def test_failed_conditional_audit_retries_original_ballot(
-    tmp_path, monkeypatch, signed_ready
+    tmp_path, monkeypatch, signed_ready, conflict
 ):
     svc = service(tmp_path, monkeypatch, verdict="allow")
     if signed_ready:
@@ -404,6 +453,8 @@ async def test_failed_conditional_audit_retries_original_ballot(
         attempts.append((payload, intent_id))
         if len(attempts) == 1:
             raise RuntimeError("test audit append failed")
+        if conflict:
+            raise _ReviewRecordedDifferentlyError("different audit record confirmed")
         return original_append(payload, intent_id)
 
     monkeypatch.setattr(svc, "_append_review_entry", append)
@@ -463,9 +514,18 @@ async def test_failed_conditional_audit_retries_original_ballot(
 
         assert attempts == [(original_payload, intent_id)] * 2
         assert attempts[1][0] is original_payload
-        assert workflow.metadata["audit_committed"]
         assert intent_id not in svc.council._record_owed
         assert intent_id not in svc._undecided_reviews
+        if conflict:
+            assert not workflow.metadata.get("audit_committed")
+            assert snapshots[intent_id]["state"] == "awaiting_approval"
+            owner_status = await read_status("owner", intent_id)
+            assert owner_status.found and not owner_status.state and not owner_status.decision
+            assert owner_status.error == "Review audit conflicts with the ledger record"
+            await assert_status_is_hidden(intent_id)
+            assert not svc._durable_store.claims and not svc._durable_store.writs
+            return
+        assert workflow.metadata["audit_committed"]
         assert snapshots[intent_id]["state"] == workflow.state.value
         assert snapshots[intent_id]["metadata"]["audit_committed"]
         assert (await svc.check_intent_status_async(status_input)).state == workflow.state.value

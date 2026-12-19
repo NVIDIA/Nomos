@@ -390,6 +390,22 @@ def _complete_telemetry(
             payload["error_class"] = "upstream"
 
 
+def _shell_parser_replay_error(intent: Intent) -> tuple[str, str] | None:
+    """Return the replay error and guidance when required shell analysis failed."""
+    if intent._opa_shell_parser_failure == "limit_exceeded":
+        return (
+            "shell_parser_limit_exceeded",
+            "The Bash parser fallback reached an analysis limit. "
+            "Submit a simpler operation for fresh authorization.",
+        )
+    if intent._opa_shell_parser_failure == "unavailable":
+        return (
+            "shell_parser_unavailable",
+            "The Bash parser fallback was unavailable. Retry when the parser is available.",
+        )
+    return None
+
+
 def build_denial_guidance(votes: list[MemberVote]) -> list[str]:
     """Assemble the guidance returned with a denial.
 
@@ -890,6 +906,8 @@ class CouncilService:
         opa = intent._opa_evaluation
         if opa is None or opa.state != "evaluated" or opa.decision != "allow":
             return "Council approval replay requires an evaluated OPA allow verdict."
+        if parser_error := _shell_parser_replay_error(intent):
+            return f"Council cannot request human approval. {parser_error[1]}"
         storage = self._settings.storage
         if (
             storage.mode != "postgres"
@@ -2652,6 +2670,10 @@ class CouncilService:
             )
             sequence, cancelled = await self._shield_and_drain(append)
         except _ReviewRecordedDifferentlyError:
+            if workflow is not None and self._council.conditional_audit_pending(workflow):
+                # The competing audit stands. Keep the local ballot out of
+                # durable snapshots and show an explicit conflict to its owner.
+                workflow.metadata["audit_conflict"] = True
             raise
         except Exception:
             if (
@@ -4258,6 +4280,12 @@ class CouncilService:
             return IntentStatusOutput(
                 found=False, intent_id=intent_id, error=read_error or "Intent not found"
             )
+        if workflow.metadata.get("audit_conflict"):
+            return IntentStatusOutput(
+                found=True,
+                intent_id=intent_id,
+                error="Review audit conflicts with the ledger record",
+            )
         if self._council.conditional_audit_pending(workflow):
             return IntentStatusOutput(
                 found=True, intent_id=intent_id, error="Review audit is pending"
@@ -4958,24 +4986,12 @@ class CouncilService:
                 "local_validation_rejected",
             }:
                 inspection_error = "Policy inspection requires an enabled, healthy OPA decision."
-            elif intent._opa_shell_parser_failure and (
-                opa_decision.allow or opa_decision.decision == "requires_human_approval"
-            ):
+            elif opa_decision.allow or opa_decision.decision == "requires_human_approval":
                 # An explicit hard denial remains valid on the facts OPA received.
                 # A lesser verdict cannot clear a replay when expected facts were lost.
-                if intent._opa_shell_parser_failure == "limit_exceeded":
-                    inspection_error = (
-                        "Policy inspection could not complete because the Bash parser fallback "
-                        "reached an analysis limit. Submit a simpler operation for fresh "
-                        "authorization."
-                    )
-                    inspection_error_code = "shell_parser_limit_exceeded"
-                else:
-                    inspection_error = (
-                        "Policy inspection could not complete because the Bash parser fallback "
-                        "was unavailable. Retry the policy inspection before execution."
-                    )
-                    inspection_error_code = "shell_parser_unavailable"
+                if parser_error := _shell_parser_replay_error(intent):
+                    inspection_error_code, reason = parser_error
+                    inspection_error = f"Policy inspection could not complete. {reason}"
         if inspection_error:
             await self._record_consolidated_review(
                 intent,

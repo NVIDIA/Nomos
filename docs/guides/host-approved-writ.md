@@ -125,14 +125,19 @@ caller needs an authenticated `host_approval:attest` grant, the current proposal
 needs an evaluated OPA `allow`, and the Council needs a signer and PostgreSQL
 with [durable approval claims enabled](#enable-durable-approval-claims). If a
 prerequisite is missing, Council records the conditional votes and returns a
-denial explaining what blocks signed replay. An outright Council approval still
-follows the ordinary authorization path. Existing OPA and screening approvals
-retain their own continuation rules.
+denial explaining what blocks signed replay. If the Bash parser fallback is
+unavailable or reaches a limit, Council explains that before the host asks for
+approval. Retry when the parser is available, or submit a simpler operation if
+it reached a limit. An outright Council approval still follows the ordinary
+authorization path. Existing OPA and screening approvals retain their own
+continuation rules.
 
 If the conditional review is decided but its ledger append fails, the service
 withholds the authorization response and retries the original audit payload
 while the process is running. The retry uses the same decision ID, votes and
-review context.
+review context. If the ledger already holds a conflicting record for that
+decision, the service stops retrying and reports an audit conflict to the
+request owner. The conflicting local ballot stays out of durable workflow status.
 
 ### When a reviewer times out
 
