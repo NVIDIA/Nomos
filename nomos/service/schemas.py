@@ -31,6 +31,7 @@ from nomos.level_0.types.intent import (
 from nomos.level_0.types.opa_evaluation import OPAEvaluationSummary
 from nomos.level_0.types.packaged_file import PackagedFile
 from nomos.llm.base import LLMExecution
+from nomos.llm.call_accounting import ModelUsage
 from nomos.service.runtime_identity import RuntimeIdentity
 from nomos.strict_json import DuplicateSafeJsonModel
 from nomos_runtime.shell_writ import is_shell_destination_id
@@ -163,6 +164,7 @@ class _LoadSheddingOutput(BaseModel):
     request_id: str | None = Field(default=None, description="Server-owned request identifier")
     correlation_id: CorrelationId | None = None
     loaded_runtime_identity: RuntimeIdentity | None = None
+    model_usage: ModelUsage | None = None
     retryable: bool = Field(
         default=False,
         description=(
@@ -178,6 +180,8 @@ class _LoadSheddingOutput(BaseModel):
         # No return annotation: preserve the model's field-level JSON schema
         # instead of replacing it with an unstructured dict serialization schema.
         data: dict[str, Any] = handler(self)
+        if self.model_usage is None:
+            data.pop("model_usage", None)
         if not self.retryable:
             data.pop("retryable", None)
         if self.error_code is None:

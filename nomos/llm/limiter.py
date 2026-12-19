@@ -31,6 +31,7 @@ from .base import (
     LLMResponse,
     LLMTimeoutError,
 )
+from .call_accounting import Attempt, CallFact, observe_completion, record
 
 logger = logging.getLogger(__name__)
 
@@ -60,10 +61,14 @@ class EndpointLimiter:
         self._latency_ewma = _DEFAULT_LATENCY_SECONDS
 
     @asynccontextmanager
-    async def acquire(self) -> AsyncIterator[None]:
+    async def acquire(self, attempt: Attempt | None = None) -> AsyncIterator[None]:
         self.waiting += 1
         try:
             await self._semaphore.acquire()
+        except asyncio.CancelledError:
+            if attempt is not None:
+                record(CallFact(attempt, "not_started"))
+            raise
         finally:
             self.waiting -= 1
         try:
@@ -293,7 +298,11 @@ def classify_availability_error(
 class LimitedBackend(LLMBackend):
     """Wraps a backend so completions share an endpoint limiter."""
 
-    def __init__(self, inner: LLMBackend, limiter: EndpointLimiter):
+    def __init__(
+        self, inner: LLMBackend, limiter: EndpointLimiter, *, sdk_max_retries: int | None = None
+    ):
+        self.sdk_max_retries = sdk_max_retries
+        self.backend_id: str | None = None
         self._inner = inner
         self.limiter = limiter
 
@@ -303,17 +312,23 @@ class LimitedBackend(LLMBackend):
         temperature: float = 0.0,
         max_tokens: int = 1024,
         response_format: dict[str, Any] | None = None,
+        *,
+        attempt: Attempt | None = None,
     ) -> LLMResponse:
         loop = asyncio.get_running_loop()
         enqueued = loop.time()
-        async with self.limiter.acquire():
+        async with self.limiter.acquire(attempt):
             started = loop.time()
             try:
-                response = await self._inner.complete(
-                    messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    response_format=response_format,
+                response = await observe_completion(
+                    attempt,
+                    self._inner.complete(
+                        messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        response_format=response_format,
+                    ),
+                    self.sdk_max_retries,
                 )
             except Exception as exc:
                 if _status_code(exc) == 429:

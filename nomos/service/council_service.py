@@ -78,6 +78,7 @@ from nomos.level_4.council import (
 )
 from nomos.level_4.council.workflow import IntentWorkflow, WorkflowState
 from nomos.llm.base import LLMBackend, LLMCallCandidate, LLMExecution
+from nomos.llm.call_accounting import collect_calls, summarize
 from nomos.llm.council_agent import (
     ChairmanAgent,
     ChairmanPreAuthDecision,
@@ -715,6 +716,8 @@ class CouncilService:
         for name in (backend_id, *self._settings.llm_fallbacks.get(backend_id, ())):
             config = self._settings.llm_backends[name]
             backend = self._create_limited_backend(config)
+            if isinstance(backend, LimitedBackend):
+                backend.backend_id = name
             candidates.append(
                 LLMCallCandidate(
                     backend_id=name,
@@ -3059,9 +3062,11 @@ class CouncilService:
         enable_debate: bool = False,
         max_debate_rounds: int = 1,
     ) -> ProposeIntentOutput:
-        result = await self._run_workflow_request(
-            self._propose_intent(input_data, enable_debate, max_debate_rounds), "propose"
-        )
+        with collect_calls() as facts:
+            result = await self._run_workflow_request(
+                self._propose_intent(input_data, enable_debate, max_debate_rounds), "propose"
+            )
+        result.model_usage = summarize(facts)
         scope = _DECISION_TELEMETRY_SCOPE.get() or {}
         result.request_id = scope.get("request_id")
         result.correlation_id = input_data.correlation_id
@@ -3076,9 +3081,10 @@ class CouncilService:
         enable_debate: bool = False,
         max_debate_rounds: int = 1,
     ) -> AuthorizeOutput:
-        result = await self._run_workflow_request(
-            self._authorize(input_data, enable_debate, max_debate_rounds), "authorize"
-        )
+        with collect_calls() as facts:
+            result = await self._run_workflow_request(
+                self._authorize(input_data, enable_debate, max_debate_rounds), "authorize"
+            )
         if result.writ and WritFactory.writ_expired(result.writ):
             # The mint checked the window before the request's final snapshot
             # flush, and that flush can outlast what was left of it. The review
@@ -3097,6 +3103,7 @@ class CouncilService:
                 chairman=result.chairman,
                 code_review=result.code_review,
             )
+        result.model_usage = summarize(facts)
         scope = _DECISION_TELEMETRY_SCOPE.get() or {}
         result.request_id = scope.get("request_id")
         result.correlation_id = input_data.correlation_id

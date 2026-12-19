@@ -10,7 +10,7 @@ Requires: pip install anthropic
 
 from typing import Any
 
-from .base import LLMBackend, LLMMessage, LLMResponse, LLMRole
+from .base import LLMBackend, LLMMessage, LLMResponse, LLMRole, reported_usage
 
 
 class AnthropicBackend(LLMBackend):
@@ -73,22 +73,18 @@ class AnthropicBackend(LLMBackend):
 
         response = await self._client.messages.create(**kwargs)
 
-        content = ""
-        for block in response.content:
-            if hasattr(block, "text"):
-                content += block.text
+        with reported_usage(response, "input_tokens", "output_tokens") as usage:
+            content = ""
+            for block in response.content:
+                if hasattr(block, "text"):
+                    content += block.text
 
-        usage = {
-            "input_tokens": response.usage.input_tokens,
-            "output_tokens": response.usage.output_tokens,
-        }
-
-        return LLMResponse(
-            content=content,
-            model=response.model,
-            usage=usage,
-            raw={"id": response.id, "stop_reason": response.stop_reason},
-        )
+            return LLMResponse(
+                content=content,
+                model=response.model,
+                usage=usage,
+                raw={"id": response.id, "stop_reason": response.stop_reason},
+            )
 
     def provider_name(self) -> str:
         return "anthropic"

@@ -230,6 +230,63 @@ intent is pending so the account can poll it with its existing bearer token.
 python scripts/agent_accounts.py grant-council "$AGENT_ID" "$COUNCIL_ID"
 ```
 
+### Model usage per request
+
+`council_authorize` and `council_propose_intent`, including their v1 and v2
+aliases, return `model_usage` in the result JSON. The gRPC proxy forwards it
+in `result` and `raw_json`. Counts cover Council members, debate rounds, the
+LLM chairman and packaged-file review. They exclude System One inference.
+
+A structured Council denial or error can still include usage. If accounting
+starts and the Council rejects the request before inference, the summary
+reports zero backend attempts and a complete total of zero.
+
+Treat missing `model_usage` as unknown. A request can fail before accounting
+starts, or an exception after inference can prevent a structured response.
+For example, if the final workflow flush raises, MCP returns a tool error
+(`isError: true`) without a usage summary even if models already ran.
+
+Clients that limit response size should allow room for the summary. Native
+NeMo Relay applies `limits.council_bytes` to the entire Council decision and
+rejects oversized responses before dispatch. Check the size of representative
+approvals, including the signed Writ and `model_usage`, before upgrading.
+
+For example, a primary backend times out without reporting usage and an
+approved fallback returns 850 input and 96 output tokens. The response
+includes this partial summary.
+
+```json
+{
+  "model_usage": {
+    "backend_attempts": 2,
+    "retries": 0,
+    "fallback_attempts": 1,
+    "known_input_tokens": 850,
+    "known_output_tokens": 96,
+    "missing_usage_attempts": 1,
+    "unresolved_admissions": 0,
+    "sdk_retries_possible": false,
+    "complete": false,
+    "total_tokens": null
+  }
+}
+```
+
+- `backend_attempts` counts calls that entered a backend. Same-route retries
+  and approved fallback calls are disjoint subsets of that count. A queued
+  cancellation adds no attempt. An admission with neither a terminal outcome
+  nor confirmed non-dispatch increments `unresolved_admissions`.
+- Input and output subtotals include each reported count once, even when
+  parsing fails. Nomos accepts SDK-reported integers from zero through
+  2,147,483,647 per field. Values outside this range are treated as missing
+  to keep sums within practical transport precision. Each attempt missing either or
+  both counts increments `missing_usage_attempts` once.
+- Use `total_tokens` only when `complete` is true. It is the sum of both
+  subtotals. Missing counts, unresolved admissions or possible SDK retries
+  make the total `null`. `sdk_retries_possible` is true when the SDK can retry
+  internally or its retry setting is unknown. Backend attempts cannot tell
+  you the exact number of HTTP requests.
+
 ### Audit ledger access
 
 The Council Service requires an authenticated account with an explicit
