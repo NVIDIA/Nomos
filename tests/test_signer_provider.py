@@ -75,10 +75,15 @@ class _FakeVault:
 
     def __init__(self):
         self.key_pair = KeyPair.generate(key_id="vault-key")
+        self.key_versions = [self.key_pair]
         self.requests: list[tuple[str, str, dict | None]] = []
         self.contexts: list[ssl.SSLContext | None] = []
         self.fail_first_with_403 = False
         self.login_count = 0
+
+    def rotate(self):
+        self.key_pair = KeyPair.generate(key_id="vault-key")
+        self.key_versions.append(self.key_pair)
 
     def send(self, method, path, headers, data):
         body = json.loads(data) if data else None
@@ -97,13 +102,14 @@ class _FakeVault:
             signed = base64.b64decode(body["input"])
             key = Ed25519PrivateKey.from_private_bytes(self.key_pair.private_key)
             sig = base64.b64encode(key.sign(signed)).decode()
-            payload = {"data": {"signature": f"vault:v1:{sig}"}}
+            payload = {"data": {"signature": f"vault:v{len(self.key_versions)}:{sig}"}}
         elif path.startswith("transit/keys/"):
             payload = {
                 "data": {
-                    "latest_version": 1,
+                    "latest_version": len(self.key_versions),
                     "keys": {
-                        "1": {"public_key": base64.b64encode(self.key_pair.public_key).decode()}
+                        str(version): {"public_key": base64.b64encode(key.public_key).decode()}
+                        for version, key in enumerate(self.key_versions, 1)
                     },
                 }
             }
@@ -146,6 +152,41 @@ def _vault_config() -> SigningConfig:
 
 
 class TestVaultTransitSigner:
+    def test_ledger_verifies_retained_keys_during_rotation_and_after_restart(self, fake_vault):
+        from nomos.level_1.ledger import LedgerChain, LedgerEntryType
+        from nomos.level_1.ledger.storage import InMemoryLedgerStorage
+
+        storage = InMemoryLedgerStorage()
+        signer = VaultTransitSigner(_vault_config(), "council-prod")
+        chain = LedgerChain(storage=storage, signer=signer)
+        chain.initialize("council")
+        assert chain.status().signatures_verified
+        fake_vault.rotate()
+        entry = chain.append(LedgerEntryType.INTENT_SUBMITTED, {"intent_id": "after-rotation"})
+        assert entry.signatures[0].signer_id == signer.key_id
+        assert chain.status().signatures_verified
+
+        fresh_signer = VaultTransitSigner(_vault_config(), "council-prod")
+        restarted = LedgerChain(storage=storage, signer=fresh_signer)
+        assert restarted.status().signatures_verified
+
+    def test_ledger_rejects_wrong_signature_after_key_history_refresh(self, fake_vault):
+        from nomos.level_1.ledger import LedgerChain, LedgerEntryType
+        from nomos.level_1.ledger.chain import ChainValidationError
+
+        signer = VaultTransitSigner(_vault_config(), "council-prod")
+        chain = LedgerChain(signer=signer)
+        chain.initialize("council")
+        fake_vault.rotate()
+        entry = chain.append(LedgerEntryType.INTENT_SUBMITTED, {"intent_id": "after-rotation"})
+        entry.signatures = [signer.sign(b"other signed ledger data")]
+        requests_before = len(fake_vault.requests)
+
+        with pytest.raises(ChainValidationError, match="Signature verification failed"):
+            chain.validate()
+
+        assert fake_vault.requests[requests_before:] == [("GET", "transit/keys/council-prod", None)]
+
     def test_signs_via_transit_and_verifies(self, fake_vault):
         signer = VaultTransitSigner(_vault_config(), "council-prod")
         sig = signer.sign(b"writ canonical bytes")

@@ -36,6 +36,9 @@ test('a full check says valid, or where the chain breaks', () => {
   assert.equal(F.ledgerIntegrity(broken).cls, 'bad');
   assert.equal(F.ledgerSigned(valid).text, '7/10');
   assert.match(F.ledgerSigned(valid).detail, /not verified/);
+  const verified = { ...valid, summary: { ...summary, signed_entry_count: 10, signatures_verified: true } };
+  assert.equal(F.ledgerSigned(verified).detail, 'all signatures verified');
+  assert.equal(F.ledgerIntegrity({ ...broken, validation_mode: 'fast' }).text, 'broken at #6 · c1');
 });
 
 test('a check that stopped early, and no ledger at all, give no verdict', () => {
@@ -410,4 +413,17 @@ test('a ledger verification error response shows that the check failed', async (
   page.reply((url) => url.includes('validate=true'), { error: 'upstream unavailable' });
   await verifying;
   assert.equal(page.element('ledger-integrity').textContent, 'check failed');
+});
+
+test('a partial walk still reports a detected break', async () => {
+  const page = dashboard();
+  const verifying = page.run('verifyLedger()');
+  page.reply((url) => url.includes('validate=true'), {
+    error: 'ledger validation incomplete with a detected break',
+    validation_mode: 'partial',
+    chains: [chain({ is_valid: false, broken_at: 3 })],
+    summary: { invalid_chain_count: 1, entry_count: 10, validated_entry_count: 4 },
+  });
+  await verifying;
+  assert.equal(page.element('ledger-integrity').textContent, 'broken at #3 · c1');
 });

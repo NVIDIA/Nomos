@@ -8,6 +8,7 @@ import pytest
 from monitor.server.ledger_api import LedgerUnavailableError, _call_tool, load_ledger_page_from_api
 from monitor.server.main import build_app
 from nomos.mcp_server.agent_auth import MCPAgentAuth
+from nomos.service.schemas import LedgerPageOutput
 
 
 @pytest.mark.asyncio
@@ -57,7 +58,7 @@ async def test_monitor_scoped_account_calls_council_over_mcp(monkeypatch, reject
     @council.tool()
     async def council_ledger_page(limit: int, cursor: int | None) -> str:
         tool_calls.append((limit, cursor))
-        return '{"chain_id":"fixture","head_sequence":-1}'
+        return LedgerPageOutput(chain_id="fixture").model_dump_json()
 
     async def authenticate(credential):
         return credential == "scoped-monitor" and not reject

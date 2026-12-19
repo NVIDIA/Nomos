@@ -271,8 +271,13 @@ services:
       - MONITOR_REDIS_PASSWORD=${MONITOR_REDIS_PASSWORD:?Set MONITOR_REDIS_PASSWORD for the Monitor telemetry reader}
       - MONITOR_STATS_STREAM=${MONITOR_STATS_STREAM:-nomos:council:telemetry}
       - MONITOR_LEDGER_PATHS=${MONITOR_LEDGER_PATHS:-/app/ledger/*.jsonl}
+      # Council public key(s) the dashboard verifies ledger signatures against
+      # (paths to raw key files or hex:<64>). The local signer exports this
+      # default key file. An explicit empty value disables signature verification.
+      - MONITOR_LEDGER_PUBLIC_KEYS=${MONITOR_LEDGER_PUBLIC_KEYS-/app/public-keys/council.pub}
     volumes:
       - council-ledger:/app/ledger:ro
+      - council-public-keys:/app/public-keys:ro
     networks:
       - nomos-net
     healthcheck:

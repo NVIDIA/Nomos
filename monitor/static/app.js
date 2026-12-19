@@ -860,7 +860,9 @@ async function verifyLedger() {
       VERIFY_TIMEOUT_MS,
     );
     if (revision !== ledgerRevision) return;
-    if (!verified || verified.error) throw new Error("Ledger verification did not complete");
+    if (!verified || (verified.error && !verified.summary?.invalid_chain_count)) {
+      throw new Error("Ledger verification did not complete");
+    }
     ledgerVerification = { ...verified, checkedAt: Date.now() };
   } catch (err) {
     if (revision !== ledgerRevision) return;
@@ -1009,14 +1011,14 @@ function renderLedgerRow(entry) {
   const key = ledgerKey(entry);
   const selected = key === selectedLedgerKey ? " selected" : "";
   const integrity = ledgerEntryIntegrity(entry);
-  const signed = entry.signature_count ? "signed" : "unsigned";
+  const signed = ledgerSignatureLabel(entry);
   return `
     <button class="ledger-row${selected}" type="button" data-ledger-key="${escapeHtml(key)}">
       <span class="ledger-row-top">
         <span class="ledger-seq">#${entry.sequence}</span>
         <span class="ledger-type">${escapeHtml(entry.entry_type || "unknown")}</span>
         <span class="ledger-chip ${integrity.cls}" title="${integrity.detail}">${integrity.text}</span>
-        <span class="ledger-chip ${signed}">${signed}</span>
+        <span class="ledger-chip ${signed.cls}">${signed.text}</span>
       </span>
       <span class="ledger-row-main">${escapeHtml(entry.intent_id || entry.command || entry.content_hash || "ledger entry")}</span>
       <span class="ledger-row-meta">
@@ -1030,10 +1032,10 @@ async function loadLedgerDetail(key) {
   if (key === renderedLedgerDetailKey || key === loadingLedgerDetailKey) return;
   loadingLedgerDetailKey = key;
   const revision = ledgerRevision;
-  const [chainId, sequence] = key.split("::");
+  const [chainId, sequence, contentHash] = JSON.parse(key);
   try {
     const detail = await fetchJson(
-      scoped(`/api/ledger/${encodeURIComponent(chainId)}/${encodeURIComponent(sequence)}`),
+      scoped(`/api/ledger/${encodeURIComponent(chainId)}/${encodeURIComponent(sequence)}`, { content_hash: contentHash }),
     );
     if (revision === ledgerRevision && selectedLedgerKey === key) {
       renderLedgerDetail(detail);
@@ -1051,7 +1053,17 @@ async function loadLedgerDetail(key) {
   }
 }
 
+function ledgerSignatureLabel(entry) {
+  if (entry.signature_valid === false) return { cls: "broken", text: "bad signature" };
+  if (entry.signature_valid === true) return { cls: "signed", text: "verified" };
+  if (entry.signature_count) return { cls: "unsigned", text: "unverified" };
+  return { cls: "unsigned", text: "unsigned" };
+}
+
 function ledgerEntryIntegrity(entry) {
+  if (entry.signature_valid === false) {
+    return { cls: "broken", text: "integrity broken", detail: "signature verification failed" };
+  }
   if (!entry.hash_valid || entry.link_valid === false) {
     return { cls: "broken", text: "integrity broken", detail: "the entry hash or a checked link did not match" };
   }
@@ -1063,6 +1075,7 @@ function ledgerEntryIntegrity(entry) {
 
 function renderLedgerDetail(entry) {
   const integrity = ledgerEntryIntegrity(entry);
+  const signed = ledgerSignatureLabel(entry);
   els.ledgerDetail.innerHTML = `
     <div class="ledger-detail-head">
       <div>
@@ -1076,7 +1089,7 @@ function renderLedgerDetail(entry) {
       ${ledgerFact("Agent", entry.agent_id || "—")}
       ${ledgerFact("Intent", entry.intent_id || "—")}
       ${ledgerFact("Decision", entry.decision || "—")}
-      ${ledgerFact("Signatures (not verified)", `${entry.signature_count || 0}`)}
+      ${ledgerFact("Signatures", `${entry.signature_count || 0} (${signed.text})`)}
     </div>
     <div class="hash-grid">
       ${hashBlock("Content hash", entry.content_hash, entry.hash_valid)}
@@ -1088,7 +1101,7 @@ function renderLedgerDetail(entry) {
       <pre>${escapeHtml(JSON.stringify(entry.payload || {}, null, 2))}</pre>
     </div>
     <div class="payload-block">
-      <div class="payload-title">Metadata</div>
+      <div class="payload-title">Metadata (outside the signed content hash)</div>
       <pre>${escapeHtml(JSON.stringify(entry.metadata || {}, null, 2))}</pre>
     </div>`;
 }
@@ -1106,7 +1119,7 @@ function hashBlock(label, value, ok) {
 }
 
 function ledgerKey(entry) {
-  return `${entry.chain_id}::${entry.sequence}`;
+  return JSON.stringify([entry.chain_id, entry.sequence, entry.content_hash]);
 }
 
 function matchesSourceFilter(row, source) {

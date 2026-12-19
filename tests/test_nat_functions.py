@@ -2948,6 +2948,34 @@ class TestAuthorizeConcurrencyPeak:
         )
 
 
+@pytest.mark.parametrize("migration_dsn", ["postgresql://owner/store", ""])
+def test_ledger_startup_keeps_migration_and_runtime_dsn_separate(monkeypatch, migration_dsn):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import psycopg_pool
+
+    from nomos.config.settings import StorageConfig
+    from nomos.level_1.ledger import postgres_storage
+    from nomos.store import migrate
+
+    runtime_dsn = "postgresql://runtime/store"
+    settings = SimpleNamespace(
+        council_id="test",
+        storage=StorageConfig(mode="postgres", dsn=runtime_dsn, migration_dsn=migration_dsn),
+    )
+    service = SimpleNamespace(_settings=settings)
+    pool = Mock()
+    run_migrations = Mock()
+    monkeypatch.setattr(psycopg_pool, "ConnectionPool", pool)
+    monkeypatch.setattr(migrate, "run_migrations", run_migrations)
+    monkeypatch.setattr(postgres_storage, "PostgresLedgerStorage", Mock())
+
+    CouncilService._build_postgres_ledger_storage(service, "test-chain")
+    run_migrations.assert_called_once_with(migration_dsn or runtime_dsn, runtime_dsn=runtime_dsn)
+    assert pool.call_args.args == (runtime_dsn,)
+
+
 def _relay_plugin_signing():
     """The NeMo Relay plugin's own signer module, loaded without the plugin runtime."""
     import importlib
