@@ -31,6 +31,7 @@ from nomos.service.council_service import request_agent_token
 from nomos.service.errors import DependencyUnavailableError
 from nomos.service.schemas import AuthorizeInput, IntentStatusInput
 from tests.opa_test_support import RecordingOPAClient, make_opa_service
+from tests.postgres_test_support import ReviewConflictError
 
 
 class ClaimStore:
@@ -420,9 +421,11 @@ async def test_council_approval_handoff_requires_usable_parser_facts(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("signed_ready", [True, False])
-@pytest.mark.parametrize("conflict", [False, True], ids=["stored", "conflicting-record"])
-async def test_failed_conditional_audit_retries_original_ballot(
-    tmp_path, monkeypatch, signed_ready, conflict
+@pytest.mark.parametrize(
+    "audit_outcome", ["stored_on_retry", "first_append_conflict", "retry_conflict"]
+)
+async def test_conditional_audit_status_after_append_failure(
+    tmp_path, monkeypatch, signed_ready, audit_outcome
 ):
     svc = service(tmp_path, monkeypatch, verdict="allow")
     if signed_ready:
@@ -446,18 +449,33 @@ async def test_failed_conditional_audit_retries_original_ballot(
         return True
 
     svc._workflow_runtime.store = SimpleNamespace(upsert_snapshot=store_snapshot)
-    original_append = svc._append_review_entry
+    ledger = svc.council.ledger
+    original_append = ledger.append
     attempts = []
+    first_append_conflicts = audit_outcome == "first_append_conflict"
+    has_conflict = audit_outcome != "stored_on_retry"
 
-    def append(payload, intent_id):
-        attempts.append((payload, intent_id))
-        if len(attempts) == 1:
+    def append(entry_type, payload, **kwargs):
+        if entry_type is not LedgerEntryType.INTENT_REVIEW_RECORDED:
+            return original_append(entry_type, payload, **kwargs)
+        attempts.append(payload)
+        if len(attempts) == 1 and not first_append_conflicts:
             raise RuntimeError("test audit append failed")
-        if conflict:
-            raise _ReviewRecordedDifferentlyError("different audit record confirmed")
-        return original_append(payload, intent_id)
+        if has_conflict:
+            competing_review = {
+                **payload,
+                "final": {
+                    **payload["final"],
+                    "decision": "deny",
+                    "state": "denied",
+                    "denial_reason": "Competing review denied the operation",
+                },
+            }
+            original_append(entry_type, competing_review, **kwargs)
+            raise ReviewConflictError()
+        return original_append(entry_type, payload, **kwargs)
 
-    monkeypatch.setattr(svc, "_append_review_entry", append)
+    monkeypatch.setattr(ledger, "append", append)
     readers = {
         "owner": AgentIdentity(
             agent_id="authenticated-worker",
@@ -488,42 +506,59 @@ async def test_failed_conditional_audit_retries_original_ballot(
         assert hidden.model_dump(exclude={"intent_id"}) == absent.model_dump(exclude={"intent_id"})
 
     try:
-        with pytest.raises(RuntimeError, match="test audit append failed"):
+        initial_error = _ReviewRecordedDifferentlyError if first_append_conflicts else RuntimeError
+        initial_reason = (
+            "no matching committed audit record"
+            if first_append_conflicts
+            else "test audit append failed"
+        )
+        with pytest.raises(initial_error, match=initial_reason):
             await svc.authorize(request().model_copy(update={"host_approval": None}))
 
-        [(original_payload, intent_id)] = attempts
-        assert intent_id in svc.council._record_owed
+        [original_payload] = attempts
+        intent_id = original_payload["intent_id"]
+        assert (intent_id in svc.council._record_owed) == (not first_append_conflicts)
         workflow = svc.council.get_workflow(intent_id)
         assert workflow.state.value == ("requires_human_approval" if signed_ready else "denied")
-        assert svc.council.ledger.get_review_by_intent(intent_id) is None
         # This is the last snapshot a replacement could read after a crash.
         assert snapshots[intent_id]["state"] == "awaiting_approval"
         status_input = IntentStatusInput(intent_id=intent_id)
+        expected_error = (
+            "Review audit conflicts with the ledger record"
+            if first_append_conflicts
+            else "Review audit is pending"
+        )
         for status in (
             svc.check_intent_status(status_input),
             await svc.check_intent_status_async(status_input),
             await read_status("owner", intent_id),
         ):
-            assert status.found and not status.state
-            assert status.error == "Review audit is pending"
+            assert status.found and not status.state and not status.decision
+            assert status.error == expected_error
         await assert_status_is_hidden(intent_id)
 
         await svc._record_expired_reviews()
         await svc._record_expired_reviews()
         assert await svc._workflow_runtime.flush(intent_id, workflow.logical_version)
 
-        assert attempts == [(original_payload, intent_id)] * 2
-        assert attempts[1][0] is original_payload
+        assert len(attempts) == (1 if first_append_conflicts else 2)
+        assert all(payload is original_payload for payload in attempts)
         assert intent_id not in svc.council._record_owed
         assert intent_id not in svc._undecided_reviews
-        if conflict:
+        [recorded] = ledger.query_by_intent(intent_id)
+        assert recorded.entry_type is LedgerEntryType.INTENT_REVIEW_RECORDED
+        assert not svc._durable_store.claims and not svc._durable_store.writs
+        if has_conflict:
+            assert (
+                recorded.payload["final"]["denial_reason"]
+                == "Competing review denied the operation"
+            )
             assert not workflow.metadata.get("audit_committed")
             assert snapshots[intent_id]["state"] == "awaiting_approval"
             owner_status = await read_status("owner", intent_id)
             assert owner_status.found and not owner_status.state and not owner_status.decision
             assert owner_status.error == "Review audit conflicts with the ledger record"
             await assert_status_is_hidden(intent_id)
-            assert not svc._durable_store.claims and not svc._durable_store.writs
             return
         assert workflow.metadata["audit_committed"]
         assert snapshots[intent_id]["state"] == workflow.state.value
@@ -533,7 +568,7 @@ async def test_failed_conditional_audit_retries_original_ballot(
         assert owner_status.found and not owner_status.error
         assert owner_status.state == workflow.state.value
         await assert_status_is_hidden(intent_id)
-        record = svc.council.ledger.get_review_by_intent(intent_id).payload
+        record = recorded.payload
         assert record == original_payload
         assert record["final"]["decision"] == (
             "requires_human_approval" if signed_ready else "deny"
@@ -543,7 +578,6 @@ async def test_failed_conditional_audit_retries_original_ballot(
             "approve",
             "requires_human_approval",
         }
-        assert not svc._durable_store.claims and not svc._durable_store.writs
     finally:
         await svc.aclose()
 
