@@ -1022,6 +1022,75 @@ def test_pg_create_agent_writes_account_and_token_chain(monkeypatch):
     assert store.councils["alice-agent"] == {"council-prod"}
 
 
+@pytest.mark.parametrize("storage_mode", ["redis", "postgres"])
+def test_signup_selects_exact_permissions_for_either_allowed_council(monkeypatch, storage_mode):
+    scopes = ("tool:write", "runtime_context:attest", "host_approval:attest")
+    settings = {
+        "allowed_councils": ("council-prod", "council-pilot"),
+        "default_role": "readonly",
+        "allowed_roles": ("readonly",),
+        "selectable_permissions": scopes,
+    }
+    redis_store: dict[str, Any] = {}
+    pg_store = FakePostgresStore()
+    if storage_mode == "redis":
+        monkeypatch.setattr(server, "redis_client", lambda _settings: FakeRedis(redis_store))
+        app = server.create_app(make_settings(**settings))
+    else:
+        app = _pg_app(pg_store, **settings)
+    client = TestClient(app)
+    page = client.get("/", headers=admin_auth())
+    assert '<option value="readonly" selected>' in page.text
+    assert "Choose permissions" in page.text
+    assert all(f'value="{scope}"' in page.text for scope in scopes)
+    selected = ["tool:write", "host_approval:attest"]
+    for i, council in enumerate(settings["allowed_councils"], start=1):
+        agent = f"worker-{i}"
+        response = client.post(
+            "/api/agents",
+            json={"agent_id": agent, "council_id": council, "permissions": selected},
+            headers=admin_auth(),
+        )
+        assert response.status_code == 201
+        assert set(response.json()["permissions"]) == set(selected)
+        if storage_mode == "redis":
+            assert redis_store[server.perms_key("nomos:", agent)] == set(selected)
+            assert redis_store[server.account_councils_key("nomos:", agent)] == {council}
+        else:
+            assert pg_store.permissions[agent] == set(selected)
+            assert pg_store.councils[agent] == {council}
+
+
+@pytest.mark.parametrize(
+    ("permissions", "extra_fields", "configured_scopes", "expected_status"),
+    [
+        (["tool:write"], {}, (), 403),
+        (["ledger:read"], {}, ("tool:write",), 403),
+        (["tool:write", "runtime_context:attest"], {}, ("tool:write",), 403),
+        (["tool:write"], {"role": "readonly"}, ("tool:write",), 422),
+        ([], {}, ("tool:write",), 422),
+    ],
+)
+def test_signup_rejects_invalid_permission_choices(
+    monkeypatch, permissions, extra_fields, configured_scopes, expected_status
+):
+    store: dict[str, Any] = {}
+    monkeypatch.setattr(server, "redis_client", lambda _settings: FakeRedis(store))
+    app = server.create_app(make_settings(selectable_permissions=configured_scopes))
+    response = TestClient(app).post(
+        "/api/agents",
+        json={"agent_id": "worker", "permissions": permissions, **extra_fields},
+        headers=admin_auth(),
+    )
+    assert response.status_code == expected_status
+    assert store == {}
+
+
+def test_signup_cannot_offer_ledger_permissions():
+    with pytest.raises(ValueError, match="unsupported scope"):
+        server.create_app(make_settings(selectable_permissions=("ledger:read",)))
+
+
 def test_pg_create_agent_rejects_duplicate(monkeypatch):
     store = FakePostgresStore()
     store.accounts["alice-agent"] = {"token_hash": "x", "display_name": "Alice", "enabled": "1"}

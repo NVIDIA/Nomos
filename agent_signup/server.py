@@ -105,6 +105,11 @@ COUNCIL_ID_RE = re.compile(r"^[A-Za-z0-9_*.-]+$")
 EXECUTOR_ID_RE = re.compile(r"^[A-Za-z0-9_:.-]+$")
 
 ALL_PERMISSIONS = tuple(scope.value for scope in PermissionScope)
+SIGNUP_PERMISSION_LABELS = {
+    PermissionScope.TOOL_WRITE.value: "Submit application tool calls for review",
+    PermissionScope.RUNTIME_CONTEXT_ATTEST.value: "Report verified host runtime context",
+    PermissionScope.HOST_APPROVAL_ATTEST.value: "Attest verified human approval",
+}
 
 
 @dataclass(frozen=True)
@@ -130,6 +135,7 @@ class SignupSettings:
     redis_sentinel_password: str = ""
     redis_connect_timeout_ms: int = 1000
     redis_command_timeout_ms: int = 1000
+    selectable_permissions: tuple[str, ...] = ()
 
 
 class SignupRequest(BaseModel):
@@ -140,6 +146,12 @@ class SignupRequest(BaseModel):
     display_name: Annotated[str, Field(max_length=120)] = ""
     council_id: Annotated[str, Field(max_length=120)] = ""
     role: str = ""
+    permissions: (
+        Annotated[
+            list[PermissionScope], Field(min_length=1, max_length=len(SIGNUP_PERMISSION_LABELS))
+        ]
+        | None
+    ) = None
     has_trusted_executor: bool = False
     te_mode: str = ""
     te_public_key_hex: Annotated[str, Field(max_length=200)] = ""
@@ -376,6 +388,9 @@ def settings_from_env() -> SignupSettings:
         allowed_councils=allowed_councils,
         default_role=default_role,
         allowed_roles=allowed_roles,
+        selectable_permissions=tuple(
+            dict.fromkeys(parse_csv(os.environ.get("NOMOS_SIGNUP_SELECTABLE_PERMISSIONS", "")))
+        ),
         council_endpoint=os.environ.get(
             "NOMOS_SIGNUP_COUNCIL_ENDPOINT",
             "http://localhost:9900/mcp",
@@ -681,6 +696,14 @@ def parse_allowed_councils(raw_councils: str) -> tuple[str, ...]:
 
 
 def validate_settings(settings: SignupSettings) -> None:
+    invalid_permissions = sorted(
+        set(settings.selectable_permissions) - SIGNUP_PERMISSION_LABELS.keys()
+    )
+    if invalid_permissions:
+        raise ValueError(
+            "NOMOS_SIGNUP_SELECTABLE_PERMISSIONS contains unsupported scope(s): "
+            + ", ".join(invalid_permissions)
+        )
     invalid = sorted(set(settings.allowed_roles) - set(ROLE_PERMISSIONS))
     if invalid:
         raise ValueError("allowed_roles contains unknown role(s): " + ", ".join(invalid))
@@ -745,6 +768,30 @@ def _signup_account_conflict() -> HTTPException:
     )
 
 
+def _signup_grants(settings: SignupSettings, request: SignupRequest) -> tuple[str, tuple[str, ...]]:
+    if request.permissions is not None:
+        if request.role:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Choose a role or select individual permissions.",
+            )
+        permissions = tuple(dict.fromkeys(scope.value for scope in request.permissions))
+        if not set(permissions).issubset(settings.selectable_permissions):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="One or more permissions are unavailable through Signup.",
+            )
+        return "", permissions
+
+    role = request.role or settings.default_role
+    if role not in settings.allowed_roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"role {role!r} is not allowed by this signup service",
+        )
+    return role, permissions_for_role(role)
+
+
 async def create_agent_account(
     settings: SignupSettings,
     request: SignupRequest,
@@ -756,13 +803,7 @@ async def create_agent_account(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"council_id {council_id!r} is not allowed by this signup service",
         )
-    role = request.role or settings.default_role
-    if role not in settings.allowed_roles:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"role {role!r} is not allowed by this signup service",
-        )
-    permissions = permissions_for_role(role)
+    role, permissions = _signup_grants(settings, request)
     display_name = request.display_name or request.agent_id
     raw_token = secrets.token_hex(32)
     hashed_token = hashlib.sha256(raw_token.encode()).hexdigest()
@@ -1206,6 +1247,18 @@ def _render_index(settings: SignupSettings, signup_config: SignupConfig) -> str:
         f"{' selected' if role == settings.default_role else ''}>{html.escape(role)}</option>"
         for role in settings.allowed_roles
     )
+    permission_fields = ""
+    if settings.selectable_permissions:
+        role_options += '<option value="">Choose permissions</option>'
+        permission_choices = "\n".join(
+            f'<label class="choice"><input type="checkbox" name="permission" value="{scope}">'
+            f"{SIGNUP_PERMISSION_LABELS[scope]} (<code>{scope}</code>)</label>"
+            for scope in settings.selectable_permissions
+        )
+        permission_fields = (
+            '<fieldset class="te" id="signup-permissions" hidden>'
+            f"<legend>Permissions</legend>{permission_choices}</fieldset>"
+        )
     # Plain string with single braces; only the __PLACEHOLDER__ tokens are substituted.
     html_doc = """<!doctype html>
 <html lang="en">
@@ -1346,7 +1399,7 @@ def _render_index(settings: SignupSettings, signup_config: SignupConfig) -> str:
         <section>
           <div class="panel-head">
             <h2>Create Agent</h2>
-            <p class="subtle">Issues an agent ID, role-scoped permissions, and a one-time auth token.</p>
+            <p class="subtle">Creates an agent account and displays its auth token once.</p>
           </div>
           <div class="panel-body">
             <form id="signup-form">
@@ -1359,6 +1412,7 @@ def _render_index(settings: SignupSettings, signup_config: SignupConfig) -> str:
 
               <label for="role">Role</label>
               <select id="role" name="role">__ROLE_OPTIONS__</select>
+              __PERMISSION_FIELDS__
 
               <label for="council-id">Council</label>
               <select id="council-id" name="council_id">__COUNCIL_OPTIONS__</select>
@@ -1406,7 +1460,7 @@ def _render_index(settings: SignupSettings, signup_config: SignupConfig) -> str:
                   <button type="button" class="copy-btn" data-copy-target="out-token">Copy</button>
                 </div>
               </dd>
-              <dt>Role</dt><dd id="out-role"></dd>
+              <dt>Access</dt><dd id="out-role"></dd>
               <dt>Council</dt><dd id="out-council"></dd>
               <div id="te-rows" style="display: contents;" hidden>
                 <dt>Executor&nbsp;ID</dt><dd id="out-te-id"></dd>
@@ -1620,7 +1674,7 @@ def _render_index(settings: SignupSettings, signup_config: SignupConfig) -> str:
       document.getElementById("out-agent").textContent = data.agent_id;
       document.getElementById("out-endpoint").textContent = data.council_endpoint;
       document.getElementById("out-token").textContent = data.auth_token;
-      document.getElementById("out-role").textContent = data.role;
+      document.getElementById("out-role").textContent = data.role || data.permissions.join(", ");
       document.getElementById("out-council").textContent = data.council_id;
 
       const teRows = document.getElementById("te-rows");
@@ -1679,6 +1733,13 @@ def _render_index(settings: SignupSettings, signup_config: SignupConfig) -> str:
       const form = document.getElementById("signup-form");
       const submit = document.getElementById("submit");
       const statusEl = document.getElementById("status");
+      const role = document.getElementById("role");
+      const permissionFields = document.getElementById("signup-permissions");
+      if (permissionFields) {
+        const refresh = () => { permissionFields.hidden = role.value !== ""; };
+        role.addEventListener("change", refresh);
+        refresh();
+      }
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
         submit.disabled = true;
@@ -1696,6 +1757,10 @@ def _render_index(settings: SignupSettings, signup_config: SignupConfig) -> str:
           te_executor_id: document.getElementById("te-exec-id").value.trim(),
         };
         try {
+          if (permissionFields && !payload.role) {
+            payload.permissions = new FormData(form).getAll("permission");
+            if (!payload.permissions.length) throw new Error("Choose at least one permission.");
+          }
           const response = await fetch("/api/agents", {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -1770,6 +1835,7 @@ def _render_index(settings: SignupSettings, signup_config: SignupConfig) -> str:
 </html>"""
     return (
         html_doc.replace("__ROLE_OPTIONS__", role_options)
+        .replace("__PERMISSION_FIELDS__", permission_fields)
         .replace("__COUNCIL_OPTIONS__", council_options)
         .replace("__ESCAPED_ENDPOINT__", escaped_endpoint)
     )
@@ -1950,6 +2016,7 @@ def _render_admin() -> str:
           <div>
             <label for="role">Role</label>
             <select id="role">
+              <option value="">Keep existing permissions</option>
               <option value="readonly">readonly</option>
               <option value="developer">developer</option>
               <option value="operator">operator</option>
@@ -2128,12 +2195,12 @@ def _render_admin() -> str:
       if (!selected) return;
       const payload = {
         display_name: controls.displayName.value,
-        role: controls.role.value,
         enabled: controls.enabled.value === "true",
         councils: controls.councils.value.split(/\\s*,\\s*|\\n/)
           .map((value) => value.trim())
           .filter(Boolean),
       };
+      if (controls.role.value) payload.role = controls.role.value;
       try {
         selected = await api(`/api/admin/accounts/${encodeURIComponent(selected.agent_id)}`, {
           method: "PATCH",
@@ -2351,13 +2418,7 @@ async def create_agent_account_pg(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"council_id {council_id!r} is not allowed by this signup service",
         )
-    role = request.role or settings.default_role
-    if role not in settings.allowed_roles:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"role {role!r} is not allowed by this signup service",
-        )
-    permissions = permissions_for_role(role)
+    role, permissions = _signup_grants(settings, request)
     display_name = request.display_name or request.agent_id
     raw_token = provisioning.generate_token()
     hashed_token = provisioning.token_hash(raw_token)
