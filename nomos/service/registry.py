@@ -295,6 +295,9 @@ class CouncilRegistry:
             await self.aclose()
 
     def _retire(self, service: CouncilService) -> None:
+        retire_maintenance = getattr(service, "retire_workflow_maintenance", None)
+        if retire_maintenance is not None:
+            retire_maintenance()
         self._retired.add(service)
         if not self._lease_counts.get(service) and service not in self._initializing:
             self._schedule_close(service)
@@ -305,6 +308,16 @@ class CouncilRegistry:
 
         async def close() -> None:
             try:
+                # The original maintenance loop owns expiry and append retries.
+                # A replacement may use a different signer or ledger.
+                while getattr(service, "has_pending_review_audits", False) is True:
+                    if self._closed:
+                        logger.error(
+                            "Council %s shutting down with pending review audits",
+                            service.council_id,
+                        )
+                        break
+                    await asyncio.sleep(1)
                 await service.aclose()
             except Exception as exc:
                 logger.error("Council service close failed: %s", type(exc).__name__)

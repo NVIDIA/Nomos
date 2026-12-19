@@ -3,6 +3,7 @@
 
 import json
 import multiprocessing
+import secrets
 import stat
 from pathlib import Path
 from threading import BrokenBarrierError
@@ -21,6 +22,7 @@ from nomos.service.council_service import CouncilService
 from nomos.service.management import authorize_management_call
 from nomos.service.registry import CouncilRegistry
 from nomos.service.schemas import ProposeIntentInput
+from scripts.generate_dev_mtls_pki import generate
 
 
 def _minimal_profile(council_id: str = "template-council") -> dict:
@@ -301,6 +303,11 @@ def test_catalog_store_rejects_a_profile_the_catalog_cannot_load(tmp_path, monke
 def test_catalog_store_keeps_live_profile_if_index_write_fails(tmp_path, monkeypatch, force_create):
     store = _write_store(tmp_path, monkeypatch)
     store.create_council("council-b", template="test-template", enabled=True)
+    store.catalog_path.chmod(0o660)
+    index = store.load_raw_catalog()
+    index["councils"]["council-b"]["enabled"] = True
+    store.catalog_path.write_text(yaml.safe_dump(index))
+    files_before = set(tmp_path.rglob("*"))
     index_before = store.catalog_path.read_bytes()
     active_path = store.profile_path("council-b")
     profile_before = active_path.read_bytes()
@@ -322,13 +329,100 @@ def test_catalog_store_keeps_live_profile_if_index_write_fails(tmp_path, monkeyp
         with pytest.raises(CouncilCatalogStoreError, match="Could not publish the profile"):
             disable_via_replacement()
 
+    assert set(tmp_path.rglob("*")) == files_before
     assert store.catalog_path.read_bytes() == index_before
     assert active_path.read_bytes() == profile_before
     assert store.load_catalog().get("council-b").enabled is True
 
     disable_via_replacement()
+    assert stat.S_IMODE(store.catalog_path.stat().st_mode) == 0o660
     assert store.load_catalog().get("council-b").enabled is False
     assert active_path.read_bytes() == profile_before
+
+
+def test_repeated_managed_replacements_keep_one_profile(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    store.create_council("council-b", template="test-template", enabled=True)
+    index = store.catalog_path.read_bytes()
+    files = set(tmp_path.rglob("*"))
+    for owner in ["first", "second", "third"]:
+        profile = {**_minimal_profile(), "metadata": {"owner": owner}}
+        store.update_council_profile("council-b", profile)
+        assert store.load_catalog().get("council-b").metadata["owner"] == owner
+        assert store.catalog_path.read_bytes() == index
+        assert set(tmp_path.rglob("*")) == files
+
+
+def test_failed_managed_file_replace_preserves_live_bytes_and_cleans_temp(tmp_path, monkeypatch):
+    store = _write_store(tmp_path, monkeypatch)
+    store.create_council("council-b", template="test-template", enabled=True)
+    active = store.profile_path("council-b")
+    files = set(tmp_path.rglob("*"))
+    contents = (active.read_bytes(), store.catalog_path.read_bytes())
+    replace = Path.replace
+
+    def fail_profile_replace(path, target):
+        if target == active:
+            raise OSError("simulated profile rename failure")
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_profile_replace)
+    with pytest.raises(CouncilCatalogStoreError, match="Could not write the profile"):
+        store.update_council_profile("council-b", _minimal_profile(), enabled=False)
+    assert (active.read_bytes(), store.catalog_path.read_bytes()) == contents
+    assert set(tmp_path.rglob("*")) == files
+
+
+def test_reported_index_failure_after_publication_preserves_referenced_candidate(
+    tmp_path, monkeypatch
+):
+    store = _write_store(tmp_path, monkeypatch)
+    replace = Path.replace
+
+    def lose_index_acknowledgement(path, target):
+        result = replace(path, target)
+        if target == store.catalog_path:
+            raise OSError("missing acknowledgement after rename")
+        return result
+
+    monkeypatch.setattr(Path, "replace", lose_index_acknowledgement)
+    with pytest.raises(CouncilCatalogStoreError, match="Could not publish the profile"):
+        store.update_council_profile("council-a", _minimal_profile(), enabled=False)
+
+    assert store.load_catalog().get("council-a").enabled is False
+    assert len(list(store.profile_dir.iterdir())) == 1
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_replacement_preserves_operator_and_shared_profiles(tmp_path, monkeypatch, shared):
+    store = _write_store(tmp_path, monkeypatch)
+    canonical = store.profile_path("council-a")
+    canonical.parent.mkdir(exist_ok=True)
+    if shared:
+        store.create_council("council-a", template="test-template", force=True)
+        original = canonical.read_bytes()
+    else:
+        original = b"enabled: true\n"
+        canonical.write_bytes(original)
+    raw = store.load_raw_catalog()
+    raw["councils"]["council-a"] = {"config_file": store._relative_profile_ref(canonical)}
+    if shared:
+        alias = canonical.parent / "alias.yaml"
+        alias.symlink_to(canonical)
+        raw["councils"]["sibling"] = {
+            "config_file": store._relative_profile_ref(alias),
+            "council_id": "sibling",
+        }
+    store.catalog_path.write_text(yaml.safe_dump(raw))
+    store.update_council_profile("council-a", _minimal_profile(), enabled=False)
+    first = store.catalog_path.read_bytes()
+    files = set(tmp_path.rglob("*"))
+    store.update_council_profile("council-a", _minimal_profile(), enabled=True)
+    assert store.catalog_path.read_bytes() == first
+    assert set(tmp_path.rglob("*")) == files
+    assert canonical.read_bytes() == original
+    if shared:
+        assert alias.read_bytes() == original
 
 
 async def _call_registered_tool(server: Server, name: str, arguments: dict) -> dict:
@@ -680,6 +774,95 @@ def test_management_mutations_disabled_in_postgres_mode(monkeypatch):
     monkeypatch.delenv("COUNCIL_MANAGEMENT_TOKEN", raising=False)
     monkeypatch.delenv("NOMOS_COUNCIL_MANAGEMENT_TOKEN", raising=False)
     assert "management token is not configured" in authorize_management_call("", mutating=True)
+
+
+@pytest.mark.asyncio
+async def test_guardrails_preflight_preserves_running_council_on_rejected_replacement(
+    tmp_path, monkeypatch
+):
+    store = _write_store(tmp_path, monkeypatch)
+    monkeypatch.setenv("COUNCIL_DYNAMIC_PROFILE_DIR", str(store.profile_dir))
+    token = secrets.token_hex(24)
+    monkeypatch.setenv("COUNCIL_MANAGEMENT_TOKEN", token)
+    monkeypatch.setenv("NOMOS_DEPLOY_PROFILE", "alpha")
+    active = _minimal_profile("council-a")
+    active["server"] = {"host": "127.0.0.1"}
+    active["redis"].update(
+        password=secrets.token_hex(24), account_integrity_key=secrets.token_hex(24)
+    )
+    store.update_council_profile("council-a", active, enabled=True)
+    # The current entry supplies a URL while screening is disabled. A new
+    # profile enabling screening must never be read with this old override.
+    index = store.load_raw_catalog()
+    index["councils"]["council-a"]["guardrails"] = {"url": "http://old.test"}
+    store.catalog_path.write_text(yaml.safe_dump(index))
+    registry = CouncilRegistry(load_council_catalog(str(store.catalog_path)), store.catalog_path)
+    server = Server("test-catalog")
+    register_server_handlers(server, config_file=str(store.catalog_path))
+    pki = tmp_path / "pki"
+    generate(pki)
+    monkeypatch.setenv("COUNCIL_GUARDRAILS_TLS_ENABLED", "true")
+    monkeypatch.setenv("COUNCIL_GUARDRAILS_TLS_CA_FILE", str(pki / "ca.crt"))
+    monkeypatch.setenv("COUNCIL_GUARDRAILS_TLS_CERT_FILE", str(pki / "council.crt"))
+    monkeypatch.setenv("COUNCIL_GUARDRAILS_TLS_KEY_FILE", str(pki / "council.key"))
+
+    async def put(endpoint):
+        return await _call_registered_tool(
+            server,
+            "council_put_council_profile",
+            {
+                "council_id": "council-a",
+                "management_token": token,
+                "profile": {**active, "guardrails": {"enabled": True, "url": endpoint}},
+            },
+        )
+
+    try:
+        previous = await registry.get("council-a")
+        profile_path = store.profile_path("council-a")
+        prior_profile = profile_path.read_bytes()
+        prior_catalog = store.catalog_path.read_bytes()
+        refused = await put("http://screen.test")
+        assert not refused["success"]
+        assert "https" in refused["error"].lower()
+        assert profile_path.read_bytes() == prior_profile
+        assert store.catalog_path.read_bytes() == prior_catalog
+        assert await registry.get("council-a") is previous
+
+        # Readable files may still contain unusable TLS material.
+        invalid_ca = tmp_path / "invalid-ca.pem"
+        invalid_ca.write_text("empty test certificate bundle")
+        monkeypatch.setenv("COUNCIL_GUARDRAILS_TLS_CA_FILE", str(invalid_ca))
+        refused = await put("https://screen.test")
+        assert not refused["success"]
+        assert profile_path.read_bytes() == prior_profile
+        assert store.catalog_path.read_bytes() == prior_catalog
+        assert await registry.get("council-a") is previous
+
+        monkeypatch.setenv("COUNCIL_GUARDRAILS_TLS_CA_FILE", str(pki / "ca.crt"))
+        replace = Path.replace
+
+        def fail_publication(path, target):
+            if target == store.catalog_path:
+                raise OSError("simulated catalog publication failure")
+            return replace(path, target)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "replace", fail_publication)
+            refused = await put("https://screen.test")
+        assert not refused["success"]
+        assert "Could not publish the profile" in refused["error"]
+        assert store.catalog_path.read_bytes() == prior_catalog
+        assert profile_path.read_bytes() == prior_profile
+        assert not store.load_catalog().get("council-a").guardrails.enabled
+        assert await registry.get("council-a") is previous
+
+        assert (await put("https://screen.test"))["success"]
+        current = store.load_catalog().get("council-a").guardrails
+        assert current.enabled and current.url == "https://screen.test"
+        assert await registry.get("council-a") is not previous
+    finally:
+        await registry.aclose()
 
 
 def test_catalog_store_rejects_dot_ids_and_preflight_blocks_disk_writes(tmp_path, monkeypatch):
