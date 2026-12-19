@@ -100,11 +100,25 @@ test('latency is coloured only against a configured target', () => {
   assert.equal(F.latencyTone(31_000, 15_000), 'bad');
 });
 
-test('votes the source never carried are not shown as 0/0/0', () => {
+test('votes distinguish human approval, a recorded zero, and missing counts', () => {
   assert.equal(F.voteText(null), '—');
   assert.equal(F.voteText({ facts_recorded: false }), 'not recorded');
-  assert.equal(F.voteText({ approval_votes: 2, denial_votes: 1, abstain_votes: 0 }), '2/1/0');
-  assert.equal(F.voteText({ approval_votes: 0, denial_votes: 0, abstain_votes: 0 }), 'no vote');
+  assert.equal(
+    F.voteText({ approval_votes: 1, denial_votes: 0, requires_human_approval_votes: 2, abstain_votes: 0 }),
+    'Approve 1 · Deny 0 · Require human approval 2 · Abstain 0',
+  );
+  assert.equal(
+    F.voteText({ approval_votes: 2, denial_votes: 1, requires_human_approval_votes: 0, abstain_votes: 0 }),
+    'Approve 2 · Deny 1 · Require human approval 0 · Abstain 0',
+  );
+  assert.equal(
+    F.voteText({ approval_votes: 0, denial_votes: 0, requires_human_approval_votes: 0, abstain_votes: 0 }),
+    'no vote',
+  );
+  assert.equal(
+    F.voteText({ approval_votes: 0, denial_votes: 0, abstain_votes: 2 }),
+    'Approve 0 · Deny 0 · Require human approval not recorded · Abstain (legacy tally) 2',
+  );
 });
 
 test('an empty decision panel says whether nothing happened or nothing was reported', () => {
@@ -197,6 +211,22 @@ function dashboard() {
     },
   };
 }
+
+test('the recent row labels human approval votes separately from the outcome', () => {
+  const page = dashboard();
+  const current = page.run(`renderRecentRow({
+    state: 'completed', ok: true,
+    decision: { outcome: 'requires_human_approval', requires_human_approval_votes: 2, abstain_votes: 0 },
+  })`);
+  assert.match(current, /<td><span class="outcome-chip warn"[^>]*>requires_human_approval<\/span><\/td>/);
+  assert.match(current, /<td>Approve 0 · Deny 0 · Require human approval 2 · Abstain 0<\/td>/);
+
+  const legacy = page.run(`renderRecentRow({
+    state: 'completed', ok: true,
+    decision: { outcome: 'requires_human_approval', requires_human_approval_votes: null, abstain_votes: 2 },
+  })`);
+  assert.match(legacy, /Require human approval not recorded · Abstain \(legacy tally\) 2/);
+});
 
 test('the CSV link follows the selected council and resets for all councils', () => {
   const page = dashboard();

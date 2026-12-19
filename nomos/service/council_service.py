@@ -86,6 +86,7 @@ from nomos.llm.council_agent import (
     IntentEvaluation,
     ReviewFailure,
     _deterministic_threshold_floor,
+    council_vote_decisions,
     create_backend,
     format_code_review_analysis,
     format_code_review_result_json,
@@ -182,6 +183,7 @@ _REVIEW_FAILED_MESSAGE = "Council review could not complete"
 _REVIEW_DECISIONS = {
     WorkflowState.APPROVED: "approve",
     WorkflowState.DENIED: "deny",
+    WorkflowState.REQUIRES_HUMAN_APPROVAL: "requires_human_approval",
     WorkflowState.EXPIRED: "aborted",
     WorkflowState.FAILED: "aborted",
 }
@@ -312,6 +314,7 @@ class _DecisionTelemetry(BaseModel):
     threshold: str
     approval_votes: int
     denial_votes: int
+    requires_human_approval_votes: int
     abstain_votes: int
     changed_votes: int
     debate_rounds: int
@@ -342,11 +345,11 @@ def _complete_telemetry(
     # while the final workflow snapshots are flushed.
     if isinstance(result, AuthorizeOutput) and result.status == "error":
         payload["outcome"] = "error"
-    votes = {"approve": 0, "deny": 0, "abstain": 0}
+    votes = {vote_type.value: 0 for vote_type in VoteType}
     changed = 0
     for vote in result.council_members:
         decision = vote.decision.lower()
-        votes[decision if decision in ("approve", "deny") else "abstain"] += 1
+        votes[decision if decision in votes else "abstain"] += 1
         changed += bool(vote.changed_vote)
     missing = list(getattr(result, "missing_permissions", []))
     payload["decision"] = _DecisionTelemetry(
@@ -354,6 +357,7 @@ def _complete_telemetry(
         threshold=result.chairman.threshold if result.chairman else "",
         approval_votes=votes["approve"],
         denial_votes=votes["deny"],
+        requires_human_approval_votes=votes["requires_human_approval"],
         abstain_votes=votes["abstain"],
         changed_votes=changed,
         debate_rounds=result.debate_rounds,
@@ -370,6 +374,7 @@ def _complete_telemetry(
     for key in (
         "approval_votes",
         "denial_votes",
+        "requires_human_approval_votes",
         "abstain_votes",
         "changed_votes",
         "debate_rounds",
@@ -383,6 +388,22 @@ def _complete_telemetry(
             payload["error_class"] = "council"
         elif outcome == "error":
             payload["error_class"] = "upstream"
+
+
+def _shell_parser_replay_error(intent: Intent) -> tuple[str, str] | None:
+    """Return the replay error and guidance when required shell analysis failed."""
+    if intent._opa_shell_parser_failure == "limit_exceeded":
+        return (
+            "shell_parser_limit_exceeded",
+            "The Bash parser fallback reached an analysis limit. "
+            "Submit a simpler operation for fresh authorization.",
+        )
+    if intent._opa_shell_parser_failure == "unavailable":
+        return (
+            "shell_parser_unavailable",
+            "The Bash parser fallback was unavailable. Retry when the parser is available.",
+        )
+    return None
 
 
 def build_denial_guidance(votes: list[MemberVote]) -> list[str]:
@@ -872,6 +893,33 @@ class CouncilService:
         Redis store IS the durable store.
         """
         return self._durable_store if self._durable_store is not None else self._redis_store
+
+    def _host_approval_handoff_block_reason(
+        self, intent: Intent, identity: AgentIdentity | None
+    ) -> str:
+        """Check prerequisites for offering signed replay before the Council vote closes."""
+        if (
+            identity is None
+            or PermissionScope.HOST_APPROVAL_ATTEST.value not in identity.permissions
+        ):
+            return "Council approval replay requires an authenticated host_approval:attest grant."
+        opa = intent._opa_evaluation
+        if opa is None or opa.state != "evaluated" or opa.decision != "allow":
+            return "Council approval replay requires an evaluated OPA allow verdict."
+        if parser_error := _shell_parser_replay_error(intent):
+            return f"Council cannot request human approval. {parser_error[1]}"
+        storage = self._settings.storage
+        if (
+            storage.mode != "postgres"
+            or storage.host_approval_claims != "enabled"
+            or self._durable_store is None
+        ):
+            return (
+                "Council approval replay requires PostgreSQL with durable approval claims enabled."
+            )
+        if self._active_signer() is None:
+            return "Council approval replay requires a Council signer."
+        return ""
 
     async def _connect_redis(self) -> RedisStore | None:
         """Only publish a Redis client after it passes the health check."""
@@ -1900,7 +1948,7 @@ class CouncilService:
                     logger.warning("Workflow cache maintenance failed")
 
     async def _record_expired_reviews(self) -> None:
-        """Record expired reviews and retry failed appends of aborted audits.
+        """Record expired reviews and retry queued terminal audit appends.
 
         Such a review has no request left to record it. A review is listed here
         only by the process that holds it, and stays listed until its record is
@@ -1951,12 +1999,16 @@ class CouncilService:
                     if recorded is not None:
                         self._forget_undecided_review(key)
                         continue
+            # A queued terminal payload already includes the original
+            # outcome, votes, timing and reason for the request.
+            decision = pending.payload["final"]["decision"] if pending.payload else "aborted"
+            kind = "Expired" if expired else "Aborted" if decision == "aborted" else "Conditional"
             try:
                 await self._record_consolidated_review(
                     workflow.intent,
                     request_type=pending.request_type,
                     final_state=workflow.state.value,
-                    decision="aborted",
+                    decision=decision,
                     workflow=workflow,
                     denial_reason=_EXPIRED_REVIEW_REASON
                     if expired
@@ -1966,9 +2018,9 @@ class CouncilService:
                 # The ledger holds a different record for this review, read and
                 # checked: another process decided it. That record stands and no
                 # retry can change it.
-                logger.exception("%s review audit failed", "Expired" if expired else "Aborted")
+                logger.exception("%s review audit failed", kind)
             except Exception:
-                logger.exception("%s review audit failed", "Expired" if expired else "Aborted")
+                logger.exception("%s review audit failed", kind)
                 # Kept for a later pass, behind the others. The pass ends here:
                 # with the ledger unavailable, every other attempt would fail too.
                 self._undecided_reviews[key] = self._undecided_reviews.pop(key)
@@ -2443,7 +2495,11 @@ class CouncilService:
         *,
         allow_debate: bool,
     ) -> tuple[IntentWorkflow | None, bool]:
-        """Commit a complete round or a decision supported by a partial quorum."""
+        """Tally a round after all member calls have returned or failed.
+
+        A partial quorum can decide the round, including a majority that
+        requires human approval. Only votes from the current round count.
+        """
         result = self._council.finalize_intent_review(
             intent.intent_id,
             allow_pending=review_round.complete
@@ -2457,7 +2513,12 @@ class CouncilService:
             workflow = result.workflow
             state = workflow.state
             if result.success and (
-                state in (WorkflowState.APPROVED, WorkflowState.DENIED)
+                state
+                in (
+                    WorkflowState.APPROVED,
+                    WorkflowState.DENIED,
+                    WorkflowState.REQUIRES_HUMAN_APPROVAL,
+                )
                 or (review_round.complete and state == WorkflowState.AWAITING_APPROVAL)
             ):
                 return workflow, True
@@ -2575,7 +2636,8 @@ class CouncilService:
         in the process, and is awaited: callers still see the entry committed
         before they go on to mint. A caller cancelled mid-append waits for the
         append to finish and is then cancelled, so no review ends half-recorded.
-        A failed append for a managed aborted review keeps its payload for retry.
+        Failed appends for managed aborted or conditional reviews keep their
+        exact payload for retry.
         """
         if (
             not self._council.config.consolidated_review_audit
@@ -2585,8 +2647,8 @@ class CouncilService:
             return
         key = intent.intent_id
         pending = self._undecided_reviews.get(key)
-        payload = pending.payload if pending is not None and decision == "aborted" else None
-        if payload is None:
+        payload = pending.payload if pending is not None else None
+        if payload is None or payload["final"]["decision"] != decision:
             payload = self._consolidated_review_payload(
                 intent,
                 request_type=request_type,
@@ -2608,12 +2670,22 @@ class CouncilService:
             )
             sequence, cancelled = await self._shield_and_drain(append)
         except _ReviewRecordedDifferentlyError:
+            if workflow is not None and self._council.conditional_audit_pending(workflow):
+                # The competing audit stands. Keep the local ballot out of
+                # durable snapshots and show an explicit conflict to its owner.
+                workflow.metadata["audit_conflict"] = True
             raise
         except Exception:
             if (
-                decision == "aborted"
-                and workflow is not None
+                workflow is not None
                 and self._council._workflows.get(key) is workflow
+                and (
+                    decision == "aborted"
+                    or (
+                        workflow.vote_record is not None
+                        and workflow.vote_record.outcome == VoteType.REQUIRES_HUMAN_APPROVAL
+                    )
+                )
             ):
                 self._undecided_reviews[key] = PendingReviewAudit(workflow, request_type, payload)
                 self._council._record_owed.add(key)
@@ -3906,7 +3978,8 @@ class CouncilService:
 
             evaluation = (
                 outcome
-                if isinstance(outcome, IntentEvaluation) and outcome.decision in ("approve", "deny")
+                if isinstance(outcome, IntentEvaluation)
+                and outcome.decision in council_vote_decisions(intent)
                 else None
             )
             if actor_timings is not None:
@@ -3949,7 +4022,7 @@ class CouncilService:
             vote_result = self._council.cast_member_vote(
                 intent.intent_id,
                 agent.member_id,
-                VoteType.APPROVE if eval_result.decision == "approve" else VoteType.DENY,
+                VoteType(eval_result.decision),
                 reason=eval_result.reasoning,
                 finalize=False,
             )
@@ -3980,7 +4053,7 @@ class CouncilService:
 
     @staticmethod
     def _all_agree(votes: list[MemberVote]) -> bool:
-        """Check if all votes agree (all approve or all deny).
+        """Check whether all reviewers voted for the same outcome.
 
         Returns False for an empty list — no votes cast is not consensus.
         The debate loop guards against empty lists via ``if votes and not _all_agree(votes)``,
@@ -4106,20 +4179,9 @@ class CouncilService:
                     and self._council._clock.now() >= expiry
                 ):
                     workflow.transition_to(WorkflowState.EXPIRED)
-        if workflow is None or (agent_id is not None and workflow.intent.agent_id != agent_id):
-            return IntentStatusOutput(
-                found=False, intent_id=input_data.intent_id, error=read_error or "Intent not found"
-            )
-        return IntentStatusOutput(
-            found=True,
-            intent_id=input_data.intent_id,
-            state=workflow.state.value,
-            decision=(
-                workflow.evaluation_result.decision.decision.value
-                if workflow.evaluation_result
-                else ""
-            ),
-        )
+        if workflow is not None and agent_id is not None and workflow.intent.agent_id != agent_id:
+            workflow = None
+        return self._intent_status_output(input_data.intent_id, workflow, read_error=read_error)
 
     async def _resolve_council_reader(self, operation: str) -> tuple[str, str]:
         """Require an authenticated MCP account with access to this Council."""
@@ -4209,22 +4271,35 @@ class CouncilService:
     def check_intent_status(self, input_data: IntentStatusInput) -> IntentStatusOutput:
         """Check the current status of an intent."""
         workflow = self._council.get_workflow(input_data.intent_id)
+        return self._intent_status_output(input_data.intent_id, workflow)
+
+    def _intent_status_output(
+        self, intent_id: str, workflow: IntentWorkflow | None, *, read_error: str = ""
+    ) -> IntentStatusOutput:
         if workflow is None:
             return IntentStatusOutput(
-                found=False,
-                intent_id=input_data.intent_id,
-                error="Intent not found",
+                found=False, intent_id=intent_id, error=read_error or "Intent not found"
             )
-
-        decision = ""
-        if workflow.evaluation_result:
-            decision = workflow.evaluation_result.decision.decision.value
+        if workflow.metadata.get("audit_conflict"):
+            return IntentStatusOutput(
+                found=True,
+                intent_id=intent_id,
+                error="Review audit conflicts with the ledger record",
+            )
+        if self._council.conditional_audit_pending(workflow):
+            return IntentStatusOutput(
+                found=True, intent_id=intent_id, error="Review audit is pending"
+            )
 
         return IntentStatusOutput(
             found=True,
-            intent_id=input_data.intent_id,
+            intent_id=intent_id,
             state=workflow.state.value,
-            decision=decision,
+            decision=(
+                workflow.evaluation_result.decision.decision.value
+                if workflow.evaluation_result
+                else ""
+            ),
         )
 
     def get_pending_approvals(self) -> PendingApprovalsOutput:
@@ -4422,13 +4497,7 @@ class CouncilService:
             preflight = preflight_result.preflight
             try:
                 deterministic = preflight.policy_evaluation.decision
-                if (
-                    deterministic.decision
-                    in {DecisionType.DENY, DecisionType.REQUIRE_QUORUM, DecisionType.ESCALATE}
-                    or deterministic.required_approvers > 1
-                    or deterministic.required_quorum_weight > 1
-                    or deterministic.conditions
-                ):
+                if not deterministic.permits_host_approval():
                     await self._record_consolidated_review(
                         intent,
                         request_type="host_approved",
@@ -4917,24 +4986,12 @@ class CouncilService:
                 "local_validation_rejected",
             }:
                 inspection_error = "Policy inspection requires an enabled, healthy OPA decision."
-            elif intent._opa_shell_parser_failure and (
-                opa_decision.allow or opa_decision.decision == "requires_human_approval"
-            ):
+            elif opa_decision.allow or opa_decision.decision == "requires_human_approval":
                 # An explicit hard denial remains valid on the facts OPA received.
                 # A lesser verdict cannot clear a replay when expected facts were lost.
-                if intent._opa_shell_parser_failure == "limit_exceeded":
-                    inspection_error = (
-                        "Policy inspection could not complete because the Bash parser fallback "
-                        "reached an analysis limit. Submit a simpler operation for fresh "
-                        "authorization."
-                    )
-                    inspection_error_code = "shell_parser_limit_exceeded"
-                else:
-                    inspection_error = (
-                        "Policy inspection could not complete because the Bash parser fallback "
-                        "was unavailable. Retry the policy inspection before execution."
-                    )
-                    inspection_error_code = "shell_parser_unavailable"
+                if parser_error := _shell_parser_replay_error(intent):
+                    inspection_error_code, reason = parser_error
+                    inspection_error = f"Policy inspection could not complete. {reason}"
         if inspection_error:
             await self._record_consolidated_review(
                 intent,
@@ -5129,6 +5186,11 @@ class CouncilService:
                     actors=actors,
                     total_start=total_start,
                 )
+
+        if intent.operation is not None:
+            intent._host_approval_handoff_block_reason = self._host_approval_handoff_block_reason(
+                intent, agent_identity
+            )
 
         stage_start = time.perf_counter()
         code_review_was_run = bool(intent.packaged_files and self._code_reviewer is not None)
@@ -5705,10 +5767,61 @@ class CouncilService:
                 debate_history=debate_history,
             )
 
-        approved = state == WorkflowState.APPROVED
+        if state == WorkflowState.REQUIRES_HUMAN_APPROVAL:
+            reason = "Council review requires human approval before this tool call can run."
+            await self._record_consolidated_review(
+                intent,
+                stages=stages,
+                request_type="authorize",
+                final_state=state.value,
+                decision=_REVIEW_DECISIONS[state],
+                workflow=reviewed_workflow,
+                opa_decision=opa_decision,
+                votes=votes,
+                chairman=chairman_info,
+                code_review=code_review_vote,
+                debate_history=debate_history,
+                timing=self._review_timing(stages, actors, stage_intervals, timing_model),
+            )
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome=state.value,
+                stages=stages,
+                actors=actors,
+                stage_intervals=stage_intervals or None,
+                timing_model=timing_model,
+            )
+            if deferred_cancellation:
+                raise asyncio.CancelledError
+            return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="requires_human_approval",
+                decision_id=intent.intent_id,
+                error=reason,
+                council_members=votes,
+                chairman=chairman_info,
+                code_review=code_review_vote,
+                debate_rounds=debate_rounds_completed,
+                debate_history=debate_history,
+            )
 
-        if not approved:
-            guidance_parts = build_denial_guidance(votes)
+        if state != WorkflowState.APPROVED:
+            conditional_denial = (
+                reviewed_workflow.denial_reason
+                if state == WorkflowState.DENIED
+                and reviewed_workflow is not None
+                and reviewed_workflow.vote_record is not None
+                and reviewed_workflow.vote_record.outcome == VoteType.REQUIRES_HUMAN_APPROVAL
+                else ""
+            )
+            # A policy denial takes precedence over a reviewer's suggestion to ask the user.
+            guidance_parts = (
+                [conditional_denial] if conditional_denial else build_denial_guidance(votes)
+            )
             # A review whose deadline passed while the members deliberated is
             # EXPIRED: not approved, so no writ, and final, so it gets the same
             # single record a denial does.
@@ -5782,6 +5895,7 @@ class CouncilService:
                 council_id=effective_council_id,
                 status="denied",
                 decision_id=intent.intent_id,
+                error=conditional_denial,
                 guidance=guidance_parts,
                 council_members=votes,
                 chairman=chairman_info,

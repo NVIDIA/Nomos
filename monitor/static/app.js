@@ -728,7 +728,7 @@ function renderRecentRow(row) {
       <td>${recentIntentHtml(decision, request)}</td>
       <td>${formatOutcome(outcome, detailTitle)}</td>
       <td>${formatRisk(risk)}</td>
-      <td class="num" title="approve / deny / abstain">${voteText}</td>
+      <td>${escapeHtml(voteText)}</td>
       <td>${status}</td>
       <td class="num duration ${durationTone}">${duration}</td>
       <td class="num">${age}</td>

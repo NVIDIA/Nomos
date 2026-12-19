@@ -104,6 +104,8 @@ class DecisionSummary:
     # False when the source carried only the outcome: votes, risk, review and
     # permissions are then unknown, not zero.
     facts_recorded: bool = True
+    # Older records do not distinguish requests for approval from abstentions.
+    requires_human_approval_votes: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -115,6 +117,7 @@ class DecisionSummary:
             "threshold": self.threshold,
             "approval_votes": self.approval_votes,
             "denial_votes": self.denial_votes,
+            "requires_human_approval_votes": self.requires_human_approval_votes,
             "abstain_votes": self.abstain_votes,
             "debate_rounds": self.debate_rounds,
             "changed_votes": self.changed_votes,
@@ -622,6 +625,7 @@ class MetricsRegistry:
                 agent_authenticated=authenticated if isinstance(authenticated, bool) else None,
             )
         missing = facts.get("missing_permissions")
+        human_approval_votes = facts.get("requires_human_approval_votes")
         decision = DecisionSummary(
             outcome=outcome,
             error_class=_clean_label(record.get("error_class")),
@@ -629,6 +633,11 @@ class MetricsRegistry:
             threshold=_clean_label(facts.get("threshold")),
             approval_votes=_nonnegative_int(facts.get("approval_votes")),
             denial_votes=_nonnegative_int(facts.get("denial_votes")),
+            requires_human_approval_votes=(
+                human_approval_votes
+                if type(human_approval_votes) is int and human_approval_votes >= 0
+                else None
+            ),
             abstain_votes=_nonnegative_int(facts.get("abstain_votes")),
             debate_rounds=_nonnegative_int(facts.get("debate_rounds")),
             changed_votes=_nonnegative_int(facts.get("changed_votes")),

@@ -20,18 +20,11 @@ from nomos.level_1.ledger import LedgerAppendError, LedgerEntryType
 from nomos.llm.council_agent import IntentEvaluation
 from nomos.service.council_service import CouncilService
 from nomos.service.schemas import AuthorizeInput
-from tests.postgres_test_support import postgres_unavailable_reason
+from tests.postgres_test_support import ReviewConflictError, postgres_unavailable_reason
 from tests.test_postgres_ledger import pool as pool
 from tests.test_writ_factory import _make_intent
 
 _PG_SKIP = postgres_unavailable_reason()
-
-
-class ReviewConflictError(Exception):
-    sqlstate = "23505"
-
-    def __init__(self, constraint="ledger_entries_review_idem_idx"):
-        self.diag = SimpleNamespace(constraint_name=constraint)
 
 
 @pytest.mark.asyncio

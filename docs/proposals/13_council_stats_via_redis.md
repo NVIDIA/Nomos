@@ -107,7 +107,7 @@ the timing fields, each record has:
 |---|---|
 | `agent_id`, `agent_authenticated` | The caller. The authenticated identity when there is one; otherwise the id the caller supplied, with `agent_authenticated: false`. |
 | `error_class` | Why a request was refused: `auth`, `overload`, `validation`, `evidence`, `permission`, `opa`, `council`, `upstream`. Empty when it was not. |
-| `decision` | `risk_level`, `threshold`, `approval_votes`, `denial_votes`, `abstain_votes`, `changed_votes`, `debate_rounds`, `code_review`, `missing_permissions`, `guidance_count`, `writ_id`. |
+| `decision` | `risk_level`, `threshold`, `approval_votes`, `denial_votes`, `requires_human_approval_votes`, `abstain_votes`, `changed_votes`, `debate_rounds`, `code_review`, `missing_permissions`, `guidance_count`, `writ_id`. |
 
 The monitor fills the agent, risk, decline-reason, permission and code-review
 panels from these. A record without `decision` (an older council) is kept with
@@ -115,6 +115,13 @@ its outcome and timing and shown as "not reported", not as zeros. Records with
 an empty `intent_id` count as requests but are left out of stage and
 end-to-end latency, and the council leaves them out of the response-time
 estimate that load shedding projects from.
+
+Recent Requests shows the final outcome and the reviewers' votes in separate
+columns. For example, two reviewers can request human approval with zero
+abstentions. An OPA decision can also require human approval before any
+reviewer votes. For older records missing `requires_human_approval_votes`,
+Monitor shows that count as `not recorded` and labels any reported abstentions
+as a legacy tally.
 
 A caller claim marked `agent_authenticated: false` stays visible in Recent
 Requests with its unverified label. It counts toward overall request and error
