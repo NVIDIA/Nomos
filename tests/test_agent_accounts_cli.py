@@ -967,8 +967,11 @@ def test_verify_token_reports_an_unreachable_store_distinctly(monkeypatch):
 
 def _run_show_cli(monkeypatch, open_store, capsys):
     """Run ``show`` through the real parser and exit-status mapping."""
+    # Cleared before build_parser(), which reads both as --database-url defaults;
+    # either one left in the environment would select the postgres path.
     monkeypatch.delenv("COUNCIL_STORAGE_MODE", raising=False)
     monkeypatch.delenv("COUNCIL_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setattr(agent_accounts, "open_durable_store", open_store)
     args = agent_accounts.build_parser().parse_args(
         ["show", "--redis-url", "redis://unused", _VERIFY_AGENT]
@@ -1021,6 +1024,7 @@ def test_show_keeps_exit_1_when_postgres_mode_has_no_url(monkeypatch, capsys):
     """A misconfiguration is not an outage; retrying would never succeed."""
     monkeypatch.setenv("COUNCIL_STORAGE_MODE", "postgres")
     monkeypatch.delenv("COUNCIL_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     args = agent_accounts.build_parser().parse_args(["show", _VERIFY_AGENT])
 
     assert asyncio.run(agent_accounts.run(args)) == 1
