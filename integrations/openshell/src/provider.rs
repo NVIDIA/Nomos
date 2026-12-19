@@ -3,10 +3,9 @@
 
 //! SystemOne HTTP adapter without chat emulation, redirects or transport retries.
 //! The service may explicitly reassess HTTP-only input after an enriched-input size rejection.
-use crate::{config::Catalog, strict_json, timeouts::Timeouts};
+use crate::{config::Catalog, sha256_hex, strict_json, timeouts::Timeouts};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -192,7 +191,7 @@ impl DecisionProvider for SystemOneProvider {
         let bytes =
             serde_json::to_vec(&json!({"model":self.model,"state":state,"questions":questions}))
                 .map_err(|_| ProviderError::Invalid)?;
-        tracing::info!(model_request_sha256=%format!("{:x}", Sha256::digest(&bytes)),
+        tracing::info!(model_request_sha256=%sha256_hex(&bytes),
             model_request_bytes=bytes.len(), "model_call_started");
         let mut metrics = CallMetrics {
             started: Instant::now(),
