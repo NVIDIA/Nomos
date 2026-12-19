@@ -2281,6 +2281,7 @@ async def test_council_telemetry_records_only_dashboard_metadata(monkeypatch):
         "threshold": "quorum",
         "approval_votes": 3,
         "denial_votes": 0,
+        "requires_human_approval_votes": 0,
         "abstain_votes": 0,
         "changed_votes": 0,
         "debate_rounds": 0,

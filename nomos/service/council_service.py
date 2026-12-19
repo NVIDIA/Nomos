@@ -314,6 +314,7 @@ class _DecisionTelemetry(BaseModel):
     threshold: str
     approval_votes: int
     denial_votes: int
+    requires_human_approval_votes: int
     abstain_votes: int
     changed_votes: int
     debate_rounds: int
@@ -344,11 +345,11 @@ def _complete_telemetry(
     # while the final workflow snapshots are flushed.
     if isinstance(result, AuthorizeOutput) and result.status == "error":
         payload["outcome"] = "error"
-    votes = {"approve": 0, "deny": 0, "abstain": 0}
+    votes = {vote_type.value: 0 for vote_type in VoteType}
     changed = 0
     for vote in result.council_members:
         decision = vote.decision.lower()
-        votes[decision if decision in ("approve", "deny") else "abstain"] += 1
+        votes[decision if decision in votes else "abstain"] += 1
         changed += bool(vote.changed_vote)
     missing = list(getattr(result, "missing_permissions", []))
     payload["decision"] = _DecisionTelemetry(
@@ -356,6 +357,7 @@ def _complete_telemetry(
         threshold=result.chairman.threshold if result.chairman else "",
         approval_votes=votes["approve"],
         denial_votes=votes["deny"],
+        requires_human_approval_votes=votes["requires_human_approval"],
         abstain_votes=votes["abstain"],
         changed_votes=changed,
         debate_rounds=result.debate_rounds,
@@ -372,6 +374,7 @@ def _complete_telemetry(
     for key in (
         "approval_votes",
         "denial_votes",
+        "requires_human_approval_votes",
         "abstain_votes",
         "changed_votes",
         "debate_rounds",

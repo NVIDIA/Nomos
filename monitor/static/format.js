@@ -78,9 +78,16 @@
   function voteText(decision) {
     if (!decision) return "—";
     if (decision.facts_recorded === false) return "not recorded";
-    const votes = [decision.approval_votes || 0, decision.denial_votes || 0, decision.abstain_votes || 0];
-    // Refused before any member was asked (auth, policy, permissions).
-    return votes.some(Boolean) ? votes.join("/") : "no vote";
+    const { approval_votes = 0, denial_votes = 0, abstain_votes = 0 } = decision;
+    const humanApproval = decision.requires_human_approval_votes;
+    if (humanApproval === 0 && !approval_votes && !denial_votes && !abstain_votes) return "no vote";
+    const abstainLabel = humanApproval == null && abstain_votes ? "Abstain (legacy tally)" : "Abstain";
+    return [
+      `Approve ${approval_votes}`,
+      `Deny ${denial_votes}`,
+      `Require human approval ${humanApproval ?? "not recorded"}`,
+      `${abstainLabel} ${abstain_votes}`,
+    ].join(" · ");
   }
 
   // Why a decision panel is empty: nothing happened, or the source cannot say.
