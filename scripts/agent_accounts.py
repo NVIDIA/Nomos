@@ -358,9 +358,30 @@ async def list_accounts(args: argparse.Namespace) -> dict[str, Any]:
 
 
 async def show_account(args: argparse.Namespace) -> dict[str, Any]:
+    """Show one account.
+
+    The deploy scripts branch on ``show``'s exit status: 0 the account exists,
+    ``EXIT_STORE_UNAVAILABLE`` the store could not be checked, anything else it
+    does not exist. An outage reported as exit 1 reads as "no such account".
+    """
     validate_agent_id(args.agent_id)
-    async with open_account_store(args) as store:
-        record = await provisioning.load_record(store, args.agent_id)
+
+    # Same precondition and conversion as verify_token: a missing URL is a
+    # misconfiguration and keeps exit 1, so only an unreachable backend is left
+    # to fail the open.
+    if storage_mode(args) == "postgres" and not (getattr(args, "database_url", "") or ""):
+        raise AccountCliError("postgres mode requires --database-url (or COUNCIL_DATABASE_URL)")
+
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            store = await stack.enter_async_context(open_account_store(args))
+        except AccountCliError as exc:
+            raise AccountStoreUnavailableError(f"cannot reach the account store: {exc}") from exc
+
+        try:
+            record = await provisioning.load_record(store, args.agent_id)
+        except Exception as exc:
+            raise AccountStoreUnavailableError(f"cannot read the account store: {exc}") from exc
     if record is None:
         raise AccountCliError(f"account {args.agent_id!r} does not exist")
     return record.as_dict()
