@@ -8,6 +8,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from pydantic import ValidationError
 
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent, PackagedFile
@@ -90,6 +91,103 @@ def test_build_intent_filter_input_includes_normalized_path_references():
 
     assert "/app/keys" in input_doc["intent"]["normalized_path_refs"]
     assert "/app/keys/council.pub" in input_doc["intent"]["normalized_path_refs"]
+
+
+def test_build_intent_filter_input_keeps_partially_quoted_glob_active():
+    """Quoting is per character: ``"/etc/"shado?`` still expands, and a
+    mixed-quoted word elsewhere in the command must not disable detection."""
+    for command in ('/bin/cat "/etc/"shado?', '/bin/echo "hello"world; /bin/cat /etc/shado?'):
+        intent = Intent.create(
+            agent_id="agent-opa",
+            description="Read a file by pattern",
+            target_resource="/tmp",
+            command=command,
+            working_directory="/tmp",
+            justification="Testing glob references",
+            blast_radius="Read-only",
+        )
+        input_doc = build_intent_filter_input(intent, request_type="authorize", authenticated=True)
+        assert input_doc["intent"]["normalized_glob_refs"] == ["/etc/shado?"], command
+
+
+def test_shell_intent_rejects_line_continuations_before_opa():
+    def make_intent(command: str) -> Intent:
+        return Intent.create(
+            agent_id="agent-opa",
+            description="Read a file by pattern",
+            target_resource="/workspace",
+            command=command,
+            working_directory="/workspace",
+            justification="Testing glob references",
+            blast_radius="Read-only",
+        )
+
+    with pytest.raises(ValidationError, match="Shell command must be a single line"):
+        make_intent("/bin/grep -r . /app/k\\\ne*")
+
+    intent = make_intent("/bin/grep -r . /app/ke*")
+    input_doc = build_intent_filter_input(intent, request_type="authorize", authenticated=True)
+    assert input_doc["intent"]["normalized_glob_refs"] == ["/app/ke*"]
+
+
+def test_build_intent_filter_input_resolves_relative_glob_references():
+    intent = Intent.create(
+        agent_id="agent-opa",
+        description="Read a file by pattern",
+        target_resource="/etc",
+        command="/bin/cat shado?",
+        working_directory="/etc",
+        justification="Testing glob references",
+        blast_radius="Read-only",
+    )
+
+    input_doc = build_intent_filter_input(intent, request_type="authorize", authenticated=True)
+
+    assert input_doc["intent"]["normalized_glob_refs"] == ["/etc/shado?"]
+    assert "/etc/shado?" not in input_doc["intent"]["normalized_path_refs"]
+    assert "/etc/shado?" not in input_doc["intent"]["normalized_literal_path_refs"]
+
+
+def test_build_intent_filter_input_preserves_legacy_unexpanded_reference():
+    pattern = "/workspace/reports/{draft,final}/*.json"
+    intent = Intent.create(
+        agent_id="agent-opa",
+        description="List report names",
+        target_resource="/workspace",
+        command=f"/bin/ls {pattern}",
+        working_directory="/workspace",
+        justification="Testing compatibility with older path policies",
+        blast_radius="Read-only",
+    )
+
+    shaped = build_intent_filter_input(intent, request_type="authorize", authenticated=True)[
+        "intent"
+    ]
+
+    assert pattern in shaped["normalized_path_refs"]
+    assert pattern not in shaped["normalized_literal_path_refs"]
+    assert shaped["normalized_glob_refs"] == [
+        "/workspace/reports/draft/*.json",
+        "/workspace/reports/final/*.json",
+        pattern,
+    ]
+
+
+def test_build_intent_filter_input_keeps_quoted_metacharacters_literal():
+    intent = Intent.create(
+        agent_id="agent-opa",
+        description="Search a file",
+        target_resource="/tmp/work",
+        command="/bin/grep '.*' README.md",
+        working_directory="/tmp/work",
+        justification="Testing literal references",
+        blast_radius="Read-only",
+    )
+
+    input_doc = build_intent_filter_input(intent, request_type="authorize", authenticated=True)
+
+    assert input_doc["intent"]["normalized_glob_refs"] == []
+    assert "/tmp/work/.*" in input_doc["intent"]["normalized_path_refs"]
 
 
 def test_build_intent_filter_input_includes_council_opa_profile():
@@ -215,6 +313,29 @@ async def test_opa_http_client_posts_input_to_data_api():
     assert server.seen_payload == {"input": {"intent": {"intent_id": "intent-http"}}}
 
 
+@pytest.mark.parametrize("count", [64, 65, 66])
+def test_build_intent_filter_input_brace_boundary(count):
+    alternatives = ",".join([*(f"safe{i}" for i in range(count - 1)), ".ssh"])
+    intent = Intent.create(
+        agent_id="agent-opa",
+        description="Check bounded brace normalization",
+        target_resource="/tmp",
+        command=f"/bin/cat /tmp/{{{alternatives}}}",
+        working_directory="/tmp",
+        justification="Testing bounded input shaping",
+        blast_radius="Read-only",
+    )
+    shaped = build_intent_filter_input(intent, request_type="authorize", authenticated=True)[
+        "intent"
+    ]
+    if count == 64:
+        assert shaped["normalized_glob_refs"] == []
+        assert "/tmp/.ssh" in shaped["normalized_literal_path_refs"]
+    else:
+        assert shaped["normalized_glob_refs"] == ["/*"]
+        assert "/tmp/.ssh" not in shaped["normalized_literal_path_refs"]
+
+
 def _serve(handler):
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -330,3 +451,28 @@ def test_opa_http_client_refuses_credentials_in_a_plaintext_url(url):
 
 def test_opa_http_client_accepts_a_plaintext_url_without_credentials():
     OPAHttpClient(OPAConfig(enabled=True, url="http://127.0.0.1:8181"))
+
+
+@pytest.mark.parametrize("command_type", ["sql", "python", "api", "kubectl", "script"])
+def test_typed_commands_keep_original_path_metadata(command_type):
+    intent = Intent.create(
+        agent_id="agent-opa",
+        description="Inspect a report",
+        command="inspect ./reports/*.txt",
+        command_type=command_type,
+        target_resource="/workspace/reports",
+        working_directory="/workspace",
+    )
+    shaped = build_intent_filter_input(intent, request_type="authorize", authenticated=True)[
+        "intent"
+    ]
+    assert shaped["normalized_glob_refs"] == []
+    assert (
+        shaped["normalized_literal_path_refs"]
+        == shaped["normalized_path_refs"]
+        == [
+            "/workspace",
+            "/workspace/reports",
+            "/workspace/reports/*.txt",
+        ]
+    )

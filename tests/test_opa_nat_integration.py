@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from nomos.config.settings import CouncilSettings, OPAConfig
+from nomos.level_1.policy import paths
 from nomos.level_4.council.workflow import WorkflowState
 from nomos.opa import OPAEvaluationError, OPAHttpClient, OPAPolicyDecision
 from nomos.service.council_service import CouncilService
@@ -224,6 +225,31 @@ async def test_opa_receives_per_council_profile_settings(tmp_path):
         "opa_relaxed_bare_command_words": [],
         "opa_relaxed_working_dir_prefixes": ["/workspace/projects"],
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_closed", [True, False])
+async def test_opa_admission_denies_an_incomplete_path_scan(tmp_path, monkeypatch, fail_closed):
+    monkeypatch.setattr(paths, "_MAX_PATH_REFERENCES", 1)
+    service = _make_service(tmp_path, fail_closed=fail_closed)
+    opa = RecordingOPAClient()
+    service._opa_client = opa
+
+    result = await service.authorize(
+        AuthorizeInput(
+            agent_id="agent-1",
+            command="/bin/ls report.txt",
+            working_directory="/workspace",
+            description="List a report by name",
+            target_resource="/workspace/report.txt",
+            justification="Testing local path normalization admission",
+        )
+    )
+
+    assert result.status == "denied"
+    assert "Intent path normalization exceeds its safety limits" in result.error
+    assert result.writ is None
+    assert not opa.calls
 
 
 @pytest.mark.asyncio

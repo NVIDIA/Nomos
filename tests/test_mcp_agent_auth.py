@@ -3,7 +3,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -215,6 +215,112 @@ async def test_agent_header_enforces_native_mcp_permissions(monkeypatch, tmp_pat
     assert denied_status["error"] == "Intent status reads require access to this Council"
     assert allowed_status["found"] is True
     assert status_reads == [("council-b", "other-council-agent")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True])
+async def test_http_auth_retries_default_council_initialization_after_outage(
+    monkeypatch, tmp_path, cached
+):
+    import hashlib
+
+    from nomos.mcp_server.app import create_asgi_app
+    from nomos.service import registry as service_registry
+    from nomos.store.redis_store import RedisStore
+    from tests.fixtures.mcp_account import MCP_ACCOUNT_HEADERS, MCP_ACCOUNT_TOKEN
+    from tests.test_council_registry import _write_catalog
+    from tests.test_stateless_worker import _run_asgi_lifespan
+
+    catalog = str(_write_catalog(tmp_path, default_key_path=str(tmp_path / "a")))
+    monkeypatch.setattr(service_registry, "_registries", {})
+    offline = Mock(spec=RedisStore)
+    offline.health_check.return_value = False
+    recovered = Mock(spec=RedisStore)
+    recovered.health_check.return_value = True
+    recovered.get_rate_limit_count.return_value = 0
+    recovered.find_agent_by_token_hash.return_value = "reader"
+    recovered.get_account.return_value = {
+        "token_hash": hashlib.sha256(MCP_ACCOUNT_TOKEN.encode()).hexdigest(),
+        "enabled": "1",
+    }
+    recovered.get_account_permissions.return_value = set()
+    recovered.get_account_councils.return_value = {"council-a"}
+    recovered.verify_account_integrity.return_value = True
+    stores = Mock(side_effect=[offline, recovered])
+    monkeypatch.setattr("nomos.service.council_service.RedisStore", stores)
+    monkeypatch.setattr(CouncilService, "start_workflow_maintenance", Mock())
+    retry_allowed = asyncio.Event()
+    recover = CouncilService._recover_redis
+
+    async def gated_recovery(self):
+        await retry_allowed.wait()
+        await recover(self)
+
+    monkeypatch.setattr(CouncilService, "_recover_redis", gated_recovery)
+    app = create_asgi_app(catalog)
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+    async with (
+        _run_asgi_lifespan(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:9901",
+            headers={**MCP_ACCOUNT_HEADERS, "Accept": "application/json, text/event-stream"},
+        ) as client,
+    ):
+        registry = await service_registry.get_registry(catalog)
+        async with registry.request_scope():
+            # Exercise both cold admission and a service leased by another operation.
+            original = await registry.get() if cached else None
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def slow_connect():
+                assert not request_agent_token.get()
+                started.set()
+                await release.wait()
+
+            recovered.connect.side_effect = slow_connect
+            rejected = await client.post("/mcp", json=request)
+            assert rejected.status_code == 503
+            assert rejected.content == b""
+            offline.health_check.assert_awaited_once()
+            for _ in range(3):
+                blocked = await client.post(
+                    "/mcp", json=request, headers={"Authorization": "Bearer wrong-account"}
+                )
+                assert blocked.status_code == 503
+            assert stores.call_count == 1
+            bootstrap = await client.get("/internal/council-public-key")
+            assert bootstrap.status_code == 200 and bootstrap.json()["public_key_hex"]
+            assert stores.call_count == 1
+
+            retry_allowed.set()
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                still_down = await asyncio.wait_for(client.post("/mcp", json=request), timeout=2)
+                assert still_down.status_code == 503
+                during_retry = await asyncio.wait_for(
+                    client.get("/internal/council-public-key"), timeout=2
+                )
+                assert during_retry.json() == bootstrap.json()
+            finally:
+                release.set()
+            service = await registry.get()
+            await asyncio.wait_for(service._auth_recovery, timeout=5)
+            denied = await client.post(
+                "/mcp", json=request, headers={"Authorization": "Bearer wrong-account"}
+            )
+            assert denied.status_code == 401
+            recovered.health_check.assert_awaited_once()
+            admitted = await client.post("/mcp", json=request)
+            assert admitted.status_code == 200
+            assert stores.call_count == 2
+            assert "council_runtime_readiness" in admitted.text
+            assert (await registry.get()).redis_store is recovered
+            if original is not None:
+                assert (await registry.get()) is original
+                assert original._close_task is None
+    if original is not None:
+        assert original._close_task.done()
 
 
 @pytest.mark.asyncio

@@ -173,6 +173,37 @@ async def test_permission_denied_inspection_records_verified_identity_and_reason
     assert ledger.validate()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_only", [False, True])
+async def test_local_path_validation_retains_rejection_provenance(
+    tmp_path, monkeypatch, policy_only
+):
+    from nomos.level_1.policy import paths
+
+    monkeypatch.setattr(paths, "_MAX_PATH_REFERENCES", 1)
+    service = _authenticated_opa_service(tmp_path)
+    client = RecordingOPAClient()
+    service._opa_client = client
+    result = await service.authorize(_request(policy_only=policy_only))
+
+    assert result.status == "denied"
+    assert result.opa_evaluation.state == "local_validation_rejected"
+    assert result.opa_evaluation.effective_allow is False
+    assert result.opa_evaluation.decision is None
+    assert result.policy is None
+    assert "local validation" in result.error.lower()
+    assert result.guidance and result.writ is None
+    assert not client.calls
+    ledger = service.council.ledger
+    record = next(
+        ledger.get(i).payload
+        for i in range(ledger.length())
+        if ledger.get(i).entry_type == LedgerEntryType.INTENT_REVIEW_RECORDED
+    )
+    assert record["opa"]["evaluation_state"] == "local_validation_rejected"
+    assert record["opa"]["decision"] is None
+
+
 def test_human_requirement_contradicts_allow():
     with pytest.raises(OPAEvaluationError):
         parse_opa_decision(
@@ -326,12 +357,23 @@ async def test_policy_only_allow_is_not_an_execution_authorization(tmp_path, mon
 
     monkeypatch.setattr(service, "_run_code_review", unexpected)
     monkeypatch.setattr(service, "_run_pre_council_filter", unexpected)
-    result = await service.authorize(_request(policy_only=True))
-    assert result.status == "policy_allowed"
-    assert "policy_decision" not in result.model_dump()
-    assert result.writ is None
-    assert service.council.get_workflow(result.decision_id) is None
-    assert service.council.ledger.query_by_type(LedgerEntryType.WRIT_ISSUANCE_RECORDED) == []
+    try:
+        request = _request(policy_only=True, correlation_id="dispatch-test")
+        result = await service.authorize(request)
+        early = await service.authorize(request.model_copy(update={"auth_token": ""}))
+        assert result.status == "policy_allowed"
+        assert early.status == "error"
+        assert result.request_id and early.request_id and result.request_id != early.request_id
+        assert result.correlation_id == early.correlation_id == "dispatch-test"
+        assert early.loaded_runtime_identity is None
+        assert result.loaded_runtime_identity == service.loaded_runtime_identity
+        assert "correlation_id" not in service._opa_client.calls[0]["request"]
+        assert "policy_decision" not in result.model_dump()
+        assert result.writ is None
+        assert service.council.get_workflow(result.decision_id) is None
+        assert service.council.ledger.query_by_type(LedgerEntryType.WRIT_ISSUANCE_RECORDED) == []
+    finally:
+        await service.aclose()
 
 
 @pytest.mark.asyncio

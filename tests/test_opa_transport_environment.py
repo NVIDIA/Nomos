@@ -164,7 +164,9 @@ async def test_real_slow_headers_and_body_hit_read_timeout(send_headers):
 
     server = await asyncio.start_server(slow, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
-    client = OPAHttpClient(OPAConfig(url=f"http://127.0.0.1:{port}", timeout_ms=20))
+    # Generous connect budget so a loop stall cannot beat the read timeout to the deadline.
+    config = OPAConfig(url=f"http://127.0.0.1:{port}", timeout_ms=20, connect_timeout_ms=1000)
+    client = OPAHttpClient(config)
     try:
         with pytest.raises(OPAEvaluationError) as failure:
             await client.evaluate({})

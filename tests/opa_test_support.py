@@ -100,12 +100,16 @@ def evaluate_shell_policy(
     return evaluate_policy_input(document)
 
 
-def evaluate_policy_input(document):
+def evaluate_policy_input(document, *, sensitive_path=None):
     """Evaluate an actual OPA-client input against the bundled Rego policy."""
     binary = os.environ.get("NOMOS_TEST_OPA_BINARY")
     if not binary:
         pytest.skip("Set NOMOS_TEST_OPA_BINARY to run the actual Rego engine")
     policy = Path(__file__).resolve().parents[1] / "policies" / "intent_filter.rego"
+    query = "data.nomos.intent.decision"
+    if sensitive_path is not None:
+        document = {**document, "protected": sensitive_path}
+        query += " with data.nomos.intent.sensitive_paths as {input.protected}"
     completed = subprocess.run(
         [
             binary,
@@ -114,7 +118,7 @@ def evaluate_policy_input(document):
             "--data",
             str(policy),
             "--stdin-input",
-            "data.nomos.intent.decision",
+            query,
         ],
         input=json.dumps(document),
         text=True,

@@ -27,6 +27,7 @@ from tests.test_council_registry import _write_catalog
 
 
 class FakeService:
+    auth_available = True
     instances: ClassVar[list] = []
     init_release = None
     init_entered = None
@@ -183,7 +184,7 @@ async def test_multiple_tool_owners_drain_callback_before_shutdown(registry):
     request = _call_tool_task(server, "council_authorize", _request_args(True))
     await _wait_until(lambda: bool(FakeService.instances))
     service = FakeService.instances[0]
-    await service.entered.wait()
+    await asyncio.wait_for(service.entered.wait(), timeout=2)
     await registry.release_owner()
     assert not registry._closed
     close = asyncio.create_task(registry.release_owner())
@@ -337,9 +338,9 @@ async def test_nested_and_inherited_closed_scopes_do_not_lose_leases(registry):
 
 @pytest.mark.asyncio
 async def test_every_registered_tool_exposes_metadata_and_dispatch_handler(tmp_path):
-    assert len(mcp_tools.TOOL_SPECS) == 18
+    assert len(mcp_tools.TOOL_SPECS) == 19
     metadata = mcp_tools.list_tool_metadata()
-    assert len(metadata) == 18
+    assert len(metadata) == len(mcp_tools.TOOL_SPECS)
     assert all(spec.name.startswith("council_") for spec in mcp_tools.TOOL_SPECS)
     assert all(spec.is_workflow for spec in mcp_tools.TOOL_SPECS)
 

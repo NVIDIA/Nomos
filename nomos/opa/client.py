@@ -25,7 +25,7 @@ import httpx
 from nomos.config.settings import OPAConfig
 from nomos.level_0.types import Intent
 from nomos.level_0.types.opa_evaluation import OPAEvaluationSummary
-from nomos.level_1.policy.paths import normalized_path_references
+from nomos.level_1.policy.paths import opa_path_references
 from nomos.level_1.policy.shell import extract_shell_command_words
 from nomos.opa.shell_analysis import analyze_shell_command
 from nomos_runtime import (
@@ -57,7 +57,9 @@ class OPAPolicyDecision:
     metadata: dict[str, Any] = field(default_factory=dict)
     decision: Literal["allow", "deny", "requires_human_approval"] | None = None
     # Set by transport/service code, never inferred from policy-owned metadata.
-    evaluation_state: Literal["evaluated", "undefined", "error"] = "evaluated"
+    evaluation_state: Literal["evaluated", "undefined", "error", "local_validation_rejected"] = (
+        "evaluated"
+    )
 
 
 def describe_opa_evaluation(
@@ -488,6 +490,13 @@ def build_intent_filter_input(
             )
             if stages is not None:
                 stages["shell_analysis"] = (time.perf_counter() - start) * 1000
+    is_shell = intent.command_type == "shell"
+    legacy_refs, literal_refs, glob_refs = opa_path_references(
+        intent.command,
+        working_directory=working_directory,
+        target_resource=intent.target_resource,
+        is_shell=is_shell,
+    )
     input_doc: dict[str, Any] = {
         "request": {
             "type": request_type,
@@ -531,13 +540,12 @@ def build_intent_filter_input(
             "command": intent.command,
             "command_type": str(intent.command_type),
             "shell_command_words": extract_shell_command_words(intent.command)
-            if str(intent.command_type) == "shell" and intent.command
+            if is_shell and intent.command
             else [],
-            "normalized_path_refs": normalized_path_references(
-                intent.command,
-                working_directory=working_directory,
-                target_resource=intent.target_resource,
-            ),
+            # Preserve the original projection for policies that only read this field.
+            "normalized_path_refs": legacy_refs,
+            "normalized_literal_path_refs": literal_refs,
+            "normalized_glob_refs": glob_refs,
             "working_directory": working_directory,
             "target_host": intent.target_host,
             "target_environment": str(intent.target_environment or ""),

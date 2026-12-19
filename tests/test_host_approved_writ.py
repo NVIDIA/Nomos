@@ -35,6 +35,7 @@ class ClaimStore:
 
     def __init__(self):
         self.claims = {}
+        self.close = AsyncMock()
         self.writs = {}
         self.requests = {}
 
@@ -1106,3 +1107,29 @@ async def test_bound_request_expiring_during_policy_has_no_duplicate_claim(tmp_p
     assert denied.error_code == "host_approval_request_invalid"
     assert not denied.writ
     assert not svc._durable_store.claims
+
+
+@pytest.mark.asyncio
+async def test_local_path_rejection_preserves_delegated_approval(tmp_path, monkeypatch):
+    """Inspection for a delegated grant still has to pass local validation."""
+    from nomos.level_1.policy import paths
+
+    svc = service(tmp_path, monkeypatch, verdict="allow")
+    req = request()
+    try:
+        with monkeypatch.context() as limits:
+            limits.setattr(paths, "_MAX_PATH_INPUT_CHARS", 1)
+            rejected = await svc.authorize(req)
+        assert rejected.status == "denied"
+        assert rejected.opa_evaluation.state == "local_validation_rejected"
+        assert rejected.opa_evaluation.decision is None
+        assert rejected.writ is None
+        assert not svc._opa_client.calls
+        assert not svc._durable_store.claims
+
+        retry = await svc.authorize(req)
+        assert retry.status == "approved"
+        assert retry.writ is not None
+        assert len(svc._opa_client.calls) == len(svc._durable_store.claims) == 1
+    finally:
+        await svc.aclose()
