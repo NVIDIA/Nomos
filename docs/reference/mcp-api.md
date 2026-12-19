@@ -237,10 +237,19 @@ aliases, return `model_usage` in the result JSON. The gRPC proxy forwards it
 in `result` and `raw_json`. Counts cover Council members, debate rounds, the
 LLM chairman and packaged-file review. They exclude System One inference.
 
-A denial or error can still include usage. A request rejected by the Council
-before inference has zero backend attempts and a complete total of zero.
-If the request fails before accounting starts, the field is absent and usage
-is unknown.
+A structured Council denial or error can still include usage. If accounting
+starts and the Council rejects the request before inference, the summary
+reports zero backend attempts and a complete total of zero.
+
+Treat missing `model_usage` as unknown. A request can fail before accounting
+starts, or an exception after inference can prevent a structured response.
+For example, if the final workflow flush raises, MCP returns a tool error
+(`isError: true`) without a usage summary even if models already ran.
+
+Clients that limit response size should allow room for the summary. Native
+NeMo Relay applies `limits.council_bytes` to the entire Council decision and
+rejects oversized responses before dispatch. Check the size of representative
+approvals, including the signed Writ and `model_usage`, before upgrading.
 
 For example, a primary backend times out without reporting usage and an
 approved fallback returns 850 input and 96 output tokens. The response

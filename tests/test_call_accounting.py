@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -188,19 +189,27 @@ async def test_debate_and_packaged_review_are_distinct_invocations():
     "adapter", [OpenAIBackend, NVInferenceBackend, NIMBackend, AnthropicBackend]
 )
 async def test_usage_survives_malformed_sdk_envelope(adapter, monkeypatch):
+    class SDKError(Exception):
+        """Stand-in for SDK exception types inspected by the fallback classifier."""
+
+    sdk = SimpleNamespace(
+        APIStatusError=SDKError, APITimeoutError=SDKError, APIConnectionError=SDKError
+    )
     client = Mock()
     if adapter is AnthropicBackend:
         reply = SimpleNamespace(
             usage=SimpleNamespace(input_tokens=13, output_tokens=7), content=None
         )
         client.messages.create = AsyncMock(return_value=reply)
-        monkeypatch.setattr("anthropic.AsyncAnthropic", Mock(return_value=client))
+        sdk.AsyncAnthropic = Mock(return_value=client)
+        monkeypatch.setitem(sys.modules, "anthropic", sdk)
     else:
         reply = SimpleNamespace(
             usage=SimpleNamespace(prompt_tokens=13, completion_tokens=7), choices=[]
         )
         client.chat.completions.create = AsyncMock(return_value=reply)
-        monkeypatch.setattr("openai.AsyncOpenAI", Mock(return_value=client))
+        sdk.AsyncOpenAI = Mock(return_value=client)
+        monkeypatch.setitem(sys.modules, "openai", sdk)
     inner = adapter(api_key="")
     model = LimitedBackend(inner, EndpointLimiter(1), sdk_max_retries=0)
     with collect_calls() as facts, pytest.raises(_RetryExhaustedError):
