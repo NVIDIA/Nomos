@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import Context, ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 from uuid import uuid4
@@ -43,6 +43,12 @@ from nomos.crypto.signer_provider import (
     InMemorySigner,
     SignerProvider,
     VaultTransitSigner,
+)
+from nomos.guardrails import (
+    GuardrailsEvaluationError,
+    GuardrailsHttpClient,
+    GuardrailsScreenDecision,
+    build_screen_text,
 )
 from nomos.level_0.crypto import ContentHasher, Signer
 from nomos.level_0.tool_catalog import (
@@ -209,9 +215,16 @@ class PendingReviewAudit:
     workflow: IntentWorkflow
     request_type: str
     payload: dict[str, Any] | None = None
+    guardrails_decision: GuardrailsScreenDecision | None = None
 
 
-_workflow_request: ContextVar[dict[str, Intent] | None] = ContextVar(
+@dataclass
+class _WorkflowRequest:
+    intents: dict[str, Intent] = field(default_factory=dict)
+    guardrails: dict[str, GuardrailsScreenDecision] = field(default_factory=dict)
+
+
+_workflow_request: ContextVar[_WorkflowRequest | None] = ContextVar(
     "workflow_request", default=None
 )
 
@@ -493,6 +506,9 @@ class CouncilService:
         self._opa_client: OPAHttpClient | None = (
             OPAHttpClient(settings.opa) if settings.opa.enabled else None
         )
+        self._guardrails_client: GuardrailsHttpClient | None = (
+            GuardrailsHttpClient(settings.guardrails) if settings.guardrails.enabled else None
+        )
         self._shell_parser = ShellParser() if settings.opa.shell_parser_fallback else None
         # System one attestation filter runs after OPA, before council deliberation.
         # Construction loads the question catalog. Screening requires a valid
@@ -552,6 +568,7 @@ class CouncilService:
         self._council._snapshot_pending = self._workflow_runtime.pending
         self._council._snapshot_forget = self._workflow_runtime.forget
         self._workflow_janitor: asyncio.Task | None = None
+        self._retiring = False
         # Reviews left awaiting approval and aborted audits that still owe a record.
         self._undecided_reviews: dict[str, PendingReviewAudit] = {}
         self._init_agents()
@@ -1215,6 +1232,69 @@ class CouncilService:
     def _opa_denial_guidance(decision: OPAPolicyDecision) -> list[str]:
         return decision.guidance or decision.reasons
 
+    async def _evaluate_guardrails(self, intent: Intent) -> GuardrailsScreenDecision | None:
+        """Apply this council's optional screen without changing its intent."""
+        if self._guardrails_client is None:
+            return None
+        cfg = self._settings.guardrails
+        text, channels = build_screen_text(intent, cfg.channels)
+        if not text.strip():
+            return GuardrailsScreenDecision(
+                allow=True,
+                blocked=False,
+                mode=cfg.mode,
+                channels=[],
+                status="skipped",
+                reason_code="no_prose_content",
+            )
+        try:
+            verdict = await self._guardrails_client.evaluate(text)
+        except GuardrailsEvaluationError as exc:
+            # An unavailable/invalid screen is not a positive detection.  The
+            # adapter supplies a fixed local message, never the remote body.
+            allow = cfg.mode == "shadow" or not cfg.fail_closed
+            return GuardrailsScreenDecision(
+                allow=allow,
+                blocked=False,
+                findings=[str(exc)],
+                guidance=[]
+                if allow
+                else [
+                    "Retry after the Guardrails screen is healthy. Only an authorized "
+                    "configuration change may select shadow or fail-open behavior."
+                ],
+                mode=cfg.mode,
+                channels=channels,
+                status="error",
+                reason_code=exc.reason_code,
+            )
+        return GuardrailsScreenDecision(
+            allow=verdict.allow or cfg.mode == "shadow",
+            blocked=verdict.blocked,
+            findings=verdict.findings,
+            guidance=verdict.guidance,
+            mode=cfg.mode,
+            channels=channels,
+            metadata=verdict.metadata,
+            status=verdict.status,
+            reason_code=verdict.reason_code,
+        )
+
+    @staticmethod
+    def _guardrails_denial_error(decision: GuardrailsScreenDecision) -> str:
+        findings = (
+            "; ".join(decision.findings) if decision.findings else "screen blocked the intent"
+        )
+        return f"Denied by guardrails screen: {findings}"
+
+    @staticmethod
+    def _guardrails_denial_guidance(decision: GuardrailsScreenDecision) -> list[str]:
+        return decision.guidance or [
+            "Rewrite the intent's free-text fields without embedded code, markup, or "
+            "padding, and resubmit. The command itself is judged by policy and council, "
+            "not by this screen.",
+        ]
+
     async def _prepare_request_evidence(
         self,
         input_data: RequestEvidenceInputT,
@@ -1629,6 +1709,7 @@ class CouncilService:
         *,
         council_id: str,
         opa_decision: Any | None,
+        guardrails_decision: GuardrailsScreenDecision | None,
         stages: dict[str, float],
         actors: list[dict[str, Any]],
         total_start: float,
@@ -1652,6 +1733,7 @@ class CouncilService:
             final_state=WorkflowState.DENIED.value,
             decision="deny",
             opa_decision=opa_decision,
+            guardrails_decision=guardrails_decision,
             chairman=chairman_info,
             denial_reason=reason,
             timing=self._review_timing(stages, actors, [], None),
@@ -1678,6 +1760,7 @@ class CouncilService:
         agent_id: str,
         council_id: str,
         opa_decision: Any | None,
+        guardrails_decision: GuardrailsScreenDecision | None,
         stages: dict[str, float],
         actors: list[dict[str, Any]],
         total_start: float,
@@ -1709,6 +1792,7 @@ class CouncilService:
             final_state=WorkflowState.APPROVED.value,
             decision="approve",
             opa_decision=opa_decision,
+            guardrails_decision=guardrails_decision,
             chairman=chairman_info,
             timing=self._review_timing(stages, actors, [], None),
         )
@@ -1782,13 +1866,13 @@ class CouncilService:
         """Pure loop-owned policy evaluation and reservation; no persistence I/O."""
         scope = _workflow_request.get()
         if scope is not None:
-            scope[intent.intent_id] = intent
+            scope.intents[intent.intent_id] = intent
         return self._council.preflight_intent(intent)
 
     def _submit_intent(self, intent: Intent, **kwargs: Any) -> Any:
         scope = _workflow_request.get()
         if scope is not None:
-            scope[intent.intent_id] = intent
+            scope.intents[intent.intent_id] = intent
         result = self._council.submit_intent(intent, **kwargs)
         if result.workflow is not None:
             self._council._active_reviews.add(intent.intent_id)
@@ -1816,8 +1900,8 @@ class CouncilService:
                     "CouncilService requires consolidated audit for I/O-backed ledgers; "
                     "use synchronous SecurityCouncil for legacy integrations"
                 )
-        owned: dict[str, Intent] = {}
-        token = _workflow_request.set(owned)
+        scope = _WorkflowRequest()
+        token = _workflow_request.set(scope)
         self.start_workflow_maintenance()
         interrupted = False
         try:
@@ -1828,9 +1912,24 @@ class CouncilService:
         finally:
 
             async def finish() -> None:
-                for key, intent in owned.items():
+                for key, intent in scope.intents.items():
                     workflow = self._council._workflows.get(key)
                     if workflow is None:
+                        # A chairman failure or cancellation can end a screened
+                        # request before submission creates a managed workflow.
+                        if key in scope.guardrails:
+                            try:
+                                await self._record_consolidated_review(
+                                    intent,
+                                    request_type=request_type,
+                                    final_state=WorkflowState.FAILED.value,
+                                    decision="aborted",
+                                    denial_reason="Review ended before workflow submission",
+                                )
+                            except Exception:
+                                if not interrupted:
+                                    raise
+                                logger.exception("Interrupted pre-submission review audit failed")
                         continue
                     # A review that expired before the request was interrupted is
                     # already terminal and its vote already aborted, so it is not
@@ -1864,7 +1963,12 @@ class CouncilService:
                         self._forget_undecided_review(key)
                     elif workflow.state == WorkflowState.AWAITING_APPROVAL or unrecorded:
                         self._undecided_reviews.setdefault(
-                            key, PendingReviewAudit(workflow, request_type)
+                            key,
+                            PendingReviewAudit(
+                                workflow,
+                                request_type,
+                                guardrails_decision=scope.guardrails.get(key),
+                            ),
                         )
                         self._council._record_owed.add(key)
                     try:
@@ -1878,11 +1982,19 @@ class CouncilService:
             finally:
                 _workflow_request.reset(token)
 
+    def retire_workflow_maintenance(self) -> None:
+        """Keep per-review audit work but stop applying this generation's cleanup policy."""
+        self._retiring = True
+
     async def _maintain_workflows(self) -> None:
         while True:
             await asyncio.sleep(1)
-            self._council.maintain_local_workflows()
+            if not self._retiring:
+                self._council.maintain_local_workflows()
             await self._record_expired_reviews()
+            # A reload can occur during an individual status read or append.
+            if self._retiring:
+                continue
             self._council._reap_expired_preflights()
             if self._workflow_store is not None:
                 try:
@@ -1898,6 +2010,16 @@ class CouncilService:
                     )
                 except Exception:
                     logger.warning("Workflow cache maintenance failed")
+
+    @property
+    def has_pending_review_audits(self) -> bool:
+        """Retain terminal retries and screened reviews still awaiting expiry."""
+        if not self._council.config.consolidated_review_audit:
+            return False
+        return any(
+            review.payload is not None or review.guardrails_decision is not None
+            for review in self._undecided_reviews.values()
+        )
 
     async def _record_expired_reviews(self) -> None:
         """Record expired reviews and retry failed appends of aborted audits.
@@ -1958,6 +2080,7 @@ class CouncilService:
                     final_state=workflow.state.value,
                     decision="aborted",
                     workflow=workflow,
+                    guardrails_decision=pending.guardrails_decision,
                     denial_reason=_EXPIRED_REVIEW_REASON
                     if expired
                     else workflow.error or _REVIEW_FAILED_MESSAGE,
@@ -2314,6 +2437,7 @@ class CouncilService:
         review_threshold: str | None,
         enable_debate: bool,
         request_type: str,
+        guardrails_decision: GuardrailsScreenDecision | None = None,
     ) -> tuple[Any, MemberReviewRound, IntentWorkflow | None, bool, float, float, bool]:
         """Consume a preflight and atomically record the buffered initial round."""
 
@@ -2386,6 +2510,7 @@ class CouncilService:
                             decision="aborted",
                             workflow=aborted,
                             votes=initial_round.votes,
+                            guardrails_decision=guardrails_decision,
                             denial_reason=reason,
                         )
                     except Exception:
@@ -2544,6 +2669,7 @@ class CouncilService:
         decision: str,
         workflow: IntentWorkflow | None = None,
         opa_decision: Any | None = None,
+        guardrails_decision: GuardrailsScreenDecision | None = None,
         votes: list[MemberVote] | None = None,
         chairman: ChairmanInfo | None = None,
         code_review: Any | None = None,
@@ -2584,6 +2710,13 @@ class CouncilService:
         ):
             return
         key = intent.intent_id
+        scope = _workflow_request.get()
+        if guardrails_decision is None and scope is not None:
+            guardrails_decision = scope.guardrails.get(key)
+        if scope is not None and workflow is None:
+            # A pre-workflow outcome owns this screen, even if acknowledgement
+            # fails. The finalizer must never substitute a second outcome.
+            scope.guardrails.pop(key, None)
         pending = self._undecided_reviews.get(key)
         payload = pending.payload if pending is not None and decision == "aborted" else None
         if payload is None:
@@ -2594,6 +2727,7 @@ class CouncilService:
                 decision=decision,
                 workflow=workflow,
                 opa_decision=opa_decision,
+                guardrails_decision=guardrails_decision,
                 votes=votes,
                 chairman=chairman,
                 code_review=code_review,
@@ -2615,7 +2749,9 @@ class CouncilService:
                 and workflow is not None
                 and self._council._workflows.get(key) is workflow
             ):
-                self._undecided_reviews[key] = PendingReviewAudit(workflow, request_type, payload)
+                self._undecided_reviews[key] = PendingReviewAudit(
+                    workflow, request_type, payload, guardrails_decision
+                )
                 self._council._record_owed.add(key)
             raise
         duration_ms = _log_latency(
@@ -2711,6 +2847,7 @@ class CouncilService:
         decision: str,
         workflow: Any | None,
         opa_decision: Any | None,
+        guardrails_decision: GuardrailsScreenDecision | None = None,
         votes: list[MemberVote] | None,
         chairman: ChairmanInfo | None,
         code_review: Any | None,
@@ -2731,6 +2868,20 @@ class CouncilService:
         if summary is None and opa_decision is not None:
             summary = describe_opa_evaluation(opa_decision, policy_id=self._settings.opa.policy_id)
         opa_block = summary.audit_fields() if summary is not None else None
+
+        guardrails_block = None
+        if guardrails_decision is not None:
+            guardrails_block = {
+                "enabled": True,
+                "allow": bool(getattr(guardrails_decision, "allow", True)),
+                "blocked": bool(getattr(guardrails_decision, "blocked", False)),
+                "mode": str(getattr(guardrails_decision, "mode", "")),
+                "reason": "; ".join(getattr(guardrails_decision, "findings", []) or []),
+                "channels": list(getattr(guardrails_decision, "channels", []) or []),
+                "config_id": self._settings.guardrails.config_id,
+                "status": str(getattr(guardrails_decision, "status", "")),
+                "reason_code": str(getattr(guardrails_decision, "reason_code", "")),
+            }
 
         policy_evaluation: dict[str, Any] = {}
         quorum: dict[str, Any] = {}
@@ -2770,6 +2921,7 @@ class CouncilService:
             approved_at=approved_at,
             denied_at=denied_at,
             opa=opa_block,
+            guardrails=guardrails_block,
             policy_evaluation=policy_evaluation,
             chairman=_dump(chairman),
             code_review=_dump(code_review),
@@ -3338,6 +3490,44 @@ class CouncilService:
             and opa_decision.evaluation_state == "evaluated"
         )
         screened_opa_ask = opa_asks and screening_config.enabled
+        guardrails_decision = None
+        if opa_decision is None or opa_decision.allow or screened_opa_ask:
+            stage_start = time.perf_counter()
+            guardrails_decision = await self._evaluate_guardrails(intent)
+            if guardrails_decision is not None and (scope := _workflow_request.get()) is not None:
+                scope.intents[intent.intent_id] = intent
+                scope.guardrails[intent.intent_id] = guardrails_decision
+            _stage(stages, tool, "guardrails", stage_start, intent_id=intent.intent_id)
+        if guardrails_decision is not None and not guardrails_decision.allow:
+            await self._record_consolidated_review(
+                intent,
+                stages=stages,
+                request_type="propose",
+                final_state=WorkflowState.DENIED.value,
+                decision="deny",
+                opa_decision=opa_decision,
+                guardrails_decision=guardrails_decision,
+                denial_reason=self._guardrails_denial_error(guardrails_decision),
+            )
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome="denied",
+                stages=stages,
+                actors=actors,
+                include_in_model_latency=False,
+            )
+            return ProposeIntentOutput(
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                success=True,
+                intent_id=intent.intent_id,
+                opa_evaluation=intent._opa_evaluation,
+                state=WorkflowState.DENIED.value,
+                error=self._guardrails_denial_error(guardrails_decision),
+            )
+
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
             stage_start = time.perf_counter()
             intent, screening = await self._run_system_one_screening(intent)
@@ -3400,7 +3590,7 @@ class CouncilService:
                 error=self._opa_denial_error(opa_decision),
             )
 
-        # System one (member zero): after OPA, before council. propose_intent mints no
+        # System one follows OPA and Guardrails. propose_intent mints no
         # writ, so there is no fast path here; the vector feeds the chairman.
         if not screening_config.enabled:
             intent, _attestation_vector = await self._run_pre_council_filter(intent)
@@ -3544,6 +3734,7 @@ class CouncilService:
                         review_threshold=None,
                         enable_debate=False,
                         request_type="propose",
+                        guardrails_decision=guardrails_decision,
                     )
                 except BaseException:
                     # Any exit before submit_intent consumes the reservation must
@@ -3640,6 +3831,7 @@ class CouncilService:
                         review_threshold=chairman_decision.threshold,
                         enable_debate=enable_debate,
                         request_type="propose",
+                        guardrails_decision=guardrails_decision,
                     )
                 except BaseException:
                     # Any exit before submit_intent consumes the reservation must
@@ -3717,6 +3909,7 @@ class CouncilService:
                     decision="deny",
                     workflow=result.workflow,
                     opa_decision=opa_decision,
+                    guardrails_decision=guardrails_decision,
                     # A deterministic policy denial owns this outcome.  The
                     # legacy path may already have called the chairman, but its
                     # result did not participate and cannot exist on the
@@ -3816,6 +4009,7 @@ class CouncilService:
                 decision=_REVIEW_DECISIONS[state],
                 workflow=reviewed_workflow,
                 opa_decision=opa_decision,
+                guardrails_decision=guardrails_decision,
                 votes=votes,
                 chairman=chairman_info,
                 code_review=code_review_vote,
@@ -4793,8 +4987,7 @@ class CouncilService:
                 # review; the durable Intent and writ use the derived digest.
                 intent._tool_review_material = tool_call
                 intent._trusted_runtime_context = trusted_runtime
-            elif not input_data.description:
-                intent._shell_description_generated = True
+            intent._description_generated = not input_data.description
         except Exception as e:
             _stage(stages, tool, "intent_build", stage_start)
             _stage(stages, tool, "total", total_start)
@@ -4972,6 +5165,54 @@ class CouncilService:
             and opa_decision.evaluation_state == "evaluated"
         )
         screened_opa_ask = opa_asks and screening_config.enabled
+        # A delegated grant uses the inspection path with execution policy.
+        # Screen before returning either verdict that can lead to issuance.
+        delegated = input_data.policy_only and _opa_request_type == "authorize"
+        screen_request = not input_data.policy_only or delegated
+        policy_permits_screen = (
+            opa_decision is None
+            or opa_decision.allow
+            or screened_opa_ask
+            or (delegated and opa_asks)
+        )
+        guardrails_decision = None
+        if screen_request and policy_permits_screen:
+            stage_start = time.perf_counter()
+            guardrails_decision = await self._evaluate_guardrails(intent)
+            if guardrails_decision is not None and (scope := _workflow_request.get()) is not None:
+                scope.intents[intent.intent_id] = intent
+                scope.guardrails[intent.intent_id] = guardrails_decision
+            _stage(stages, tool, "guardrails", stage_start, intent_id=intent.intent_id)
+        if guardrails_decision is not None and not guardrails_decision.allow:
+            await self._record_consolidated_review(
+                intent,
+                stages=stages,
+                request_type="policy_only" if input_data.policy_only else "authorize",
+                final_state=WorkflowState.DENIED.value,
+                decision="deny",
+                opa_decision=opa_decision,
+                guardrails_decision=guardrails_decision,
+                denial_reason=self._guardrails_denial_error(guardrails_decision),
+            )
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome="denied",
+                stages=stages,
+                actors=actors,
+                include_in_model_latency=False,
+            )
+            return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="denied",
+                decision_id=intent.intent_id,
+                error=self._guardrails_denial_error(guardrails_decision),
+                guidance=self._guardrails_denial_guidance(guardrails_decision),
+            )
+
         if screening_config.enabled and (opa_decision is None or opa_decision.allow or opa_asks):
             stage_start = time.perf_counter()
             intent, screening = await self._run_system_one_screening(
@@ -5090,7 +5331,7 @@ class CouncilService:
                 decision_id=intent.intent_id,
             )
 
-        # System one (member zero): after OPA, before council. Its vector feeds the
+        # System one (member zero): after OPA and Guardrails, before council. Its vector feeds the
         # chairman and the council prompt, and may fast-path a read-only intent.
         if not screening_config.enabled:
             stage_start = time.perf_counter()
@@ -5108,6 +5349,7 @@ class CouncilService:
                     agent_id=agent_id,
                     council_id=effective_council_id,
                     opa_decision=opa_decision,
+                    guardrails_decision=guardrails_decision,
                     stages=stages,
                     actors=actors,
                     total_start=total_start,
@@ -5125,6 +5367,7 @@ class CouncilService:
                     mutation_path,
                     council_id=effective_council_id,
                     opa_decision=opa_decision,
+                    guardrails_decision=guardrails_decision,
                     stages=stages,
                     actors=actors,
                     total_start=total_start,
@@ -5210,6 +5453,45 @@ class CouncilService:
         initial_review_succeeded = True
         deferred_cancellation = False
 
+        async def chairman_refusal(refusal: ChairmanPreAuthDecision) -> AuthorizeOutput:
+            chairman = ChairmanInfo(
+                threshold="", reasoning=refusal.reasoning, risk_level=refusal.risk_level
+            )
+            if guardrails_decision is not None:
+                await self._record_consolidated_review(
+                    intent,
+                    stages=stages,
+                    request_type="authorize",
+                    final_state=WorkflowState.DENIED.value,
+                    decision="deny",
+                    opa_decision=opa_decision,
+                    guardrails_decision=guardrails_decision,
+                    chairman=chairman,
+                    code_review=code_review_vote,
+                    denial_reason="Insufficient permissions",
+                )
+            _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
+            self._publish_latency(
+                tool=tool,
+                intent_id=intent.intent_id,
+                outcome="denied",
+                stages=stages,
+                actors=actors,
+                stage_intervals=stage_intervals if parallel_enabled else None,
+                timing_model=timing_model,
+            )
+            return AuthorizeOutput(
+                opa_evaluation=intent._opa_evaluation,
+                api_version=input_data.api_version,
+                council_id=effective_council_id,
+                status="denied",
+                decision_id=intent.intent_id,
+                error="Insufficient permissions",
+                missing_permissions=refusal.missing_permissions,
+                code_review=code_review_vote,
+                chairman=chairman,
+            )
+
         # 4. Chairman pre-auth (if configured and agent is authenticated)
         chairman_info = None
         pre_auth: ChairmanPreAuthDecision | None = None
@@ -5268,6 +5550,7 @@ class CouncilService:
                         review_threshold=None,
                         enable_debate=False,
                         request_type="authorize",
+                        guardrails_decision=guardrails_decision,
                     )
                 except BaseException:
                     # Any exit before submit_intent consumes the reservation must
@@ -5347,31 +5630,7 @@ class CouncilService:
                 assert pre_auth is not None
                 if not pre_auth.authorized:
                     await self._release_preflight_safely(preflight)
-                    _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
-                    self._publish_latency(
-                        tool=tool,
-                        intent_id=intent.intent_id,
-                        outcome="denied",
-                        stages=stages,
-                        actors=actors,
-                        stage_intervals=stage_intervals,
-                        timing_model=timing_model,
-                    )
-                    return AuthorizeOutput(
-                        opa_evaluation=intent._opa_evaluation,
-                        api_version=input_data.api_version,
-                        council_id=effective_council_id,
-                        status="denied",
-                        decision_id=intent.intent_id,
-                        error="Insufficient permissions",
-                        missing_permissions=pre_auth.missing_permissions,
-                        code_review=code_review_vote,
-                        chairman=ChairmanInfo(
-                            threshold="",
-                            reasoning=pre_auth.reasoning,
-                            risk_level=pre_auth.risk_level,
-                        ),
-                    )
+                    return await chairman_refusal(pre_auth)
 
                 if evaluations is None:
                     await self._release_preflight_safely(preflight)
@@ -5416,6 +5675,7 @@ class CouncilService:
                         review_threshold=pre_auth.threshold or None,
                         enable_debate=enable_debate,
                         request_type="authorize",
+                        guardrails_decision=guardrails_decision,
                     )
                 except BaseException:
                     # Any exit before submit_intent consumes the reservation must
@@ -5467,29 +5727,7 @@ class CouncilService:
                 )
             )
             if not pre_auth.authorized:
-                _stage(stages, tool, "total", total_start, intent_id=intent.intent_id)
-                self._publish_latency(
-                    tool=tool,
-                    intent_id=intent.intent_id,
-                    outcome="denied",
-                    stages=stages,
-                    actors=actors,
-                )
-                return AuthorizeOutput(
-                    opa_evaluation=intent._opa_evaluation,
-                    api_version=input_data.api_version,
-                    council_id=effective_council_id,
-                    status="denied",
-                    decision_id=intent.intent_id,
-                    error="Insufficient permissions",
-                    missing_permissions=pre_auth.missing_permissions,
-                    code_review=code_review_vote,
-                    chairman=ChairmanInfo(
-                        threshold="",
-                        reasoning=pre_auth.reasoning,
-                        risk_level=pre_auth.risk_level,
-                    ),
-                )
+                return await chairman_refusal(pre_auth)
             chairman_info = ChairmanInfo(
                 threshold=pre_auth.threshold or "unanimous",
                 reasoning=pre_auth.reasoning,
@@ -5555,6 +5793,7 @@ class CouncilService:
                     decision="deny",
                     workflow=workflow,
                     opa_decision=opa_decision,
+                    guardrails_decision=guardrails_decision,
                     chairman=None,
                     code_review=code_review_vote,
                 )
@@ -5750,6 +5989,7 @@ class CouncilService:
                         decision=_REVIEW_DECISIONS[state],
                         workflow=reviewed_workflow,
                         opa_decision=opa_decision,
+                        guardrails_decision=guardrails_decision,
                         votes=votes,
                         chairman=chairman_info,
                         code_review=code_review_vote,
@@ -5799,6 +6039,7 @@ class CouncilService:
             decision="approve",
             workflow=reviewed_workflow,
             opa_decision=opa_decision,
+            guardrails_decision=guardrails_decision,
             votes=votes,
             chairman=chairman_info,
             code_review=code_review_vote,

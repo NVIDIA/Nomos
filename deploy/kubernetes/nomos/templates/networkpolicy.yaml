@@ -89,6 +89,16 @@ spec:
         - protocol: TCP
           port: {{ .Values.opa.service.port }}
     {{- end }}
+    {{- if .Values.guardrails.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "nomos.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: guardrails
+      ports:
+        - protocol: TCP
+          port: http
+    {{- end }}
     {{- if and .Values.monitor.enabled .Values.council.telemetry.enabled }}
     - to:
         - podSelector:
@@ -497,4 +507,31 @@ spec:
           port: {{ .Values.redis.sentinel.service.port }}
 {{- end }}
 {{- end }}
+{{- end }}
+{{- if .Values.guardrails.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "nomos.fullname" . }}-guardrails
+  labels:
+    {{- include "nomos.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "nomos.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: guardrails
+  policyTypes: {{ if .Values.networkPolicy.enabled }}["Ingress", "Egress"]{{ else }}["Ingress"]{{ end }}
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "nomos.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: council
+      ports:
+        - protocol: TCP
+          port: http
+  {{- if .Values.networkPolicy.enabled }}
+  egress: []
+  {{- end }}
 {{- end }}

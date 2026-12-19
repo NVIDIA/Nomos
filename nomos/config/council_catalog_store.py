@@ -32,7 +32,7 @@ from nomos.config.settings import (
     validate_referenced_profile,
 )
 from nomos.system_one.client import SystemOneEvaluationError, load_effective_catalog
-from nomos_runtime import DeploymentPreflightError
+from nomos_runtime import DeploymentPreflightError, TLSConfigurationError
 
 COUNCIL_ID_RE = re.compile(r"^[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.(?=[A-Za-z0-9_-]))*$")
 DEFAULT_CATALOG_PATH = "configs/local_council_catalog.yaml"
@@ -190,9 +190,21 @@ class CouncilCatalogStore:
         except ValueError:
             return str(path)
 
-    def _atomic_write_yaml(self, path: Path, data: dict[str, Any]) -> None:
+    @staticmethod
+    def _profile_header(council_id: str) -> str:
+        return f"# Nomos-managed Council profile: {council_id}\n"
+
+    def _has_profile_header(self, path: Path, council_id: str) -> bool:
+        header = self._profile_header(council_id).encode()
+        try:
+            with path.open("rb") as profile:
+                return profile.read(len(header)) == header
+        except FileNotFoundError:
+            return False
+
+    def _atomic_write_yaml(self, path: Path, data: dict[str, Any], *, header: str = "") -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        encoded = yaml.safe_dump(data, sort_keys=False)
+        encoded = header + yaml.safe_dump(data, sort_keys=False)
         tmp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
         tmp_path = Path(tmp.name)
         try:
@@ -209,36 +221,79 @@ class CouncilCatalogStore:
             tmp_path.unlink(missing_ok=True)
             raise
 
+    def _profile_references(self, councils: dict[str, Any]) -> dict[str, Path]:
+        return {
+            key: (self.catalog_dir / ref).resolve()
+            for key, entry in councils.items()
+            if isinstance(entry, dict) and isinstance(ref := entry.get("config_file"), str) and ref
+        }
+
     def _publish_profile(
         self, council_id: str, profile: dict[str, Any], raw_catalog: dict[str, Any]
     ) -> None:
-        """Write the candidate first and make it live by replacing the index."""
-        profile_path = self.profile_path(council_id)
+        """Replace an exclusively managed profile, or publish a fresh one through the index."""
         councils = raw_catalog["councils"]
-        # A catalog entry may refer to a file that is currently missing.
-        # Keep the old index's view intact even in that case.
-        if profile_path.exists() or any(
-            isinstance(entry, dict)
-            and isinstance(ref := entry.get("config_file"), str)
-            and ref
-            and (self.catalog_dir / ref).resolve() == profile_path
-            for entry in councils.values()
-        ):
-            profile_path = profile_path.with_name(f"profile-{uuid4().hex}.yaml")
-
+        refs = self._profile_references(councils)
+        active = refs.get(council_id)
+        directory = self.profile_dir.resolve()
+        canonical = directory / f"{council_id}.yaml"
+        header = self._profile_header(council_id)
         try:
-            self._atomic_write_yaml(profile_path, profile)
+            if (
+                active is not None
+                and active.parent == directory
+                and (
+                    active == canonical
+                    or re.fullmatch(r"\.nomos-managed-[0-9a-f]{32}\.yaml", active.name)
+                )
+                and councils[council_id] == {"config_file": self._relative_profile_ref(active)}
+                and sum(path == active for path in refs.values()) == 1
+                and self._has_profile_header(active, council_id)
+            ):
+                self._atomic_write_yaml(active, profile, header=header)
+                return
+
+            # Never overwrite an operator file, an alias, or a missing file named
+            # by the current index. Exclusive creation also protects canonical
+            # names when separate catalogs use the same profile directory.
+            directory.mkdir(parents=True, exist_ok=True)
+            candidate = canonical
+            while True:
+                if candidate not in refs.values():
+                    try:
+                        fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    except FileExistsError:
+                        pass
+                    else:
+                        break
+                candidate = directory / f".nomos-managed-{uuid4().hex}.yaml"
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(header)
+                    yaml.safe_dump(profile, stream, sort_keys=False)
+            except BaseException:
+                candidate.unlink(missing_ok=True)
+                raise
         except OSError as exc:
             raise CouncilCatalogStoreError(
                 f"Could not write the profile for {council_id!r}"
             ) from exc
 
-        entry = {"config_file": self._relative_profile_ref(profile_path)}
+        entry = {"config_file": self._relative_profile_ref(candidate)}
         try:
             self._atomic_write_yaml(
                 self.catalog_path, {**raw_catalog, "councils": {**councils, council_id: entry}}
             )
         except OSError as exc:
+            # A filesystem can report an ambiguous rename result. Remove only
+            # this call's candidate, and only if the live index still excludes it.
+            try:
+                live_refs = self._profile_references(self.load_raw_catalog()["councils"])
+            except (OSError, ValueError, CouncilCatalogStoreError):
+                pass
+            else:
+                if candidate not in live_refs.values():
+                    candidate.unlink(missing_ok=True)
             raise CouncilCatalogStoreError(
                 f"Could not publish the profile for {council_id!r} in the Council index"
             ) from exc
@@ -262,7 +317,7 @@ class CouncilCatalogStore:
             raise CouncilCatalogStoreError(str(exc)) from exc
         try:
             settings = resolve_catalog_council_settings(raw_catalog, council_id, profile)
-        except DeploymentPreflightError as exc:
+        except (DeploymentPreflightError, TLSConfigurationError) as exc:
             raise CouncilCatalogStoreError(str(exc)) from exc
         _validate_screening_profile(settings)
         return settings
@@ -460,6 +515,7 @@ class CouncilCatalogStore:
             "default": council_id == loaded.default_council_id,
             "enabled": settings.enabled,
             "opa_policy_id": settings.opa.policy_id,
+            "guardrails": settings.guardrails.model_dump(),
             "members": [member.model_dump() for member in settings.members],
             "chairman": settings.chairman.model_dump(),
             "code_review": settings.code_review.model_dump(),
