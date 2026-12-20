@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 import pytest_asyncio
 
-from nomos.store.base import DurableStore, EphemeralStore
+from nomos.store.base import DurableStore, EphemeralStore, HostApprovalRequestRef
 from tests.postgres_test_support import (
     ensure_migrated_and_clean,
     postgres_dsn_for_tests,
@@ -245,6 +245,76 @@ async def test_host_approval_consumption_has_one_concurrent_winner(store):
 
 @pytest.mark.parametrize("store", [BACKENDS[0]], indirect=True)
 @pytest.mark.asyncio
+async def test_bound_approval_cannot_consume_mismatched_or_expired_request(store):
+    import time
+
+    request = HostApprovalRequestRef("decision", "a" * 64)
+    mismatch = HostApprovalRequestRef("decision", "b" * 64)
+    await store.record_host_approval_request(request, time.time() + 60)
+
+    assert await store.host_approval_request_matches(request)
+    assert not await store.host_approval_request_matches(mismatch)
+    assert not await store.claim_host_approval("approval", "intent", request=mismatch)
+    assert await store.get_host_approval_intent_id("approval") is None
+
+    async with store.pool.connection() as connection:
+        await connection.execute(
+            "UPDATE host_approval_requests SET expires_at = clock_timestamp() - interval '1 second'"
+        )
+    assert not await store.host_approval_request_matches(request)
+    assert not await store.claim_host_approval("approval", "intent", request=request)
+    assert await store.get_host_approval_intent_id("approval") is None
+
+    # Recording another request also removes expired request rows.
+    next_request = HostApprovalRequestRef("decision-next", "a" * 64)
+    await store.record_host_approval_request(next_request, time.time() + 60)
+    async with store.pool.connection() as connection:
+        cursor = await connection.execute("SELECT decision_id FROM host_approval_requests")
+        assert await cursor.fetchall() == [("decision-next",)]
+
+
+@pytest.mark.parametrize("store", [BACKENDS[0]], indirect=True)
+@pytest.mark.asyncio
+async def test_reused_approval_id_cannot_consume_a_new_request(store):
+    import time
+
+    request = HostApprovalRequestRef("decision", "a" * 64)
+    await store.record_host_approval_request(request, time.time() + 60)
+    assert await store.claim_host_approval("used-approval", "original")
+    assert not await store.claim_host_approval("used-approval", "duplicate", request=request)
+    assert await store.host_approval_request_matches(request)
+    assert await store.get_host_approval_intent_id("used-approval") == "original"
+
+
+@pytest.mark.parametrize("store", [BACKENDS[0]], indirect=True)
+@pytest.mark.asyncio
+async def test_distinct_approval_ids_cannot_consume_the_same_request(store):
+    import asyncio
+    import time
+
+    from nomos.store.postgres_store import PostgresStore
+
+    request = HostApprovalRequestRef("decision", "a" * 64)
+    await store.record_host_approval_request(request, time.time() + 60)
+    other = PostgresStore(postgres_dsn_for_tests(), host_approval_claims="enabled")
+    await other.connect()
+    try:
+        assert await other.host_approval_request_matches(request)
+        results = await asyncio.gather(
+            store.claim_host_approval("first", "intent-first", request=request),
+            other.claim_host_approval("second", "intent-second", request=request),
+        )
+        assert results.count(True) == 1
+        assert not await other.host_approval_request_matches(request)
+        for key, won in zip(("first", "second"), results, strict=True):
+            original_intent = f"intent-{key}" if won else None
+            assert await store.get_host_approval_intent_id(key) == original_intent
+    finally:
+        await other.close()
+
+
+@pytest.mark.parametrize("store", [BACKENDS[0]], indirect=True)
+@pytest.mark.asyncio
 @pytest.mark.parametrize("opa_unavailable", [False, True])
 async def test_host_approval_retry_recovers_original_audit_after_lost_response(
     store, tmp_path, monkeypatch, opa_unavailable
@@ -253,7 +323,7 @@ async def test_host_approval_retry_recovers_original_audit_after_lost_response(
     from nomos.opa import OPAEvaluationError
     from tests.test_host_approved_writ import request, service
 
-    council = service(tmp_path, monkeypatch, store=store)
+    council = service(tmp_path, monkeypatch, store=store, direct=True)
     approval_request = request()
     store_intent = store.store_intent
 
@@ -317,7 +387,7 @@ async def test_host_approval_commit_warning_withholds_writ(store, tmp_path, monk
             FOR EACH ROW EXECUTE FUNCTION test_warn_approval_commit()
             """)
 
-    council = service(tmp_path, monkeypatch, store=store)
+    council = service(tmp_path, monkeypatch, store=store, direct=True)
     try:
         result = await council.authorize(request())
         assert result.error_code == "host_approval_durability_unavailable"

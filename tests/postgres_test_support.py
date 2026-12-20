@@ -26,6 +26,7 @@ NOMOS_TABLES = (
     "account_councils",
     "accounts",
     "host_approval_claims",
+    "host_approval_requests",
     "writs",
     "writ_outcomes",
     "intents",
