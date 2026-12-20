@@ -110,6 +110,7 @@ async def test_a_reviewed_request_publishes_who_asked_and_how_the_council_voted(
         "threshold": "unanimous",
         "approval_votes": 1,
         "denial_votes": 2,
+        "requires_human_approval_votes": 0,
         "abstain_votes": 0,
         "changed_votes": 0,
         "debate_rounds": 0,
@@ -118,6 +119,37 @@ async def test_a_reviewed_request_publishes_who_asked_and_how_the_council_voted(
         "guidance_count": 0,
         "writ_id": "",
     }
+
+
+@pytest.mark.asyncio
+async def test_requests_for_human_approval_are_counted_separately_from_abstentions(monkeypatch):
+    service = _service(votes=("requires_human_approval", "requires_human_approval"))
+    records = _records(service)
+    # The signed replay prerequisites are covered by the host-approved Writ tests.
+    monkeypatch.setattr(service, "_host_approval_handoff_block_reason", lambda *_: "")
+
+    result = await service.authorize(
+        AuthorizeInput(
+            agent_id="agent-1",
+            council_id=service.council_id,
+            tool_call={
+                "tool_name": "example.inspect",
+                "subject": "user",
+                "arguments": {"path": "notes.txt"},
+            },
+            description="Inspect a requested file",
+            justification="Validate the vote counts reported to Monitor",
+        )
+    )
+
+    assert result.status == "requires_human_approval"
+    [record] = records
+    assert record["outcome"] == "requires_human_approval"
+    for facts in (record["decision"], record["dashboard"]):
+        assert facts["approval_votes"] == 0
+        assert facts["denial_votes"] == 0
+        assert facts["requires_human_approval_votes"] == 2
+        assert facts["abstain_votes"] == 0
 
 
 @pytest.mark.asyncio

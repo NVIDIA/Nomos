@@ -11,6 +11,7 @@ database; tests truncate the nomos tables between runs.
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 DEFAULT_TEST_DSN = (
     "postgresql://nomos:nomos-dev@127.0.0.1:5432/nomos_test"  # pragma: allowlist secret
@@ -32,6 +33,15 @@ NOMOS_TABLES = (
     "trusted_executors",
     "council_workflows",
 )
+
+
+class ReviewConflictError(Exception):
+    """Simulate PostgreSQL reporting a duplicate review record."""
+
+    sqlstate = "23505"
+
+    def __init__(self, constraint="ledger_entries_review_idem_idx"):
+        self.diag = SimpleNamespace(constraint_name=constraint)
 
 
 def postgres_dsn_for_tests() -> str:

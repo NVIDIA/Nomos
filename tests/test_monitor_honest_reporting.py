@@ -73,6 +73,7 @@ def _record(outcome: str = "approved", **fields: Any) -> dict[str, Any]:
             "threshold": "unanimous",
             "approval_votes": 2,
             "denial_votes": 1,
+            "requires_human_approval_votes": 0,
             "abstain_votes": 0,
             "changed_votes": 0,
             "debate_rounds": 0,
@@ -192,6 +193,28 @@ async def test_a_record_with_the_reply_facts_fills_the_agent_and_decision_panels
     assert (row["decision"]["approval_votes"], row["decision"]["denial_votes"]) == (2, 1)
     assert row["decision"]["decision_id"] == "intent-1"
     assert row["request"]["agent_authenticated"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [2, 0, None], ids=["two-votes", "zero-votes", "legacy"])
+async def test_monitor_preserves_the_reported_human_approval_vote_count(count):
+    registry = MetricsRegistry(stats_source="redis")
+    record = _record("requires_human_approval")
+    facts = record["decision"]
+    facts.update(approval_votes=0, denial_votes=0, abstain_votes=0)
+    if count is None:
+        del facts["requires_human_approval_votes"]
+        facts["abstain_votes"] = 2
+    else:
+        facts["requires_human_approval_votes"] = count
+
+    await registry.ingest_council_record(record, entry_ts=NOW)
+
+    [recent] = await registry.recent(now=NOW)
+    decision = recent.to_dict()["decision"]
+    assert decision["outcome"] == "requires_human_approval"
+    assert decision["requires_human_approval_votes"] == count
+    assert decision["abstain_votes"] == (2 if count is None else 0)
 
 
 @pytest.mark.asyncio

@@ -37,6 +37,23 @@ def test_parse_evaluation_accepts_trailing_text_after_json():
     assert "read-only" in parsed.reasoning
 
 
+def test_member_vote_parser_only_accepts_human_approval_when_offered():
+    response = '{"decision": "requires_human_approval", "reasoning": "Installation needs consent."}'
+    with pytest.raises(ValueError, match="approve or deny"):
+        _parse_evaluation(response)
+
+    decisions = ("approve", "deny", "requires_human_approval")
+    assert _parse_evaluation(response, decisions).decision == "requires_human_approval"
+
+    member = CouncilMemberConfig(id="reviewer", backend="fixture")
+    assert "requires_human_approval" not in member.build_system_prompt()
+    assert "requires_human_approval" in member.build_system_prompt(allow_human_approval=True)
+
+    operator_prompt = "Return approve or deny. The operator owns this full prompt."
+    custom_member = member.model_copy(update={"system_prompt_override": operator_prompt})
+    assert custom_member.build_system_prompt(allow_human_approval=True) == operator_prompt
+
+
 def test_parse_chairman_decision_accepts_fenced_json_with_trailing_text():
     response = """```json
     {
